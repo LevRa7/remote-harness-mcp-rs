@@ -218,7 +218,7 @@ fn health_payload(state: &AppState) -> Value {
 // ---------------------------------------------------------------------------
 
 fn is_public_request(method: &Method, path: &str) -> bool {
-    method == &Method::GET && matches!(path, "/" | "/health")
+    method == Method::GET && matches!(path, "/" | "/health")
 }
 
 fn bearer_credential(value: &str) -> Option<&str> {
@@ -322,7 +322,7 @@ fn request_is_authorized(
 }
 
 async fn auth_middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    if request.method() == &Method::OPTIONS
+    if request.method() == Method::OPTIONS
         || is_public_request(request.method(), request.uri().path())
         || request_is_authorized(
             state.token.as_deref(),
@@ -375,8 +375,7 @@ fn session_id_from(headers: &HeaderMap, params: &HashMap<String, String>) -> Opt
 }
 
 fn next_session_generation() -> u64 {
-    static NEXT_GENERATION: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(1);
+    static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -1149,7 +1148,9 @@ mod tests {
         {
             let mut sessions = lock_sessions(&state.sessions);
             let entry = sessions.get_mut(&oldest).expect("oldest session");
-            entry.last_seen = Instant::now() - Duration::from_secs(60);
+            entry.last_seen = Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(Instant::now);
         }
 
         for _ in 0..MAX_SESSIONS {
@@ -1162,13 +1163,15 @@ mod tests {
     }
 
     #[test]
-    fn ensure_session_prunes_idle_sessions_past_the_ttl() {
+    fn idle_sessions_past_the_ttl_are_pruned_and_not_reused() {
         let state = AppState::new(NodePolicy::default(), None, true);
         let stale = ensure_session(&state, None);
+        // Advance the clock conceptually instead of backdating `Instant`, which
+        // could underflow on a freshly booted test machine.
+        let later = Instant::now() + SESSION_IDLE_TTL + Duration::from_secs(1);
         {
             let mut sessions = lock_sessions(&state.sessions);
-            let entry = sessions.get_mut(&stale).expect("stale session");
-            entry.last_seen = Instant::now() - SESSION_IDLE_TTL - Duration::from_secs(1);
+            prune_stale_sessions(&mut sessions, later);
         }
 
         let fresh = ensure_session(&state, Some(stale.clone()));

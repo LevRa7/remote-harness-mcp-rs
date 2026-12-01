@@ -31,7 +31,7 @@
 - [x] **3.2 Node Control, System Info/Vitals & Schedule** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/node_tools.rs` (v0.7.6 standalone `online: true`, dynamic `cd` workspace sync, POSIX disk & Linux TUN telemetry)
 - [x] **3.3 `share_file`, `serve_dir`, `share_list`, `unshare`, `share_gdrive`** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/shares.rs` wired into `rhm-core` (**30 MCP tools, 149/149 `rhm-core` tests pass, 0 clippy warnings**)
 - [x] **3.4 Wave 3 Native Verification** (`native-verifier`): verdict `NEEDS_FIX` — 3 high-severity findings in `rhm-node/src/main.rs` (`_origin="mcp"` stamping, `state.sessions` TTL/cap & fixation, `read_media` image block forwarding) + 2 medium (`desktop_input.rs` X11 Group 2+ keymap, `setup.rs` YAML quoting/hostname)
-- [/] **3.4b Fix Wave 3 Native Verifier Findings** (`dsh:deepseek-v4.1-flash`, `high`)
+- [x] **3.4b Fix Wave 3 Native Verifier Findings** (`dsh:deepseek-v4.1-flash`, `high`): all 5 findings fixed (`_origin="mcp"`, session TTL/cap/fixation/generation guard, `read_media` image block forwarding, Linux X11 Group 1 keymap, YAML quoting & `trycloudflare.com` subdomain), plus `reqwest` `default-features = false` (zero `openssl-sys` on Linux) and clean TCP `Shutdown::Write` in `shares.rs`; **193/193 tests PASS on Windows** (`149` `rhm-core` + `44` `rhm-node`), **151/151 `rhm-core` tests PASS on WSL2 Linux (`Xvfb` + `openbox`)**, 0 clippy warnings, `cargo fmt --check` clean
 
 ## Phase 4 — Cross-Platform Computer Use (Windows + Linux X11) & Media (`rhm-core`)
 - [x] **4.1 Cross-Platform `desktop_input`** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/desktop_input.rs` — Windows Win32 `SendInput` + COM `IUIAutomation` `get_tree`, AND Linux pure-Rust X11 `x11rb` XTEST + X11 window tree `get_tree`
@@ -39,9 +39,11 @@
 - [x] **4.2b Cross-Platform `screen_capture` (Windows GDI + Linux X11) + `read_media`** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/media.rs` (v0.7.6 `elapsed_ms`, JPEG/PNG resize via `image`); **136/136 `rhm-core` tests pass on Windows, 0 clippy warnings**
 - [x] **4.3 WSL2 (`Debian13Store`) + Xvfb + Openbox Live WM Integration Test** (`scripts/test-wsl-wm.sh`): **136/136 `rhm-core` tests PASS on Linux** (live X11 `desktop_input` `get_cursor`/`move`/`get_tree` + live X11 `screen_capture` under `openbox` + `xterm`; caught and fixed X11 `conn.sync()` race!)
 
-## Phase 5 — Tailscale Funnel (tsnet/CGO) & Cloudflare Tunnel, Self-Updater
-- [/] **5.1 In-Process Tailscale Funnel (tsnet + CGO)** (`dsh`, `high`): Userspace networking proxy via `tsnet` CGO embed
-- [ ] **5.2 Single-Binary Self-Updater & Cross-Platform Release CI** (`dsh`, `low`)
+## Phase 5 — Tailscale Funnel (tsnet/CGO) & Cloudflare Tunnel, CI, Termux & Self-Updater
+- [x] **5.1 In-Process Tailscale Funnel (tsnet + CGO) & Cloudflare Quick Tunnel** (`821834d`, parallel team): Userspace networking proxy via `tsnet` CGO embed + `cloudflare-quick-tunnel` (44 `rhm-node` tests)
+- [/] **5.2a Fix GitHub CI & Thorough Local Pre-Push Verification**: Fix `.github/workflows/ci.yml` (`setup-go`, CGO/MinGW/macOS linker, `xvfb` on Ubuntu) + `scripts/check-local.ps1` & pre-push hook so all fmt/clippy/Win/Linux errors are caught locally before push
+- [ ] **5.2b Single-Binary Self-Updater & Cross-Platform Release CI** (`dsh`, `low`)
+- [/] **5.4 Android / Termux Port & Live ADB Testing** (`feat/termux-android` worktree, `adb -s 76a03ee2`): Port & verify `rhm-core`/`rhm-node` (and Termux API device tools) live on connected Android 14 `aarch64` (`PHY110`)
 - [ ] **5.3 Final End-to-End Native Verification**
 
 > **Status:** The primary agent is currently actively working on implementing Phase 5.1 (tsnet + CGO). Please do not overwrite or modify Tailscale-related build systems (`build.rs`, `go/` directory) while this is in progress.

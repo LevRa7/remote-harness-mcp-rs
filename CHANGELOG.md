@@ -4,6 +4,14 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+### 2026-12-02 — Phase 3.4b Wave 3 Audit Fixes & Full Cross-Platform Verification (193 Win / 151 Linux tests)
+- **Fixed** all 5 Wave 3 Native Verifier findings:
+  - `crates/rhm-node/src/main.rs`: always stamps `_origin="mcp"` on remote tool calls, hardens `ensure_session` against session fixation with 256-session cap / 30m idle TTL / generation guard, and forwards pre-formed `read_media` MCP `image` blocks intact.
+  - `crates/rhm-core/src/desktop_input.rs`: restricts Linux X11 `KeyboardMap::lookup` to Group 1 (columns 0..2) and uses `lookup_char` in `key_press` (verified with 2 new Linux unit tests).
+  - `crates/rhm-node/src/setup.rs`: YAML-quotes `credentials-file`, enforces strict DNS `normalize_hostname`, and requires a real subdomain for `trycloudflare.com`.
+- **Fixed** cross-platform build & test stability: set `default-features = false` on `reqwest` in `Cargo.toml` (eliminating `openssl-sys` on Linux/WSL2) and added clean `Shutdown::Write` half-close in `crates/rhm-core/src/shares.rs` (eliminating Windows Winsock `ConnectionReset` 10054 race).
+- **Verified**: `cargo fmt --all -- --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` = **0 warnings**, **193/193 tests PASS on Windows 11** (`149` `rhm-core` + `44` `rhm-node`), and **151/151 `rhm-core` tests PASS live on WSL2 `Debian13Store`** under `Xvfb :99` + `openbox` + `xterm`.
+
 ### 2026-12-02 — Wave 4 Complete: Shares/GDrive, Wave 2 Audit Fixes & Wave 3 Native Audit (149 tests, 30 tools)
 - **Completed** Phase 2.3b Wave 2 audit fixes: wired `glob_find` `use_index="auto"|"only"|"off"` to `fs_index::query_index` (including v0.7.6 `stale: true`), expanded `batch_read` allowlist to Wave 2 read-only tools + `fs_index(status)`, synced `policy_lock`/`paused`/`_origin="mcp"` default in `node_tools.rs` & `tools.rs`, capped `ScheduleStore`, and removed redundant FTS5 rebuilds in `fs_index.rs`.
 - **Ported & wired** `crates/rhm-core/src/shares.rs` (`share_file`, `serve_dir`, `share_list`, `unshare`, `share_gdrive` with pure-Rust `reqwest` + `zip` chunking and v0.7.6 immediate `not_authenticated` on `cleanup`/`logout`; OAuth client credentials loaded via env/`gdrive_client.json`, never hardcoded) — `rhm-core` now registers **30 MCP tools**.

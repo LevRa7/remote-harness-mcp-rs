@@ -563,8 +563,7 @@ pub fn extract_quick_tunnel_url(output: &str) -> Option<String> {
                     || matches!(character, '"' | '\'' | '`' | ')' | ']' | '}')
             })
             .unwrap_or(tail.len());
-        let candidate = tail[..end]
-            .trim_end_matches(|character: char| matches!(character, '.' | ',' | ';' | ':'));
+        let candidate = tail[..end].trim_end_matches(['.', ',', ';', ':']);
         let authority = candidate[MARKER.len()..]
             .split(['/', '?', '#'])
             .next()
@@ -1386,8 +1385,7 @@ mod tests {
             "mcp.example.com",
             8096,
         );
-        assert!(rendered
-            .contains("credentials-file: \"C:\\\\Users\\\\me\\\\creds file.json\"\n"));
+        assert!(rendered.contains("credentials-file: \"C:\\\\Users\\\\me\\\\creds file.json\"\n"));
         assert!(rendered.contains("ingress:\n"));
     }
 
@@ -1422,8 +1420,7 @@ mod tests {
         assert!(extract_quick_tunnel_url("https://trycloudflare.com/mcp").is_none());
         assert!(extract_quick_tunnel_url("https://.trycloudflare.com").is_none());
         assert_eq!(
-            extract_quick_tunnel_url("https://calm-river-1234.trycloudflare.com")
-                .as_deref(),
+            extract_quick_tunnel_url("https://calm-river-1234.trycloudflare.com").as_deref(),
             Some("https://calm-river-1234.trycloudflare.com")
         );
     }

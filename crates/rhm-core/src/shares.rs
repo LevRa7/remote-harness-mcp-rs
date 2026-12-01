@@ -700,6 +700,12 @@ fn run_share_server(listener: TcpListener, root: PathBuf, slug: String, stop: Ar
 }
 
 fn handle_share_client(mut stream: TcpStream, root: &Path, slug: &str) -> io::Result<()> {
+    let result = handle_share_client_inner(&mut stream, root, slug);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    result
+}
+
+fn handle_share_client_inner(stream: &mut TcpStream, root: &Path, slug: &str) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -709,13 +715,13 @@ fn handle_share_client(mut stream: TcpStream, root: &Path, slug: &str) -> io::Re
         return Ok(());
     }
     if request_line.len() > 16 * 1024 {
-        return write_plain(&mut stream, 414, "URI Too Long", b"uri too long\n", false);
+        return write_plain(stream, 414, "URI Too Long", b"uri too long\n", false);
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     if !target.starts_with('/') {
-        return write_plain(&mut stream, 400, "Bad Request", b"bad request\n", false);
+        return write_plain(stream, 400, "Bad Request", b"bad request\n", false);
     }
 
     let mut header = String::new();
@@ -729,7 +735,7 @@ fn handle_share_client(mut stream: TcpStream, root: &Path, slug: &str) -> io::Re
 
     let head = method == "HEAD";
     if method != "GET" && !head {
-        return write_method_not_allowed(&mut stream);
+        return write_method_not_allowed(stream);
     }
 
     let raw_path = target.split('?').next().unwrap_or("/");
@@ -748,28 +754,28 @@ fn handle_share_client(mut stream: TcpStream, root: &Path, slug: &str) -> io::Re
         raw_path
     };
     let Some(path) = resolve_share_path(root, route_path) else {
-        return write_plain(&mut stream, 404, "Not Found", b"not found\n", head);
+        return write_plain(stream, 404, "Not Found", b"not found\n", head);
     };
     let Ok(metadata) = fs::metadata(&path) else {
-        return write_plain(&mut stream, 404, "Not Found", b"not found\n", head);
+        return write_plain(stream, 404, "Not Found", b"not found\n", head);
     };
 
     if metadata.is_dir() {
         if !raw_path.ends_with('/') {
-            return write_redirect(&mut stream, &format!("{raw_path}/"));
+            return write_redirect(stream, &format!("{raw_path}/"));
         }
         let index = fs::canonicalize(path.join("index.html"))
             .ok()
             .filter(|index| index.is_file() && path_is_within(&path, index));
         let Some(index) = index else {
-            return serve_directory_listing(&mut stream, &path, route_path, head);
+            return serve_directory_listing(stream, &path, route_path, head);
         };
-        return serve_file(&mut stream, &index, head);
+        return serve_file(stream, &index, head);
     }
     if metadata.is_file() {
-        return serve_file(&mut stream, &path, head);
+        return serve_file(stream, &path, head);
     }
-    write_plain(&mut stream, 404, "Not Found", b"not found\n", head)
+    write_plain(stream, 404, "Not Found", b"not found\n", head)
 }
 
 fn write_plain(
@@ -2672,6 +2678,7 @@ mod tests {
             "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
         )
         .expect("write request");
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("read response");
         let text = String::from_utf8_lossy(&raw).to_string();
