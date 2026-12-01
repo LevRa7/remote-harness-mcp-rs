@@ -1,10 +1,13 @@
 use serde_json::{json, Value};
 
+use crate::fs_tools;
+use crate::git_tools;
 use crate::policy::NodePolicy;
 use crate::protocol::ToolDefinition;
+use crate::shell_tools;
 
 pub fn list_tools() -> Vec<ToolDefinition> {
-    vec![
+    let mut tools = vec![
         ToolDefinition {
             name: "list_dir",
             description: "List directory entries (defaults to workspace).",
@@ -28,83 +31,200 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "required": ["path"]
             }),
         },
-    ]
+        ToolDefinition {
+            name: "write_file",
+            description: "Atomically write file (blocks .git/hooks & .git/config).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "create_dirs": { "type": "boolean" }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "edit_file",
+            description: "Replace exact substring (optional expected_sha256).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_string": { "type": "string" },
+                    "new_string": { "type": "string" },
+                    "expected_sha256": { "type": "string" },
+                    "replace_all": { "type": "boolean" }
+                },
+                "required": ["path", "old_string", "new_string"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "batch_read",
+            description: "Run up to 16 read-only tool calls in one call.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "ops": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "tool": { "type": "string" },
+                                "args": { "type": "object" }
+                            },
+                            "required": ["tool"]
+                        }
+                    },
+                    "time_budget_ms": { "type": "integer" },
+                    "max_total_chars": { "type": "integer" }
+                },
+                "required": ["ops"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "batch_edit",
+            description: "Apply up to 16 edit/write ops (supports dry_run).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "ops": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "op": { "type": "string", "enum": ["edit", "write"] },
+                                "path": { "type": "string" },
+                                "content": { "type": "string" },
+                                "old_string": { "type": "string" },
+                                "new_string": { "type": "string" },
+                                "expected_sha256": { "type": "string" },
+                                "replace_all": { "type": "boolean" },
+                                "create_dirs": { "type": "boolean" }
+                            },
+                            "required": ["op", "path"]
+                        }
+                    },
+                    "stop_on_error": { "type": "boolean" },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["ops"],
+                "additionalProperties": false
+            }),
+        },
+    ];
+    tools.extend(shell_tools::shell_tool_definitions());
+    tools.extend(git_tools::git_tool_definitions());
+    tools
 }
 
 pub fn call_tool(policy: &NodePolicy, name: &str, args: &Value) -> Result<Value, String> {
     match name {
-        "list_dir" => {
-            let target = args
-                .get("path")
-                .and_then(Value::as_str)
-                .map(|p| policy.resolve_path(p))
-                .unwrap_or_else(|| policy.workspace.clone());
-
-            let mut entries = Vec::new();
-            let rd = std::fs::read_dir(&target).map_err(|e| format!("read_dir failed: {e}"))?;
-            for item in rd.flatten() {
-                let name = item.file_name().to_string_lossy().to_string();
-                let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                entries.push(if is_dir { format!("{name}/") } else { name });
-            }
-            entries.sort();
-            Ok(json!({
-                "content": [{ "type": "text", "text": entries.join("\n") }]
-            }))
-        }
-        "read_file" => {
-            let raw_path = args
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing required parameter: path".to_string())?;
-            let path = policy.resolve_path(raw_path);
-            let content =
-                std::fs::read_to_string(&path).map_err(|e| format!("read_file failed: {e}"))?;
-
-            let start = args
-                .get("start_line")
-                .and_then(Value::as_u64)
-                .unwrap_or(1)
-                .max(1) as usize;
-            let end = args
-                .get("end_line")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize);
-
-            let lines: Vec<String> = content
-                .lines()
-                .enumerate()
-                .filter_map(|(idx, line)| {
-                    let line_no = idx + 1;
-                    if line_no < start {
-                        return None;
-                    }
-                    if let Some(max_line) = end {
-                        if line_no > max_line {
-                            return None;
-                        }
-                    }
-                    Some(format!("{line_no:>4} | {line}"))
-                })
-                .collect();
-
-            Ok(json!({
-                "content": [{ "type": "text", "text": lines.join("\n") }]
-            }))
-        }
+        "list_dir" => tool_response(fs_tools::list_dir(policy, args)),
+        "read_file" => tool_response(fs_tools::read_file(policy, args)),
+        "write_file" => tool_response(fs_tools::write_file(policy, args)),
+        "edit_file" => tool_response(fs_tools::edit_file(policy, args)),
+        "batch_read" => tool_response(fs_tools::batch_read(policy, args)),
+        "batch_edit" => tool_response(fs_tools::batch_edit(policy, args)),
+        "bash_exec" => tool_response(shell_tools::bash_exec(policy, args)),
+        "run_job" => tool_response(shell_tools::run_job(policy, args)),
+        "job_list" => tool_response(shell_tools::job_list(args)),
+        "job_output" => tool_response(shell_tools::job_output(args)),
+        "job_kill" => tool_response(shell_tools::job_kill(policy, args)),
+        "git_status" => tool_response(git_tools::git_status(policy, args)),
+        "git_diff" => tool_response(git_tools::git_diff(policy, args)),
         _ => Err(format!("unknown tool: {name}")),
+    }
+}
+
+/// Tool-level failures are data (`{"error": ...}`), not JSON-RPC errors, so the
+/// MCP caller still receives a normal tool result it can display.
+fn tool_response(result: Result<Value, String>) -> Result<Value, String> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => Ok(json!({ "error": error })),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "rhm-tools-{}-{}",
+                std::process::id(),
+                TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create test directory");
+            Self { path }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn registered_names() -> Vec<&'static str> {
+        list_tools().into_iter().map(|tool| tool.name).collect()
+    }
 
     #[test]
     fn lists_registered_tools() {
-        let names: Vec<&str> = list_tools().into_iter().map(|t| t.name).collect();
-        assert!(names.contains(&"list_dir"));
-        assert!(names.contains(&"read_file"));
+        let names = registered_names();
+        for expected in [
+            "list_dir",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "batch_read",
+            "batch_edit",
+        ] {
+            assert!(names.contains(&expected), "missing tool: {expected}");
+        }
+    }
+
+    #[test]
+    fn new_tool_schemas_require_their_core_arguments() {
+        let tools = list_tools();
+        let schema = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .map(|tool| &tool.input_schema)
+                .expect("tool registered")
+        };
+
+        assert_eq!(schema("write_file")["required"], json!(["path", "content"]));
+        assert_eq!(
+            schema("edit_file")["required"],
+            json!(["path", "old_string", "new_string"])
+        );
+        assert_eq!(schema("batch_read")["required"], json!(["ops"]));
+        assert_eq!(schema("batch_edit")["required"], json!(["ops"]));
+        assert_eq!(
+            schema("batch_edit")["properties"]["ops"]["items"]["properties"]["op"]["enum"],
+            json!(["edit", "write"])
+        );
     }
 
     #[test]
@@ -112,5 +232,72 @@ mod tests {
         let policy = NodePolicy::default();
         let err = call_tool(&policy, "nonexistent", &json!({})).unwrap_err();
         assert!(err.contains("unknown tool"));
+    }
+
+    #[test]
+    fn tool_level_errors_are_returned_as_data() {
+        let policy = NodePolicy::default();
+        let result = call_tool(&policy, "write_file", &json!({})).unwrap();
+        assert!(result["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("path is required")));
+    }
+
+    #[test]
+    fn call_tool_dispatches_all_filesystem_tools() {
+        let dir = TestDir::new();
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            ..NodePolicy::default()
+        };
+        let target = dir.path.join("routed.txt");
+        let target_text = target.to_string_lossy().to_string();
+
+        let written = call_tool(
+            &policy,
+            "write_file",
+            &json!({ "path": target_text, "content": "hello" }),
+        )
+        .unwrap();
+        assert_eq!(written["ok"], true);
+        assert_eq!(written["bytes"], 5);
+
+        let edited = call_tool(
+            &policy,
+            "edit_file",
+            &json!({
+                "path": target_text,
+                "old_string": "hello",
+                "new_string": "world"
+            }),
+        )
+        .unwrap();
+        assert_eq!(edited["ok"], true);
+        assert_eq!(edited["replacements"], 1);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "world");
+
+        let read = call_tool(
+            &policy,
+            "batch_read",
+            &json!({
+                "ops": [{ "id": "read", "tool": "read_file", "args": { "path": target_text } }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(read["completed"], 1);
+        assert_eq!(read["truncated"], false);
+
+        let dry_run = call_tool(
+            &policy,
+            "batch_edit",
+            &json!({
+                "dry_run": true,
+                "ops": [{ "id": "write", "op": "write", "path": target_text, "content": "x" }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(dry_run["dry_run"], true);
+        assert_eq!(dry_run["completed"], 1);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "world");
     }
 }

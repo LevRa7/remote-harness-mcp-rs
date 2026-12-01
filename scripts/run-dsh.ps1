@@ -26,6 +26,10 @@ if (-not $env:OPENCODE_API_KEY) {
 
 $env:ELECTRON_RUN_AS_NODE = "1"
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+$localTmp = Join-Path $WorkDir "target\tmp"
+New-Item -ItemType Directory -Force -Path $localTmp | Out-Null
+$env:TMP = $localTmp
+$env:TEMP = $localTmp
 
 $exe = "D:\Programs\DeepSeek Harness\DeepSeek Harness.exe"
 $cli = "D:\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js"

@@ -28,6 +28,9 @@ struct Cli {
     workspace: Option<PathBuf>,
     #[arg(long, env = "MESH_READ_ONLY", default_value_t = false)]
     read_only: bool,
+    /// Restrict mutating filesystem tools to these roots (repeatable).
+    #[arg(long = "write-root", env = "MESH_WRITE_ROOTS", value_delimiter = ',')]
+    write_roots: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -96,6 +99,9 @@ async fn main() -> anyhow::Result<()> {
     };
     if let Some(ws) = cli.workspace {
         policy.workspace = ws;
+    }
+    if !cli.write_roots.is_empty() {
+        policy.write_roots = cli.write_roots;
     }
 
     let state = AppState {

@@ -1,38 +1,41 @@
 # Port Tasks & Status
 
+## Scope Note
+- **Excluded**: VPS bridge/gateway (`rhm-gateway`, `gateway.py`) and WebSocket tunnel agent (`core/agent.py`).
+- **Included exposure modes**: **Tailscale Funnel** and **Cloudflare Tunnel (no auth)** only.
+
 ## Phase 0 — Environment & Scaffold
 - [x] Create GitHub repo `LevRa7/remote-harness-mcp-rs` and local folder `D:\MyProjects\remote-harness-mcp-rs`
 - [x] Install Rust (`rustc 1.100.1`, `stable-x86_64-pc-windows-msvc`) and Visual Studio Build Tools 2022
 - [x] Verify baseline `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`
 - [x] Configure DeepSeek Harness runner (`scripts/run-dsh.ps1`) with `opencode-go` / `deepseek-v4.1-flash`
-- [x] Initialize `docs/PORT_PLAN.md`, `TASKS.md`, and `CHANGELOG.md`
+- [x] Initialize `docs/PORT_PLAN.md`, `./TASKS.md`, and `./CHANGELOG.md`
 
-## Phase 1 — Core Filesystem, Batch & Shell Tools (`rhm-core`)
-- [/] **1.1 Filesystem & Batch Tools** (`dsh:deepseek-v4.1-flash`, reasoning=`high`): `write_file`, `edit_file`, `batch_read`, `batch_edit`, `NodePolicy` security guards (`.git/hooks`, `.git/config`, `read_only`, `write_roots`) + unit tests
-- [ ] **1.2 Shell, Jobs & Git Tools** (`dsh:deepseek-v4.1-flash`, reasoning=`high`): `bash_exec`, `run_job`, `job_list`, `job_output`, `job_kill`, `git_status`, `git_diff` + unit tests
-- [ ] **1.3 Phase 1 Verification** (`native-verifier`): code review, parity check vs `Antigravity-mash/core/mcp_tools.py`, `cargo fmt`, `cargo clippy`, `cargo test`
+## Phase 1 — Core Filesystem, Batch, Shell & Git Tools (`rhm-core`)
+- [x] **1.1 Filesystem & Batch Tools** (`dsh:deepseek-v4.1-flash`, `high`): implemented `write_file`, `edit_file`, `batch_read`, `batch_edit`, `NodePolicy` guards (32/32 tests pass, 0 clippy warnings)
+- [x] **1.1 Native Verification** (`native-verifier`): verdict `NEEDS_FIX` — found 4 parity/correctness bugs (MCP `tools/call` envelope, `normalize_lexically` consecutive `..`, Windows `write_roots` casing/normalization, `write_file` `mode` param)
+- [ ] **1.1b Fix Native Verifier Findings** (`dsh:deepseek-v4.1-flash`, `high`)
+- [/] **1.2a Shell & Job Tools** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/shell_tools.rs`
+- [/] **1.2b Read-Only Git Tools** (`dsh:deepseek-v4.1-flash`, `low`): `crates/rhm-core/src/git_tools.rs`
+- [ ] **1.3 Wire 1.2a/1.2b into `tools.rs`, remove `crates/rhm-gateway`, & Native Verification**
 
 ## Phase 2 — High-Speed Search & FTS5 Index (`rhm-core`)
-- [ ] **2.1 Parallel Search** (`dsh:deepseek-v4.1-flash`, reasoning=`high`): `glob_find` & `grep_search` (`ignore` + `grep`)
-- [ ] **2.2 SQLite FTS5 Index** (`dsh:deepseek-v4.1-flash`, reasoning=`high`): `fs_index` (`rusqlite`)
-- [ ] **2.3 Phase 2 Verification** (`native-verifier`)
+- [ ] **2.1 Parallel Search** (`dsh`, `high`): `glob_find` & `grep_search` (`ignore` + `grep`)
+- [ ] **2.2 SQLite FTS5 Index** (`dsh`, `high`): `fs_index` (`rusqlite`)
+- [ ] **2.3 Phase 2 Native Verification**
 
-## Phase 3 — Standalone HTTP/SSE MCP Server & OAuth 2.1 (`rhm-node`)
-- [ ] **3.1 SSE + Streamable HTTP & Auth** (`dsh:deepseek-v4.1-flash`, reasoning=`high`)
-- [ ] **3.2 OAuth 2.1 PKCE S256 & Consent UI** (`dsh:deepseek-v4.1-flash`, reasoning=`high`)
-- [ ] **3.3 Node Control, System Info/Vitals & Schedule** (`dsh:deepseek-v4.1-flash`, reasoning=`low`)
-- [ ] **3.4 Phase 3 Verification** (`native-verifier`)
+## Phase 3 — Standalone HTTP/SSE MCP Server, Shares & Node Utilities (`rhm-node`)
+- [ ] **3.1 Streamable HTTP + SSE Transport & No-Auth / Token Modes** (`dsh`, `high`)
+- [ ] **3.2 Node Control, System Info/Vitals & Schedule** (`dsh`, `low`)
+- [ ] **3.3 `share_file`, `serve_dir`, `share_gdrive`** (`dsh`, `high`)
+- [ ] **3.4 Phase 3 Native Verification**
 
 ## Phase 4 — Native Windows Computer Use & Media (`rhm-core`)
-- [ ] **4.1 Native Win32 `desktop_input` + COM UIA `get_tree`** (`dsh:deepseek-v4.1-flash`, reasoning=`high`)
-- [ ] **4.2 Native DXGI `screen_capture` + `read_media`** (`dsh:deepseek-v4.1-flash`, reasoning=`high`)
-- [ ] **4.3 Phase 4 Verification** (`native-verifier`)
+- [ ] **4.1 Native Win32 `desktop_input` + COM UIA `get_tree`** (`dsh`, `high`)
+- [ ] **4.2 Native DXGI `screen_capture` + `read_media`** (`dsh`, `high`)
+- [ ] **4.3 Phase 4 Native Verification**
 
-## Phase 5 — Tunnel Agent, Gateway & Shares (`rhm-node`, `rhm-gateway`)
-- [ ] **5.1 WebSocket Tunnel Agent & Gateway Relay** (`dsh:deepseek-v4.1-flash`, reasoning=`high`)
-- [ ] **5.2 `share_file`, `serve_dir`, `share_gdrive`** (`dsh:deepseek-v4.1-flash`, reasoning=`high`)
-- [ ] **5.3 Phase 5 Verification** (`native-verifier`)
-
-## Phase 6 — Self-Updater & Release Matrix
-- [ ] **6.1 Single-binary Self-Updater & Cross-Platform Release CI** (`dsh:deepseek-v4.1-flash`, reasoning=`low`)
-- [ ] **6.2 Final End-to-End Verification** (`native-verifier`)
+## Phase 5 — Tailscale Funnel & Cloudflare Tunnel Setup, Self-Updater & Releases
+- [ ] **5.1 Tailscale Funnel & Cloudflare Tunnel (no-auth) Setup CLI** (`dsh`, `high`)
+- [ ] **5.2 Single-Binary Self-Updater & Cross-Platform Release CI** (`dsh`, `low`)
+- [ ] **5.3 Final End-to-End Native Verification**

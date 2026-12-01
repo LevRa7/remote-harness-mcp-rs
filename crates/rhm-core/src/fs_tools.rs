@@ -1,0 +1,1344 @@
+//! Filesystem write/edit tools plus the `batch_read` / `batch_edit`
+//! multiplexers built on top of them.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::policy::NodePolicy;
+
+pub const BATCH_READ_MAX_OPS: usize = 16;
+pub const BATCH_EDIT_MAX_OPS: usize = 16;
+
+const BATCH_READ_DEFAULT_BUDGET_MS: i64 = 18_000;
+const BATCH_READ_MAX_BUDGET_MS: i64 = 20_000;
+const BATCH_READ_DEFAULT_MAX_CHARS: i64 = 40_000;
+const BATCH_READ_MAX_CHARS: i64 = 200_000;
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Lowercase SHA-256 of `data`, matching the Python tools' `sha256` field.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
+/// Write `data` atomically: a unique temporary file in the target directory is
+/// flushed, then renamed over `path`.
+pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!(
+            "parent directory does not exist: {}",
+            parent.display()
+        ));
+    }
+
+    for _ in 0..16 {
+        let temporary = temporary_path(parent);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(data).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&temporary);
+                    return Err(format!("write failed: {error}"));
+                }
+                drop(file);
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = fs::metadata(path)
+                        .map(|metadata| metadata.permissions().mode())
+                        .unwrap_or(0o644);
+                    let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(mode));
+                }
+
+                match fs::rename(&temporary, path) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        let _ = fs::remove_file(&temporary);
+                        return Err(format!("rename failed: {error}"));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("create temp file failed: {error}")),
+        }
+    }
+
+    Err("create temp file failed: too many collisions".to_string())
+}
+
+fn temporary_path(parent: &Path) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(
+        ".rhm-tmp-{}-{nanos}-{sequence}",
+        std::process::id()
+    ))
+}
+
+/// `write_file` MCP tool implementation.
+pub fn write_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    let raw_path = required_path(args, "path")?;
+    let content = match args.get("content") {
+        None | Some(Value::Null) => return Err("content is required".to_string()),
+        Some(Value::String(content)) => content,
+        Some(_) => return Err("content must be a string".to_string()),
+    };
+
+    let target = policy.resolve_path(&raw_path);
+    policy.check_write(&target, Some(&raw_path))?;
+
+    let create_dirs = args
+        .get("create_dirs")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if let Some(parent) = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        if create_dirs {
+            fs::create_dir_all(parent).map_err(|error| format!("create_dirs failed: {error}"))?;
+        } else if !parent.is_dir() {
+            return Err(format!(
+                "parent directory does not exist: {}",
+                parent.display()
+            ));
+        }
+    }
+
+    let data = content.as_bytes();
+    atomic_write(&target, data)?;
+    Ok(json!({
+        "ok": true,
+        "path": target.to_string_lossy(),
+        "bytes": data.len(),
+        "sha256": sha256_hex(data),
+    }))
+}
+
+/// `edit_file` MCP tool implementation (exact byte substring replacement).
+pub fn edit_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    let raw_path = required_path(args, "path")?;
+    let old_string = match args.get("old_string") {
+        Some(Value::String(old_string)) if !old_string.is_empty() => old_string,
+        _ => {
+            return Err("old_string is required and must be a non-empty string".to_string());
+        }
+    };
+    let new_string = match args.get("new_string") {
+        Some(Value::String(new_string)) => new_string,
+        _ => return Err("new_string is required and must be a string".to_string()),
+    };
+
+    let target = policy.resolve_path(&raw_path);
+    policy.check_write(&target, Some(&raw_path))?;
+    if !target.is_file() {
+        return Err(format!(
+            "[TOOL ERROR] File not found: {} -- does not exist, do not report it as real.",
+            target.display()
+        ));
+    }
+
+    let raw = fs::read(&target).map_err(|error| format!("read failed: {error}"))?;
+    if let Some(expected) = args
+        .get("expected_sha256")
+        .and_then(Value::as_str)
+        .filter(|expected| !expected.is_empty())
+    {
+        let current = sha256_hex(&raw);
+        if expected.trim().to_ascii_lowercase() != current {
+            return Err("file changed since read (sha256 mismatch)".to_string());
+        }
+    }
+
+    let old_bytes = old_string.as_bytes();
+    let new_bytes = new_string.as_bytes();
+    let matches = count_occurrences(&raw, old_bytes);
+    if matches == 0 {
+        return Err("old_string not found".to_string());
+    }
+
+    let replace_all = args
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if matches > 1 && !replace_all {
+        return Err(format!("old_string is not unique ({matches} matches)"));
+    }
+
+    let replacements = if replace_all { matches } else { 1 };
+    let data = if replace_all {
+        replace_all_bytes(&raw, old_bytes, new_bytes)
+    } else {
+        replace_first_bytes(&raw, old_bytes, new_bytes).unwrap_or_else(|| raw.clone())
+    };
+
+    atomic_write(&target, &data)?;
+    Ok(json!({
+        "ok": true,
+        "path": target.to_string_lossy(),
+        "replacements": replacements,
+        "sha256": sha256_hex(&data),
+    }))
+}
+
+/// `list_dir` MCP tool implementation.
+pub fn list_dir(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    let target = match args.get("path").and_then(Value::as_str) {
+        Some(path) => policy.resolve_path(path),
+        None => policy.workspace.clone(),
+    };
+
+    let mut entries = Vec::new();
+    let read_dir = fs::read_dir(&target).map_err(|error| format!("read_dir failed: {error}"))?;
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        let is_dir = item.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        entries.push(if is_dir { format!("{name}/") } else { name });
+    }
+    entries.sort();
+
+    Ok(json!({
+        "content": [{ "type": "text", "text": entries.join("\n") }]
+    }))
+}
+
+/// `read_file` MCP tool implementation.
+pub fn read_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    let raw_path = required_path(args, "path")?;
+    let target = policy.resolve_path(&raw_path);
+    let raw = fs::read(&target).map_err(|error| format!("read_file failed: {error}"))?;
+    let content = String::from_utf8_lossy(&raw);
+
+    let start = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let end = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize);
+
+    let lines: Vec<String> = content
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let line_number = index + 1;
+            if line_number < start {
+                return None;
+            }
+            if end.is_some_and(|end| line_number > end) {
+                return None;
+            }
+            Some(format!("{line_number:>4} | {line}"))
+        })
+        .collect();
+
+    Ok(json!({
+        "content": [{ "type": "text", "text": lines.join("\n") }]
+    }))
+}
+
+#[derive(Debug)]
+struct ReadOp {
+    index: usize,
+    id: String,
+    tool: Option<String>,
+    args: Option<Value>,
+    error: Option<String>,
+}
+
+/// `batch_read` MCP tool implementation.
+pub fn batch_read(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    let started = Instant::now();
+    let ops = args
+        .get("ops")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "ops must be a non-empty list of read-only operations".to_string())?;
+    if ops.is_empty() {
+        return Err("ops must be a non-empty list of read-only operations".to_string());
+    }
+    if ops.len() > BATCH_READ_MAX_OPS {
+        return Err(format!("ops exceeds maximum of {BATCH_READ_MAX_OPS} items"));
+    }
+
+    let budget_ms = clamp_i64(
+        args.get("time_budget_ms"),
+        100,
+        BATCH_READ_MAX_BUDGET_MS,
+        BATCH_READ_DEFAULT_BUDGET_MS,
+    );
+    let max_total_chars = clamp_i64(
+        args.get("max_total_chars"),
+        1_000,
+        BATCH_READ_MAX_CHARS,
+        BATCH_READ_DEFAULT_MAX_CHARS,
+    ) as usize;
+    let deadline = started + Duration::from_millis(budget_ms as u64);
+
+    let parsed: Vec<ReadOp> = ops
+        .iter()
+        .enumerate()
+        .map(|(index, raw)| parse_read_op(index, raw))
+        .collect();
+
+    let mut slots: Vec<Option<Value>> = vec![None; parsed.len()];
+    let (sender, receiver) = mpsc::channel::<(usize, Result<Value, String>)>();
+    let mut pending = 0usize;
+
+    for op in &parsed {
+        let Some(slot) = slots.get_mut(op.index) else {
+            continue;
+        };
+
+        if let Some(error) = &op.error {
+            *slot = Some(json!({
+                "id": op.id.clone(),
+                "tool": op.tool.clone().unwrap_or_default(),
+                "ok": false,
+                "error": error,
+            }));
+            continue;
+        }
+
+        if Instant::now() >= deadline {
+            *slot = Some(json!({
+                "id": op.id.clone(),
+                "tool": op.tool.clone().unwrap_or_default(),
+                "ok": false,
+                "error": "time_budget_ms exceeded before start",
+            }));
+            continue;
+        }
+
+        let index = op.index;
+        let policy = policy.clone();
+        let tool = op.tool.clone().unwrap_or_default();
+        let op_args = op.args.clone().unwrap_or_else(|| json!({}));
+        let sender = sender.clone();
+        thread::spawn(move || {
+            let result = execute_read_op(&policy, &tool, &op_args);
+            let _ = sender.send((index, result));
+        });
+        pending += 1;
+    }
+    drop(sender);
+
+    while pending > 0 {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match receiver.recv_timeout(deadline - now) {
+            Ok((index, result)) => {
+                if let Some(slot) = slots.get_mut(index) {
+                    *slot = Some(read_result_entry(&parsed[index], result));
+                }
+                pending -= 1;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    for op in &parsed {
+        if let Some(slot) = slots.get_mut(op.index) {
+            if slot.is_none() {
+                *slot = Some(json!({
+                    "id": op.id.clone(),
+                    "tool": op.tool.clone().unwrap_or_default(),
+                    "ok": false,
+                    "error": "time_budget_ms exceeded",
+                }));
+            }
+        }
+    }
+
+    let mut results = Vec::with_capacity(slots.len());
+    let mut used_chars = 0usize;
+    let mut completed = 0usize;
+    let mut truncated = false;
+
+    for item in slots {
+        let entry = item.unwrap_or_else(|| {
+            json!({
+                "id": "?",
+                "tool": "",
+                "ok": false,
+                "error": "internal batch error",
+            })
+        });
+        let serialized_len = serde_json::to_string(&entry)
+            .map(|serialized| serialized.chars().count())
+            .unwrap_or(usize::MAX);
+
+        if used_chars + serialized_len > max_total_chars && !results.is_empty() {
+            truncated = true;
+            results.push(json!({
+                "id": entry.get("id").cloned().unwrap_or_else(|| Value::String("?".to_string())),
+                "tool": entry.get("tool").cloned().unwrap_or_else(|| Value::String(String::new())),
+                "ok": false,
+                "error": format!("max_total_chars budget exceeded ({max_total_chars} chars)"),
+            }));
+            continue;
+        }
+
+        used_chars += serialized_len;
+        if entry.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            completed += 1;
+        }
+        results.push(entry);
+    }
+
+    Ok(json!({
+        "results": results,
+        "completed": completed,
+        "total": results.len(),
+        "truncated": truncated,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    }))
+}
+
+fn parse_read_op(index: usize, raw: &Value) -> ReadOp {
+    let Some(object) = raw.as_object() else {
+        return ReadOp {
+            index,
+            id: index.to_string(),
+            tool: None,
+            args: None,
+            error: Some("op must be an object".to_string()),
+        };
+    };
+
+    let id = match object.get("id") {
+        Some(Value::String(id)) => id.clone(),
+        Some(Value::Null) | None => index.to_string(),
+        Some(other) => other.to_string(),
+    };
+
+    let tool = match object.get("tool").and_then(Value::as_str) {
+        Some(tool) if !tool.is_empty() => tool.to_string(),
+        _ => {
+            return ReadOp {
+                index,
+                id,
+                tool: None,
+                args: None,
+                error: Some("tool name is required".to_string()),
+            }
+        }
+    };
+
+    if tool == "batch_read" || !matches!(tool.as_str(), "list_dir" | "read_file") {
+        let error = format!("tool '{tool}' is not allowed inside batch_read");
+        return ReadOp {
+            index,
+            id,
+            tool: Some(tool),
+            args: None,
+            error: Some(error),
+        };
+    }
+
+    let op_args = match object.get("args") {
+        None | Some(Value::Null) => json!({}),
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(_) => {
+            return ReadOp {
+                index,
+                id,
+                tool: Some(tool),
+                args: None,
+                error: Some("args must be an object".to_string()),
+            }
+        }
+    };
+
+    ReadOp {
+        index,
+        id,
+        tool: Some(tool),
+        args: Some(op_args),
+        error: None,
+    }
+}
+
+fn execute_read_op(policy: &NodePolicy, tool: &str, args: &Value) -> Result<Value, String> {
+    match tool {
+        "list_dir" => list_dir(policy, args),
+        "read_file" => read_file(policy, args),
+        other => Err(format!("tool '{other}' is not allowed inside batch_read")),
+    }
+}
+
+fn read_result_entry(op: &ReadOp, result: Result<Value, String>) -> Value {
+    let tool = op.tool.as_deref().unwrap_or_default();
+    match result {
+        Ok(data) => json!({
+            "id": op.id.clone(),
+            "tool": tool,
+            "ok": true,
+            "data": data,
+        }),
+        Err(error) => json!({
+            "id": op.id.clone(),
+            "tool": tool,
+            "ok": false,
+            "error": error,
+        }),
+    }
+}
+
+/// `batch_edit` MCP tool implementation.
+pub fn batch_edit(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    if policy.read_only {
+        return Err("server is in read-only mode".to_string());
+    }
+
+    let started = Instant::now();
+    let ops = args
+        .get("ops")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "ops must be a non-empty list of edit/write operations".to_string())?;
+    if ops.is_empty() {
+        return Err("ops must be a non-empty list of edit/write operations".to_string());
+    }
+    if ops.len() > BATCH_EDIT_MAX_OPS {
+        return Err(format!("ops exceeds maximum of {BATCH_EDIT_MAX_OPS} items"));
+    }
+
+    let stop_on_error = args
+        .get("stop_on_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let dry_run = args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut results = Vec::with_capacity(ops.len());
+    let mut completed = 0usize;
+    let mut failed = 0usize;
+    let mut stopped_early = false;
+
+    for (index, item) in ops.iter().enumerate() {
+        let id = operation_id(item, index);
+        match execute_batch_edit_op(policy, item, dry_run) {
+            Ok(data) => {
+                completed += 1;
+                results.push(json!({ "id": id, "ok": true, "data": data }));
+            }
+            Err(error) => {
+                failed += 1;
+                results.push(json!({ "id": id, "ok": false, "error": error }));
+                if stop_on_error {
+                    stopped_early = index + 1 < ops.len();
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "results": results,
+        "completed": completed,
+        "failed": failed,
+        "total": ops.len(),
+        "dry_run": dry_run,
+        "stopped_early": stopped_early,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    }))
+}
+
+fn execute_batch_edit_op(
+    policy: &NodePolicy,
+    item: &Value,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let object = item
+        .as_object()
+        .ok_or_else(|| "operation must be an object".to_string())?;
+
+    let op_type = match object.get("op").and_then(Value::as_str).map(str::trim) {
+        Some(op) if op.eq_ignore_ascii_case("write") => "write",
+        Some(op) if op.eq_ignore_ascii_case("edit") => "edit",
+        _ => return Err("op must be 'edit' or 'write'".to_string()),
+    };
+
+    if dry_run {
+        dry_run_op(policy, op_type, object)
+    } else if op_type == "write" {
+        write_file(policy, item)
+    } else {
+        edit_file(policy, item)
+    }
+}
+
+fn dry_run_op(
+    policy: &NodePolicy,
+    op_type: &str,
+    object: &serde_json::Map<String, Value>,
+) -> Result<Value, String> {
+    let raw_path = match object.get("path").and_then(Value::as_str) {
+        Some(path) if !path.trim().is_empty() => path,
+        _ => return Err("path is required".to_string()),
+    };
+
+    let target = policy.resolve_path(raw_path);
+    policy.check_write(&target, Some(raw_path))?;
+
+    if op_type == "write" {
+        let content = object
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "content must be a string".to_string())?;
+        return Ok(json!({
+            "dry_run": true,
+            "op": "write",
+            "path": target.to_string_lossy(),
+            "bytes": content.len(),
+        }));
+    }
+
+    let old_string = match object.get("old_string").and_then(Value::as_str) {
+        Some(old_string) if !old_string.is_empty() => old_string,
+        _ => return Err("old_string must be a non-empty string".to_string()),
+    };
+    object
+        .get("new_string")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "new_string must be a string".to_string())?;
+
+    if !target.is_file() {
+        return Err(format!("File not found: {}", target.display()));
+    }
+
+    let raw = fs::read(&target).map_err(|error| format!("read failed: {error}"))?;
+    if let Some(expected) = object
+        .get("expected_sha256")
+        .and_then(Value::as_str)
+        .filter(|expected| !expected.is_empty())
+    {
+        let actual = sha256_hex(&raw);
+        if expected.trim().to_ascii_lowercase() != actual {
+            return Err(format!(
+                "sha256 mismatch: expected {expected}, got {actual}"
+            ));
+        }
+    }
+
+    let occurrences = count_occurrences(&raw, old_string.as_bytes());
+    if occurrences == 0 {
+        return Err("old_string not found".to_string());
+    }
+    let replace_all = object
+        .get("replace_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if occurrences > 1 && !replace_all {
+        return Err(format!("old_string is not unique ({occurrences} matches)"));
+    }
+
+    Ok(json!({
+        "dry_run": true,
+        "op": "edit",
+        "path": target.to_string_lossy(),
+        "matches": occurrences,
+    }))
+}
+
+fn operation_id(item: &Value, index: usize) -> String {
+    match item.get("id") {
+        Some(Value::String(id)) => id.clone(),
+        Some(Value::Null) | None => index.to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn required_path(args: &Value, key: &str) -> Result<String, String> {
+    match args.get(key).and_then(Value::as_str) {
+        Some(value) if !value.trim().is_empty() => Ok(value.to_string()),
+        _ => Err(format!("{key} is required")),
+    }
+}
+
+fn clamp_i64(value: Option<&Value>, low: i64, high: i64, default: i64) -> i64 {
+    value
+        .and_then(Value::as_i64)
+        .unwrap_or(default)
+        .clamp(low, high)
+}
+
+fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return 0;
+    }
+
+    let mut count = 0usize;
+    let mut cursor = 0usize;
+    while cursor + needle.len() <= haystack.len() {
+        if &haystack[cursor..cursor + needle.len()] == needle {
+            count += 1;
+            cursor += needle.len();
+        } else {
+            cursor += 1;
+        }
+    }
+    count
+}
+
+fn replace_first_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
+    let index = find_subslice(haystack, needle)?;
+    let mut output = Vec::with_capacity(haystack.len() + replacement.len());
+    output.extend_from_slice(&haystack[..index]);
+    output.extend_from_slice(replacement);
+    output.extend_from_slice(&haystack[index + needle.len()..]);
+    Some(output)
+}
+
+fn replace_all_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(haystack.len());
+    let mut cursor = 0usize;
+    while let Some(relative) = find_subslice(&haystack[cursor..], needle) {
+        let index = cursor + relative;
+        output.extend_from_slice(&haystack[cursor..index]);
+        output.extend_from_slice(replacement);
+        cursor = index + needle.len();
+    }
+    output.extend_from_slice(&haystack[cursor..]);
+    output
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let unique = format!(
+                "rhm-core-{label}-{}-{}",
+                std::process::id(),
+                TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(unique);
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create test directory");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn policy(&self) -> NodePolicy {
+            NodePolicy {
+                workspace: self.path.clone(),
+                ..NodePolicy::default()
+            }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn path_string(path: &Path) -> String {
+        path.to_string_lossy().to_string()
+    }
+
+    fn write_args(path: &Path, content: &str) -> Value {
+        json!({ "path": path_string(path), "content": content })
+    }
+
+    fn edit_args(path: &Path, old_string: &str, new_string: &str) -> Value {
+        json!({
+            "path": path_string(path),
+            "old_string": old_string,
+            "new_string": new_string,
+        })
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn write_file_is_atomic_and_creates_directories() {
+        let dir = TestDir::new("write");
+        let policy = dir.policy();
+        let target = dir.path().join("nested/deeper/hello.txt");
+
+        let result = write_file(&policy, &write_args(&target, "hello world")).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["bytes"], 11);
+        assert_eq!(result["sha256"], sha256_hex(b"hello world"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "hello world");
+
+        let leftovers: Vec<String> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".rhm-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+
+        let result = write_file(&policy, &write_args(&target, "replacement")).unwrap();
+        assert_eq!(result["bytes"], 11);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "replacement");
+    }
+
+    #[test]
+    fn write_file_honours_create_dirs_false() {
+        let dir = TestDir::new("no-dirs");
+        let policy = dir.policy();
+        let target = dir.path().join("missing/file.txt");
+        let args = json!({
+            "path": path_string(&target),
+            "content": "data",
+            "create_dirs": false,
+        });
+
+        let error = write_file(&policy, &args).unwrap_err();
+        assert!(error.contains("parent directory does not exist"));
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn edit_file_replaces_a_single_occurrence() {
+        let dir = TestDir::new("edit-single");
+        let policy = dir.policy();
+        let target = dir.path().join("single.txt");
+        fs::write(&target, "alpha beta gamma").unwrap();
+
+        let result = edit_file(&policy, &edit_args(&target, "beta", "BETA")).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["replacements"], 1);
+        assert_eq!(result["sha256"], sha256_hex(b"alpha BETA gamma"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "alpha BETA gamma");
+    }
+
+    #[test]
+    fn edit_file_checks_expected_sha256_and_replace_all() {
+        let dir = TestDir::new("edit-all");
+        let policy = dir.policy();
+        let target = dir.path().join("all.txt");
+        fs::write(&target, "foo foo bar").unwrap();
+        let original_sha = sha256_hex(b"foo foo bar");
+
+        let mut mismatch = edit_args(&target, "foo", "baz");
+        mismatch["expected_sha256"] = json!("deadbeef");
+        let error = edit_file(&policy, &mismatch).unwrap_err();
+        assert!(error.contains("sha256 mismatch"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "foo foo bar");
+
+        let error = edit_file(&policy, &edit_args(&target, "foo", "baz")).unwrap_err();
+        assert!(error.contains("not unique"));
+
+        let mut replace_all = edit_args(&target, "foo", "baz");
+        replace_all["replace_all"] = json!(true);
+        replace_all["expected_sha256"] = json!(original_sha);
+        let result = edit_file(&policy, &replace_all).unwrap();
+        assert_eq!(result["replacements"], 2);
+        assert_eq!(result["sha256"], sha256_hex(b"baz baz bar"));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "baz baz bar");
+    }
+
+    #[test]
+    fn edit_file_reports_missing_needle_and_missing_file() {
+        let dir = TestDir::new("edit-missing");
+        let policy = dir.policy();
+        let target = dir.path().join("missing.txt");
+
+        let error = edit_file(&policy, &edit_args(&target, "a", "b")).unwrap_err();
+        assert!(error.contains("File not found"));
+
+        fs::write(&target, "alpha").unwrap();
+        let error = edit_file(&policy, &edit_args(&target, "zzz", "b")).unwrap_err();
+        assert!(error.contains("old_string not found"));
+    }
+
+    #[test]
+    fn protected_git_paths_cannot_be_written_or_edited() {
+        let dir = TestDir::new("git-guard");
+        let policy = dir.policy();
+        let hook = dir.path().join(".git/hooks/pre-commit");
+        let config = dir.path().join(".git/config");
+
+        let error = write_file(&policy, &write_args(&hook, "#!/bin/sh\n")).unwrap_err();
+        assert!(error.contains("protected git path"));
+        assert!(!hook.exists());
+
+        let error = write_file(&policy, &write_args(&config, "[core]\n")).unwrap_err();
+        assert!(error.contains("protected git path"));
+
+        fs::create_dir_all(dir.path().join(".git/hooks")).unwrap();
+        fs::write(&config, "[core]\n").unwrap();
+        let error = edit_file(&policy, &edit_args(&config, "[core]", "[other]")).unwrap_err();
+        assert!(error.contains("protected git path"));
+        assert_eq!(fs::read_to_string(&config).unwrap(), "[core]\n");
+    }
+
+    #[test]
+    fn protected_git_checks_are_case_insensitive_and_cover_nested_repos() {
+        let dir = TestDir::new("git-case");
+        let policy = dir.policy();
+        let candidates = [
+            dir.path().join(".GIT/Hooks/pre-commit"),
+            dir.path().join(".Git/Config"),
+            dir.path().join("nested/.git/hooks/pre-commit"),
+        ];
+
+        for candidate in candidates {
+            let error = write_file(&policy, &write_args(&candidate, "blocked")).unwrap_err();
+            assert!(
+                error.contains("protected git path"),
+                "expected protection for {}: {error}",
+                candidate.display()
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_blocks_mutations_but_allows_batch_reads() {
+        let dir = TestDir::new("read-only");
+        let mut policy = dir.policy();
+        policy.read_only = true;
+        let target = dir.path().join("blocked.txt");
+
+        let error = write_file(&policy, &write_args(&target, "nope")).unwrap_err();
+        assert!(error.contains("read-only"));
+
+        let error = edit_file(&policy, &edit_args(&target, "a", "b")).unwrap_err();
+        assert!(error.contains("read-only"));
+
+        let dry_run = json!({
+            "dry_run": true,
+            "ops": [
+                { "id": "w", "op": "write", "path": path_string(&target), "content": "nope" }
+            ]
+        });
+        let error = batch_edit(&policy, &dry_run).unwrap_err();
+        assert!(error.contains("read-only"));
+
+        let result = batch_read(
+            &policy,
+            &json!({ "ops": [{ "id": "ls", "tool": "list_dir", "args": {} }] }),
+        )
+        .unwrap();
+        assert_eq!(result["completed"], 1);
+    }
+
+    #[test]
+    fn write_roots_are_enforced_for_writes_and_edits() {
+        let dir = TestDir::new("write-roots");
+        let allowed = dir.path().join("allowed");
+        fs::create_dir_all(&allowed).unwrap();
+        let policy = NodePolicy {
+            workspace: dir.path().to_path_buf(),
+            write_roots: vec![allowed.clone()],
+            ..NodePolicy::default()
+        };
+
+        let inside = allowed.join("inside.txt");
+        assert!(write_file(&policy, &write_args(&inside, "one")).is_ok());
+        assert!(edit_file(&policy, &edit_args(&inside, "one", "two")).is_ok());
+        assert_eq!(fs::read_to_string(&inside).unwrap(), "two");
+
+        let outside = dir.path().join("outside.txt");
+        let error = write_file(&policy, &write_args(&outside, "nope")).unwrap_err();
+        assert!(error.contains("outside allowed write roots"));
+        assert!(!outside.exists());
+
+        fs::write(&outside, "outside").unwrap();
+        let error = edit_file(&policy, &edit_args(&outside, "outside", "nope")).unwrap_err();
+        assert!(error.contains("outside allowed write roots"));
+
+        let traversal = allowed.join("..").join("escaped.txt");
+        let error = write_file(&policy, &write_args(&traversal, "nope")).unwrap_err();
+        assert!(error.contains("outside allowed write roots"));
+    }
+
+    #[test]
+    fn empty_write_roots_allow_any_path() {
+        let dir = TestDir::new("no-write-roots");
+        let policy = dir.policy();
+        let target = dir.path().join("anywhere.txt");
+        assert!(write_file(&policy, &write_args(&target, "ok")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_roots_do_not_follow_symlinks_outside_the_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new("write-roots-symlink");
+        let allowed = dir.path().join("allowed");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, allowed.join("escape")).unwrap();
+
+        let policy = NodePolicy {
+            workspace: dir.path().to_path_buf(),
+            write_roots: vec![allowed.clone()],
+            ..NodePolicy::default()
+        };
+        let target = allowed.join("escape/escaped.txt");
+        let error = write_file(&policy, &write_args(&target, "nope")).unwrap_err();
+        assert!(error.contains("outside allowed write roots"));
+        assert!(!outside.join("escaped.txt").exists());
+    }
+
+    #[test]
+    fn batch_read_runs_list_and_read_operations() {
+        let dir = TestDir::new("batch-read");
+        let policy = dir.policy();
+        let target = dir.path().join("alpha.txt");
+        fs::write(&target, "alpha\nbeta\n").unwrap();
+
+        let result = batch_read(
+            &policy,
+            &json!({
+                "ops": [
+                    { "id": "list", "tool": "list_dir", "args": { "path": path_string(dir.path()) } },
+                    { "id": "read", "tool": "read_file", "args": { "path": path_string(&target) } }
+                ],
+                "time_budget_ms": 5000,
+                "max_total_chars": 200_000
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(result["completed"], 2);
+        assert_eq!(result["total"], 2);
+        assert_eq!(result["truncated"], false);
+
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results[0]["id"], "list");
+        assert_eq!(results[0]["ok"], true);
+        assert!(results[0]["data"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("alpha.txt"));
+
+        assert_eq!(results[1]["id"], "read");
+        assert_eq!(results[1]["ok"], true);
+        assert!(results[1]["data"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("alpha"));
+    }
+
+    #[test]
+    fn batch_read_rejects_disallowed_tools_per_operation() {
+        let dir = TestDir::new("batch-read-denied");
+        let policy = dir.policy();
+
+        let result = batch_read(
+            &policy,
+            &json!({
+                "ops": [
+                    { "id": "write", "tool": "write_file", "args": {} },
+                    { "tool": "batch_read", "args": {} },
+                    "not-an-object"
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(result["completed"], 0);
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["ok"], false);
+        assert!(results[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not allowed inside batch_read"));
+        assert_eq!(results[1]["ok"], false);
+        assert_eq!(results[2]["id"], "2");
+        assert!(results[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("op must be an object"));
+    }
+
+    #[test]
+    fn batch_read_rejects_more_than_sixteen_operations() {
+        let dir = TestDir::new("batch-read-limit");
+        let policy = dir.policy();
+        let ops: Vec<Value> = (0..17).map(|_| json!({ "tool": "list_dir" })).collect();
+        let error = batch_read(&policy, &json!({ "ops": ops })).unwrap_err();
+        assert!(error.contains("maximum of 16"));
+    }
+
+    #[test]
+    fn batch_read_enforces_total_character_budget() {
+        let dir = TestDir::new("batch-read-budget");
+        let policy = dir.policy();
+        let target = dir.path().join("large.txt");
+        fs::write(&target, "x".repeat(5_000)).unwrap();
+
+        let result = batch_read(
+            &policy,
+            &json!({
+                "ops": [
+                    { "id": "one", "tool": "read_file", "args": { "path": path_string(&target) } },
+                    { "id": "two", "tool": "read_file", "args": { "path": path_string(&target) } }
+                ],
+                "max_total_chars": 1_000
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(result["completed"], 1);
+        assert_eq!(result["total"], 2);
+        assert_eq!(result["truncated"], true);
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[1]["ok"], false);
+        assert!(results[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("max_total_chars budget exceeded"));
+    }
+
+    #[test]
+    fn batch_read_clamps_budgets() {
+        assert_eq!(
+            clamp_i64(Some(&json!(1)), 100, BATCH_READ_MAX_BUDGET_MS, 18_000),
+            100
+        );
+        assert_eq!(
+            clamp_i64(
+                Some(&json!(1_000_000)),
+                100,
+                BATCH_READ_MAX_BUDGET_MS,
+                18_000
+            ),
+            BATCH_READ_MAX_BUDGET_MS
+        );
+        assert_eq!(
+            clamp_i64(None, 100, BATCH_READ_MAX_BUDGET_MS, 18_000),
+            18_000
+        );
+    }
+
+    #[test]
+    fn batch_edit_dry_run_does_not_touch_disk() {
+        let dir = TestDir::new("batch-dry-run");
+        let policy = dir.policy();
+        let target = dir.path().join("dry.txt");
+        let existing = dir.path().join("existing.txt");
+        fs::write(&existing, "alpha").unwrap();
+
+        let result = batch_edit(
+            &policy,
+            &json!({
+                "dry_run": true,
+                "ops": [
+                    { "id": "w", "op": "write", "path": path_string(&target), "content": "abc" },
+                    {
+                        "id": "e",
+                        "op": "edit",
+                        "path": path_string(&existing),
+                        "old_string": "alpha",
+                        "new_string": "beta"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(result["dry_run"], true);
+        assert_eq!(result["completed"], 2);
+        assert_eq!(result["failed"], 0);
+        assert_eq!(result["stopped_early"], false);
+        assert!(!target.exists());
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "alpha");
+
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results[0]["data"]["op"], "write");
+        assert_eq!(results[0]["data"]["bytes"], 3);
+        assert_eq!(results[1]["data"]["op"], "edit");
+        assert_eq!(results[1]["data"]["matches"], 1);
+    }
+
+    #[test]
+    fn batch_edit_applies_write_then_edit() {
+        let dir = TestDir::new("batch-apply");
+        let policy = dir.policy();
+        let target = dir.path().join("apply.txt");
+
+        let result = batch_edit(
+            &policy,
+            &json!({
+                "ops": [
+                    { "id": "w", "op": "write", "path": path_string(&target), "content": "hello" },
+                    {
+                        "id": "e",
+                        "op": "edit",
+                        "path": path_string(&target),
+                        "old_string": "hello",
+                        "new_string": "world"
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(result["completed"], 2);
+        assert_eq!(result["failed"], 0);
+        assert_eq!(result["stopped_early"], false);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "world");
+    }
+
+    #[test]
+    fn batch_edit_stops_on_error_by_default() {
+        let dir = TestDir::new("batch-stop");
+        let policy = dir.policy();
+        let first = dir.path().join("first.txt");
+        let missing = dir.path().join("missing.txt");
+        let never = dir.path().join("never.txt");
+
+        let result = batch_edit(
+            &policy,
+            &json!({
+                "ops": [
+                    { "id": "ok", "op": "write", "path": path_string(&first), "content": "one" },
+                    {
+                        "id": "bad",
+                        "op": "edit",
+                        "path": path_string(&missing),
+                        "old_string": "x",
+                        "new_string": "y"
+                    },
+                    { "id": "never", "op": "write", "path": path_string(&never), "content": "three" }
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(result["completed"], 1);
+        assert_eq!(result["failed"], 1);
+        assert_eq!(result["total"], 3);
+        assert_eq!(result["stopped_early"], true);
+        assert_eq!(result["results"].as_array().unwrap().len(), 2);
+        assert!(first.exists());
+        assert!(!never.exists());
+    }
+
+    #[test]
+    fn batch_edit_continues_when_stop_on_error_is_false() {
+        let dir = TestDir::new("batch-continue");
+        let policy = dir.policy();
+        let first = dir.path().join("first.txt");
+        let missing = dir.path().join("missing.txt");
+        let last = dir.path().join("last.txt");
+
+        let result = batch_edit(
+            &policy,
+            &json!({
+                "stop_on_error": false,
+                "ops": [
+                    { "id": "ok", "op": "write", "path": path_string(&first), "content": "one" },
+                    {
+                        "id": "bad",
+                        "op": "edit",
+                        "path": path_string(&missing),
+                        "old_string": "x",
+                        "new_string": "y"
+                    },
+                    { "id": "last", "op": "write", "path": path_string(&last), "content": "three" }
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(result["completed"], 2);
+        assert_eq!(result["failed"], 1);
+        assert_eq!(result["stopped_early"], false);
+        assert_eq!(result["results"].as_array().unwrap().len(), 3);
+        assert!(first.exists());
+        assert!(last.exists());
+    }
+
+    #[test]
+    fn batch_edit_rejects_invalid_operations_and_limits() {
+        let dir = TestDir::new("batch-invalid");
+        let policy = dir.policy();
+        let target = dir.path().join("target.txt");
+
+        let result = batch_edit(
+            &policy,
+            &json!({
+                "ops": [{ "id": "bad", "op": "delete", "path": path_string(&target) }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["failed"], 1);
+        assert!(result["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("op must be 'edit' or 'write'"));
+
+        let ops: Vec<Value> = (0..17)
+            .map(|_| json!({ "op": "write", "path": path_string(&target), "content": "x" }))
+            .collect();
+        let error = batch_edit(&policy, &json!({ "ops": ops })).unwrap_err();
+        assert!(error.contains("maximum of 16"));
+    }
+}
