@@ -583,7 +583,12 @@ fn parse_read_op(index: usize, raw: &Value) -> ReadOp {
         }
     };
 
-    if tool == "batch_read" || !matches!(tool.as_str(), "list_dir" | "read_file") {
+    if tool == "batch_read"
+        || !matches!(
+            tool.as_str(),
+            "list_dir" | "read_file" | "git_status" | "git_diff" | "job_list" | "job_output"
+        )
+    {
         let error = format!("tool '{tool}' is not allowed inside batch_read");
         return ReadOp {
             index,
@@ -594,7 +599,7 @@ fn parse_read_op(index: usize, raw: &Value) -> ReadOp {
         };
     }
 
-    let op_args = match object.get("args") {
+    let mut op_args = match object.get("args") {
         None | Some(Value::Null) => json!({}),
         Some(Value::Object(map)) => Value::Object(map.clone()),
         Some(_) => {
@@ -607,6 +612,11 @@ fn parse_read_op(index: usize, raw: &Value) -> ReadOp {
             }
         }
     };
+
+    // A poll inside a batch must never block the other read operations.
+    if tool == "job_output" {
+        op_args["wait_ms"] = json!(0);
+    }
 
     ReadOp {
         index,
@@ -621,6 +631,16 @@ fn execute_read_op(policy: &NodePolicy, tool: &str, args: &Value) -> Result<Valu
     match tool {
         "list_dir" => list_dir(policy, args),
         "read_file" => read_file(policy, args),
+        "git_status" => crate::git_tools::git_status(policy, args),
+        "git_diff" => crate::git_tools::git_diff(policy, args),
+        "job_list" => crate::shell_tools::job_list(args),
+        "job_output" => {
+            let mut op_args = args.clone();
+            if let Some(object) = op_args.as_object_mut() {
+                object.insert("wait_ms".to_string(), json!(0));
+            }
+            crate::shell_tools::job_output(&op_args)
+        }
         other => Err(format!("tool '{other}' is not allowed inside batch_read")),
     }
 }
@@ -929,6 +949,16 @@ mod tests {
             "old_string": old_string,
             "new_string": new_string,
         })
+    }
+
+    fn batch_read_git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
     }
 
     #[test]
@@ -1298,6 +1328,65 @@ mod tests {
         assert_eq!(results[1]["ok"], true);
         let content = results[1]["data"]["content"].as_str().unwrap();
         assert!(content.contains("alpha"));
+    }
+
+    #[test]
+    fn batch_read_runs_git_status_and_job_list() {
+        let dir = TestDir::new("batch-read-git-jobs");
+        let mut policy = dir.policy();
+        policy.read_only = true;
+        policy.allow_shell = false;
+
+        let result = batch_read(
+            &policy,
+            &json!({
+                "ops": [
+                    {
+                        "id": "status",
+                        "tool": "git_status",
+                        "args": { "path": path_string(dir.path()) }
+                    },
+                    { "id": "jobs", "tool": "job_list", "args": { "limit": 1 } }
+                ],
+                "time_budget_ms": 18_000,
+                "max_total_chars": 200_000
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(result["total"], 2);
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["id"], "status");
+        assert_eq!(results[1]["id"], "jobs");
+
+        if batch_read_git_available() {
+            assert_eq!(results[0]["ok"], true);
+        } else {
+            assert_eq!(results[0]["ok"], false);
+            assert!(results[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("git is not installed"));
+        }
+
+        assert_eq!(results[1]["ok"], true);
+        assert!(results[1]["data"]["jobs"].is_array());
+    }
+
+    #[test]
+    fn batch_read_forces_job_output_to_poll_without_waiting() {
+        let op = parse_read_op(
+            0,
+            &json!({
+                "id": "poll",
+                "tool": "job_output",
+                "args": { "job_id": "job-1", "wait_ms": 20_000 }
+            }),
+        );
+
+        assert!(op.error.is_none());
+        assert_eq!(op.args.unwrap()["wait_ms"], 0);
     }
 
     #[test]

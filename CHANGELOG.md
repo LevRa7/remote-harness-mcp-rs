@@ -4,6 +4,15 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+### 2026-12-02 — Parallel Wave 2 Complete: Search, FTS5 Index, Node Tools, Win Places & v0.7.6 Parity (115 tests)
+- **Completed** Phase 1.2c fixes: process-tree kill on timeout/`job_kill` (`shell_tools.rs`), bounded capture + 20s timeout + `core.hooksPath=NUL` (`git_tools.rs`), `job_output` stderr pagination, and v0.7.6 `batch_read` allowlist (`git_status`, `git_diff`, `job_list`, `job_output` with `wait_ms=0`).
+- **Ported & wired** 4 new modules into `rhm-core` (22 MCP tools total):
+  - `fs_search.rs` (`glob_find`, `grep_search` on `ignore` + `globset` + `grep-regex` + `grep-searcher`).
+  - `fs_index.rs` (bundled SQLite FTS5 via `rusqlite`, v0.7.6 auto-prune of deleted roots, `stale: true`, `MESH_FS_INDEX_DB`).
+  - `node_tools.rs` (`node_control` with standalone `online: true` & dynamic `cd`, `mesh_status`, `system_info`, `system_vitals` via `sysinfo`, `schedule`).
+  - `win_places.rs` (v0.7.6 `$*` filter, non-empty drives, XDG + WSL2 `/mnt/[a-z]`).
+- **Verified** `cargo fmt --all`, `cargo test --workspace` (**115 passed**, 0 failed: 112 in `rhm-core`, 3 in `rhm-node`), and `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings).
+
 ### 2026-12-02 — Phase 1.1b Fixes, Phase 1.2 Integration & Native Audit (71 tests)
 - **Fixed** all 4 Phase 1.1 Native Verifier findings via DSH (`deepseek-v4.1-flash`, `high`): MCP `CallToolResult` envelope with `isError` in `rhm-node`, consecutive `..` handling in `normalize_lexically`, Windows case-insensitive `write_roots` + verbatim prefix normalization, and optional `mode` parameter on `write_file`.
 - **Wired** `shell_tools.rs` (`bash_exec`, `run_job`, `job_list`, `job_output`, `job_kill`) and `git_tools.rs` (`git_status`, `git_diff`) into `rhm-core/src/tools.rs` and removed `crates/rhm-gateway` from the workspace (`ea3db49`).

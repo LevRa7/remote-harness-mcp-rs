@@ -4,8 +4,11 @@
 //! optional locks, hooks, fsmonitor, external diff drivers, and textconv
 //! filters so a hostile repository cannot run arbitrary code.
 
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -14,6 +17,10 @@ use crate::protocol::ToolDefinition;
 
 const DEFAULT_MAX_CHARS: usize = 16_000;
 const MAX_MAX_CHARS: usize = 50 * 1024 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+const GIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const GIT_STDOUT_CAP: usize = 4 * 1024 * 1024;
+const GIT_STDERR_CAP: usize = 1024 * 1024;
 
 /// MCP tool definitions for the read-only git tools.
 pub fn git_tool_definitions() -> Vec<ToolDefinition> {
@@ -169,11 +176,21 @@ fn base_git_command() -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // A dedicated process group lets the timeout path terminate git and any
+        // helpers it spawned without touching this node's own group.
+        command.process_group(0);
+    }
+
     command.args([
         "--no-optional-locks",
         "--no-pager",
         "-c",
-        "core.hooksPath=",
+        hooks_path_setting(),
+    ]);
+    command.args([
         "-c",
         "core.fsmonitor=false",
         "-c",
@@ -193,32 +210,117 @@ fn base_git_command() -> Command {
     command
 }
 
+/// Point `core.hooksPath` at the platform's null device. An empty value makes
+/// git fall back to its default hook lookup on some versions, so use an
+/// explicit device that can never contain an executable hook.
+fn hooks_path_setting() -> &'static str {
+    if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    }
+}
+
 fn run_git(mut command: Command, cwd: &Path, max_chars: usize) -> Result<Value, String> {
-    let output = command
+    let mut child = command
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
+            if error.kind() == io::ErrorKind::NotFound {
                 "git is not installed or not in PATH".to_string()
             } else {
                 format!("git execution failed: {error}")
             }
         })?;
+    let pid = child.id();
 
-    let (stdout, stdout_truncated) = truncate_text(&output.stdout, max_chars);
-    let (stderr, stderr_truncated) = truncate_text(&output.stderr, max_chars);
-    let exit_code = output.status.code().unwrap_or(-1);
+    let Some(stdout) = child.stdout.take() else {
+        crate::shell_tools::kill_process_tree(pid, &mut child);
+        let _ = child.wait();
+        return Err("failed to capture git stdout".to_string());
+    };
+    let Some(stderr) = child.stderr.take() else {
+        crate::shell_tools::kill_process_tree(pid, &mut child);
+        let _ = child.wait();
+        return Err("failed to capture git stderr".to_string());
+    };
+
+    let stdout_reader = spawn_bounded_reader(stdout, GIT_STDOUT_CAP);
+    let stderr_reader = spawn_bounded_reader(stderr, GIT_STDERR_CAP);
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= GIT_TIMEOUT {
+                    crate::shell_tools::kill_process_tree(pid, &mut child);
+                    let _ = child.wait();
+                    return Err(format!(
+                        "git command timed out after {} seconds",
+                        GIT_TIMEOUT.as_secs()
+                    ));
+                }
+                thread::sleep(GIT_POLL_INTERVAL);
+            }
+            Err(error) => {
+                crate::shell_tools::kill_process_tree(pid, &mut child);
+                let _ = child.wait();
+                return Err(format!("git execution failed: {error}"));
+            }
+        }
+    };
+
+    let (stdout_bytes, stdout_overflow) =
+        stdout_reader.join().unwrap_or_else(|_| (Vec::new(), false));
+    let (stderr_bytes, stderr_overflow) =
+        stderr_reader.join().unwrap_or_else(|_| (Vec::new(), false));
+
+    let (stdout, stdout_truncated) = truncate_text(&stdout_bytes, max_chars);
+    let (stderr, stderr_truncated) = truncate_text(&stderr_bytes, max_chars);
+    let exit_code = status.code().unwrap_or(-1);
 
     Ok(json!({
         "stdout": stdout,
         "stderr": stderr,
         "exit_code": exit_code,
-        "truncated": stdout_truncated || stderr_truncated,
+        "truncated": stdout_truncated || stderr_truncated || stdout_overflow || stderr_overflow,
         "cwd": cwd.to_string_lossy(),
     }))
+}
+
+/// Read a child pipe into a bounded buffer while always draining it.
+///
+/// The buffer stops growing at `cap`, but the reader keeps consuming bytes so
+/// git can never block on a full pipe (which would defeat the timeout).
+fn spawn_bounded_reader(
+    mut reader: impl Read + Send + 'static,
+    cap: usize,
+) -> thread::JoinHandle<(Vec<u8>, bool)> {
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let mut overflow = false;
+        let mut chunk = [0u8; 8_192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let remaining = cap.saturating_sub(buffer.len());
+                    let take = remaining.min(read);
+                    buffer.extend_from_slice(&chunk[..take]);
+                    if take < read {
+                        overflow = true;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        (buffer, overflow)
+    })
 }
 
 fn resolve_directory(policy: &NodePolicy, args: &Value) -> Result<PathBuf, String> {
@@ -370,7 +472,7 @@ mod tests {
             dir,
             &[
                 "-c",
-                "core.hooksPath=",
+                hooks_path_setting(),
                 "-c",
                 "commit.gpgsign=false",
                 "commit",
@@ -518,6 +620,27 @@ mod tests {
 
         let result = git_status(&dir.policy(), &json!({ "path": "   " })).unwrap();
         assert_cwd(&result, dir.path());
+    }
+
+    #[test]
+    fn git_tools_work_with_read_only_and_shell_disabled_policies() {
+        let Some(dir) = modified_repo("read-only-policy") else {
+            return;
+        };
+        let policy = NodePolicy {
+            workspace: dir.path().to_path_buf(),
+            read_only: true,
+            allow_shell: false,
+            ..NodePolicy::default()
+        };
+
+        let status = git_status(&policy, &json!({})).unwrap();
+        assert_eq!(status["exit_code"].as_i64(), Some(0));
+        assert!(status["stdout"].as_str().unwrap().contains("file.txt"));
+
+        let diff = git_diff(&policy, &json!({})).unwrap();
+        assert_eq!(diff["exit_code"].as_i64(), Some(0));
+        assert!(diff["stdout"].as_str().unwrap().contains("+gamma"));
     }
 
     #[test]

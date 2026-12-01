@@ -1,6 +1,6 @@
 # Remote Harness MCP — Rust Port Plan
 
-Source reference: `D:\MyProjects\Antigravity-mash` (`remote-harness-mcp` v0.7.5)  
+Source reference: `D:\MyProjects\Antigravity-mash` (`remote-harness-mcp` v0.7.6)  
 Target repository: `D:\MyProjects\remote-harness-mcp-rs` (`LevRa7/remote-harness-mcp-rs`)
 
 ## Scope & Architecture Decision

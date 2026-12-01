@@ -1,10 +1,16 @@
+use std::sync::Mutex;
+
 use serde_json::{json, Value};
 
+use crate::fs_index;
+use crate::fs_search;
 use crate::fs_tools;
 use crate::git_tools;
+use crate::node_tools;
 use crate::policy::NodePolicy;
 use crate::protocol::ToolDefinition;
 use crate::shell_tools;
+use crate::win_places;
 
 pub fn list_tools() -> Vec<ToolDefinition> {
     let mut tools = vec![
@@ -124,24 +130,52 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     ];
     tools.extend(shell_tools::shell_tool_definitions());
     tools.extend(git_tools::git_tool_definitions());
+    tools.extend(fs_search::search_tool_definitions());
+    tools.extend(fs_index::fs_index_tool_definitions());
+    tools.extend(node_tools::node_tool_definitions());
+    tools.extend(win_places::win_places_tool_definitions());
     tools
 }
 
 pub fn call_tool(policy: &NodePolicy, name: &str, args: &Value) -> Result<Value, String> {
+    let lock = Mutex::new(policy.clone());
+    call_tool_with_policy_lock(&lock, name, args)
+}
+
+pub fn call_tool_with_policy_lock(
+    policy_lock: &Mutex<NodePolicy>,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    if name == "node_control" {
+        return tool_response(node_tools::node_control(policy_lock, args));
+    }
+    let policy = policy_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
     match name {
-        "list_dir" => tool_response(fs_tools::list_dir(policy, args)),
-        "read_file" => tool_response(fs_tools::read_file(policy, args)),
-        "write_file" => tool_response(fs_tools::write_file(policy, args)),
-        "edit_file" => tool_response(fs_tools::edit_file(policy, args)),
-        "batch_read" => tool_response(fs_tools::batch_read(policy, args)),
-        "batch_edit" => tool_response(fs_tools::batch_edit(policy, args)),
-        "bash_exec" => tool_response(shell_tools::bash_exec(policy, args)),
-        "run_job" => tool_response(shell_tools::run_job(policy, args)),
+        "list_dir" => tool_response(fs_tools::list_dir(&policy, args)),
+        "read_file" => tool_response(fs_tools::read_file(&policy, args)),
+        "write_file" => tool_response(fs_tools::write_file(&policy, args)),
+        "edit_file" => tool_response(fs_tools::edit_file(&policy, args)),
+        "batch_read" => tool_response(fs_tools::batch_read(&policy, args)),
+        "batch_edit" => tool_response(fs_tools::batch_edit(&policy, args)),
+        "bash_exec" => tool_response(shell_tools::bash_exec(&policy, args)),
+        "run_job" => tool_response(shell_tools::run_job(&policy, args)),
         "job_list" => tool_response(shell_tools::job_list(args)),
         "job_output" => tool_response(shell_tools::job_output(args)),
-        "job_kill" => tool_response(shell_tools::job_kill(policy, args)),
-        "git_status" => tool_response(git_tools::git_status(policy, args)),
-        "git_diff" => tool_response(git_tools::git_diff(policy, args)),
+        "job_kill" => tool_response(shell_tools::job_kill(&policy, args)),
+        "git_status" => tool_response(git_tools::git_status(&policy, args)),
+        "git_diff" => tool_response(git_tools::git_diff(&policy, args)),
+        "glob_find" => tool_response(fs_search::glob_find(&policy, args)),
+        "grep_search" => tool_response(fs_search::grep_search(&policy, args)),
+        "fs_index" => tool_response(fs_index::fs_index(&policy, args)),
+        "mesh_status" => tool_response(node_tools::mesh_status_for_policy(&policy, args)),
+        "system_info" => tool_response(node_tools::system_info(&policy, args)),
+        "system_vitals" => tool_response(node_tools::system_vitals(args)),
+        "schedule" => tool_response(node_tools::schedule(args)),
+        "win_places" => tool_response(win_places::win_places(args)),
         _ => Err(format!("unknown tool: {name}")),
     }
 }

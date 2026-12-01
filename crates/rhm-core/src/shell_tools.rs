@@ -34,6 +34,10 @@ const JOB_OUTPUT_CAP: usize = 1024 * 1024;
 const READER_GRACE: Duration = Duration::from_millis(500);
 const REAPER_READER_GRACE: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Hard ceiling for a background job. A wedged command must not keep a process
+/// (and its children) alive for the lifetime of the node.
+const MAX_JOB_RUNTIME: Duration = Duration::from_secs(60 * 60);
 const READ_ONLY_ERROR: &str = "server is in read-only mode";
 const SHELL_DISABLED_ERROR: &str = "shell access is disabled on this node";
 
@@ -144,14 +148,15 @@ pub fn bash_exec(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("failed to start command: {error}"))?;
+    let pid = child.id();
 
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
+        kill_process_tree(pid, &mut child);
         let _ = child.wait();
         return Err("failed to capture command stdout".to_string());
     };
     let Some(stderr) = child.stderr.take() else {
-        let _ = child.kill();
+        kill_process_tree(pid, &mut child);
         let _ = child.wait();
         return Err("failed to capture command stderr".to_string());
     };
@@ -183,14 +188,14 @@ pub fn bash_exec(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
             Ok(Some(status)) => break (status.code(), false),
             Ok(None) => {
                 if started.elapsed() >= Duration::from_secs(timeout_sec as u64) {
-                    let _ = child.kill();
+                    kill_process_tree(pid, &mut child);
                     let _ = child.wait();
                     break (Some(124), true);
                 }
                 thread::sleep(POLL_INTERVAL);
             }
             Err(error) => {
-                let _ = child.kill();
+                kill_process_tree(pid, &mut child);
                 let _ = child.wait();
                 return Err(format!("wait for command failed: {error}"));
             }
@@ -255,12 +260,12 @@ pub fn run_job(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let pid = child.id();
 
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
+        kill_process_tree(pid, &mut child);
         let _ = child.wait();
         return Err("failed to capture job stdout".to_string());
     };
     let Some(stderr) = child.stderr.take() else {
-        let _ = child.kill();
+        kill_process_tree(pid, &mut child);
         let _ = child.wait();
         return Err("failed to capture job stderr".to_string());
     };
@@ -300,7 +305,7 @@ pub fn run_job(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     };
     if let Some(error) = insert_error {
         let mut child = lock_or_recover(&job.child);
-        let _ = child.kill();
+        kill_process_tree(job.pid, &mut child);
         let _ = child.wait();
         return Err(error);
     }
@@ -372,6 +377,9 @@ pub fn job_list(args: &Value) -> Result<Value, String> {
 }
 
 /// Read the output of a background job, optionally waiting for it to finish.
+///
+/// `stdout` and `stderr` are paginated as one stream, so a single
+/// `next_cursor` walks both without repeating `stderr` on later pages.
 pub fn job_output(args: &Value) -> Result<Value, String> {
     let job_id = required_job_id(args)?;
     let job = {
@@ -393,10 +401,11 @@ pub fn job_output(args: &Value) -> Result<Value, String> {
     let max_chars = arg_usize(args, "max_chars", DEFAULT_MAX_CHARS, 1, MAX_MAX_CHARS);
     let cursor = cursor_arg(args);
 
-    let (stdout_part, stdout_truncated, next_cursor) = paginate(&stdout_text, cursor, max_chars);
-    let stderr_part = char_slice(&stderr_text, 0, max_chars);
-    let stderr_truncated = stderr_text.chars().count() > max_chars;
-    let truncated = stdout_truncated || stderr_truncated || job.output_truncated();
+    // Paginate stdout and stderr as one stream so stderr is neither repeated on
+    // every page nor silently dropped past the first `max_chars` characters.
+    let (stdout_part, stderr_part, page_truncated, next_cursor) =
+        paginate_combined(&stdout_text, &stderr_text, cursor, max_chars);
+    let truncated = page_truncated || job.output_truncated();
 
     Ok(json!({
         "status": state.status.as_str(),
@@ -429,12 +438,14 @@ pub fn job_kill(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
 
     {
         let mut child = lock_or_recover(&job.child);
-        if let (Err(error), None) = (child.kill(), child.try_wait().ok().flatten()) {
-            return Err(format!("failed to stop job {job_id}: {error}"));
+        let already_exited = matches!(child.try_wait(), Ok(Some(_)));
+        if !already_exited {
+            kill_process_tree(job.pid, &mut child);
         }
+        // Mark the job while the child lock is still held so the reaper cannot
+        // observe the exit first and report it as `done`.
+        job.mark_killed();
     }
-
-    job.mark_killed();
     let status = job.snapshot().status;
     Ok(json!({
         "ok": true,
@@ -607,6 +618,7 @@ impl Job {
 }
 
 fn reap(job: Arc<Job>) {
+    let mut timed_out = false;
     loop {
         let polled = {
             let mut child = lock_or_recover(&job.child);
@@ -618,8 +630,20 @@ fn reap(job: Arc<Job>) {
                 job.mark_finished(status.code());
                 return;
             }
-            Ok(None) => thread::sleep(POLL_INTERVAL),
+            Ok(None) => {
+                if !timed_out && job.started.elapsed() >= MAX_JOB_RUNTIME {
+                    timed_out = true;
+                    let mut child = lock_or_recover(&job.child);
+                    kill_process_tree(job.pid, &mut child);
+                    drop(child);
+                    job.mark_killed();
+                }
+                thread::sleep(REAPER_POLL_INTERVAL);
+            }
             Err(_) => {
+                let mut child = lock_or_recover(&job.child);
+                kill_process_tree(job.pid, &mut child);
+                drop(child);
                 job.wait_for_readers(READER_GRACE);
                 job.mark_finished(None);
                 return;
@@ -655,7 +679,7 @@ fn required_job_id(args: &Value) -> Result<String, String> {
 fn resolve_cwd(policy: &NodePolicy, args: &Value) -> Result<PathBuf, String> {
     let cwd = match args.get("cwd") {
         None | Some(Value::Null) => policy.workspace.clone(),
-        Some(Value::String(raw)) if !raw.trim().is_empty() => policy.resolve_path(raw),
+        Some(Value::String(raw)) if !raw.trim().is_empty() => policy.resolve_path(raw.trim()),
         Some(Value::String(_)) => policy.workspace.clone(),
         Some(_) => return Err("cwd must be a string".to_string()),
     };
@@ -678,8 +702,53 @@ fn build_shell_command(command: &str) -> Command {
     } else {
         let mut builder = Command::new("sh");
         builder.arg("-c").arg(command);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Put the shell in its own process group so a negative PID reaches
+            // every grandchild it spawned.
+            builder.process_group(0);
+        }
         builder
     }
+}
+
+/// Terminate a child together with any processes it spawned.
+///
+/// Windows has no process groups to signal, so the tree is ended through
+/// `taskkill /T`. On Unix the shell is spawned as a process-group leader (see
+/// [`build_shell_command`]) and the whole group receives `SIGKILL`.
+pub(crate) fn kill_process_tree(pid: u32, child: &mut Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let mut taskkill = Command::new("taskkill");
+        taskkill
+            .arg("/PID")
+            .arg(pid.to_string())
+            .args(["/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = taskkill.status();
+    }
+
+    #[cfg(unix)]
+    {
+        // Best effort: `kill` is a standard POSIX utility. The direct
+        // `child.kill()` below still runs if the group signal cannot be sent.
+        let group = format!("-{pid}");
+        let _ = Command::new("kill")
+            .args(["-9", group.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    let _ = child.kill();
 }
 
 fn arg_i64(args: &Value, key: &str, default: i64, minimum: i64, maximum: i64) -> i64 {
@@ -863,6 +932,7 @@ fn sanitize_output(text: &str) -> String {
     output
 }
 
+#[cfg(test)]
 fn paginate(text: &str, cursor: usize, max_chars: usize) -> (String, bool, Option<usize>) {
     let max_chars = max_chars.max(1);
     let total = text.chars().count();
@@ -1179,6 +1249,39 @@ mod tests {
 
         let second = job_output(&json!({ "job_id": job_id, "cursor": 4, "max_chars": 4 })).unwrap();
         assert_eq!(second["stdout"], "efgh");
+    }
+
+    #[test]
+    fn job_output_paginates_stderr_without_repeating_it() {
+        let _guard = job_test_guard();
+        let dir = TestDir::new("job-stderr-paginate");
+        let policy = dir.policy();
+
+        let started = run_job(&policy, &json!({ "command": mixed_output_command() })).unwrap();
+        let job_id = started["job_id"].as_str().unwrap().to_string();
+
+        let first = job_output(&json!({
+            "job_id": job_id,
+            "wait_ms": 20_000,
+            "max_chars": 5
+        }))
+        .unwrap();
+        assert_eq!(first["stdout"], "out\n");
+        assert_eq!(first["stderr"], "e");
+        assert!(first["truncated"].as_bool().unwrap());
+        let cursor = first["next_cursor"].as_u64().unwrap();
+        assert_eq!(cursor, 5);
+
+        let second = job_output(&json!({
+            "job_id": job_id,
+            "cursor": cursor,
+            "max_chars": 5
+        }))
+        .unwrap();
+        assert_eq!(second["stdout"], "");
+        assert_eq!(second["stderr"], "rr\n");
+        assert!(second["next_cursor"].is_null());
+        assert!(!second["truncated"].as_bool().unwrap());
     }
 
     #[test]

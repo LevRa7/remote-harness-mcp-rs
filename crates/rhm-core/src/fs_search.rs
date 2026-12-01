@@ -1,0 +1,1066 @@
+//! Time-budgeted filesystem search tools: `glob_find` and `grep_search`.
+//!
+//! Both tools deliberately avoid unbounded recursive scans: directories in
+//! [`SKIP_DIRS_DEFAULT`] are pruned before descent, a hard wall-clock budget is
+//! enforced on every traversal, and grep skips binary/oversized files.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use globset::{GlobBuilder, GlobMatcher};
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use serde_json::{json, Value};
+
+use crate::policy::NodePolicy;
+use crate::protocol::ToolDefinition;
+
+/// Hard ceiling for `glob_find` result sets.
+pub const GLOB_MAX_RESULTS: usize = 10_000;
+/// Default `glob_find` result cap (overridable via `max_results`).
+pub const GLOB_DEFAULT_MAX_RESULTS: usize = 200;
+/// Default wall-clock budget for both search tools.
+pub const DEFAULT_TIME_BUDGET_MS: i64 = 12_000;
+/// Smallest accepted `time_budget_ms`.
+pub const MIN_TIME_BUDGET_MS: i64 = 50;
+/// Largest accepted `time_budget_ms`.
+pub const MAX_TIME_BUDGET_MS: i64 = 20_000;
+/// Default `grep_search` match/line cap.
+pub const GREP_DEFAULT_LIMIT: usize = 200;
+/// Largest accepted `grep_search` limit.
+pub const GREP_MAX_LIMIT: usize = 1_000;
+/// Largest accepted `grep_search` context size.
+pub const GREP_MAX_CONTEXT: usize = 20;
+/// Files larger than this are skipped by `grep_search` (2 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Bytes read from the head of a file to decide whether it is binary.
+const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+
+/// Directories pruned before descending unless `include_ignored=true`.
+pub const SKIP_DIRS_DEFAULT: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".cache",
+    ".bun",
+    ".npm",
+    ".cargo",
+    ".gradle",
+    "$RECYCLE.BIN",
+    "System Volume Information",
+    "WinSxS",
+    "Config.Msi",
+    "Recovery",
+];
+
+/// Tool definitions for `glob_find` and `grep_search`.
+pub fn search_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "glob_find",
+            description: "Find files by glob with directory pruning and a hard time budget.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {
+                        "type": "string",
+                        "description": "Glob pattern, e.g. \"**/*.rs\" or \"*.toml\"."
+                    },
+                    "path": { "type": "string" },
+                    "max_depth": { "type": "integer", "minimum": 0, "maximum": 64 },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000,
+                        "default": 200
+                    },
+                    "include_ignored": { "type": "boolean", "default": false },
+                    "time_budget_ms": {
+                        "type": "integer",
+                        "minimum": 50,
+                        "maximum": 20000,
+                        "default": 12000
+                    },
+                    "use_index": {
+                        "type": "string",
+                        "enum": ["auto", "only", "off"],
+                        "default": "auto"
+                    }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "grep_search",
+            description: "Search file contents; compact (path:line: text) or structured JSON.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                    "glob": { "type": "string" },
+                    "ignore_case": { "type": "boolean", "default": false },
+                    "fixed": { "type": "boolean", "default": false },
+                    "context": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 20,
+                        "default": 0
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "default": 200
+                    },
+                    "max_depth": { "type": "integer", "minimum": 0, "maximum": 64 },
+                    "include_ignored": { "type": "boolean", "default": false },
+                    "format": {
+                        "type": "string",
+                        "enum": ["compact", "json"],
+                        "default": "compact"
+                    },
+                    "time_budget_ms": {
+                        "type": "integer",
+                        "minimum": 50,
+                        "maximum": 20000,
+                        "default": 12000
+                    }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Shared arguments / traversal helpers
+// ---------------------------------------------------------------------------
+
+fn required_pattern(args: &Value) -> Result<String, String> {
+    match args.get("pattern").and_then(Value::as_str) {
+        Some(pattern) if !pattern.trim().is_empty() => Ok(pattern.to_string()),
+        _ => Err("pattern is required and must be a non-empty string".to_string()),
+    }
+}
+
+fn resolve_base(policy: &NodePolicy, args: &Value) -> PathBuf {
+    match args.get("path").and_then(Value::as_str) {
+        Some(path) if !path.trim().is_empty() => policy.resolve_path(path),
+        _ => policy.resolve_path("."),
+    }
+}
+
+fn numeric_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_u64().and_then(|value| i64::try_from(value).ok())),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn clamp_arg(args: &Value, key: &str, low: i64, high: i64, default: i64) -> i64 {
+    args.get(key)
+        .and_then(numeric_i64)
+        .unwrap_or(default)
+        .clamp(low, high)
+}
+
+fn optional_depth(args: &Value) -> Option<usize> {
+    match args.get("max_depth") {
+        None | Some(Value::Null) => None,
+        Some(value) => numeric_i64(value).map(|depth| depth.clamp(0, 64) as usize),
+    }
+}
+
+fn bool_arg(args: &Value, key: &str) -> bool {
+    match args.get(key) {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::Number(number)) => number.as_i64().is_some_and(|value| value != 0),
+        Some(Value::String(text)) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        _ => false,
+    }
+}
+
+fn should_skip_dir(name: &str) -> bool {
+    if cfg!(windows) {
+        SKIP_DIRS_DEFAULT
+            .iter()
+            .any(|skip| name.eq_ignore_ascii_case(skip))
+    } else {
+        SKIP_DIRS_DEFAULT.contains(&name)
+    }
+}
+
+/// Build a walker that never consults `.gitignore`/`.ignore`/hidden filters:
+/// the Python reference only prunes [`SKIP_DIRS_DEFAULT`], and doing the same
+/// keeps `include_ignored` meaning "show those directories" rather than
+/// silently changing ignore-file semantics.
+fn build_walker(
+    base: &Path,
+    include_ignored: bool,
+    max_depth: Option<usize>,
+) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(base);
+    builder.standard_filters(false);
+    builder.follow_links(false);
+
+    // `ignore` counts the root at depth 0 and files directly inside it at
+    // depth 1; Python-style `max_depth` counts directories below the root.
+    if let Some(depth) = max_depth {
+        builder.max_depth(Some(depth.saturating_add(1)));
+    }
+
+    if !include_ignored {
+        builder.filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let path = entry.path();
+            if !path.is_dir() {
+                return true;
+            }
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            !should_skip_dir(&name)
+        });
+    }
+
+    builder
+}
+
+fn file_name_string(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// Path relative to `base`, always using forward slashes. When `path` is
+/// `base` itself (searching a single file) the file name is used.
+fn relative_slash_path(base: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(base).ok();
+    let text = match relative {
+        Some(relative) if !relative.as_os_str().is_empty() => {
+            relative.to_string_lossy().into_owned()
+        }
+        _ => file_name_string(path),
+    };
+    text.replace('\\', "/")
+}
+
+// ---------------------------------------------------------------------------
+// Glob matching
+// ---------------------------------------------------------------------------
+
+fn normalize_pattern(pattern: &str) -> String {
+    let mut normalized = pattern.trim().replace('\\', "/");
+    while normalized.starts_with("./") {
+        normalized.drain(..2);
+    }
+    normalized
+}
+
+fn compile_glob(pattern: &str) -> Result<GlobMatcher, String> {
+    let mut builder = GlobBuilder::new(pattern);
+    builder.literal_separator(true);
+    if cfg!(windows) {
+        builder.case_insensitive(true);
+    }
+    let glob = builder
+        .build()
+        .map_err(|error| format!("invalid glob pattern '{pattern}': {error}"))?;
+    Ok(glob.compile_matcher())
+}
+
+fn implied_directory_depth(pattern: &str) -> Option<usize> {
+    let parts: Vec<&str> = pattern
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if parts.contains(&"**") {
+        None
+    } else {
+        Some(parts.len().saturating_sub(1))
+    }
+}
+
+struct GlobPattern {
+    matcher: GlobMatcher,
+    /// Matcher for the pattern after a leading `**/`, so `**/*.rs` still
+    /// matches files at the search root (zero directories).
+    globstar_tail: Option<GlobMatcher>,
+    path_mode: bool,
+    implied_depth: Option<usize>,
+}
+
+impl GlobPattern {
+    fn new(pattern: &str) -> Result<Self, String> {
+        let normalized = normalize_pattern(pattern);
+        let path_mode = normalized.contains('/') || normalized.contains("**");
+        let matcher = compile_glob(&normalized)?;
+        let globstar_tail = if path_mode {
+            normalized
+                .strip_prefix("**/")
+                .filter(|tail| !tail.is_empty())
+                .map(compile_glob)
+                .transpose()?
+        } else {
+            None
+        };
+        let implied_depth = if path_mode {
+            implied_directory_depth(&normalized)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            matcher,
+            globstar_tail,
+            path_mode,
+            implied_depth,
+        })
+    }
+
+    fn is_match(&self, base: &Path, path: &Path) -> bool {
+        if self.path_mode {
+            let relative = relative_slash_path(base, path);
+            if self.matcher.is_match(relative.as_str()) {
+                return true;
+            }
+            self.globstar_tail
+                .as_ref()
+                .is_some_and(|tail| tail.is_match(relative.as_str()))
+        } else {
+            self.matcher.is_match(file_name_string(path))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// glob_find
+// ---------------------------------------------------------------------------
+
+/// `glob_find` MCP tool implementation.
+pub fn glob_find(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    let started = Instant::now();
+    let pattern_text = required_pattern(args)?;
+    let base = resolve_base(policy, args);
+    if !base.exists() {
+        return Err(format!("Path not found: {}", base.display()));
+    }
+
+    let pattern = GlobPattern::new(&pattern_text)?;
+    let include_ignored = bool_arg(args, "include_ignored");
+    let requested_depth = optional_depth(args);
+    let effective_depth = match (requested_depth, pattern.implied_depth) {
+        (Some(requested), Some(implied)) => Some(requested.min(implied)),
+        (requested, implied) => requested.or(implied),
+    };
+    let max_results = clamp_arg(
+        args,
+        "max_results",
+        1,
+        GLOB_MAX_RESULTS as i64,
+        GLOB_DEFAULT_MAX_RESULTS as i64,
+    ) as usize;
+    let budget_ms = clamp_arg(
+        args,
+        "time_budget_ms",
+        MIN_TIME_BUDGET_MS,
+        MAX_TIME_BUDGET_MS,
+        DEFAULT_TIME_BUDGET_MS,
+    );
+    let deadline = started + Duration::from_millis(budget_ms as u64);
+
+    let mut files: Vec<String> = Vec::new();
+    let mut truncated = false;
+    let mut partial = false;
+
+    for entry in build_walker(&base, include_ignored, effective_depth).build() {
+        if Instant::now() >= deadline {
+            partial = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_file() || !pattern.is_match(&base, path) {
+            continue;
+        }
+        if files.len() >= max_results {
+            truncated = true;
+            break;
+        }
+        files.push(path.to_string_lossy().into_owned());
+    }
+
+    files.sort();
+    let count = files.len();
+    Ok(json!({
+        "files": files,
+        "count": count,
+        "truncated": truncated,
+        "partial": partial,
+        "backend": "ignore",
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// grep_search
+// ---------------------------------------------------------------------------
+
+/// One emitted grep line (matched line or a context line).
+struct RawMatch {
+    path: PathBuf,
+    line: u64,
+    text: String,
+}
+
+#[derive(Default)]
+struct GrepState {
+    matches: Vec<RawMatch>,
+    truncated: bool,
+}
+
+struct GrepSink<'a> {
+    path: &'a Path,
+    state: &'a mut GrepState,
+    limit: usize,
+    last_line: u64,
+}
+
+impl GrepSink<'_> {
+    fn record(&mut self, line: Option<u64>, bytes: &[u8]) -> Result<bool, std::io::Error> {
+        let line = line.unwrap_or(0);
+        // Context blocks can overlap; searcher normally merges them, but keep
+        // the output free of duplicate lines either way.
+        if line != 0 && line <= self.last_line {
+            return Ok(true);
+        }
+        if self.state.matches.len() >= self.limit {
+            self.state.truncated = true;
+            return Ok(false);
+        }
+        if line != 0 {
+            self.last_line = line;
+        }
+        let text = String::from_utf8_lossy(bytes)
+            .trim_end_matches(['\n', '\r'])
+            .to_string();
+        self.state.matches.push(RawMatch {
+            path: self.path.to_path_buf(),
+            line,
+            text,
+        });
+        Ok(true)
+    }
+}
+
+impl Sink for GrepSink<'_> {
+    type Error = std::io::Error;
+
+    fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+        self.record(mat.line_number(), mat.bytes())
+    }
+
+    fn context(
+        &mut self,
+        _searcher: &Searcher,
+        context: &SinkContext<'_>,
+    ) -> Result<bool, Self::Error> {
+        self.record(context.line_number(), context.bytes())
+    }
+
+    fn binary_data(
+        &mut self,
+        _searcher: &Searcher,
+        _binary_byte_offset: u64,
+    ) -> Result<bool, Self::Error> {
+        // Stop searching this file without failing the whole grep run.
+        Ok(false)
+    }
+}
+
+fn looks_binary(path: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(path) else {
+        return true;
+    };
+    let mut head = [0u8; BINARY_SNIFF_BYTES];
+    match file.read(&mut head) {
+        Ok(read) => head[..read].contains(&0),
+        Err(_) => true,
+    }
+}
+
+/// `grep_search` MCP tool implementation.
+pub fn grep_search(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    let started = Instant::now();
+    let pattern_text = required_pattern(args)?;
+    let base = resolve_base(policy, args);
+    if !base.exists() {
+        return Err(format!("Path not found: {}", base.display()));
+    }
+
+    let limit = clamp_arg(
+        args,
+        "limit",
+        1,
+        GREP_MAX_LIMIT as i64,
+        GREP_DEFAULT_LIMIT as i64,
+    ) as usize;
+    let context_lines = clamp_arg(args, "context", 0, GREP_MAX_CONTEXT as i64, 0) as usize;
+    let budget_ms = clamp_arg(
+        args,
+        "time_budget_ms",
+        MIN_TIME_BUDGET_MS,
+        MAX_TIME_BUDGET_MS,
+        DEFAULT_TIME_BUDGET_MS,
+    );
+    let deadline = started + Duration::from_millis(budget_ms as u64);
+
+    let ignore_case = bool_arg(args, "ignore_case");
+    let fixed = bool_arg(args, "fixed");
+    let include_ignored = bool_arg(args, "include_ignored");
+    let max_depth = optional_depth(args);
+
+    let format = args
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("compact")
+        .trim()
+        .to_ascii_lowercase();
+    let format = if format == "json" { "json" } else { "compact" };
+
+    let glob_filter = match args.get("glob") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(glob)) if !glob.trim().is_empty() => Some(GlobPattern::new(glob)?),
+        Some(Value::String(_)) => None,
+        Some(_) => return Err("glob must be a string".to_string()),
+    };
+
+    let mut matcher_builder = grep_regex::RegexMatcherBuilder::new();
+    matcher_builder
+        .case_insensitive(ignore_case)
+        .fixed_strings(fixed)
+        .line_terminator(Some(b'\n'));
+    let matcher = matcher_builder
+        .build(&pattern_text)
+        .map_err(|error| format!("invalid regular expression: {error}"))?;
+
+    let mut searcher = SearcherBuilder::new()
+        .line_number(true)
+        .before_context(context_lines)
+        .after_context(context_lines)
+        .binary_detection(BinaryDetection::quit(0))
+        .build();
+
+    let mut state = GrepState::default();
+    let mut partial = false;
+
+    for entry in build_walker(&base, include_ignored, max_depth).build() {
+        if Instant::now() >= deadline {
+            partial = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(filter) = &glob_filter {
+            if !filter.is_match(&base, path) {
+                continue;
+            }
+        }
+        let skip = fs::metadata(path)
+            .map(|metadata| metadata.len() > DEFAULT_MAX_FILE_BYTES)
+            .unwrap_or(true);
+        if skip || looks_binary(path) {
+            continue;
+        }
+
+        let search_result = {
+            let sink = GrepSink {
+                path,
+                state: &mut state,
+                limit,
+                last_line: 0,
+            };
+            searcher.search_path(&matcher, path, sink)
+        };
+        if search_result.is_err() {
+            continue;
+        }
+        if state.truncated {
+            break;
+        }
+    }
+
+    // Display compact paths relative to the workspace when the search root
+    // lives inside it (matching the Python reference), otherwise relative to
+    // the search root.
+    let workspace = policy.resolve_path(".");
+    let display_root = if base.starts_with(&workspace) {
+        workspace
+    } else {
+        base
+    };
+
+    state
+        .matches
+        .sort_by(|left, right| left.path.cmp(&right.path).then(left.line.cmp(&right.line)));
+
+    let mut matches: Vec<Value> = Vec::with_capacity(state.matches.len());
+    for item in &state.matches {
+        if format == "json" {
+            matches.push(json!({
+                "path": item.path.to_string_lossy(),
+                "line": item.line,
+                "text": item.text,
+            }));
+        } else {
+            let display = relative_slash_path(&display_root, &item.path);
+            let line = item.line;
+            let text = &item.text;
+            matches.push(Value::String(format!("{display}:{line}: {text}")));
+        }
+    }
+
+    let count = matches.len();
+    Ok(json!({
+        "matches": matches,
+        "count": count,
+        "truncated": state.truncated,
+        "partial": partial,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let unique = format!(
+                "rhm-fs-search-{label}-{}-{}",
+                std::process::id(),
+                TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(unique);
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create test directory");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn policy(&self) -> NodePolicy {
+            NodePolicy {
+                workspace: self.path.clone(),
+                ..NodePolicy::default()
+            }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_test_file(root: &Path, relative: &str, contents: &[u8]) -> PathBuf {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent directory");
+        }
+        fs::write(&path, contents).expect("write test file");
+        path
+    }
+
+    fn file_names(result: &Value) -> Vec<String> {
+        result["files"]
+            .as_array()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|file| file_name_string(Path::new(file)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn match_lines(result: &Value) -> Vec<u64> {
+        result["matches"]
+            .as_array()
+            .map(|matches| {
+                matches
+                    .iter()
+                    .map(|item| item["line"].as_u64().unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn match_texts(result: &Value) -> Vec<&str> {
+        result["matches"]
+            .as_array()
+            .map(|matches| {
+                matches
+                    .iter()
+                    .map(|item| item["text"].as_str().unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn tool_definitions_expose_expected_schemas() {
+        let definitions = search_tool_definitions();
+        let names: Vec<&str> = definitions.iter().map(|tool| tool.name).collect();
+        assert_eq!(names, vec!["glob_find", "grep_search"]);
+
+        let glob = definitions
+            .iter()
+            .find(|tool| tool.name == "glob_find")
+            .expect("glob_find definition");
+        assert_eq!(glob.input_schema["required"], json!(["pattern"]));
+        let properties = &glob.input_schema["properties"];
+        for key in [
+            "pattern",
+            "path",
+            "max_depth",
+            "max_results",
+            "include_ignored",
+            "time_budget_ms",
+            "use_index",
+        ] {
+            assert!(
+                properties.get(key).is_some(),
+                "missing glob_find property {key}"
+            );
+        }
+        assert_eq!(
+            properties["use_index"]["enum"],
+            json!(["auto", "only", "off"])
+        );
+
+        let grep = definitions
+            .iter()
+            .find(|tool| tool.name == "grep_search")
+            .expect("grep_search definition");
+        assert_eq!(grep.input_schema["required"], json!(["pattern"]));
+        let properties = &grep.input_schema["properties"];
+        for key in [
+            "pattern",
+            "path",
+            "glob",
+            "ignore_case",
+            "fixed",
+            "context",
+            "limit",
+            "max_depth",
+            "include_ignored",
+            "format",
+            "time_budget_ms",
+        ] {
+            assert!(
+                properties.get(key).is_some(),
+                "missing grep_search property {key}"
+            );
+        }
+        assert_eq!(properties["format"]["enum"], json!(["compact", "json"]));
+        assert_eq!(properties["format"]["default"], "compact");
+    }
+
+    #[test]
+    fn glob_find_matches_basename_and_path_patterns() {
+        let dir = TestDir::new("glob-match");
+        write_test_file(dir.path(), "alpha.rs", b"");
+        write_test_file(dir.path(), "beta.txt", b"");
+        write_test_file(dir.path(), "nested/gamma.rs", b"");
+        let policy = dir.policy();
+
+        let result = glob_find(&policy, &json!({ "pattern": "*.rs" })).unwrap();
+        assert_eq!(file_names(&result), vec!["alpha.rs", "gamma.rs"]);
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["truncated"], false);
+        assert_eq!(result["partial"], false);
+        assert_eq!(result["backend"], "ignore");
+        assert!(result["elapsed_ms"].is_u64());
+
+        let result = glob_find(&policy, &json!({ "pattern": "nested/*.rs" })).unwrap();
+        assert_eq!(file_names(&result), vec!["gamma.rs"]);
+
+        let result = glob_find(&policy, &json!({ "pattern": "**/*.rs" })).unwrap();
+        assert_eq!(file_names(&result), vec!["alpha.rs", "gamma.rs"]);
+    }
+
+    #[test]
+    fn glob_find_prunes_skip_dirs_unless_include_ignored() {
+        let dir = TestDir::new("glob-prune");
+        write_test_file(dir.path(), "root_hit.rs", b"");
+        write_test_file(dir.path(), "node_modules/node_hit.rs", b"");
+        write_test_file(dir.path(), ".git/git_hit.rs", b"");
+        write_test_file(dir.path(), "target/target_hit.rs", b"");
+        write_test_file(dir.path(), "__pycache__/cache_hit.rs", b"");
+        let policy = dir.policy();
+
+        let result = glob_find(&policy, &json!({ "pattern": "*.rs" })).unwrap();
+        assert_eq!(file_names(&result), vec!["root_hit.rs"]);
+
+        let result = glob_find(
+            &policy,
+            &json!({ "pattern": "*.rs", "include_ignored": true }),
+        )
+        .unwrap();
+        let mut names = file_names(&result);
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "cache_hit.rs",
+                "git_hit.rs",
+                "node_hit.rs",
+                "root_hit.rs",
+                "target_hit.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn glob_find_honors_max_results_and_max_depth() {
+        let dir = TestDir::new("glob-limits");
+        for index in 0..5 {
+            write_test_file(dir.path(), &format!("file{index}.txt"), b"");
+        }
+        write_test_file(dir.path(), "one/mid.txt", b"");
+        write_test_file(dir.path(), "one/two/deep.txt", b"");
+        let policy = dir.policy();
+
+        let result = glob_find(&policy, &json!({ "pattern": "*.txt", "max_results": 2 })).unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["files"].as_array().unwrap().len(), 2);
+        assert_eq!(result["truncated"], true);
+
+        let result = glob_find(&policy, &json!({ "pattern": "*.txt", "max_depth": 1 })).unwrap();
+        let names = file_names(&result);
+        assert!(names.contains(&"file0.txt".to_string()));
+        assert!(names.contains(&"mid.txt".to_string()));
+        assert!(!names.contains(&"deep.txt".to_string()));
+
+        let result = glob_find(&policy, &json!({ "pattern": "*.txt", "max_depth": 0 })).unwrap();
+        let names = file_names(&result);
+        assert_eq!(names.len(), 5);
+        assert!(names.iter().all(|name| name.starts_with("file")));
+    }
+
+    #[test]
+    fn glob_find_reports_errors_for_missing_patterns_and_paths() {
+        let dir = TestDir::new("glob-errors");
+        let policy = dir.policy();
+
+        let error = glob_find(&policy, &json!({})).unwrap_err();
+        assert!(error.contains("pattern is required"));
+
+        let error = glob_find(
+            &policy,
+            &json!({ "pattern": "*.rs", "path": "does-not-exist" }),
+        )
+        .unwrap_err();
+        assert!(error.contains("Path not found"));
+
+        let error = glob_find(&policy, &json!({ "pattern": "[" })).unwrap_err();
+        assert!(error.contains("invalid glob pattern"));
+    }
+
+    #[test]
+    fn grep_search_supports_regex_and_ignore_case() {
+        let dir = TestDir::new("grep-case");
+        write_test_file(dir.path(), "sample.txt", b"Alpha\nbeta\nalpha\n");
+        let policy = dir.policy();
+
+        let result =
+            grep_search(&policy, &json!({ "pattern": "alpha", "format": "json" })).unwrap();
+        assert_eq!(result["count"], 1);
+        assert_eq!(match_lines(&result), vec![3]);
+        assert_eq!(match_texts(&result), vec!["alpha"]);
+
+        let result = grep_search(
+            &policy,
+            &json!({ "pattern": "alpha", "ignore_case": true, "format": "json" }),
+        )
+        .unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(match_lines(&result), vec![1, 3]);
+    }
+
+    #[test]
+    fn grep_search_fixed_treats_the_pattern_literally() {
+        let dir = TestDir::new("grep-fixed");
+        write_test_file(dir.path(), "fixed.txt", b"A.p.b\nAxpxb\n");
+        let policy = dir.policy();
+
+        let result =
+            grep_search(&policy, &json!({ "pattern": "A.p.b", "format": "json" })).unwrap();
+        assert_eq!(result["count"], 2);
+
+        let result = grep_search(
+            &policy,
+            &json!({ "pattern": "A.p.b", "fixed": true, "format": "json" }),
+        )
+        .unwrap();
+        assert_eq!(result["count"], 1);
+        assert_eq!(match_texts(&result), vec!["A.p.b"]);
+    }
+
+    #[test]
+    fn grep_search_glob_filters_files_and_respects_include_ignored() {
+        let dir = TestDir::new("grep-glob");
+        write_test_file(dir.path(), "hit.rs", b"needle\n");
+        write_test_file(dir.path(), "hit.txt", b"needle\n");
+        write_test_file(dir.path(), "node_modules/hidden.txt", b"needle\n");
+        let policy = dir.policy();
+
+        let result = grep_search(
+            &policy,
+            &json!({ "pattern": "needle", "glob": "*.rs", "format": "json" }),
+        )
+        .unwrap();
+        assert_eq!(result["count"], 1);
+        assert!(result["matches"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("hit.rs"));
+
+        let result = grep_search(
+            &policy,
+            &json!({ "pattern": "needle", "glob": "*.txt", "format": "json" }),
+        )
+        .unwrap();
+        assert_eq!(result["count"], 1);
+
+        let result = grep_search(
+            &policy,
+            &json!({
+                "pattern": "needle",
+                "glob": "*.txt",
+                "include_ignored": true,
+                "format": "json"
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["count"], 2);
+    }
+
+    #[test]
+    fn grep_search_reports_context_and_compact_lines() {
+        let dir = TestDir::new("grep-context");
+        write_test_file(dir.path(), "sample.txt", b"zero\nneedle\none\ntwo\n");
+        let policy = dir.policy();
+
+        let json_result = grep_search(
+            &policy,
+            &json!({ "pattern": "needle", "context": 1, "format": "json" }),
+        )
+        .unwrap();
+        assert_eq!(json_result["count"], 3);
+        assert_eq!(match_lines(&json_result), vec![1, 2, 3]);
+        assert_eq!(match_texts(&json_result), vec!["zero", "needle", "one"]);
+        assert_eq!(json_result["truncated"], false);
+        assert_eq!(json_result["partial"], false);
+
+        let compact = grep_search(&policy, &json!({ "pattern": "needle", "context": 1 })).unwrap();
+        assert_eq!(compact["count"], 3);
+        let matches = compact["matches"].as_array().unwrap();
+        assert!(matches.iter().all(Value::is_string));
+        assert!(matches
+            .iter()
+            .any(|item| item.as_str() == Some("sample.txt:2: needle")));
+    }
+
+    #[test]
+    fn grep_search_honors_limit_and_skips_binary_and_large_files() {
+        let dir = TestDir::new("grep-limit");
+        write_test_file(dir.path(), "many.txt", b"needle\nneedle\nneedle\n");
+        write_test_file(dir.path(), "binary.bin", b"needle\x00needle");
+        let mut large = vec![b'a'; DEFAULT_MAX_FILE_BYTES as usize + 1];
+        large.extend_from_slice(b"\nneedle\n");
+        write_test_file(dir.path(), "large.txt", &large);
+        let policy = dir.policy();
+
+        let result = grep_search(
+            &policy,
+            &json!({ "pattern": "needle", "limit": 2, "format": "json" }),
+        )
+        .unwrap();
+        assert_eq!(result["count"], 2);
+        assert_eq!(result["truncated"], true);
+
+        let result =
+            grep_search(&policy, &json!({ "pattern": "needle", "format": "json" })).unwrap();
+        assert_eq!(result["count"], 3);
+        assert!(result["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["path"].as_str().unwrap().ends_with("many.txt")));
+    }
+
+    #[test]
+    fn grep_search_reports_invalid_inputs() {
+        let dir = TestDir::new("grep-errors");
+        let policy = dir.policy();
+
+        let error = grep_search(&policy, &json!({})).unwrap_err();
+        assert!(error.contains("pattern is required"));
+
+        let error = grep_search(
+            &policy,
+            &json!({ "pattern": "needle", "path": "missing-dir" }),
+        )
+        .unwrap_err();
+        assert!(error.contains("Path not found"));
+
+        let error = grep_search(&policy, &json!({ "pattern": "(" })).unwrap_err();
+        assert!(error.contains("invalid regular expression"));
+
+        let error = grep_search(&policy, &json!({ "pattern": "x", "glob": 7 })).unwrap_err();
+        assert!(error.contains("glob must be a string"));
+    }
+}
