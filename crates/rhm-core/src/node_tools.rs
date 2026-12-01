@@ -701,7 +701,12 @@ pub fn system_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     ensure_object_args(args)?;
     let system = sampled_system();
     let usage = cpu_usage(&system);
-    let cores = system.cpus().len();
+    let cores = match system.cpus().len() {
+        0 => std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(0),
+        n => n,
+    };
     let physical_cores = system.physical_core_count().unwrap_or(cores);
     let memory = memory_block(&system);
     let disks = disk_entries();
@@ -770,7 +775,12 @@ pub fn system_vitals(policy: &NodePolicy, args: &Value) -> Result<Value, String>
     ensure_object_args(args)?;
     let system = sampled_system();
     let usage = cpu_usage(&system);
-    let cores = system.cpus().len();
+    let cores = match system.cpus().len() {
+        0 => std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(0),
+        n => n,
+    };
     let physical_cores = system.physical_core_count().unwrap_or(cores);
     let memory = memory_block(&system);
     let disks = disk_entries();
@@ -974,9 +984,31 @@ fn empty_disk(mount: String) -> Value {
 fn preferred_shell() -> String {
     if cfg!(windows) {
         std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+    } else if let Ok(shell) = std::env::var("SHELL") {
+        if !shell.is_empty() && Path::new(&shell).is_file() {
+            return shell;
+        }
+        default_unix_shell()
     } else {
-        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
+        default_unix_shell()
     }
+}
+
+fn default_unix_shell() -> String {
+    if let Ok(prefix) = std::env::var("PREFIX") {
+        let candidate = Path::new(&prefix).join("bin").join("sh");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    if cfg!(target_os = "android") {
+        let termux_sh = Path::new("/data/data/com.termux/files/usr/bin/sh");
+        if termux_sh.is_file() {
+            return termux_sh.to_string_lossy().into_owned();
+        }
+        return "/system/bin/sh".to_string();
+    }
+    "/bin/sh".to_string()
 }
 
 // ---------------------------------------------------------------------------
