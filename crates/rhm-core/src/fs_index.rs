@@ -33,6 +33,8 @@ pub const FS_INDEX_DB_ENV: &str = "MESH_FS_INDEX_DB";
 pub const DEFAULT_MAX_AGE_SEC: i64 = 3_600;
 /// Directory depth used when refreshing a root.
 pub const DEFAULT_INDEX_MAX_DEPTH: usize = 10;
+/// Hard ceiling on files indexed for one root (bounds memory and DB growth).
+pub const MAX_INDEX_FILES_PER_ROOT: usize = 250_000;
 /// Smallest accepted `time_budget_ms`.
 pub const MIN_TIME_BUDGET_MS: i64 = 100;
 /// Largest accepted `time_budget_ms`.
@@ -71,6 +73,11 @@ const SKIP_DIRS: &[&str] = &[
 
 /// Tracks a background refresh started through the tool entry point.
 static BACKGROUND_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Serializes tests that temporarily set `MESH_FS_INDEX_DB` (shared by the
+/// `fs_search` and `fs_tools` test modules too).
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // ---------------------------------------------------------------------------
 // Tool definition
@@ -247,9 +254,10 @@ impl FsIndex {
         Ok(connection)
     }
 
-    /// Remove roots that no longer exist on disk and rebuild the FTS table.
+    /// Remove roots that no longer exist on disk.
     ///
-    /// Returns the pruned root paths.  This is called automatically by
+    /// The `files_fts` triggers remove the matching FTS rows. Returns the pruned
+    /// root paths. This is called automatically by
     /// [`FsIndex::status`] and by refresh operations, matching the v0.7.6
     /// auto-prune behavior.
     pub fn prune_missing_roots(&self) -> Result<Vec<String>, String> {
@@ -421,6 +429,12 @@ impl FsIndex {
                 continue;
             }
 
+            if scanned_files.len() >= MAX_INDEX_FILES_PER_ROOT {
+                // Stop cleanly instead of buffering an unbounded root in memory.
+                partial = true;
+                break;
+            }
+
             let path = entry.path();
             let name = path
                 .file_name()
@@ -466,9 +480,8 @@ impl FsIndex {
                 ],
             )
             .map_err(db_err)?;
-        // Keep the external-content FTS table in the same transaction as the
-        // content rows; a failed rebuild rolls the whole refresh back.
-        rebuild_fts(&transaction)?;
+        // The files_fts triggers keep the external-content FTS table in sync
+        // with these content rows; a full rebuild here would be redundant.
         transaction.commit().map_err(db_err)?;
 
         Ok(json!({
@@ -862,7 +875,7 @@ fn prune_conn(connection: &mut Connection) -> Result<Vec<String>, String> {
             .execute("DELETE FROM roots WHERE root = ?1", params![root.as_str()])
             .map_err(db_err)?;
     }
-    rebuild_fts(&transaction)?;
+    // DELETE triggers already removed the matching files_fts rows.
     transaction.commit().map_err(db_err)?;
     Ok(missing)
 }

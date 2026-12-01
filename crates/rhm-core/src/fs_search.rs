@@ -200,6 +200,22 @@ fn bool_arg(args: &Value, key: &str) -> bool {
     }
 }
 
+/// Parse `use_index`, accepting only the documented auto/only/off modes.
+fn parse_use_index(args: &Value) -> Result<&'static str, String> {
+    match args.get("use_index") {
+        None | Some(Value::Null) => Ok("auto"),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok("auto"),
+            "only" => Ok("only"),
+            "off" => Ok("off"),
+            other => Err(format!(
+                "use_index must be one of [\"auto\", \"only\", \"off\"] (got '{other}')"
+            )),
+        },
+        Some(_) => Err("use_index must be a string".to_string()),
+    }
+}
+
 fn should_skip_dir(name: &str) -> bool {
     if cfg!(windows) {
         SKIP_DIRS_DEFAULT
@@ -370,6 +386,7 @@ pub fn glob_find(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     }
 
     let pattern = GlobPattern::new(&pattern_text)?;
+    let use_index = parse_use_index(args)?;
     let include_ignored = bool_arg(args, "include_ignored");
     let requested_depth = optional_depth(args);
     let effective_depth = match (requested_depth, pattern.implied_depth) {
@@ -383,6 +400,30 @@ pub fn glob_find(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         GLOB_MAX_RESULTS as i64,
         GLOB_DEFAULT_MAX_RESULTS as i64,
     ) as usize;
+
+    // v0.7.6 index wiring: `only` never falls back to a live scan, `auto`
+    // falls back whenever the index cannot answer, and `off` always walks.
+    if use_index == "only" {
+        let indexed =
+            crate::fs_index::query_index(&base, &pattern_text, effective_depth, max_results, true)?;
+        return Ok(match indexed {
+            Some(value) => value,
+            None => json!({
+                "files": [],
+                "count": 0,
+                "backend": "fts5",
+                "indexed": false,
+            }),
+        });
+    }
+    if use_index == "auto" && !include_ignored {
+        if let Ok(Some(value)) =
+            crate::fs_index::query_index(&base, &pattern_text, effective_depth, max_results, false)
+        {
+            return Ok(value);
+        }
+    }
+
     let budget_ms = clamp_arg(
         args,
         "time_budget_ms",
@@ -663,6 +704,7 @@ pub fn grep_search(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
@@ -816,7 +858,7 @@ mod tests {
         write_test_file(dir.path(), "nested/gamma.rs", b"");
         let policy = dir.policy();
 
-        let result = glob_find(&policy, &json!({ "pattern": "*.rs" })).unwrap();
+        let result = glob_find(&policy, &json!({ "pattern": "*.rs", "use_index": "off" })).unwrap();
         assert_eq!(file_names(&result), vec!["alpha.rs", "gamma.rs"]);
         assert_eq!(result["count"], 2);
         assert_eq!(result["truncated"], false);
@@ -824,10 +866,18 @@ mod tests {
         assert_eq!(result["backend"], "ignore");
         assert!(result["elapsed_ms"].is_u64());
 
-        let result = glob_find(&policy, &json!({ "pattern": "nested/*.rs" })).unwrap();
+        let result = glob_find(
+            &policy,
+            &json!({ "pattern": "nested/*.rs", "use_index": "off" }),
+        )
+        .unwrap();
         assert_eq!(file_names(&result), vec!["gamma.rs"]);
 
-        let result = glob_find(&policy, &json!({ "pattern": "**/*.rs" })).unwrap();
+        let result = glob_find(
+            &policy,
+            &json!({ "pattern": "**/*.rs", "use_index": "off" }),
+        )
+        .unwrap();
         assert_eq!(file_names(&result), vec!["alpha.rs", "gamma.rs"]);
     }
 
@@ -841,7 +891,7 @@ mod tests {
         write_test_file(dir.path(), "__pycache__/cache_hit.rs", b"");
         let policy = dir.policy();
 
-        let result = glob_find(&policy, &json!({ "pattern": "*.rs" })).unwrap();
+        let result = glob_find(&policy, &json!({ "pattern": "*.rs", "use_index": "off" })).unwrap();
         assert_eq!(file_names(&result), vec!["root_hit.rs"]);
 
         let result = glob_find(
@@ -873,18 +923,30 @@ mod tests {
         write_test_file(dir.path(), "one/two/deep.txt", b"");
         let policy = dir.policy();
 
-        let result = glob_find(&policy, &json!({ "pattern": "*.txt", "max_results": 2 })).unwrap();
+        let result = glob_find(
+            &policy,
+            &json!({ "pattern": "*.txt", "max_results": 2, "use_index": "off" }),
+        )
+        .unwrap();
         assert_eq!(result["count"], 2);
         assert_eq!(result["files"].as_array().unwrap().len(), 2);
         assert_eq!(result["truncated"], true);
 
-        let result = glob_find(&policy, &json!({ "pattern": "*.txt", "max_depth": 1 })).unwrap();
+        let result = glob_find(
+            &policy,
+            &json!({ "pattern": "*.txt", "max_depth": 1, "use_index": "off" }),
+        )
+        .unwrap();
         let names = file_names(&result);
         assert!(names.contains(&"file0.txt".to_string()));
         assert!(names.contains(&"mid.txt".to_string()));
         assert!(!names.contains(&"deep.txt".to_string()));
 
-        let result = glob_find(&policy, &json!({ "pattern": "*.txt", "max_depth": 0 })).unwrap();
+        let result = glob_find(
+            &policy,
+            &json!({ "pattern": "*.txt", "max_depth": 0, "use_index": "off" }),
+        )
+        .unwrap();
         let names = file_names(&result);
         assert_eq!(names.len(), 5);
         assert!(names.iter().all(|name| name.starts_with("file")));
@@ -1062,5 +1124,101 @@ mod tests {
 
         let error = grep_search(&policy, &json!({ "pattern": "x", "glob": 7 })).unwrap_err();
         assert!(error.contains("glob must be a string"));
+    }
+
+    fn with_index_db<T>(db: &Path, run: impl FnOnce() -> T) -> T {
+        let _guard = crate::fs_index::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os(crate::fs_index::FS_INDEX_DB_ENV);
+        std::env::set_var(crate::fs_index::FS_INDEX_DB_ENV, db);
+        let outcome = run();
+        match previous {
+            Some(value) => std::env::set_var(crate::fs_index::FS_INDEX_DB_ENV, value),
+            None => std::env::remove_var(crate::fs_index::FS_INDEX_DB_ENV),
+        }
+        outcome
+    }
+
+    #[test]
+    fn glob_find_use_index_only_returns_fresh_index_hits_without_live_scan() {
+        let dir = TestDir::new("glob-index-only");
+        write_test_file(dir.path(), "alpha.rs", b"alpha");
+        write_test_file(dir.path(), "beta.txt", b"beta");
+        let db = dir.path().join("fresh-index.db");
+        let root = dir.path().to_path_buf();
+        let policy = dir.policy();
+
+        let index = crate::fs_index::FsIndex::open(&db).expect("open index");
+        index
+            .refresh_roots(std::slice::from_ref(&root), 5_000)
+            .expect("refresh index");
+
+        let result = with_index_db(&db, || {
+            glob_find(&policy, &json!({ "pattern": "*.rs", "use_index": "only" }))
+                .expect("index-only glob")
+        });
+        assert_eq!(result["indexed"], true);
+        assert_eq!(result["stale"], false);
+        assert_eq!(result["backend"], "sqlite_fts5");
+        assert_eq!(result["count"], 1);
+        assert_eq!(file_names(&result), vec!["alpha.rs"]);
+
+        // Deleting the file proves the result came from the index instead of a
+        // live fallback scan.
+        fs::remove_file(dir.path().join("alpha.rs")).expect("remove indexed file");
+        let result = with_index_db(&db, || {
+            glob_find(&policy, &json!({ "pattern": "*.rs", "use_index": "only" }))
+                .expect("index-only glob after delete")
+        });
+        assert_eq!(result["count"], 1);
+        assert_eq!(file_names(&result), vec!["alpha.rs"]);
+    }
+
+    #[test]
+    fn glob_find_use_index_only_reports_a_stale_index_marker() {
+        let dir = TestDir::new("glob-index-stale");
+        write_test_file(dir.path(), "alpha.rs", b"alpha");
+        let db = dir.path().join("stale-index.db");
+        let root = dir.path().to_path_buf();
+        let policy = dir.policy();
+
+        let index = crate::fs_index::FsIndex::open(&db).expect("open index");
+        index
+            .refresh_roots(std::slice::from_ref(&root), 5_000)
+            .expect("refresh index");
+
+        // Age the root past the index TTL without touching the files on disk.
+        let connection = rusqlite::Connection::open(&db).expect("open index db");
+        let aged = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs() as i64
+            - crate::fs_index::DEFAULT_MAX_AGE_SEC
+            - 60;
+        connection
+            .execute("UPDATE roots SET indexed_at = ?1", rusqlite::params![aged])
+            .expect("age root");
+        drop(connection);
+
+        let result = with_index_db(&db, || {
+            glob_find(&policy, &json!({ "pattern": "*.rs", "use_index": "only" }))
+                .expect("index-only stale glob")
+        });
+        assert_eq!(result["indexed"], true);
+        assert_eq!(result["stale"], true);
+        assert_eq!(result["files"], json!([]));
+        assert_eq!(result["count"], 0);
+        assert_eq!(result["backend"], "sqlite_fts5");
+        assert!(
+            result["age_sec"].as_i64().unwrap_or_default() >= crate::fs_index::DEFAULT_MAX_AGE_SEC
+        );
+
+        // `auto` must not return the stale marker (it falls back live).
+        let fresh_scan = with_index_db(&db, || {
+            glob_find(&policy, &json!({ "pattern": "*.rs" })).expect("auto glob")
+        });
+        assert_eq!(fresh_scan["backend"], "ignore");
+        assert_eq!(fresh_scan["count"], 1);
     }
 }

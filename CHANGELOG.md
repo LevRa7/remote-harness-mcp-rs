@@ -4,6 +4,12 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+### 2026-12-02 — Wave 4 Complete: Shares/GDrive, Wave 2 Audit Fixes & Wave 3 Native Audit (149 tests, 30 tools)
+- **Completed** Phase 2.3b Wave 2 audit fixes: wired `glob_find` `use_index="auto"|"only"|"off"` to `fs_index::query_index` (including v0.7.6 `stale: true`), expanded `batch_read` allowlist to Wave 2 read-only tools + `fs_index(status)`, synced `policy_lock`/`paused`/`_origin="mcp"` default in `node_tools.rs` & `tools.rs`, capped `ScheduleStore`, and removed redundant FTS5 rebuilds in `fs_index.rs`.
+- **Ported & wired** `crates/rhm-core/src/shares.rs` (`share_file`, `serve_dir`, `share_list`, `unshare`, `share_gdrive` with pure-Rust `reqwest` + `zip` chunking and v0.7.6 immediate `not_authenticated` on `cleanup`/`logout`; OAuth client credentials loaded via env/`gdrive_client.json`, never hardcoded) — `rhm-core` now registers **30 MCP tools**.
+- **Verified** `cargo test -p rhm-core` (**149 passed**, 0 failed) and `cargo clippy -p rhm-core --all-targets -- -D warnings` (0 warnings).
+- **Completed** Wave 3 Native Verifier audit (`NEEDS_FIX`): `media.rs` passed; logged 3 high-severity fixes in `rhm-node/src/main.rs` (`_origin="mcp"` stamping, `state.sessions` TTL/cap & session fixation, forwarding `read_media` MCP `image` blocks) + 2 medium fixes (`desktop_input.rs` Linux X11 Group 2+ keymap lookup, `setup.rs` YAML quoting & `trycloudflare.com` subdomain check).
+
 ### 2026-12-02 — Wave 3 Complete + Live WSL2 (Xvfb + Openbox) X11 Verification (136 tests on Win & Linux)
 - **Ported & wired** cross-platform Computer Use & Media into `rhm-core` (**25 MCP tools total**):
   - `desktop_input.rs`: native Win32 `SendInput`/`SetCursorPos` + COM `IUIAutomation` `get_tree` on Windows, AND pure-Rust X11 `x11rb` + `XTEST` + window tree `get_tree` on Linux (zero C deps).

@@ -22,7 +22,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use sysinfo::{Disks, System};
+use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, RefreshKind, System};
 
 use crate::policy::NodePolicy;
 use crate::protocol::ToolDefinition;
@@ -30,6 +30,8 @@ use crate::protocol::ToolDefinition;
 const MIB: f64 = 1024.0 * 1024.0;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const MAX_CONTINUATIONS: usize = 20;
+/// Hard ceiling for the in-memory timer store.
+pub const MAX_SCHEDULE_ITEMS: usize = 100;
 
 const REMOTE_CONTROL_OFF: &str = "remote_control_disabled: remote control is \
 switched off on this node, so settings cannot be changed over the network. Turn \
@@ -336,11 +338,13 @@ pub fn node_tool_definitions() -> Vec<ToolDefinition> {
 
 /// Apply one node-control action against the supplied policy lock.
 ///
-/// A caller that does not stamp `_origin` is treated as the local operator
-/// (console/CLI). The gateway stamps `_origin="mcp"` for a model and
-/// `_origin="web"` for the cabinet. As in v0.7.6 the cabinet is the logged-in
-/// owner, so it may lift read-only and resume the node; a model may not. Both
-/// remote actors are denied re-enabling the remote-control lock.
+/// A caller that does not stamp `_origin` is treated as the remote MCP model,
+/// the safer default: omitting the field must not bypass the restrictions that
+/// apply to remote callers. Local helpers must pass `_origin="local"` (the
+/// console/CLI may also use its own origin). The gateway stamps `_origin="mcp"`
+/// for a model and `_origin="web"` for the cabinet. As in v0.7.6 the cabinet is
+/// the logged-in owner, so it may lift read-only and resume the node; a model
+/// may not. Both remote actors are denied re-enabling the remote-control lock.
 pub fn node_control(policy_lock: &Mutex<NodePolicy>, args: &Value) -> Result<Value, String> {
     let action = action_arg(args, "status");
     let actor = actor_arg(args);
@@ -610,7 +614,9 @@ fn actor_arg(args: &Value) -> String {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|origin| !origin.is_empty())
-        .unwrap_or("local")
+        // Missing origin means a remote model: never treat an unstamped call
+        // as a trusted local operator.
+        .unwrap_or("mcp")
         .to_ascii_lowercase()
 }
 
@@ -676,6 +682,13 @@ pub fn mesh_status(args: &Value) -> Result<Value, String> {
 pub fn mesh_status_for_policy(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let mut value = mesh_status(args)?;
     value["workspace"] = json!(display_path(&policy.workspace));
+    // The active policy lock is authoritative; NODE_STATE can lag behind it.
+    value["access_mode"] = json!(if policy.read_only {
+        "read_only"
+    } else {
+        "full"
+    });
+    value["read_only"] = json!(policy.read_only);
     Ok(value)
 }
 
@@ -753,7 +766,7 @@ pub fn system_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
 }
 
 /// CPU, RAM and disk vitals in the v0.7.6 shape.
-pub fn system_vitals(args: &Value) -> Result<Value, String> {
+pub fn system_vitals(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     ensure_object_args(args)?;
     let system = sampled_system();
     let usage = cpu_usage(&system);
@@ -761,8 +774,8 @@ pub fn system_vitals(args: &Value) -> Result<Value, String> {
     let physical_cores = system.physical_core_count().unwrap_or(cores);
     let memory = memory_block(&system);
     let disks = disk_entries();
-    let workspace = current_node_workspace();
-    let primary = primary_disk(&disks, &workspace);
+    // Use the active policy lock, not the possibly stale global node state.
+    let primary = primary_disk(&disks, &policy.workspace);
     let uptime = System::uptime();
 
     Ok(json!({
@@ -793,8 +806,15 @@ pub fn system_vitals(args: &Value) -> Result<Value, String> {
 }
 
 /// Sample twice because `sysinfo` needs one interval between CPU readings.
+///
+/// Only CPU usage and RAM are needed, so avoid the process/disk enumeration of
+/// `System::new_all()`.
 fn sampled_system() -> System {
-    let mut system = System::new_all();
+    let mut system = System::new_with_specifics(
+        RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
+            .with_memory(MemoryRefreshKind::nothing().with_ram()),
+    );
     std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     system.refresh_cpu_usage();
     system
@@ -964,7 +984,7 @@ fn preferred_shell() -> String {
 // ---------------------------------------------------------------------------
 
 /// In-memory timer manager (`set`, `list`, `cancel`, `ack`).
-pub fn schedule(args: &Value) -> Result<Value, String> {
+pub fn schedule(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let action = action_arg(args, "list");
     let now = now_secs();
     let mut state = lock_node_state();
@@ -1003,7 +1023,9 @@ pub fn schedule(args: &Value) -> Result<Value, String> {
             }))
         }
         "set" | "add" | "create" => {
-            if state.policy.read_only {
+            // The policy lock passed by the caller is authoritative; the
+            // process-wide snapshot may be stale.
+            if policy.read_only {
                 return Err(
                     "read_only: this node is in read-only mode; a timer cannot be \
 created remotely. Change it at the machine (rhm) or in the cabinet."
@@ -1137,8 +1159,47 @@ fn add_schedule(
         return Err("one of after_sec, every_sec or at is required".to_string());
     }
 
+    trim_schedule_items(store);
     store.items.push(entry.clone());
     Ok(entry)
+}
+
+/// Keep the in-memory timer store bounded.
+///
+/// Finished timers (`done`/`cancelled`) are evicted oldest-first. If every
+/// timer is still active, the oldest active timer is evicted so a long-lived
+/// process cannot grow the store without bound.
+fn trim_schedule_items(store: &mut ScheduleStore) {
+    while store.items.len() >= MAX_SCHEDULE_ITEMS {
+        let oldest_finished = store
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| matches!(entry.status.as_str(), "done" | "cancelled"))
+            .min_by(|(_, left), (_, right)| {
+                left.created_at
+                    .partial_cmp(&right.created_at)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(index, _)| index);
+        let index = oldest_finished.unwrap_or_else(|| {
+            store
+                .items
+                .iter()
+                .enumerate()
+                .min_by(|(_, left), (_, right)| {
+                    left.created_at
+                        .partial_cmp(&right.created_at)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(index, _)| index)
+                .unwrap_or(0)
+        });
+        if store.items.is_empty() {
+            break;
+        }
+        store.items.remove(index);
+    }
 }
 
 fn cancel_schedule(store: &mut ScheduleStore, id: &str) -> bool {
@@ -1657,20 +1718,29 @@ mod tests {
         let dir = TestDir::new();
         let policy = Mutex::new(test_policy(&dir.path));
 
-        let read_only =
-            node_control(&policy, &json!({ "action": "mode", "mode": "read_only" })).unwrap();
+        let read_only = node_control(
+            &policy,
+            &json!({ "action": "mode", "mode": "read_only", "_origin": "local" }),
+        )
+        .unwrap();
         assert_eq!(read_only["mode"], "read_only");
         assert_eq!(read_only["state"]["access_mode"], "read_only");
         assert!(policy.lock().unwrap().read_only);
 
-        let full = node_control(&policy, &json!({ "action": "mode", "mode": "full" })).unwrap();
+        let full = node_control(
+            &policy,
+            &json!({ "action": "mode", "mode": "full", "_origin": "local" }),
+        )
+        .unwrap();
         assert_eq!(full["mode"], "full");
         assert_eq!(full["state"]["access_mode"], "full");
         assert!(!policy.lock().unwrap().read_only);
 
-        let paused = node_control(&policy, &json!({ "action": "pause" })).unwrap();
+        let paused =
+            node_control(&policy, &json!({ "action": "pause", "_origin": "local" })).unwrap();
         assert_eq!(paused["state"]["paused"], true);
-        let resumed = node_control(&policy, &json!({ "action": "resume" })).unwrap();
+        let resumed =
+            node_control(&policy, &json!({ "action": "resume", "_origin": "local" })).unwrap();
         assert_eq!(resumed["state"]["paused"], false);
     }
 
@@ -1686,26 +1756,31 @@ mod tests {
             &json!({
                 "action": "sandbox",
                 "enabled": true,
-                "workspace": dir.path.to_string_lossy()
+                "workspace": dir.path.to_string_lossy(),
+                "_origin": "local"
             }),
         )
         .unwrap();
         assert_eq!(sandbox["state"]["sandbox"]["enabled"], true);
         assert!(node_state().lock().unwrap().sandbox.is_some());
 
-        let off = node_control(&policy, &json!({ "action": "sandbox", "enabled": false })).unwrap();
+        let off = node_control(
+            &policy,
+            &json!({ "action": "sandbox", "enabled": false, "_origin": "local" }),
+        )
+        .unwrap();
         assert_eq!(off["state"]["sandbox"]["enabled"], false);
 
         let disabled = node_control(
             &policy,
-            &json!({ "action": "remote_control", "enabled": false }),
+            &json!({ "action": "remote_control", "enabled": false, "_origin": "local" }),
         )
         .unwrap();
         assert_eq!(disabled["state"]["remote_control"]["enabled"], false);
 
         let reopened = node_control(
             &policy,
-            &json!({ "action": "remote_control", "enabled": true }),
+            &json!({ "action": "remote_control", "enabled": true, "_origin": "local" }),
         )
         .unwrap();
         assert_eq!(reopened["state"]["remote_control"]["enabled"], true);
@@ -1718,7 +1793,14 @@ mod tests {
         let dir = TestDir::new();
         let policy = Mutex::new(test_policy(&dir.path));
         node_control(&policy, &json!({ "action": "status" })).unwrap();
-        schedule(&json!({ "action": "set", "label": "wake", "after_sec": 60 })).unwrap();
+        {
+            let guard = policy.lock().unwrap();
+            schedule(
+                &guard,
+                &json!({ "action": "set", "label": "wake", "after_sec": 60 }),
+            )
+            .unwrap();
+        }
 
         let status = mesh_status(&json!({})).unwrap();
         assert_eq!(status["status"], "online");
@@ -1759,7 +1841,8 @@ mod tests {
 
     #[test]
     fn system_vitals_reports_cpu_ram_and_disks() {
-        let vitals = system_vitals(&json!({})).unwrap();
+        let policy = NodePolicy::default();
+        let vitals = system_vitals(&policy, &json!({})).unwrap();
 
         assert!(vitals["hostname"].is_string());
         assert!(vitals["cpu"]["cores"].as_u64().is_some());
@@ -1780,14 +1863,18 @@ mod tests {
     fn schedule_set_list_cancel_and_ack() {
         let _guard = state_guard();
         reset_runtime_state();
+        let policy = NodePolicy::default();
 
-        let created = schedule(&json!({
-            "action": "set",
-            "label": "wake",
-            "after_sec": 60,
-            "note": "check the download",
-            "command": "echo hi"
-        }))
+        let created = schedule(
+            &policy,
+            &json!({
+                "action": "set",
+                "label": "wake",
+                "after_sec": 60,
+                "note": "check the download",
+                "command": "echo hi"
+            }),
+        )
         .unwrap();
         assert_eq!(created["ok"], true);
         let schedule_id = created["schedule"]["id"]
@@ -1797,22 +1884,28 @@ mod tests {
         assert_eq!(created["schedule"]["kind"], "after");
         assert_eq!(created["schedule"]["status"], "active");
 
-        let second =
-            schedule(&json!({ "action": "set", "label": "poll", "every_sec": 3600 })).unwrap();
+        let second = schedule(
+            &policy,
+            &json!({ "action": "set", "label": "poll", "every_sec": 3600 }),
+        )
+        .unwrap();
         assert_ne!(
             second["schedule"]["id"],
             json!(schedule_id),
             "schedule ids must be unique"
         );
 
-        let listing = schedule(&json!({ "action": "list" })).unwrap();
+        let listing = schedule(&policy, &json!({ "action": "list" })).unwrap();
         assert_eq!(listing["schedules"].as_array().unwrap().len(), 2);
         assert_eq!(listing["summary"]["active"], 2);
 
-        let cancelled =
-            schedule(&json!({ "action": "cancel", "id": schedule_id.clone() })).unwrap();
+        let cancelled = schedule(
+            &policy,
+            &json!({ "action": "cancel", "id": schedule_id.clone() }),
+        )
+        .unwrap();
         assert_eq!(cancelled["ok"], true);
-        let listing = schedule(&json!({ "action": "list" })).unwrap();
+        let listing = schedule(&policy, &json!({ "action": "list" })).unwrap();
         let cancelled_entry = listing["schedules"]
             .as_array()
             .unwrap()
@@ -1821,12 +1914,15 @@ mod tests {
             .expect("cancelled schedule");
         assert_eq!(cancelled_entry["status"], "cancelled");
 
-        let fired =
-            schedule(&json!({ "action": "set", "label": "soon", "after_sec": 0.02 })).unwrap();
+        let fired = schedule(
+            &policy,
+            &json!({ "action": "set", "label": "soon", "after_sec": 0.02 }),
+        )
+        .unwrap();
         assert_eq!(fired["ok"], true);
         std::thread::sleep(std::time::Duration::from_millis(100));
 
-        let listing = schedule(&json!({ "action": "list" })).unwrap();
+        let listing = schedule(&policy, &json!({ "action": "list" })).unwrap();
         let pending = listing["pending"].as_array().unwrap();
         assert!(
             !pending.is_empty(),
@@ -1834,9 +1930,9 @@ mod tests {
         );
         let continuation_id = pending[0]["id"].as_str().unwrap().to_string();
 
-        let acked = schedule(&json!({ "action": "ack", "id": continuation_id })).unwrap();
+        let acked = schedule(&policy, &json!({ "action": "ack", "id": continuation_id })).unwrap();
         assert_eq!(acked["removed"], 1);
-        let listing = schedule(&json!({ "action": "list" })).unwrap();
+        let listing = schedule(&policy, &json!({ "action": "list" })).unwrap();
         assert!(listing["pending"].as_array().unwrap().is_empty());
     }
 
@@ -1844,15 +1940,78 @@ mod tests {
     fn schedule_rejects_invalid_time_specifications() {
         let _guard = state_guard();
         reset_runtime_state();
+        let policy = NodePolicy::default();
 
-        let missing = schedule(&json!({ "action": "set", "label": "x" })).unwrap_err();
+        let missing = schedule(&policy, &json!({ "action": "set", "label": "x" })).unwrap_err();
         assert!(missing.contains("after_sec"));
 
-        let negative =
-            schedule(&json!({ "action": "set", "label": "x", "after_sec": -1 })).unwrap_err();
+        let negative = schedule(
+            &policy,
+            &json!({ "action": "set", "label": "x", "after_sec": -1 }),
+        )
+        .unwrap_err();
         assert!(negative.contains("positive"));
 
-        let unknown = schedule(&json!({ "action": "explode" })).unwrap_err();
+        let unknown = schedule(&policy, &json!({ "action": "explode" })).unwrap_err();
         assert!(unknown.contains("unknown action"));
+    }
+
+    #[test]
+    fn schedule_store_caps_items_and_prunes_finished_entries() {
+        let now = 1_000.0;
+        let mut store = ScheduleStore::default();
+        for index in 0..MAX_SCHEDULE_ITEMS {
+            add_schedule(
+                &mut store,
+                &json!({ "label": format!("timer-{index}"), "after_sec": 60 }),
+                now,
+            )
+            .unwrap();
+        }
+        assert_eq!(store.items.len(), MAX_SCHEDULE_ITEMS);
+
+        let finished_id = store.items[0].id.clone();
+        store.items[0].status = "done".to_string();
+        add_schedule(&mut store, &json!({ "label": "new", "after_sec": 60 }), now).unwrap();
+        assert_eq!(store.items.len(), MAX_SCHEDULE_ITEMS);
+        assert!(!store.items.iter().any(|entry| entry.id == finished_id));
+
+        // With no finished timers left the hard cap still holds.
+        add_schedule(
+            &mut store,
+            &json!({ "label": "next", "after_sec": 60 }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(store.items.len(), MAX_SCHEDULE_ITEMS);
+    }
+
+    #[test]
+    fn node_control_without_origin_is_treated_as_remote_mcp() {
+        let _guard = state_guard();
+        reset_runtime_state();
+        let dir = TestDir::new();
+        let policy = Mutex::new(test_policy(&dir.path));
+
+        node_control(
+            &policy,
+            &json!({ "action": "mode", "mode": "read_only", "_origin": "local" }),
+        )
+        .unwrap();
+        let denied = node_control(&policy, &json!({ "action": "mode", "mode": "full" }))
+            .expect_err("missing origin must not be treated as local");
+        assert!(denied.contains("read-only"));
+
+        node_control(&policy, &json!({ "action": "pause", "_origin": "local" })).unwrap();
+        let denied = node_control(&policy, &json!({ "action": "resume" }))
+            .expect_err("missing origin must not be allowed to resume");
+        assert!(denied.contains("node_paused"));
+
+        node_control(&policy, &json!({ "action": "resume", "_origin": "local" })).unwrap();
+        node_control(
+            &policy,
+            &json!({ "action": "mode", "mode": "full", "_origin": "local" }),
+        )
+        .unwrap();
     }
 }

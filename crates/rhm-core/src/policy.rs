@@ -13,6 +13,15 @@ pub struct NodePolicy {
     pub server_name: String,
 }
 
+pub fn default_server_name() -> String {
+    sysinfo::System::host_name()
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "remote-harness-mcp-rs".to_string())
+}
+
 impl Default for NodePolicy {
     fn default() -> Self {
         Self {
@@ -21,7 +30,7 @@ impl Default for NodePolicy {
             write_roots: Vec::new(),
             allow_shell: true,
             allow_desktop_input: cfg!(windows),
-            server_name: "remote-harness-mcp-rs".to_string(),
+            server_name: default_server_name(),
         }
     }
 }

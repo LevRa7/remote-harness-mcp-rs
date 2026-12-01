@@ -24,13 +24,14 @@
 - [x] **2.1 Parallel Search** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/fs_search.rs` (`glob_find` & `grep_search` via `ignore` + `globset` + `grep-regex` + `grep-searcher`)
 - [x] **2.2 SQLite FTS5 Index** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/fs_index.rs` (`rusqlite` bundled + v0.7.6 auto-prune, `stale: true`, `MESH_FS_INDEX_DB`)
 - [x] **2.3 Wave 2 Native Verification** (`native-verifier`): verdict `NEEDS_FIX` — 1.2c fixes PASSED; 3 blockers logged (`glob_find` `use_index` wiring, `batch_read` Wave 2 allowlist, `NODE_STATE` vs `policy_lock` + `paused` enforcement)
-- [ ] **2.3b Fix Wave 2 Native Verifier Findings** (`dsh:deepseek-v4.1-flash`, `high`)
+- [x] **2.3b Fix Wave 2 Native Verifier Findings** (`dsh:deepseek-v4.1-flash`, `high`): `glob_find` `use_index` wiring, `batch_read` Wave 2 allowlist, `NODE_STATE`/`policy_lock` + `paused` + `_origin`, SQLite FTS5 polish
 
 ## Phase 3 — Standalone HTTP/SSE MCP Server, Shares & Node Utilities (`rhm-node`)
 - [x] **3.1 Streamable HTTP + SSE Transport, Live `Mutex<NodePolicy>` & v0.7.6 Auto-Profile** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-node/src/main.rs` written (pending Go/gcc in parallel `tsnet` `build.rs` to run `rhm-node` tests)
 - [x] **3.2 Node Control, System Info/Vitals & Schedule** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/node_tools.rs` (v0.7.6 standalone `online: true`, dynamic `cd` workspace sync, POSIX disk & Linux TUN telemetry)
-- [ ] **3.3 `share_file`, `serve_dir`, `share_gdrive`** (`dsh`, `high`)
-- [ ] **3.4 Phase 3 Native Verification**
+- [x] **3.3 `share_file`, `serve_dir`, `share_list`, `unshare`, `share_gdrive`** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/shares.rs` wired into `rhm-core` (**30 MCP tools, 149/149 `rhm-core` tests pass, 0 clippy warnings**)
+- [x] **3.4 Wave 3 Native Verification** (`native-verifier`): verdict `NEEDS_FIX` — 3 high-severity findings in `rhm-node/src/main.rs` (`_origin="mcp"` stamping, `state.sessions` TTL/cap & fixation, `read_media` image block forwarding) + 2 medium (`desktop_input.rs` X11 Group 2+ keymap, `setup.rs` YAML quoting/hostname)
+- [ ] **3.4b Fix Wave 3 Native Verifier Findings** (`dsh:deepseek-v4.1-flash`, `high`)
 
 ## Phase 4 — Cross-Platform Computer Use (Windows + Linux X11) & Media (`rhm-core`)
 - [x] **4.1 Cross-Platform `desktop_input`** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/desktop_input.rs` — Windows Win32 `SendInput` + COM `IUIAutomation` `get_tree`, AND Linux pure-Rust X11 `x11rb` XTEST + X11 window tree `get_tree`

@@ -1,0 +1,3009 @@
+//! Local public shares (`share_file`, `serve_dir`, `share_list`, `unshare`)
+//! and Google Drive transfer (`share_gdrive`).
+//!
+//! Local shares are backed by real loopback-only static HTTP servers. The slug
+//! in the public URL is the credential, so it carries 64 bits of randomness and
+//! every request is re-checked against the canonical share root.
+
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+use crate::policy::NodePolicy;
+use crate::protocol::ToolDefinition;
+
+const SHARE_NAME_MAX: usize = 40;
+const SHARE_SECRET_BYTES: usize = 8;
+const DEFAULT_MAX_SHARES: usize = 32;
+const DEFAULT_MAX_SHARE_BYTES: u64 = 32 * 1024 * 1024;
+const MIN_MAX_SHARE_BYTES: u64 = 1024;
+const MAX_MAX_SHARE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BATCH_CHUNKS: usize = 32;
+
+const DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
+const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
+const DRIVE_UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files";
+const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+const DRIVE_FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const TRANSFER_FOLDER_NAME: &str = "_remote_harness_transfer";
+
+// Users configure OAuth client credentials via RHM_GDRIVE_CLIENT_ID /
+// RHM_GDRIVE_CLIENT_SECRET or a gdrive_client.json in the node config directory.
+const DEFAULT_CLIENT_ID: &str = "";
+const DEFAULT_CLIENT_SECRET: &str = "";
+
+pub static SHARE_REGISTRY: OnceLock<Mutex<ShareRegistry>> = OnceLock::new();
+static RANDOM_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// In-memory registry of active local shares. The registry itself is guarded by
+/// a process-wide [`Mutex`] (see [`share_registry`]).
+#[derive(Default)]
+pub struct ShareRegistry {
+    pub shares: BTreeMap<String, ShareEntry>,
+}
+
+impl ShareRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.shares.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shares.is_empty()
+    }
+
+    pub fn contains(&self, name_or_slug: &str) -> bool {
+        self.shares.contains_key(name_or_slug)
+            || self
+                .shares
+                .values()
+                .any(|share| share.name.eq_ignore_ascii_case(name_or_slug))
+    }
+}
+
+/// One published file or directory.
+pub struct ShareEntry {
+    pub kind: String,
+    pub name: String,
+    pub slug: String,
+    pub root: PathBuf,
+    pub source: PathBuf,
+    pub filename: Option<String>,
+    pub size: Option<u64>,
+    pub created_at: String,
+    pub port: u16,
+    owned_copy: bool,
+    server: Option<ShareServer>,
+}
+
+struct ShareServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+/// Return the process-wide share registry, creating it on first use.
+pub fn share_registry() -> &'static Mutex<ShareRegistry> {
+    SHARE_REGISTRY.get_or_init(|| Mutex::new(ShareRegistry::default()))
+}
+
+fn lock_registry() -> MutexGuard<'static, ShareRegistry> {
+    share_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Stop every local share server. Primarily useful for tests and shutdown.
+pub fn stop_all_shares() -> usize {
+    let mut registry = lock_registry();
+    let entries: Vec<ShareEntry> = std::mem::take(&mut registry.shares).into_values().collect();
+    for entry in &entries {
+        let Some(server) = &entry.server else {
+            continue;
+        };
+        server.stop.store(true, Ordering::Relaxed);
+    }
+    let mut stopped = 0;
+    for entry in entries {
+        if stop_server(entry.server) {
+            stopped += 1;
+        }
+        if entry.owned_copy {
+            let _ = remove_owned_copy(&entry.root);
+        }
+    }
+    stopped
+}
+
+/// Alias for [`stop_all_shares`].
+pub fn stop_all() -> usize {
+    stop_all_shares()
+}
+
+/// Tool schemas for the four local-share tools plus Google Drive transfer.
+pub fn share_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "share_file",
+            description: "Publish one local file to a public HTTPS URL.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "name": { "type": "string" },
+                    "overwrite": { "type": "boolean" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "serve_dir",
+            description: "Serve a local directory read-only over a public HTTPS URL.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "name": { "type": "string" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "share_list",
+            description: "List active public shares.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "unshare",
+            description: "Stop a public share and revoke its URL.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "share_gdrive",
+            description: "Upload files to Google Drive (OAuth Device Flow, drive.file scope), \
+                          delete temporary transfers, clean up old transfers, or log out.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["upload", "delete", "cleanup", "logout"]
+                    },
+                    "path": { "type": "string" },
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "glob_pattern": { "type": "string" },
+                    "chunks": { "type": "integer" },
+                    "pack_zip": { "type": "boolean" },
+                    "archive_name": { "type": "string" },
+                    "folder_name": { "type": "string" },
+                    "keep": { "type": "boolean" },
+                    "file_id": { "type": "string" },
+                    "file_ids": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "max_age_hours": { "type": "number" }
+                },
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Local shares
+// ---------------------------------------------------------------------------
+
+/// Publish a copy of `path`. The published bytes never change when the source
+/// file changes, and `unshare` deletes only the copy this module created.
+pub fn share_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    ensure_mutable(policy, "publishing files")?;
+
+    let raw = required_string(args, "path")?;
+    let source =
+        resolve_existing_path(policy, raw).map_err(|_| format!("file not found: {raw}"))?;
+    let metadata =
+        fs::metadata(&source).map_err(|error| format!("file not found: {raw}: {error}"))?;
+    if metadata.is_dir() {
+        return Err(format!(
+            "not a file: {raw} (use serve_dir to publish a directory)"
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(format!("not a regular file: {raw}"));
+    }
+
+    let size = metadata.len();
+    let limit = max_share_bytes();
+    if size > limit {
+        return Err(format!(
+            "file is {size} bytes; the public share limit is {limit} bytes \
+             (raise MESH_WEB_MAX_BYTES if this is intentional)"
+        ));
+    }
+
+    if is_protected_source(&source, false) {
+        return Err("refusing to publish the node's configuration or credentials".to_string());
+    }
+    if overlaps_share_storage(&source, false) {
+        return Err("refusing to publish the share storage directory".to_string());
+    }
+
+    let fallback = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+    let display = clean_share_name(
+        args.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&fallback),
+        "file",
+    );
+    let overwrite = truthy(args.get("overwrite"));
+    let filename = source
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".to_string());
+
+    let mut registry = lock_registry();
+    if let Some(existing) = find_slug_by_name(&registry, &display) {
+        if !overwrite {
+            return Err(format!(
+                "share name '{display}' already exists (slug {existing}); \
+                 pass overwrite=true to replace it or choose another name"
+            ));
+        }
+        if let Some(entry) = registry.shares.remove(&existing) {
+            let _ = remove_entry(entry);
+        }
+    }
+    if registry.shares.len() >= max_shares() {
+        return Err(format!(
+            "share limit reached ({}); call unshare for a share you no longer need",
+            max_shares()
+        ));
+    }
+
+    let slug = unique_slug(&registry, &display);
+    let root = public_root().join(&slug);
+    fs::create_dir_all(&root)
+        .map_err(|error| format!("could not create the share root: {error}"))?;
+    let destination = root.join(&filename);
+    if let Err(error) = fs::copy(&source, &destination) {
+        let _ = fs::remove_dir_all(&root);
+        return Err(format!(
+            "could not copy the file into the share root: {error}"
+        ));
+    }
+
+    let server = match start_share_server(root.clone(), slug.clone()) {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&root);
+            return Err(error);
+        }
+    };
+    let port = server.port;
+    registry.shares.insert(
+        slug.clone(),
+        ShareEntry {
+            kind: "file".to_string(),
+            name: display.clone(),
+            slug: slug.clone(),
+            root,
+            source,
+            filename: Some(filename.clone()),
+            size: Some(size),
+            created_at: now_iso(),
+            port,
+            owned_copy: true,
+            server: Some(server),
+        },
+    );
+
+    let suffix = format!("/{}", percent_encode(&filename));
+    Ok(json!({
+        "ok": true,
+        "url": public_link(&slug, &suffix, port),
+        "slug": slug,
+        "name": display,
+        "kind": "file",
+        "file": display_path(&destination),
+        "size": size,
+        "local_url": format!("http://127.0.0.1:{port}{suffix}"),
+        "note": "The URL is the credential: anyone who has it can read this file. \
+                 Call unshare to revoke it."
+    }))
+}
+
+/// Serve a directory in place from the node.
+pub fn serve_dir(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    ensure_mutable(policy, "publishing directories")?;
+
+    let raw = required_string(args, "path")?;
+    let root = resolve_existing_path(policy, raw).map_err(|_| format!("not a directory: {raw}"))?;
+    let metadata =
+        fs::metadata(&root).map_err(|error| format!("not a directory: {raw}: {error}"))?;
+    if !metadata.is_dir() {
+        return Err(format!("not a directory: {raw}"));
+    }
+    if is_protected_source(&root, true) {
+        return Err("refusing to publish the node's configuration or credentials".to_string());
+    }
+    if overlaps_share_storage(&root, true) {
+        return Err(format!(
+            "refusing to publish '{}': it overlaps the share storage directory",
+            root.display()
+        ));
+    }
+
+    let fallback = root
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "dir".to_string());
+    let display = clean_share_name(
+        args.get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&fallback),
+        "dir",
+    );
+
+    let mut registry = lock_registry();
+    if let Some(existing) = find_slug_by_name(&registry, &display) {
+        return Err(format!(
+            "share name '{display}' already exists (slug {existing}); \
+             call unshare first or pass another name"
+        ));
+    }
+    if registry.shares.len() >= max_shares() {
+        return Err(format!(
+            "share limit reached ({}); call unshare for a share you no longer need",
+            max_shares()
+        ));
+    }
+
+    let slug = unique_slug(&registry, &display);
+    let server = start_share_server(root.clone(), slug.clone())?;
+    let port = server.port;
+    registry.shares.insert(
+        slug.clone(),
+        ShareEntry {
+            kind: "dir".to_string(),
+            name: display.clone(),
+            slug: slug.clone(),
+            root: root.clone(),
+            source: root.clone(),
+            filename: None,
+            size: None,
+            created_at: now_iso(),
+            port,
+            owned_copy: false,
+            server: Some(server),
+        },
+    );
+
+    Ok(json!({
+        "ok": true,
+        "url": public_link(&slug, "/", port),
+        "slug": slug,
+        "name": display,
+        "kind": "dir",
+        "root": display_path(&root),
+        "local_url": format!("http://127.0.0.1:{port}/"),
+        "note": "Served in place from the node (no copy). The URL is the credential; \
+                 call unshare to stop the server."
+    }))
+}
+
+/// List active shares with their public and loopback URLs.
+pub fn share_list() -> Result<Value, String> {
+    let registry = lock_registry();
+    let mut rows: Vec<(String, Value)> = Vec::with_capacity(registry.shares.len());
+    for entry in registry.shares.values() {
+        let suffix = if entry.kind == "file" {
+            entry
+                .filename
+                .as_deref()
+                .map(|filename| format!("/{}", percent_encode(filename)))
+                .unwrap_or_else(|| "/".to_string())
+        } else {
+            "/".to_string()
+        };
+        let running = server_running(&entry.server);
+        let local_url = if running {
+            Value::String(format!("http://127.0.0.1:{}{}", entry.port, suffix))
+        } else {
+            Value::Null
+        };
+        rows.push((
+            entry.created_at.clone(),
+            json!({
+                "name": entry.name,
+                "slug": entry.slug,
+                "kind": entry.kind,
+                "url": public_link(&entry.slug, &suffix, entry.port),
+                "local_url": local_url,
+                "root": display_path(&entry.root),
+                "source": display_path(&entry.source),
+                "size_bytes": entry.size,
+                "created_at": entry.created_at,
+                "running": running
+            }),
+        ));
+    }
+    rows.sort_by_key(|row| row.0.clone());
+    let shares: Vec<Value> = rows.into_iter().map(|(_, value)| value).collect();
+    let count = shares.len();
+    Ok(json!({
+        "shares": shares,
+        "count": count,
+        "public_base": configured_public_base().unwrap_or_else(|| "http://127.0.0.1".to_string()),
+        "user": std::env::var("MESH_USER")
+            .ok()
+            .map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "local".to_string())
+    }))
+}
+
+/// Arguments accepted by [`unshare`]: either a tool-argument object or a bare
+/// share name/slug/URL.
+pub trait UnshareTarget {
+    fn into_unshare_args(self) -> Value;
+}
+
+impl UnshareTarget for Value {
+    fn into_unshare_args(self) -> Value {
+        self
+    }
+}
+
+impl UnshareTarget for &Value {
+    fn into_unshare_args(self) -> Value {
+        self.clone()
+    }
+}
+
+impl UnshareTarget for String {
+    fn into_unshare_args(self) -> Value {
+        json!({ "name": self })
+    }
+}
+
+impl UnshareTarget for &String {
+    fn into_unshare_args(self) -> Value {
+        json!({ "name": self })
+    }
+}
+
+impl UnshareTarget for &str {
+    fn into_unshare_args(self) -> Value {
+        json!({ "name": self })
+    }
+}
+
+/// Revoke a share by name, slug, or public URL. Accepts either a tool-argument
+/// object (`{"name": ...}`) or a bare target string.
+pub fn unshare<T: UnshareTarget>(policy: &NodePolicy, target: T) -> Result<Value, String> {
+    ensure_mutable(policy, "revoking shares")?;
+
+    let args = target.into_unshare_args();
+    let target = args
+        .get("name")
+        .and_then(Value::as_str)
+        .or_else(|| args.get("slug").and_then(Value::as_str))
+        .or_else(|| args.get("url").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "name is required".to_string())?;
+
+    let mut registry = lock_registry();
+    let slug = resolve_slug(&registry, target).ok_or_else(|| {
+        format!("no share named '{target}' (call share_list to see active shares)")
+    })?;
+    let entry = registry
+        .shares
+        .remove(&slug)
+        .ok_or_else(|| format!("no share named '{target}'"))?;
+    let name = entry.name;
+    let server_stopped = stop_server(entry.server);
+    let files_removed = if entry.owned_copy {
+        remove_owned_copy(&entry.root).is_ok()
+    } else {
+        false
+    };
+
+    Ok(json!({
+        "ok": true,
+        "slug": slug,
+        "name": name,
+        "server_stopped": server_stopped,
+        "files_removed": files_removed
+    }))
+}
+
+fn ensure_mutable(policy: &NodePolicy, action: &str) -> Result<(), String> {
+    if policy.read_only {
+        Err(format!(
+            "server is in read-only mode: {action} is disabled on this node"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn find_slug_by_name(registry: &ShareRegistry, name: &str) -> Option<String> {
+    registry
+        .shares
+        .values()
+        .find(|share| share.name == name)
+        .map(|share| share.slug.clone())
+}
+
+fn resolve_slug(registry: &ShareRegistry, target: &str) -> Option<String> {
+    let key = target.trim();
+    if registry.shares.contains_key(key) {
+        return Some(key.to_string());
+    }
+
+    let folded = key.to_lowercase();
+    let by_name: Vec<String> = registry
+        .shares
+        .values()
+        .filter(|share| share.name == folded)
+        .map(|share| share.slug.clone())
+        .collect();
+    match by_name.as_slice() {
+        [only] => return Some(only.clone()),
+        [_, _, ..] => return None,
+        _ => {}
+    }
+
+    let without_scheme = key.split_once("://").map(|(_, rest)| rest).unwrap_or(key);
+    let path = without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    for segment in path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .take(3)
+    {
+        if registry.shares.contains_key(segment) {
+            return Some(segment.to_string());
+        }
+    }
+    None
+}
+
+fn server_running(server: &Option<ShareServer>) -> bool {
+    server.as_ref().is_some_and(|server| {
+        !server.stop.load(Ordering::Relaxed)
+            && server
+                .handle
+                .as_ref()
+                .is_none_or(|handle| !handle.is_finished())
+    })
+}
+
+fn stop_server(server: Option<ShareServer>) -> bool {
+    let Some(server) = server else {
+        return false;
+    };
+    server.stop.store(true, Ordering::Relaxed);
+    if let Some(handle) = server.handle {
+        let _ = handle.join();
+    }
+    true
+}
+
+fn remove_entry(entry: ShareEntry) -> bool {
+    let stopped = stop_server(entry.server);
+    if entry.owned_copy {
+        let _ = remove_owned_copy(&entry.root);
+    }
+    stopped
+}
+
+fn remove_owned_copy(root: &Path) -> io::Result<()> {
+    let public = public_root();
+    let canonical_public = fs::canonicalize(&public);
+    let public = canonical_public.unwrap_or(public);
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if root == public || !path_is_within(&public, &root) {
+        return Ok(());
+    }
+    match fs::remove_dir_all(&root) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn start_share_server(root: PathBuf, slug: String) -> Result<ShareServer, String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|error| format!("could not bind the local share server: {error}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("could not configure the local share server: {error}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("could not read the local share port: {error}"))?
+        .port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let handle = thread::Builder::new()
+        .name(format!("rhm-share-{port}"))
+        .spawn(move || run_share_server(listener, root, slug, thread_stop))
+        .map_err(|error| format!("could not start the local share server: {error}"))?;
+    Ok(ShareServer {
+        port,
+        stop,
+        handle: Some(handle),
+    })
+}
+
+fn run_share_server(listener: TcpListener, root: PathBuf, slug: String, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // Some platforms let an accepted socket inherit the listener's
+                // non-blocking mode; make each request connection blocking.
+                let _ = stream.set_nonblocking(false);
+                let root = root.clone();
+                let slug = slug.clone();
+                let _ = thread::Builder::new()
+                    .name("rhm-share-request".to_string())
+                    .spawn(move || {
+                        let _ = handle_share_client(stream, &root, &slug);
+                    });
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn handle_share_client(mut stream: TcpStream, root: &Path, slug: &str) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+    if request_line.len() > 16 * 1024 {
+        return write_plain(&mut stream, 414, "URI Too Long", b"uri too long\n", false);
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if !target.starts_with('/') {
+        return write_plain(&mut stream, 400, "Bad Request", b"bad request\n", false);
+    }
+
+    let mut header = String::new();
+    loop {
+        header.clear();
+        let read = reader.read_line(&mut header)?;
+        if read == 0 || header == "\r\n" || header == "\n" || header.len() > 16 * 1024 {
+            break;
+        }
+    }
+
+    let head = method == "HEAD";
+    if method != "GET" && !head {
+        return write_method_not_allowed(&mut stream);
+    }
+
+    let raw_path = target.split('?').next().unwrap_or("/");
+    // Public links carry the credential slug; loopback links do not. Accept
+    // both so the returned `url` and `local_url` are equally usable.
+    let slug_prefix = format!("/{slug}");
+    let route_path = if raw_path == slug_prefix.as_str() {
+        "/"
+    } else if let Some(rest) = raw_path.strip_prefix(slug_prefix.as_str()) {
+        if rest.starts_with('/') {
+            rest
+        } else {
+            raw_path
+        }
+    } else {
+        raw_path
+    };
+    let Some(path) = resolve_share_path(root, route_path) else {
+        return write_plain(&mut stream, 404, "Not Found", b"not found\n", head);
+    };
+    let Ok(metadata) = fs::metadata(&path) else {
+        return write_plain(&mut stream, 404, "Not Found", b"not found\n", head);
+    };
+
+    if metadata.is_dir() {
+        if !raw_path.ends_with('/') {
+            return write_redirect(&mut stream, &format!("{raw_path}/"));
+        }
+        let index = fs::canonicalize(path.join("index.html"))
+            .ok()
+            .filter(|index| index.is_file() && path_is_within(&path, index));
+        let Some(index) = index else {
+            return serve_directory_listing(&mut stream, &path, route_path, head);
+        };
+        return serve_file(&mut stream, &index, head);
+    }
+    if metadata.is_file() {
+        return serve_file(&mut stream, &path, head);
+    }
+    write_plain(&mut stream, 404, "Not Found", b"not found\n", head)
+}
+
+fn write_plain(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+    head: bool,
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )?;
+    if !head {
+        stream.write_all(body)?;
+    }
+    stream.flush()
+}
+
+fn write_method_not_allowed(stream: &mut TcpStream) -> io::Result<()> {
+    const BODY: &[u8] = b"method not allowed\n";
+    write!(
+        stream,
+        "HTTP/1.1 405 Method Not Allowed\r\n\
+         Allow: GET, HEAD\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        BODY.len()
+    )?;
+    stream.write_all(BODY)?;
+    stream.flush()
+}
+
+fn write_redirect(stream: &mut TcpStream, location: &str) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 301 Moved Permanently\r\n\
+         Location: {location}\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\r\n"
+    )?;
+    stream.flush()
+}
+
+fn serve_file(stream: &mut TcpStream, path: &Path, head: bool) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    if length > max_share_bytes() {
+        return write_plain(
+            stream,
+            413,
+            "Payload Too Large",
+            b"file exceeds the share response limit\n",
+            head,
+        );
+    }
+    let content_type = content_type_for(path);
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {length}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n"
+    )?;
+    if !head {
+        io::copy(&mut file, stream)?;
+    }
+    stream.flush()
+}
+
+fn serve_directory_listing(
+    stream: &mut TcpStream,
+    dir: &Path,
+    request_path: &str,
+    head: bool,
+) -> io::Result<()> {
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        entries.push((name, is_dir));
+    }
+    entries.sort_by_cached_key(|entry| entry.0.to_lowercase());
+
+    let title = escape_html(request_path);
+    let mut html = String::from(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <title>Index of ",
+    );
+    html.push_str(&title);
+    html.push_str("</title></head><body><h1>Index of ");
+    html.push_str(&title);
+    html.push_str("</h1><ul>");
+    for (name, is_dir) in entries {
+        let suffix = if is_dir { "/" } else { "" };
+        html.push_str("<li><a href=\"");
+        html.push_str(&percent_encode(&name));
+        html.push_str(suffix);
+        html.push_str("\">");
+        html.push_str(&escape_html(&name));
+        html.push_str(suffix);
+        html.push_str("</a></li>");
+    }
+    html.push_str("</ul></body></html>");
+    let body = html.into_bytes();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    )?;
+    if !head {
+        stream.write_all(&body)?;
+    }
+    stream.flush()
+}
+
+fn content_type_for(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "md" | "markdown" => "text/markdown; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Resolve a request path under a canonical share root. Any `..` segment, NUL,
+/// drive prefix, or symlink that leaves the root is rejected.
+pub fn resolve_share_path(root: &Path, request_path: &str) -> Option<PathBuf> {
+    let decoded = percent_decode(request_path)?;
+    if decoded.contains('\0') {
+        return None;
+    }
+    let normalized = decoded.replace('\\', "/");
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let mut candidate = canonical_root.clone();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.contains(':') {
+            return None;
+        }
+        candidate.push(segment);
+    }
+    let canonical = fs::canonicalize(candidate).ok()?;
+    if !path_is_within(&canonical_root, &canonical) {
+        return None;
+    }
+    Some(canonical)
+}
+
+/// Alias for [`resolve_share_path`] for callers that only need the join guard.
+pub fn safe_join(root: &Path, request_path: &str) -> Option<PathBuf> {
+    resolve_share_path(root, request_path)
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_value(*bytes.get(index + 1)?)?;
+            let low = hex_value(*bytes.get(index + 2)?)?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        let allowed = byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~');
+        if allowed {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
+}
+
+fn escape_html(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+fn path_is_within(root: &Path, candidate: &Path) -> bool {
+    let root: Vec<String> = root.components().map(component_key).collect();
+    let candidate: Vec<String> = candidate.components().map(component_key).collect();
+    candidate.len() >= root.len() && candidate[..root.len()] == root[..]
+}
+
+fn component_key(component: Component<'_>) -> String {
+    let raw = component.as_os_str().to_string_lossy().to_string();
+    if cfg!(windows) {
+        let normalized = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            raw
+        };
+        normalized.to_lowercase()
+    } else {
+        raw
+    }
+}
+
+fn configured_public_base() -> Option<String> {
+    std::env::var("MESH_PUBLIC_URL")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn public_link(slug: &str, suffix: &str, port: u16) -> String {
+    match configured_public_base() {
+        Some(base) => format!("{base}/{slug}{suffix}"),
+        None => format!("http://127.0.0.1:{port}/{slug}{suffix}"),
+    }
+}
+
+/// User-facing path text: Windows canonicalization adds a `\\?\` verbatim
+/// prefix, which is noise in tool results (and not what the Python reference
+/// reports).
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    text.into_owned()
+}
+
+fn required_string<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{key} is required"))
+}
+
+fn resolve_existing_path(policy: &NodePolicy, raw: &str) -> Result<PathBuf, String> {
+    let expanded = expand_user_path(raw);
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        policy.resolve_path(raw)
+    };
+    fs::canonicalize(&candidate).map_err(|error| format!("path not found: {raw}: {error}"))
+}
+
+fn expand_user_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return home_dir().join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn clean_share_name(value: &str, fallback: &str) -> String {
+    let mut cleaned = String::with_capacity(value.len());
+    for character in value.trim().to_lowercase().chars() {
+        if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+            cleaned.push(character);
+        } else {
+            cleaned.push('-');
+        }
+    }
+    while cleaned.contains("--") {
+        cleaned = cleaned.replace("--", "-");
+    }
+    let cleaned = cleaned.trim_matches(['-', '_']).to_string();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned.chars().take(SHARE_NAME_MAX).collect()
+    }
+}
+
+fn unique_slug(registry: &ShareRegistry, name: &str) -> String {
+    loop {
+        let slug = format!("{name}-{}", random_hex(SHARE_SECRET_BYTES));
+        if !registry.shares.contains_key(&slug) {
+            return slug;
+        }
+    }
+}
+
+fn random_hex(bytes: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes * 2);
+    while output.len() < bytes * 2 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(RANDOM_COUNTER.fetch_add(1, Ordering::Relaxed));
+        hasher.write_u32(std::process::id());
+        if let Ok(duration) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            hasher.write_u128(duration.as_nanos());
+        }
+        let value = hasher.finish();
+        for byte in value.to_le_bytes() {
+            if output.len() >= bytes * 2 {
+                break;
+            }
+            output.push(HEX[(byte >> 4) as usize] as char);
+            output.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    output
+}
+
+fn max_shares() -> usize {
+    std::env::var("MESH_WEB_MAX_SHARES")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_SHARES)
+        .max(1)
+}
+
+fn max_share_bytes() -> u64 {
+    std::env::var("MESH_WEB_MAX_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_SHARE_BYTES)
+        .clamp(MIN_MAX_SHARE_BYTES, MAX_MAX_SHARE_BYTES)
+}
+
+fn web_dir() -> PathBuf {
+    std::env::var("MESH_WEB_DIR")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("remote-harness-mcp-web"))
+}
+
+fn public_root() -> PathBuf {
+    web_dir().join("public")
+}
+
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Some(Value::Number(number)) => number.as_i64().is_some_and(|value| value != 0),
+        _ => false,
+    }
+}
+
+fn is_protected_source(path: &Path, directory: bool) -> bool {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let config = protected_config_dir();
+    if is_inside_protected_config(&canonical) {
+        return true;
+    }
+    if directory && path_is_within(&canonical, &config) {
+        return true;
+    }
+    let name = canonical
+        .file_name()
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        name.as_str(),
+        "agent.env"
+            | "domain.env"
+            | "registry.json"
+            | "web.token"
+            | "control.token"
+            | "onboarding.pending.json"
+            | "gdrive_token.json"
+            | "gdrive_client.json"
+    ) {
+        return true;
+    }
+    name.ends_with(".env") || name.ends_with(".db") || name.ends_with(".token")
+}
+
+fn is_inside_protected_config(path: &Path) -> bool {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    path_is_within(&protected_config_dir(), &canonical)
+}
+
+fn protected_config_dir() -> PathBuf {
+    let config = gdrive_config_dir();
+    let canonical = fs::canonicalize(&config);
+    canonical.unwrap_or(config)
+}
+
+fn overlaps_share_storage(path: &Path, directory: bool) -> bool {
+    let storage = public_root();
+    let canonical_storage = fs::canonicalize(&storage);
+    let storage = canonical_storage.unwrap_or(storage);
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if path_is_within(&storage, &path) {
+        return true;
+    }
+    directory && path_is_within(&path, &storage)
+}
+
+fn now_iso() -> String {
+    format_rfc3339_utc(SystemTime::now())
+}
+
+fn format_rfc3339_utc(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let remainder = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = remainder / 3_600;
+    let minute = (remainder % 3_600) / 60;
+    let second = remainder % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let adjusted = if z >= 0 { z } else { z - 146_096 };
+    let era = adjusted / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let month_prime = (5 * doy + 2) / 153;
+    let day = doy - ((153 * month_prime + 2) / 5) + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
+}
+
+// ---------------------------------------------------------------------------
+// Google Drive transfer
+// ---------------------------------------------------------------------------
+
+enum AuthState {
+    Authorized(String),
+    Required(Value),
+}
+
+/// Upload to Google Drive, delete temporary transfers, clean up old transfers,
+/// or revoke the local token.
+///
+/// The v0.7.6 short-circuit is deliberate: `cleanup` and `logout` with no local
+/// token file return `status = "not_authenticated"` immediately and never start
+/// a Device Flow.
+pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    if policy.read_only {
+        return Err(
+            "server is in read-only mode: uploading files to Google Drive is disabled on this node"
+                .to_string(),
+        );
+    }
+
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "upload".to_string());
+
+    match action.as_str() {
+        "cleanup" | "logout" => {
+            if !gdrive_token_path().is_file() {
+                return Ok(json!({
+                    "ok": true,
+                    "status": "not_authenticated",
+                    "action": action.clone(),
+                    "cleaned": 0,
+                    "deleted_count": 0,
+                    "revoked_remotely": false,
+                    "token_deleted": false,
+                    "note": "not_authenticated"
+                }));
+            }
+            if action == "logout" {
+                return gdrive_logout();
+            }
+            let max_age_hours = args
+                .get("max_age_hours")
+                .and_then(Value::as_f64)
+                .unwrap_or(24.0);
+            let folder_name = args
+                .get("folder_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(TRANSFER_FOLDER_NAME);
+            cleanup_gdrive_transfers(max_age_hours, folder_name)
+        }
+        "delete" => {
+            let file_id = args
+                .get("file_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let file_ids = string_array(args.get("file_ids"))?;
+            delete_gdrive_files(file_id.as_deref(), &file_ids)
+        }
+        "upload" => upload_gdrive(policy, args),
+        other => Err(format!(
+            "Unknown action '{other}'. Use 'upload', 'delete', 'cleanup', or 'logout'."
+        )),
+    }
+}
+
+fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let paths = string_array(args.get("paths"))?;
+    let pack_zip = truthy(args.get("pack_zip"));
+    let chunks = args
+        .get("chunks")
+        .and_then(json_i64)
+        .unwrap_or(1)
+        .clamp(1, MAX_BATCH_CHUNKS as i64) as usize;
+    let glob_pattern = args
+        .get("glob_pattern")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("*");
+    let keep = truthy(args.get("keep"));
+    let folder_name = args
+        .get("folder_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(TRANSFER_FOLDER_NAME)
+        .to_string();
+
+    if path.is_none() && paths.is_empty() {
+        return Err("path or paths is required for action='upload'".to_string());
+    }
+
+    let batch = pack_zip || !paths.is_empty() || chunks > 1;
+    let mut single: Option<PathBuf> = None;
+    let mut inputs: Vec<PathBuf> = Vec::new();
+
+    if !paths.is_empty() {
+        for raw in &paths {
+            let source = resolve_existing_path(policy, raw)?;
+            if is_inside_protected_config(&source) {
+                return Err(
+                    "refusing to upload files from the node configuration directory".to_string(),
+                );
+            }
+            inputs.push(source);
+        }
+    } else if let Some(raw) = &path {
+        let source = resolve_existing_path(policy, raw)?;
+        if source.is_dir() {
+            inputs.push(source);
+        } else if source.is_file() {
+            if is_inside_protected_config(&source) {
+                return Err(
+                    "refusing to upload files from the node configuration directory".to_string(),
+                );
+            }
+            if batch {
+                inputs.push(source);
+            } else {
+                single = Some(source);
+            }
+        } else {
+            return Err(format!("path is not a regular file: {raw}"));
+        }
+    }
+
+    let client = http_client()?;
+    let access_token = match get_access_token(&client)? {
+        AuthState::Authorized(token) => token,
+        AuthState::Required(prompt) => return Ok(prompt),
+    };
+    let folder_id = get_or_create_transfer_folder(&client, &access_token, &folder_name)?;
+
+    if let Some(source) = single {
+        let uploaded = upload_file(&client, &access_token, &source, &folder_id, None, keep)?;
+        let file_id = uploaded
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Drive upload returned no file id".to_string())?;
+        let name = uploaded
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                source
+                    .file_name()
+                    .map(|value| value.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file".to_string())
+            });
+        let size = uploaded
+            .get("size")
+            .and_then(json_u64)
+            .unwrap_or_else(|| fs::metadata(&source).map(|meta| meta.len()).unwrap_or(0));
+        let mime_type = uploaded
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| guess_mime(&name).to_string());
+        let web_view_link = uploaded
+            .get("webViewLink")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("https://drive.google.com/file/d/{file_id}/view"));
+        let mut result = json!({
+            "status": "ok",
+            "file_id": file_id,
+            "name": name,
+            "size_bytes": size,
+            "mime_type": mime_type,
+            "web_view_link": web_view_link,
+            "folder_name": folder_name,
+            "ephemeral": !keep
+        });
+        if !keep {
+            result["cleanup_hint"] = Value::String(format!(
+                "Temporary transfer: call share_gdrive(action='delete', file_id='{file_id}') \
+                 immediately after downloading into your sandbox."
+            ));
+        }
+        return Ok(result);
+    }
+
+    let entries = collect_archive_entries(&inputs, glob_pattern)?;
+    if entries.is_empty() {
+        return Err("no matching regular files found to pack and upload".to_string());
+    }
+    let collected_count = entries.len();
+    let default_stem = if paths.is_empty() {
+        archive_name_stem(&inputs)
+    } else {
+        "transfer".to_string()
+    };
+    let archive_name = args
+        .get("archive_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or(default_stem);
+    let base_name = sanitize_archive_stem(&archive_name);
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "rhm-gdrive-zip-{}-{}",
+        std::process::id(),
+        random_hex(6)
+    ));
+    fs::create_dir_all(&temp_dir)
+        .map_err(|error| format!("could not create the ZIP staging directory: {error}"))?;
+    let zips = pack_entries_into_zip_chunks(entries, chunks, &temp_dir, &base_name);
+    let zips = match zips {
+        Ok(zips) => zips,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err(error);
+        }
+    };
+
+    let mut batches = Vec::with_capacity(zips.len());
+    let mut uploaded_ids = Vec::with_capacity(zips.len());
+    let total_chunks = zips.len();
+    for (index, zip_path) in zips.iter().enumerate() {
+        let upload_name = zip_path
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_else(|| format!("{base_name}.zip"));
+        match upload_file(
+            &client,
+            &access_token,
+            zip_path,
+            &folder_id,
+            Some(upload_name.as_str()),
+            keep,
+        ) {
+            Ok(uploaded) => {
+                let Some(id) = uploaded.get("id").and_then(Value::as_str) else {
+                    let _ = fs::remove_dir_all(&temp_dir);
+                    return Err("Drive upload returned no file id".to_string());
+                };
+                let file_id = id.to_string();
+                uploaded_ids.push(file_id.clone());
+                let web_view_link = uploaded
+                    .get("webViewLink")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("https://drive.google.com/file/d/{file_id}/view"));
+                let size_bytes = uploaded
+                    .get("size")
+                    .and_then(json_u64)
+                    .unwrap_or_else(|| fs::metadata(zip_path).map(|meta| meta.len()).unwrap_or(0));
+                batches.push(json!({
+                    "chunk": index + 1,
+                    "file_id": file_id,
+                    "name": uploaded
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(upload_name.as_str()),
+                    "file_count": chunk_file_count(collected_count, total_chunks, index),
+                    "size_bytes": size_bytes,
+                    "web_view_link": web_view_link
+                }));
+            }
+            Err(error) => {
+                let _ = fs::remove_dir_all(&temp_dir);
+                return Err(error);
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    let mut response = json!({
+        "status": "ok",
+        "folder_name": folder_name,
+        "ephemeral": !keep,
+        "total_files": collected_count,
+        "batch_count": batches.len(),
+        "file_ids": uploaded_ids,
+        "batches": batches
+    });
+    let single_id = response["file_ids"]
+        .as_array()
+        .filter(|ids| ids.len() == 1)
+        .and_then(|ids| ids.first())
+        .cloned();
+    if let Some(first) = single_id {
+        response["file_id"] = first;
+    }
+    if !keep {
+        response["cleanup_hint"] = Value::String(
+            "Temporary transfer: call share_gdrive(action='delete', file_ids=...) \
+             immediately after your sandbox/subagents finish downloading."
+                .to_string(),
+        );
+    }
+    Ok(response)
+}
+
+fn chunk_file_count(total: usize, chunks: usize, index: usize) -> usize {
+    if chunks == 0 {
+        return 0;
+    }
+    let base = total / chunks;
+    let remainder = total % chunks;
+    base + if index < remainder { 1 } else { 0 }
+}
+
+fn delete_gdrive_files(file_id: Option<&str>, file_ids: &[String]) -> Result<Value, String> {
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(file_id) = file_id {
+        let trimmed = file_id.trim();
+        if !trimmed.is_empty() {
+            targets.push(trimmed.to_string());
+        }
+    }
+    for file_id in file_ids {
+        let trimmed = file_id.trim();
+        if !trimmed.is_empty() && !targets.iter().any(|target| target.as_str() == trimmed) {
+            targets.push(trimmed.to_string());
+        }
+    }
+    if targets.is_empty() {
+        return Err("file_id or file_ids is required for action='delete'".to_string());
+    }
+
+    let client = http_client()?;
+    let access_token = match get_access_token(&client)? {
+        AuthState::Authorized(token) => token,
+        AuthState::Required(prompt) => return Ok(prompt),
+    };
+
+    let mut deleted = Vec::new();
+    let mut failed = Vec::new();
+    for file_id in targets {
+        let url = format!("{DRIVE_FILES_URL}/{file_id}");
+        let response = client
+            .delete(url.as_str())
+            .bearer_auth(&access_token)
+            .send()
+            .map_err(|error| format!("Drive delete request failed: {error}"))?;
+        let status = response.status().as_u16();
+        if matches!(status, 200 | 204 | 404) {
+            deleted.push(Value::String(file_id));
+        } else {
+            let (_, data) = parse_response(response)?;
+            failed.push(json!({ "file_id": file_id, "status": status, "error": data }));
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "status": if failed.is_empty() { "ok" } else { "partial" },
+        "deleted_count": deleted.len(),
+        "deleted": deleted,
+        "failed": failed
+    }))
+}
+
+fn cleanup_gdrive_transfers(max_age_hours: f64, folder_name: &str) -> Result<Value, String> {
+    let client = http_client()?;
+    let access_token = match get_access_token(&client)? {
+        AuthState::Authorized(token) => token,
+        AuthState::Required(prompt) => return Ok(prompt),
+    };
+    let folder_id = get_or_create_transfer_folder(&client, &access_token, folder_name)?;
+
+    let cutoff = Duration::try_from_secs_f64(max_age_hours.max(0.0) * 3_600.0)
+        .ok()
+        .and_then(|age| SystemTime::now().checked_sub(age))
+        .unwrap_or(UNIX_EPOCH);
+    let cutoff = format_rfc3339_utc(cutoff);
+    let query = format!(
+        "'{folder_id}' in parents and trashed = false and createdTime < '{cutoff}' \
+         and appProperties has {{ key='rhm_ephemeral' and value='1' }}"
+    );
+    let response = client
+        .get(DRIVE_FILES_URL)
+        .bearer_auth(&access_token)
+        .query(&[
+            ("q", query.as_str()),
+            ("fields", "files(id,name)"),
+            ("pageSize", "100"),
+        ])
+        .send()
+        .map_err(|error| format!("Drive cleanup listing failed: {error}"))?;
+    let (status, data) = parse_response(response)?;
+    if status != 200 {
+        return Err(format!("failed to list old transfer files: {data}"));
+    }
+
+    let mut deleted = Vec::new();
+    if let Some(files) = data.get("files").and_then(Value::as_array) {
+        for item in files {
+            let Some(id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let url = format!("{DRIVE_FILES_URL}/{id}");
+            let response = client
+                .delete(url.as_str())
+                .bearer_auth(&access_token)
+                .send()
+                .map_err(|error| format!("Drive cleanup delete failed: {error}"))?;
+            if matches!(response.status().as_u16(), 200 | 204) {
+                deleted.push(json!({
+                    "id": id,
+                    "name": item.get("name").and_then(Value::as_str).unwrap_or_default()
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "status": "ok",
+        "action": "cleanup",
+        "deleted_count": deleted.len(),
+        "cleaned": deleted.len(),
+        "deleted": deleted
+    }))
+}
+
+fn gdrive_logout() -> Result<Value, String> {
+    let token_path = gdrive_token_path();
+    if !token_path.is_file() {
+        return Ok(json!({
+            "ok": true,
+            "status": "not_authenticated",
+            "action": "logout",
+            "cleaned": 0,
+            "revoked_remotely": false,
+            "token_deleted": false,
+            "note": "not_authenticated"
+        }));
+    }
+
+    let token = load_token(&token_path);
+    let mut revoked = false;
+    if let Some(token) = token.as_ref() {
+        let refresh = token.get("refresh_token").and_then(Value::as_str);
+        let access = token.get("access_token").and_then(Value::as_str);
+        let revoke = refresh
+            .or(access)
+            .map(|value| (value.to_string(), http_client()));
+        if let Some((value, Ok(client))) = revoke {
+            let status = post_form(&client, REVOKE_URL, &[("token", value)])
+                .ok()
+                .map(|(status, _)| status);
+            revoked = status == Some(200);
+        }
+    }
+    match fs::remove_file(&token_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("could not delete the Google Drive token: {error}")),
+    }
+    Ok(json!({
+        "ok": true,
+        "status": "ok",
+        "action": "logout",
+        "revoked_remotely": revoked,
+        "token_deleted": true
+    }))
+}
+
+fn get_access_token(client: &reqwest::blocking::Client) -> Result<AuthState, String> {
+    let token_path = gdrive_token_path();
+    if let Some(token) = load_token(&token_path) {
+        let expires_at = token
+            .get("expires_at")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let fresh_access = token
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|access| !access.is_empty() && expires_at > now_epoch_f64());
+        if let Some(access) = fresh_access {
+            return Ok(AuthState::Authorized(access.to_string()));
+        }
+        if let Some(refresh) = token
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            match refresh_access_token(client, refresh) {
+                Ok(Some(access)) => return Ok(AuthState::Authorized(access)),
+                Ok(None) => {
+                    let _ = fs::remove_file(&token_path);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    Ok(AuthState::Required(start_device_flow(client)?))
+}
+
+fn refresh_access_token(
+    client: &reqwest::blocking::Client,
+    refresh_token: &str,
+) -> Result<Option<String>, String> {
+    let (client_id, client_secret) = load_client_credentials()?;
+    let (status, data) = post_form(
+        client,
+        TOKEN_URL,
+        &[
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("refresh_token", refresh_token.to_string()),
+            ("grant_type", "refresh_token".to_string()),
+        ],
+    )?;
+    if status == 200 {
+        let access = data
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(access) = access {
+            save_token(&data, Some(refresh_token))?;
+            return Ok(Some(access));
+        }
+    }
+    if data.get("error").and_then(Value::as_str) == Some("invalid_grant") {
+        return Ok(None);
+    }
+    Err(format!("Failed to refresh Google Drive token: {data}"))
+}
+
+fn start_device_flow(client: &reqwest::blocking::Client) -> Result<Value, String> {
+    let (client_id, client_secret) = load_client_credentials()?;
+    let (status, data) = post_form(
+        client,
+        DEVICE_CODE_URL,
+        &[
+            ("client_id", client_id.clone()),
+            ("scope", DRIVE_FILE_SCOPE.to_string()),
+        ],
+    )?;
+    if status != 200 {
+        return Err(format!("Failed to start Google Device Flow: {data}"));
+    }
+    let device_code = data
+        .get("device_code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Failed to start Google Device Flow: {data}"))?
+        .to_string();
+    let user_code = data
+        .get("user_code")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let verification_url = data
+        .get("verification_url")
+        .and_then(Value::as_str)
+        .or_else(|| data.get("verification_uri").and_then(Value::as_str))
+        .unwrap_or("https://www.google.com/device")
+        .to_string();
+    let expires_in = data
+        .get("expires_in")
+        .and_then(json_i64)
+        .unwrap_or(1_800)
+        .max(1);
+    let interval = data.get("interval").and_then(json_i64).unwrap_or(5).max(5);
+    let message = format!(
+        "Google Drive authorization is required. Open {verification_url} on any device, \
+         enter code {user_code}, approve drive.file access, then retry share_gdrive."
+    );
+
+    let poll_client = client.clone();
+    let poll_device_code = device_code;
+    thread::Builder::new()
+        .name("rhm-gdrive-oauth-poll".to_string())
+        .spawn(move || {
+            poll_device_token(
+                poll_client,
+                client_id,
+                client_secret,
+                poll_device_code,
+                interval,
+                expires_in,
+            );
+        })
+        .map_err(|error| format!("could not start the Google OAuth polling thread: {error}"))?;
+
+    Ok(json!({
+        "status": "auth_required",
+        "verification_url": verification_url,
+        "user_code": user_code,
+        "expires_in": expires_in,
+        "token_storage_path": gdrive_token_path().to_string_lossy(),
+        "message": message
+    }))
+}
+
+fn poll_device_token(
+    client: reqwest::blocking::Client,
+    client_id: String,
+    client_secret: String,
+    device_code: String,
+    mut interval: i64,
+    expires_in: i64,
+) {
+    let deadline = now_epoch_f64() + expires_in as f64;
+    while now_epoch_f64() < deadline {
+        thread::sleep(Duration::from_secs(interval.max(5) as u64));
+        let result = post_form(
+            &client,
+            TOKEN_URL,
+            &[
+                ("client_id", client_id.clone()),
+                ("client_secret", client_secret.clone()),
+                ("device_code", device_code.clone()),
+                (
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:device_code".to_string(),
+                ),
+            ],
+        );
+        let Ok((status, data)) = result else {
+            continue;
+        };
+        if status == 200 && data.get("access_token").and_then(Value::as_str).is_some() {
+            let _ = save_token(&data, None);
+            return;
+        }
+        match data.get("error").and_then(Value::as_str) {
+            Some("authorization_pending") => {}
+            Some("slow_down") => {
+                interval += 5;
+            }
+            Some("access_denied") | Some("expired_token") => return,
+            _ => return,
+        }
+    }
+}
+
+fn load_client_credentials() -> Result<(String, String), String> {
+    if let (Ok(client_id), Ok(client_secret)) = (
+        std::env::var("RHM_GDRIVE_CLIENT_ID"),
+        std::env::var("RHM_GDRIVE_CLIENT_SECRET"),
+    ) {
+        let client_id = client_id.trim().to_string();
+        let client_secret = client_secret.trim().to_string();
+        if !client_id.is_empty() && !client_secret.is_empty() {
+            return Ok((client_id, client_secret));
+        }
+    }
+
+    let mut candidates = vec![gdrive_config_dir().join("gdrive_client.json")];
+    let legacy = home_dir()
+        .join(".remote-harness-mcp")
+        .join("gdrive_client.json");
+    if legacy != candidates[0] {
+        candidates.push(legacy);
+    }
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let raw = fs::read_to_string(&path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        let data: Value = serde_json::from_str(&raw)
+            .map_err(|error| format!("invalid {}: {error}", path.display()))?;
+        let section = data
+            .get("installed")
+            .or_else(|| data.get("web"))
+            .unwrap_or(&data);
+        let client_id = section
+            .get("client_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let client_secret = section
+            .get("client_secret")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if !client_id.is_empty() && !client_secret.is_empty() {
+            return Ok((client_id, client_secret));
+        }
+    }
+
+    Ok((
+        DEFAULT_CLIENT_ID.to_string(),
+        DEFAULT_CLIENT_SECRET.to_string(),
+    ))
+}
+
+fn get_or_create_transfer_folder(
+    client: &reqwest::blocking::Client,
+    access_token: &str,
+    folder_name: &str,
+) -> Result<String, String> {
+    let safe_name = folder_name.replace('\'', "\\'");
+    let query =
+        format!("name = '{safe_name}' and mimeType = '{DRIVE_FOLDER_MIME}' and trashed = false");
+    let response = client
+        .get(DRIVE_FILES_URL)
+        .bearer_auth(access_token)
+        .query(&[
+            ("q", query.as_str()),
+            ("fields", "files(id,name)"),
+            ("pageSize", "1"),
+        ])
+        .send()
+        .map_err(|error| format!("Drive folder lookup failed: {error}"))?;
+    let (status, data) = parse_response(response)?;
+    if status == 200 {
+        let existing = data
+            .get("files")
+            .and_then(Value::as_array)
+            .and_then(|files| files.first())
+            .and_then(|file| file.get("id"))
+            .and_then(Value::as_str);
+        if let Some(folder_id) = existing {
+            return Ok(folder_id.to_string());
+        }
+    }
+
+    let metadata = json!({
+        "name": folder_name,
+        "mimeType": DRIVE_FOLDER_MIME
+    });
+    let response = client
+        .post(DRIVE_FILES_URL)
+        .bearer_auth(access_token)
+        .query(&[("fields", "id")])
+        .json(&metadata)
+        .send()
+        .map_err(|error| format!("Drive folder creation failed: {error}"))?;
+    let (status, data) = parse_response(response)?;
+    let created = if matches!(status, 200 | 201) {
+        data.get("id").and_then(Value::as_str)
+    } else {
+        None
+    };
+    if let Some(folder_id) = created {
+        return Ok(folder_id.to_string());
+    }
+    Err(format!("Failed to create folder '{folder_name}': {data}"))
+}
+
+fn upload_file(
+    client: &reqwest::blocking::Client,
+    access_token: &str,
+    file_path: &Path,
+    folder_id: &str,
+    upload_name: Option<&str>,
+    keep: bool,
+) -> Result<Value, String> {
+    let name = upload_name
+        .map(str::to_string)
+        .or_else(|| {
+            file_path
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "file".to_string());
+    let mime_type = guess_mime(&name);
+    let bytes = fs::read(file_path)
+        .map_err(|error| format!("could not read {}: {error}", file_path.display()))?;
+    let metadata = json!({
+        "name": name,
+        "parents": [folder_id],
+        "appProperties": { "rhm_ephemeral": if keep { "0" } else { "1" } }
+    });
+    let boundary = format!("rhm_{}", random_hex(16));
+    let mut body = Vec::with_capacity(bytes.len() + 512);
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(metadata.to_string().as_bytes());
+    body.extend_from_slice(
+        format!("\r\n--{boundary}\r\nContent-Type: {mime_type}\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(&bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let response = client
+        .post(DRIVE_UPLOAD_URL)
+        .bearer_auth(access_token)
+        .query(&[
+            ("uploadType", "multipart"),
+            ("fields", "id,name,size,mimeType,webViewLink"),
+        ])
+        .header(
+            "content-type",
+            format!("multipart/related; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .map_err(|error| format!("Drive upload failed: {error}"))?;
+    let (status, data) = parse_response(response)?;
+    if !matches!(status, 200 | 201) || data.get("id").and_then(Value::as_str).is_none() {
+        return Err(format!("Multipart upload failed ({status}): {data}"));
+    }
+    Ok(data)
+}
+
+fn http_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent("remote-harness-mcp-rs/0.1")
+        .build()
+        .map_err(|error| format!("could not build the HTTP client: {error}"))
+}
+
+fn post_form(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    form: &[(&str, String)],
+) -> Result<(u16, Value), String> {
+    let response = client
+        .post(url)
+        .form(form)
+        .send()
+        .map_err(|error| format!("HTTP request to {url} failed: {error}"))?;
+    parse_response(response)
+}
+
+fn parse_response(response: reqwest::blocking::Response) -> Result<(u16, Value), String> {
+    let status = response.status().as_u16();
+    let text = response
+        .text()
+        .map_err(|error| format!("could not read the HTTP response: {error}"))?;
+    if text.trim().is_empty() {
+        return Ok((status, json!({})));
+    }
+    let data = match serde_json::from_str(&text) {
+        Ok(data) => data,
+        Err(_) => json!({ "error": text }),
+    };
+    Ok((status, data))
+}
+
+fn load_token(path: &Path) -> Option<Value> {
+    if !path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    value.is_object().then_some(value)
+}
+
+fn save_token(token_data: &Value, existing_refresh: Option<&str>) -> Result<(), String> {
+    let access_token = token_data
+        .get("access_token")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "OAuth token response did not include access_token".to_string())?;
+    let expires_in = token_data
+        .get("expires_in")
+        .and_then(json_i64)
+        .unwrap_or(3_600);
+    let expires_at = now_epoch_f64() + (expires_in.saturating_sub(60)).max(60) as f64;
+    let refresh_token = token_data
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .or(existing_refresh);
+    let record = json!({
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "scope": token_data
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or(DRIVE_FILE_SCOPE),
+        "token_type": token_data
+            .get("token_type")
+            .and_then(Value::as_str)
+            .unwrap_or("Bearer"),
+        "expires_at": expires_at,
+        "updated_at": now_epoch_f64() as i64
+    });
+    let raw = serde_json::to_vec_pretty(&record)
+        .map_err(|error| format!("could not serialize the Google Drive token: {error}"))?;
+    atomic_write_private(&gdrive_token_path(), &raw)
+}
+
+fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|| "token".to_string());
+    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", random_hex(8)));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temporary)
+        .map_err(|error| format!("could not create {}: {error}", temporary.display()))?;
+    if let Err(error) = file.write_all(data).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!("could not write the Google Drive token: {error}"));
+    }
+    drop(file);
+
+    if fs::rename(&temporary, path).is_err() {
+        let _ = fs::remove_file(path);
+        fs::rename(&temporary, path).map_err(|error| {
+            let _ = fs::remove_file(&temporary);
+            format!("could not replace the Google Drive token: {error}")
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn now_epoch_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Token path: `MESH_GDRIVE_TOKEN_FILE` wins (used by tests), otherwise
+/// `~/.config/remote-harness-mcp/gdrive_token.json`.
+pub fn gdrive_token_path() -> PathBuf {
+    if let Ok(value) = std::env::var("MESH_GDRIVE_TOKEN_FILE") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    gdrive_config_dir().join("gdrive_token.json")
+}
+
+/// Alias for [`gdrive_token_path`].
+pub fn token_path() -> PathBuf {
+    gdrive_token_path()
+}
+
+fn gdrive_config_dir() -> PathBuf {
+    if let Ok(value) = std::env::var("MESH_CONFIG_DIR") {
+        let value = value.trim();
+        if !value.is_empty() {
+            return expand_user_path(value);
+        }
+    }
+    home_dir().join(".config").join("remote-harness-mcp")
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE")?;
+            let path = std::env::var_os("HOMEPATH")?;
+            Some(PathBuf::from(drive).join(path))
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn json_i64(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|number| number as i64))
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
+fn json_u64(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().and_then(|number| u64::try_from(number).ok()))
+        .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+}
+
+fn string_array(value: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let array = value
+        .as_array()
+        .ok_or_else(|| "'paths'/'file_ids' must be an array of strings".to_string())?;
+    Ok(array
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+fn guess_mime(name: &str) -> &'static str {
+    let extension = Path::new(name)
+        .extension()
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "txt" | "log" | "md" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" => "application/javascript",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ZIP packing
+// ---------------------------------------------------------------------------
+
+struct ArchiveEntry {
+    path: PathBuf,
+    arcname: String,
+}
+
+/// Pack files and/or directories into one or more Deflated ZIP archives.
+///
+/// Directories are walked recursively. `chunks` is clamped to
+/// `1..=32` and to the number of collected files. Returns the created ZIP paths
+/// in chunk order.
+pub fn pack_paths_into_zip_chunks<I, P, O, S>(
+    paths: I,
+    chunks: usize,
+    out_dir: O,
+    archive_name: S,
+) -> Result<Vec<PathBuf>, String>
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<Path>,
+    O: AsRef<Path>,
+    S: AsRef<str>,
+{
+    let inputs: Vec<PathBuf> = paths
+        .into_iter()
+        .map(|path| path.as_ref().to_path_buf())
+        .collect();
+    let entries = collect_archive_entries(&inputs, "*")?;
+    if entries.is_empty() {
+        return Err("no files found to pack".to_string());
+    }
+    pack_entries_into_zip_chunks(entries, chunks, out_dir.as_ref(), archive_name.as_ref())
+}
+
+fn collect_archive_entries(
+    inputs: &[PathBuf],
+    glob_pattern: &str,
+) -> Result<Vec<ArchiveEntry>, String> {
+    let matcher = build_glob(glob_pattern)?;
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+
+    for input in inputs {
+        let canonical = fs::canonicalize(input)
+            .map_err(|error| format!("path not found: {}: {error}", input.display()))?;
+        if canonical.is_file() {
+            if is_inside_protected_config(&canonical) {
+                return Err(
+                    "refusing to upload files from the node configuration directory".to_string(),
+                );
+            }
+            push_archive_entry(&mut entries, &mut seen, canonical, String::new());
+        } else if canonical.is_dir() {
+            if is_inside_protected_config(&canonical) {
+                return Err("refusing to upload the node configuration directory".to_string());
+            }
+            let prefix = canonical
+                .file_name()
+                .map(|value| value.to_string_lossy().to_string())
+                .unwrap_or_default();
+            walk_archive_dir(
+                &canonical,
+                &canonical,
+                &prefix,
+                matcher.as_ref(),
+                &mut entries,
+                &mut seen,
+            )?;
+        }
+    }
+
+    if entries.is_empty() {
+        return Err("No matching regular files found to pack and upload.".to_string());
+    }
+    Ok(entries)
+}
+
+fn walk_archive_dir(
+    dir: &Path,
+    root: &Path,
+    prefix: &str,
+    matcher: Option<&globset::GlobMatcher>,
+    entries: &mut Vec<ArchiveEntry>,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<(), String> {
+    let mut children: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|error| format!("could not read {}: {error}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    children.sort();
+
+    for child in children {
+        let Ok(file_type) = fs::symlink_metadata(&child).map(|meta| meta.file_type()) else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            walk_archive_dir(&child, root, prefix, matcher, entries, seen)?;
+            continue;
+        }
+        if !file_type.is_file() || is_inside_protected_config(&child) {
+            continue;
+        }
+        let relative = child.strip_prefix(root).unwrap_or(&child);
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let file_name = child
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let matches_glob = matcher
+            .is_none_or(|matcher| matcher.is_match(&relative) || matcher.is_match(&file_name));
+        if !matches_glob {
+            continue;
+        }
+        let arcname = if prefix.is_empty() {
+            relative
+        } else {
+            format!("{prefix}/{relative}")
+        };
+        push_archive_entry(entries, seen, child, arcname);
+    }
+    Ok(())
+}
+
+fn push_archive_entry(
+    entries: &mut Vec<ArchiveEntry>,
+    seen: &mut HashSet<PathBuf>,
+    path: PathBuf,
+    arcname: String,
+) {
+    if !seen.insert(path.clone()) {
+        return;
+    }
+    let arcname = if arcname.is_empty() {
+        path.file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string())
+    } else {
+        arcname
+    };
+    entries.push(ArchiveEntry { path, arcname });
+}
+
+fn build_glob(pattern: &str) -> Result<Option<globset::GlobMatcher>, String> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() || pattern == "*" {
+        return Ok(None);
+    }
+    let glob = globset::Glob::new(pattern)
+        .map_err(|error| format!("invalid glob_pattern '{pattern}': {error}"))?;
+    Ok(Some(glob.compile_matcher()))
+}
+
+fn pack_entries_into_zip_chunks(
+    entries: Vec<ArchiveEntry>,
+    chunks: usize,
+    out_dir: &Path,
+    archive_name: &str,
+) -> Result<Vec<PathBuf>, String> {
+    if entries.is_empty() {
+        return Err("no files found to pack".to_string());
+    }
+    fs::create_dir_all(out_dir)
+        .map_err(|error| format!("could not create {}: {error}", out_dir.display()))?;
+
+    let stem = sanitize_archive_stem(archive_name);
+    let chunk_count = chunks.clamp(1, MAX_BATCH_CHUNKS).min(entries.len().max(1));
+    let mut buckets: Vec<Vec<ArchiveEntry>> = (0..chunk_count).map(|_| Vec::new()).collect();
+    for (index, entry) in entries.into_iter().enumerate() {
+        buckets[index % chunk_count].push(entry);
+    }
+    buckets.retain(|bucket| !bucket.is_empty());
+    let total = buckets.len();
+
+    let mut created = Vec::with_capacity(total);
+    for (index, bucket) in buckets.into_iter().enumerate() {
+        let file_name = if total == 1 {
+            format!("{stem}.zip")
+        } else {
+            format!("{stem}_batch_{}_of_{}.zip", index + 1, total)
+        };
+        let zip_path = out_dir.join(file_name);
+        write_zip(&bucket, &zip_path)?;
+        created.push(zip_path);
+    }
+    Ok(created)
+}
+
+fn write_zip(entries: &[ArchiveEntry], zip_path: &Path) -> Result<(), String> {
+    let file = File::create(zip_path)
+        .map_err(|error| format!("could not create {}: {error}", zip_path.display()))?;
+    let mut writer = ZipWriter::new(file);
+    let mut used_names: HashSet<String> = HashSet::new();
+
+    for entry in entries {
+        let mut arcname = sanitize_arcname(&entry.arcname);
+        if !used_names.insert(arcname.clone()) {
+            let (stem, extension) = match arcname.rsplit_once('.') {
+                Some((stem, extension)) => (stem.to_string(), format!(".{extension}")),
+                None => (arcname.clone(), String::new()),
+            };
+            let mut counter = 1;
+            loop {
+                let candidate = format!("{stem}_{counter}{extension}");
+                if used_names.insert(candidate.clone()) {
+                    arcname = candidate;
+                    break;
+                }
+                counter += 1;
+            }
+        }
+
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .unix_permissions(0o644);
+        writer
+            .start_file(arcname.as_str(), options)
+            .map_err(|error| format!("could not add {arcname} to the ZIP: {error}"))?;
+        let mut source = File::open(&entry.path)
+            .map_err(|error| format!("could not read {}: {error}", entry.path.display()))?;
+        io::copy(&mut source, &mut writer)
+            .map_err(|error| format!("could not write {arcname} to the ZIP: {error}"))?;
+    }
+    writer
+        .finish()
+        .map_err(|error| format!("could not finish {}: {error}", zip_path.display()))?;
+    Ok(())
+}
+
+fn sanitize_arcname(value: &str) -> String {
+    let normalized = value.replace('\\', "/");
+    let mut parts: Vec<String> = Vec::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            continue;
+        }
+        parts.push(segment.to_string());
+    }
+    if parts.is_empty() {
+        "file".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn sanitize_archive_stem(value: &str) -> String {
+    let base = value
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("transfer")
+        .trim()
+        .to_string();
+    let mut stem = String::with_capacity(base.len());
+    for character in base.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+            stem.push(character);
+        } else {
+            stem.push('_');
+        }
+    }
+    if stem.to_ascii_lowercase().ends_with(".zip") {
+        let length = stem.len() - 4;
+        stem.truncate(length);
+    }
+    let stem = stem.trim_matches(['.', '_', '-']).to_string();
+    if stem.is_empty() {
+        "transfer".to_string()
+    } else {
+        stem
+    }
+}
+
+fn archive_name_stem(inputs: &[PathBuf]) -> String {
+    inputs
+        .first()
+        .and_then(|path| path.file_stem())
+        .map(|value| value.to_string_lossy().to_string())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "transfer".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::OnceLock;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "rhm-shares-{label}-{}-{}",
+                std::process::id(),
+                TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create test directory");
+            Self { path }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn policy_for(dir: &Path) -> NodePolicy {
+        NodePolicy {
+            workspace: dir.to_path_buf(),
+            ..NodePolicy::default()
+        }
+    }
+
+    fn unique_name(label: &str) -> String {
+        format!(
+            "test-{label}-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn http_get(port: u16, path: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to share");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set timeout");
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .expect("write request");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read response");
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    #[test]
+    fn tool_definitions_include_all_share_tools_and_gdrive_arguments() {
+        let definitions = share_tool_definitions();
+        let names: Vec<&str> = definitions.iter().map(|tool| tool.name).collect();
+        for expected in [
+            "share_file",
+            "serve_dir",
+            "share_list",
+            "unshare",
+            "share_gdrive",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
+
+        let schema = |name: &str| {
+            &definitions
+                .iter()
+                .find(|tool| tool.name == name)
+                .expect("tool present")
+                .input_schema
+        };
+        assert_eq!(schema("share_file")["required"], json!(["path"]));
+        assert_eq!(schema("serve_dir")["required"], json!(["path"]));
+        assert_eq!(schema("unshare")["required"], json!(["name"]));
+        assert_eq!(
+            schema("share_gdrive")["properties"]["action"]["enum"],
+            json!(["upload", "delete", "cleanup", "logout"])
+        );
+        for key in [
+            "path",
+            "paths",
+            "glob_pattern",
+            "chunks",
+            "pack_zip",
+            "archive_name",
+            "folder_name",
+            "keep",
+            "file_id",
+            "file_ids",
+            "max_age_hours",
+        ] {
+            assert!(
+                schema("share_gdrive")["properties"].get(key).is_some(),
+                "missing share_gdrive property {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn share_file_lifecycle_serves_and_revokes_bytes() {
+        let dir = TestDir::new("file-lifecycle");
+        let source = dir.path.join("hello world.txt");
+        fs::write(&source, b"share me").expect("write source");
+        let policy = policy_for(&dir.path);
+        let name = unique_name("file");
+
+        let published = share_file(
+            &policy,
+            &json!({ "path": source.to_string_lossy(), "name": name.clone() }),
+        )
+        .expect("publish file");
+        assert_eq!(published["ok"], true);
+        let slug = published["slug"].as_str().expect("slug").to_string();
+        assert!(slug.starts_with(&format!("{name}-")));
+        let secret = slug.rsplit_once('-').expect("slug secret").1;
+        assert_eq!(secret.len(), SHARE_SECRET_BYTES * 2);
+        assert!(secret
+            .chars()
+            .all(|character| character.is_ascii_hexdigit()));
+        assert!(published["url"].as_str().expect("url").contains(&slug));
+
+        let local_url = published["local_url"].as_str().expect("local url");
+        let port: u16 = local_url
+            .split(':')
+            .nth(2)
+            .and_then(|value| value.split('/').next())
+            .and_then(|value| value.parse().ok())
+            .expect("local port");
+        let (status, body) = http_get(port, "/hello%20world.txt");
+        assert_eq!(status, 200);
+        assert_eq!(body, "share me");
+
+        // A file share is a copy: changing the source must not change the
+        // published bytes.
+        fs::write(&source, b"changed after publish").expect("mutate source");
+        let (status, body) = http_get(port, "/hello%20world.txt");
+        assert_eq!(status, 200);
+        assert_eq!(body, "share me");
+
+        let (status, body) = http_get(port, &format!("/{slug}/hello%20world.txt"));
+        assert_eq!(status, 200);
+        assert_eq!(body, "share me");
+
+        let listed = share_list().expect("list shares");
+        let entry = listed["shares"]
+            .as_array()
+            .expect("shares")
+            .iter()
+            .find(|entry| entry["slug"].as_str() == Some(slug.as_str()))
+            .expect("published share listed");
+        assert_eq!(entry["running"], true);
+        assert_eq!(entry["kind"], "file");
+        assert_eq!(entry["size_bytes"], 8);
+
+        let removed = unshare(&policy, json!({ "name": name })).expect("unshare");
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["slug"], slug);
+        assert_eq!(removed["server_stopped"], true);
+        assert_eq!(removed["files_removed"], true);
+
+        let after = share_list().expect("list after unshare");
+        assert!(after["shares"]
+            .as_array()
+            .expect("shares")
+            .iter()
+            .all(|entry| entry["slug"].as_str() != Some(slug.as_str())));
+    }
+
+    #[test]
+    fn serve_dir_lifecycle_and_traversal_protection() {
+        let dir = TestDir::new("dir-lifecycle");
+        let root = dir.path.join("public");
+        fs::create_dir_all(&root).expect("create root");
+        fs::write(root.join("visible.txt"), b"visible").expect("write visible");
+        fs::write(root.join("index.html"), b"<h1>index</h1>").expect("write index");
+        fs::write(dir.path.join("secret.txt"), b"top-secret").expect("write secret");
+        let policy = policy_for(&dir.path);
+        let name = unique_name("dir");
+
+        let served = serve_dir(
+            &policy,
+            &json!({ "path": root.to_string_lossy(), "name": name.clone() }),
+        )
+        .expect("serve dir");
+        assert_eq!(served["ok"], true);
+        let slug = served["slug"].as_str().expect("slug").to_string();
+        let local_url = served["local_url"].as_str().expect("local url");
+        let port: u16 = local_url
+            .split(':')
+            .nth(2)
+            .and_then(|value| value.split('/').next())
+            .and_then(|value| value.parse().ok())
+            .expect("local port");
+
+        let (status, body) = http_get(port, "/");
+        assert_eq!(status, 200);
+        assert!(body.contains("index"));
+
+        let (status, body) = http_get(port, "/visible.txt");
+        assert_eq!(status, 200);
+        assert_eq!(body, "visible");
+
+        for traversal in ["/../secret.txt", "/%2e%2e/secret.txt", "/..%5csecret.txt"] {
+            let (status, body) = http_get(port, traversal);
+            assert_eq!(status, 404, "traversal was not rejected: {traversal}");
+            assert!(!body.contains("top-secret"));
+        }
+        assert!(resolve_share_path(&root, "../secret.txt").is_none());
+        assert!(safe_join(&root, "..%2fsecret.txt").is_none());
+
+        let listed = share_list().expect("list");
+        assert!(listed["shares"]
+            .as_array()
+            .expect("shares")
+            .iter()
+            .any(|entry| entry["slug"].as_str() == Some(slug.as_str()) && entry["kind"] == "dir"));
+
+        let removed = unshare(&policy, json!({ "slug": slug })).expect("unshare");
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["files_removed"], false);
+        assert!(root.join("visible.txt").is_file());
+    }
+
+    #[test]
+    fn read_only_policy_blocks_mutating_share_actions() {
+        let dir = TestDir::new("read-only");
+        let source = dir.path.join("file.txt");
+        fs::write(&source, b"x").expect("write source");
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: true,
+            ..NodePolicy::default()
+        };
+
+        let file_error = share_file(
+            &policy,
+            &json!({ "path": source.to_string_lossy(), "name": "read-only-file" }),
+        )
+        .unwrap_err();
+        assert!(file_error.contains("read-only"), "{file_error}");
+
+        let dir_error = serve_dir(
+            &policy,
+            &json!({ "path": dir.path.to_string_lossy(), "name": "read-only-dir" }),
+        )
+        .unwrap_err();
+        assert!(dir_error.contains("read-only"), "{dir_error}");
+
+        let unshare_error = unshare(&policy, json!({ "name": "anything" })).unwrap_err();
+        assert!(unshare_error.contains("read-only"), "{unshare_error}");
+
+        let gdrive_error = share_gdrive(&policy, &json!({ "action": "cleanup" })).unwrap_err();
+        assert!(gdrive_error.contains("read-only"), "{gdrive_error}");
+
+        assert!(share_list().is_ok());
+    }
+
+    #[test]
+    fn share_gdrive_cleanup_and_logout_return_not_authenticated_without_token() {
+        let dir = TestDir::new("gdrive-no-token");
+        let missing = dir.path.join("missing-token.json");
+        assert!(!missing.exists());
+        let policy = policy_for(&dir.path);
+        let _guard = ENV_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("MESH_GDRIVE_TOKEN_FILE");
+        std::env::set_var("MESH_GDRIVE_TOKEN_FILE", missing.as_os_str());
+        assert_eq!(gdrive_token_path(), missing);
+
+        let cleanup = share_gdrive(&policy, &json!({ "action": "cleanup" }))
+            .expect("cleanup must not start OAuth");
+        assert_eq!(cleanup["ok"], true);
+        assert_eq!(cleanup["status"], "not_authenticated");
+        assert_eq!(cleanup["action"], "cleanup");
+        assert_eq!(cleanup["cleaned"], 0);
+
+        let logout = share_gdrive(&policy, &json!({ "action": "logout" }))
+            .expect("logout must not start OAuth");
+        assert_eq!(logout["ok"], true);
+        assert_eq!(logout["status"], "not_authenticated");
+        assert_eq!(logout["action"], "logout");
+        assert_eq!(logout["token_deleted"], false);
+
+        match previous {
+            Some(value) => std::env::set_var("MESH_GDRIVE_TOKEN_FILE", value),
+            None => std::env::remove_var("MESH_GDRIVE_TOKEN_FILE"),
+        }
+    }
+
+    #[test]
+    fn share_gdrive_delete_requires_file_ids_without_network() {
+        let policy = NodePolicy::default();
+        let error = share_gdrive(&policy, &json!({ "action": "delete" })).unwrap_err();
+        assert!(
+            error.contains("file_id") || error.contains("file_ids"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn pack_paths_into_zip_chunks_creates_real_deflated_archives() {
+        let dir = TestDir::new("zip-chunks");
+        let out = dir.path.join("zips");
+        let mut paths = Vec::new();
+        for index in 0..5 {
+            let path = dir.path.join(format!("file-{index}.txt"));
+            fs::write(&path, format!("payload-{index}")).expect("write chunk input");
+            paths.push(path);
+        }
+
+        let zips = pack_paths_into_zip_chunks(&paths, 2, &out, "bundle.zip").expect("pack chunks");
+        assert_eq!(zips.len(), 2);
+        assert!(zips[0].is_file());
+        assert!(zips[1].is_file());
+        assert!(zips[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("bundle_batch_1_of_2.zip"));
+        assert!(zips[1]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("bundle_batch_2_of_2.zip"));
+
+        let mut total_entries = 0;
+        let mut names = HashSet::new();
+        for zip_path in &zips {
+            let file = File::open(zip_path).expect("open zip");
+            let mut archive = zip::ZipArchive::new(file).expect("read zip");
+            total_entries += archive.len();
+            for index in 0..archive.len() {
+                let mut entry = archive.by_index(index).expect("zip entry");
+                let name = entry.name().to_string();
+                assert!(!name.contains(".."));
+                let mut content = String::new();
+                entry.read_to_string(&mut content).expect("read zip entry");
+                assert!(content.starts_with("payload-"));
+                names.insert(name);
+            }
+        }
+        assert_eq!(total_entries, 5);
+        assert_eq!(names.len(), 5);
+    }
+
+    #[test]
+    fn pack_paths_expands_directories_recursively() {
+        let dir = TestDir::new("zip-dir");
+        let source = dir.path.join("tree");
+        fs::create_dir_all(source.join("nested")).expect("create tree");
+        fs::write(source.join("a.txt"), b"a").expect("write a");
+        fs::write(source.join("nested/b.txt"), b"b").expect("write b");
+        let out = dir.path.join("out");
+
+        let zips = pack_paths_into_zip_chunks([source], 1, &out, "tree").expect("pack tree");
+        assert_eq!(zips.len(), 1);
+        let mut archive = zip::ZipArchive::new(File::open(&zips[0]).expect("open")).expect("read");
+        let mut names = Vec::new();
+        for index in 0..archive.len() {
+            names.push(archive.by_index(index).expect("entry").name().to_string());
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["tree/a.txt".to_string(), "tree/nested/b.txt".to_string()]
+        );
+    }
+}

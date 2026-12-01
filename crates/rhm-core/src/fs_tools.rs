@@ -586,7 +586,19 @@ fn parse_read_op(index: usize, raw: &Value) -> ReadOp {
     if tool == "batch_read"
         || !matches!(
             tool.as_str(),
-            "list_dir" | "read_file" | "git_status" | "git_diff" | "job_list" | "job_output"
+            "list_dir"
+                | "read_file"
+                | "git_status"
+                | "git_diff"
+                | "job_list"
+                | "job_output"
+                | "glob_find"
+                | "grep_search"
+                | "win_places"
+                | "mesh_status"
+                | "system_info"
+                | "system_vitals"
+                | "fs_index"
         )
     {
         let error = format!("tool '{tool}' is not allowed inside batch_read");
@@ -612,6 +624,43 @@ fn parse_read_op(index: usize, raw: &Value) -> ReadOp {
             }
         }
     };
+
+    // `fs_index` is read-only inside a batch only for its status action: a
+    // refresh or schedule would mutate the index, so reject it per operation.
+    if tool == "fs_index" {
+        let action = match op_args.get("action") {
+            None | Some(Value::Null) => "status".to_string(),
+            Some(Value::String(text)) => {
+                let text = text.trim().to_ascii_lowercase();
+                if text.is_empty() {
+                    "status".to_string()
+                } else {
+                    text
+                }
+            }
+            Some(_) => {
+                return ReadOp {
+                    index,
+                    id,
+                    tool: Some(tool),
+                    args: None,
+                    error: Some("fs_index action must be a string".to_string()),
+                }
+            }
+        };
+        if action != "status" {
+            return ReadOp {
+                index,
+                id,
+                tool: Some(tool),
+                args: None,
+                error: Some(format!(
+                    "fs_index inside batch_read only supports action='status' (got '{action}'); \
+call fs_index directly for '{action}'"
+                )),
+            };
+        }
+    }
 
     // A poll inside a batch must never block the other read operations.
     if tool == "job_output" {
@@ -640,6 +689,28 @@ fn execute_read_op(policy: &NodePolicy, tool: &str, args: &Value) -> Result<Valu
                 object.insert("wait_ms".to_string(), json!(0));
             }
             crate::shell_tools::job_output(&op_args)
+        }
+        "glob_find" => crate::fs_search::glob_find(policy, args),
+        "grep_search" => crate::fs_search::grep_search(policy, args),
+        "win_places" => crate::win_places::win_places(args),
+        "mesh_status" => crate::node_tools::mesh_status_for_policy(policy, args),
+        "system_info" => crate::node_tools::system_info(policy, args),
+        "system_vitals" => crate::node_tools::system_vitals(policy, args),
+        "fs_index" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|action| !action.is_empty())
+                .unwrap_or("status")
+                .to_ascii_lowercase();
+            if action != "status" {
+                return Err(format!(
+                    "fs_index inside batch_read only supports action='status' (got '{action}'); \
+call fs_index directly for '{action}'"
+                ));
+            }
+            crate::fs_index::fs_index(policy, args)
         }
         other => Err(format!("tool '{other}' is not allowed inside batch_read")),
     }
@@ -949,6 +1020,20 @@ mod tests {
             "old_string": old_string,
             "new_string": new_string,
         })
+    }
+
+    fn with_index_db<T>(db: &Path, run: impl FnOnce() -> T) -> T {
+        let _guard = crate::fs_index::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os(crate::fs_index::FS_INDEX_DB_ENV);
+        std::env::set_var(crate::fs_index::FS_INDEX_DB_ENV, db);
+        let outcome = run();
+        match previous {
+            Some(value) => std::env::set_var(crate::fs_index::FS_INDEX_DB_ENV, value),
+            None => std::env::remove_var(crate::fs_index::FS_INDEX_DB_ENV),
+        }
+        outcome
     }
 
     fn batch_read_git_available() -> bool {
@@ -1328,6 +1413,80 @@ mod tests {
         assert_eq!(results[1]["ok"], true);
         let content = results[1]["data"]["content"].as_str().unwrap();
         assert!(content.contains("alpha"));
+    }
+
+    #[test]
+    fn batch_read_runs_wave_two_read_only_tools_and_restricts_fs_index() {
+        let dir = TestDir::new("batch-read-wave2");
+        let policy = dir.policy();
+        fs::write(dir.path().join("alpha.rs"), "needle\n").unwrap();
+        fs::write(dir.path().join("beta.txt"), "other\n").unwrap();
+        let db = dir.path().join("batch-index.db");
+
+        let result = with_index_db(&db, || {
+            batch_read(
+                &policy,
+                &json!({
+                    "ops": [
+                        {
+                            "id": "glob",
+                            "tool": "glob_find",
+                            "args": {
+                                "pattern": "*.rs",
+                                "path": path_string(dir.path()),
+                                "use_index": "off"
+                            }
+                        },
+                        {
+                            "id": "grep",
+                            "tool": "grep_search",
+                            "args": {
+                                "pattern": "needle",
+                                "path": path_string(dir.path()),
+                                "format": "json"
+                            }
+                        },
+                        {
+                            "id": "index",
+                            "tool": "fs_index",
+                            "args": { "action": "status" }
+                        },
+                        {
+                            "id": "refresh",
+                            "tool": "fs_index",
+                            "args": { "action": "refresh" }
+                        }
+                    ],
+                    "time_budget_ms": 10_000,
+                    "max_total_chars": 200_000
+                }),
+            )
+            .unwrap()
+        });
+
+        assert_eq!(result["total"], 4);
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+
+        assert_eq!(results[0]["id"], "glob");
+        assert_eq!(results[0]["ok"], true);
+        let files = results[0]["data"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].as_str().unwrap().ends_with("alpha.rs"));
+
+        assert_eq!(results[1]["id"], "grep");
+        assert_eq!(results[1]["ok"], true);
+        assert_eq!(results[1]["data"]["count"], 1);
+
+        assert_eq!(results[2]["id"], "index");
+        assert_eq!(results[2]["ok"], true);
+        assert_eq!(results[2]["data"]["action"], "status");
+
+        assert_eq!(results[3]["id"], "refresh");
+        assert_eq!(results[3]["ok"], false);
+        let error = results[3]["error"].as_str().unwrap();
+        assert!(error.contains("only supports action='status'"));
+        assert!(error.contains("refresh"));
     }
 
     #[test]

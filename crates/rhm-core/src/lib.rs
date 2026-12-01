@@ -7,6 +7,7 @@ pub mod media;
 pub mod node_tools;
 pub mod policy;
 pub mod protocol;
+pub mod shares;
 pub mod shell_tools;
 pub mod tools;
 pub mod win_places;
