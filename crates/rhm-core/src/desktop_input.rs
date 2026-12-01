@@ -1567,7 +1567,17 @@ mod linux_backend {
         for name in &names {
             let keysym =
                 key_name_to_keysym(name).ok_or_else(|| format!("unknown key name: {name:?}"))?;
-            let (keycode, needs_shift) = keyboard.lookup(keysym).ok_or_else(|| {
+            // Single printable characters are resolved through `lookup_char`
+            // so shifted forms ("A", "!") still work when column 1 is omitted.
+            let trimmed = name.trim();
+            let mut chars = trimmed.chars();
+            let resolved = match (chars.next(), chars.next()) {
+                (Some(character), None) if !character.is_control() => {
+                    keyboard.lookup_char(character)
+                }
+                _ => keyboard.lookup(keysym),
+            };
+            let (keycode, needs_shift) = resolved.ok_or_else(|| {
                 format!("key {name:?} is not present in the X11 keyboard mapping")
             })?;
             tokens.push(KeyToken {
@@ -1709,7 +1719,10 @@ mod linux_backend {
             let keycodes = self.max_keycode as usize - self.min_keycode as usize + 1;
             for offset in 0..keycodes {
                 let base = offset * self.per_keycode;
-                for column in 0..self.per_keycode {
+                // Only Group 1 is relevant here: columns 0/1 are unshifted and
+                // shifted. Higher columns (AltGr/Group 2+) must never be
+                // mistaken for an unshifted key.
+                for column in 0..self.per_keycode.min(2) {
                     if self.keysyms.get(base + column) == Some(&keysym) {
                         let keycode = self.min_keycode + offset as u8;
                         return Some((keycode, column % 2 == 1));
@@ -2037,6 +2050,55 @@ mod linux_backend {
             },
             "elapsed_ms": started.elapsed().as_millis() as u64
         }))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::KeyboardMap;
+
+        fn keyboard_map(keysyms: Vec<u32>, per_keycode: usize, min_keycode: u8) -> KeyboardMap {
+            let max_keycode = min_keycode + (keysyms.len() / per_keycode) as u8 - 1;
+            KeyboardMap {
+                keysyms,
+                per_keycode,
+                min_keycode,
+                max_keycode,
+            }
+        }
+
+        #[test]
+        fn lookup_only_considers_group_one_columns() {
+            let keyboard = keyboard_map(
+                vec![
+                    'a' as u32,
+                    'A' as u32,
+                    'ą' as u32,
+                    'Ą' as u32,
+                    '1' as u32,
+                    '!' as u32,
+                    0,
+                    0,
+                ],
+                4,
+                8,
+            );
+
+            assert_eq!(keyboard.lookup('a' as u32), Some((8, false)));
+            assert_eq!(keyboard.lookup('A' as u32), Some((8, true)));
+            assert_eq!(keyboard.lookup('!' as u32), Some((9, true)));
+            // Group 2 columns must never be reported as unshifted Group 1 keys.
+            assert_eq!(keyboard.lookup('ą' as u32), None);
+            assert_eq!(keyboard.lookup('Ą' as u32), None);
+        }
+
+        #[test]
+        fn lookup_char_falls_back_when_column_one_is_omitted() {
+            let keyboard = keyboard_map(vec!['a' as u32, '1' as u32], 1, 8);
+
+            assert_eq!(keyboard.lookup_char('a'), Some((8, false)));
+            assert_eq!(keyboard.lookup_char('A'), Some((8, true)));
+            assert_eq!(keyboard.lookup_char('!'), Some((9, true)));
+        }
     }
 }
 

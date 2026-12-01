@@ -1,0 +1,113 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
+    let go_dir = manifest_dir.parent().unwrap().parent().unwrap().join("go");
+
+    println!(
+        "cargo:rerun-if-changed={}",
+        go_dir.join("ts_funnel.go").display()
+    );
+    println!("cargo:rerun-if-changed={}", go_dir.join("go.mod").display());
+
+    let mut new_path = env::var("PATH").unwrap_or_default();
+    if target_os == "windows" {
+        new_path = format!("C:\\msys64\\mingw64\\bin;{new_path}");
+    }
+
+    let go_bin = if target_os == "windows" {
+        "C:\\Program Files\\Go\\bin\\go.exe"
+    } else {
+        "go"
+    };
+
+    if target_os == "windows" {
+        // On Windows with x86_64-pc-windows-msvc, static linking a MinGW c-archive
+        // skips GCC's .ctors section so the Go runtime never initializes and CGO calls deadlock.
+        // Building a c-shared DLL ensures MinGW's DllMain initializes the Go runtime cleanly.
+        let dll_path = out_dir.join("tsfunnel.dll");
+        let status = Command::new(go_bin)
+            .current_dir(&go_dir)
+            .env("GOTMPDIR", &out_dir)
+            .env("GOCACHE", &out_dir)
+            .env("GOMODCACHE", &out_dir)
+            .env("TMP", &out_dir)
+            .env("TEMP", &out_dir)
+            .env("PATH", new_path)
+            .env("CGO_ENABLED", "1")
+            .args([
+                "build",
+                "-buildmode=c-shared",
+                "-o",
+                dll_path.to_str().unwrap(),
+                "ts_funnel.go",
+            ])
+            .status()
+            .expect("Failed to execute go compiler");
+
+        if !status.success() {
+            panic!("Failed to build Go shared library (tsfunnel.dll): {status}");
+        }
+
+        // Copy tsfunnel.dll next to target/<profile>/rhm-node.exe so it is portable.
+        if let Some(profile_dir) = out_dir.ancestors().nth(3) {
+            let _ = fs::copy(&dll_path, profile_dir.join("tsfunnel.dll"));
+        }
+
+        // Embed a Windows 10/11 compatibility manifest into rhm-node.exe so
+        // Tailscale's wingoes version check does not panic with
+        // "incoherent Windows version -- missing/outdated manifest?".
+        let manifest_path = out_dir.join("rhm-node.exe.manifest");
+        let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 and Windows 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
+"#;
+        fs::write(&manifest_path, manifest_xml).expect("Failed to write Windows manifest");
+        println!("cargo:rustc-link-arg-bin=rhm-node=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bin=rhm-node=/MANIFESTINPUT:{}",
+            manifest_path.display()
+        );
+
+        println!("cargo:rustc-env=TSFUNNEL_DLL_PATH={}", dll_path.display());
+    } else {
+        let archive_path = out_dir.join("libtsfunnel.a");
+        let status = Command::new(go_bin)
+            .current_dir(&go_dir)
+            .env("GOTMPDIR", &out_dir)
+            .env("GOCACHE", &out_dir)
+            .env("GOMODCACHE", &out_dir)
+            .env("TMP", &out_dir)
+            .env("TEMP", &out_dir)
+            .env("PATH", new_path)
+            .env("CGO_ENABLED", "1")
+            .args([
+                "build",
+                "-buildmode=c-archive",
+                "-o",
+                archive_path.to_str().unwrap(),
+                "ts_funnel.go",
+            ])
+            .status()
+            .expect("Failed to execute go compiler");
+
+        if !status.success() {
+            panic!("Failed to build Go static archive: {status}");
+        }
+
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+        println!("cargo:rustc-link-lib=static=tsfunnel");
+    }
+}

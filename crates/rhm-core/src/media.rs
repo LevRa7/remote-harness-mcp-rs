@@ -1353,7 +1353,6 @@ fn channel_from_mask(pixel: u32, mask: u32) -> u8 {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-
     use super::*;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);

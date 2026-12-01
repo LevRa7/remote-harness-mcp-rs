@@ -6,3 +6,6 @@ Cargo.lock
 .DS_Store
 Thumbs.db
 .dsh-patch-*.yml
+.tsnet-state/
+.mcp_token
+

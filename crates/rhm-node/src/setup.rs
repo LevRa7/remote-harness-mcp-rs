@@ -486,6 +486,7 @@ pub fn render_named_tunnel_config(
     hostname: &str,
     port: u16,
 ) -> String {
+    let credentials_file = yaml_quote(credentials_file);
     format!(
         "tunnel: {tunnel_name}\n\
          credentials-file: {credentials_file}\n\
@@ -495,6 +496,35 @@ pub fn render_named_tunnel_config(
          \x20   service: http://{DEFAULT_LOCAL_HOST}:{port}\n\
          \x20 - service: http_status:404\n"
     )
+}
+
+/// Render a YAML double-quoted scalar. Windows paths, quotes, newlines and
+/// control characters must not be able to break out of the `credentials-file`
+/// value.
+fn yaml_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        match character {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '\u{08}' => quoted.push_str("\\b"),
+            '\u{0C}' => quoted.push_str("\\f"),
+            character if character.is_control() => {
+                if (character as u32) <= 0xFFFF {
+                    quoted.push_str(&format!("\\u{:04x}", character as u32));
+                } else {
+                    quoted.push_str(&format!("\\U{:08x}", character as u32));
+                }
+            }
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Directory holding cloudflared state. `CLOUDFLARED_HOME` is honored for tests
@@ -519,6 +549,7 @@ pub fn cloudflared_config_path(port: u16) -> PathBuf {
 /// Extract the assigned `https://*.trycloudflare.com` URL from cloudflared output.
 pub fn extract_quick_tunnel_url(output: &str) -> Option<String> {
     const MARKER: &str = "https://";
+    const SUFFIX: &str = ".trycloudflare.com";
     let mut search_from = 0;
 
     while search_from < output.len() {
@@ -539,7 +570,7 @@ pub fn extract_quick_tunnel_url(output: &str) -> Option<String> {
             .next()
             .unwrap_or_default();
         let lower = authority.to_ascii_lowercase();
-        if lower == "trycloudflare.com" || lower.ends_with(".trycloudflare.com") {
+        if lower.len() > SUFFIX.len() && lower.ends_with(SUFFIX) {
             return Some(format!("https://{authority}"));
         }
         search_from = start + MARKER.len();
@@ -1005,14 +1036,13 @@ fn common_warnings(options: &SetupOptions) -> Vec<String> {
 }
 
 fn normalize_hostname(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = raw.to_ascii_lowercase();
     let without_scheme = if lower.starts_with("https://") {
-        &trimmed["https://".len()..]
+        &raw["https://".len()..]
     } else if lower.starts_with("http://") {
-        &trimmed["http://".len()..]
+        &raw["http://".len()..]
     } else {
-        trimmed
+        raw
     };
     let hostname = without_scheme.trim_end_matches('/');
     if hostname.is_empty() {
@@ -1030,6 +1060,12 @@ fn normalize_hostname(raw: &str) -> Result<String> {
     }
     let hostname = hostname.trim_end_matches('.');
     if hostname.is_empty() {
+        bail!("invalid public hostname: {raw}");
+    }
+    if !hostname
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-'))
+    {
         bail!("invalid public hostname: {raw}");
     }
     Ok(hostname.to_string())
@@ -1259,6 +1295,29 @@ mod tests {
     }
 
     #[test]
+    fn hostname_normalization_rejects_non_dns_characters() {
+        for invalid in [
+            "mcp.example.com\"",
+            "mcp.example.com'",
+            "mcp.example.com[",
+            "mcp.example.com]",
+            "mcp example.com",
+            "mcp.example.com\nnext",
+            "mcp.example.com\t",
+            "mcp.example.com\0",
+            " mcp.example.com",
+            "mcp.example.com ",
+            "mcp.example.com/evil",
+            "[::1]",
+        ] {
+            assert!(
+                normalize_hostname(invalid).is_err(),
+                "accepted invalid hostname {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
     fn cloudflare_quick_tunnel_uses_the_exact_no_autoupdate_command() {
         let result =
             setup_cloudflare_no_auth(&options(ExposureMode::CloudflareNoAuth, None), true).unwrap();
@@ -1309,6 +1368,30 @@ mod tests {
     }
 
     #[test]
+    fn yaml_quoting_escapes_windows_paths_and_special_characters() {
+        assert_eq!(
+            yaml_quote("C:\\Users\\me\\creds.json"),
+            "\"C:\\\\Users\\\\me\\\\creds.json\""
+        );
+        assert_eq!(yaml_quote("a\"b"), "\"a\\\"b\"");
+        assert_eq!(yaml_quote("line1\nline2"), "\"line1\\nline2\"");
+        assert_eq!(yaml_quote("tab\there"), "\"tab\\there\"");
+    }
+
+    #[test]
+    fn named_tunnel_config_quotes_the_credentials_file() {
+        let rendered = render_named_tunnel_config(
+            "rhm-node-8096",
+            "C:\\Users\\me\\creds file.json",
+            "mcp.example.com",
+            8096,
+        );
+        assert!(rendered
+            .contains("credentials-file: \"C:\\\\Users\\\\me\\\\creds file.json\"\n"));
+        assert!(rendered.contains("ingress:\n"));
+    }
+
+    #[test]
     fn token_is_never_put_in_the_no_auth_client_config() {
         let mut options = options(ExposureMode::CloudflareNoAuth, None);
         options.token = Some("super-secret".to_string());
@@ -1331,6 +1414,18 @@ mod tests {
             Some("https://calm-river-1234.trycloudflare.com")
         );
         assert!(extract_quick_tunnel_url("https://example.com").is_none());
+    }
+
+    #[test]
+    fn quick_tunnel_url_requires_a_real_subdomain() {
+        assert!(extract_quick_tunnel_url("https://trycloudflare.com").is_none());
+        assert!(extract_quick_tunnel_url("https://trycloudflare.com/mcp").is_none());
+        assert!(extract_quick_tunnel_url("https://.trycloudflare.com").is_none());
+        assert_eq!(
+            extract_quick_tunnel_url("https://calm-river-1234.trycloudflare.com")
+                .as_deref(),
+            Some("https://calm-river-1234.trycloudflare.com")
+        );
     }
 
     #[test]

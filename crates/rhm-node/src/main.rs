@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -27,6 +27,8 @@ use uuid::Uuid;
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SESSION_CHANNEL_CAPACITY: usize = 64;
+const MAX_SESSIONS: usize = 256;
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,7 +39,7 @@ const SESSION_CHANNEL_CAPACITY: usize = 64;
 struct Cli {
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
-    #[arg(long, default_value_t = 8096)]
+    #[arg(long, default_value_t = 18096)]
     port: u16,
     #[arg(long, env = "MESH_WORKSPACE")]
     workspace: Option<PathBuf>,
@@ -79,6 +81,13 @@ struct Cli {
     no_auth: bool,
     #[arg(long, env = "MESH_SERVER_NAME")]
     server_name: Option<String>,
+    #[arg(long, default_value_t = false)]
+    funnel: bool,
+    /// Expose the local node via an in-process Cloudflare Quick Tunnel (*.trycloudflare.com).
+    #[arg(long, default_value_t = false)]
+    cloudflare: bool,
+    #[arg(long, default_value = "./.mcp_token")]
+    token_file: PathBuf,
 }
 
 struct SsePayload {
@@ -90,23 +99,44 @@ struct SessionEntry {
     tx: mpsc::Sender<SsePayload>,
     rx: Option<mpsc::Receiver<SsePayload>>,
     streaming: bool,
+    created_at: Instant,
+    last_seen: Instant,
+    generation: u64,
 }
 
 /// Removes an SSE session from the registry when its response stream is dropped.
 struct SessionGuard {
     id: String,
+    generation: u64,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
 }
 
 impl SessionGuard {
-    fn new(id: String, sessions: Arc<Mutex<HashMap<String, SessionEntry>>>) -> Self {
-        Self { id, sessions }
+    fn new(
+        id: String,
+        generation: u64,
+        sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+    ) -> Self {
+        Self {
+            id,
+            generation,
+            sessions,
+        }
     }
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        lock_sessions(&self.sessions).remove(&self.id);
+        let mut sessions = lock_sessions(&self.sessions);
+        // Only remove the exact session incarnation this guard represents. A
+        // stale guard must not delete a session that was evicted and recreated
+        // under the same id.
+        if sessions
+            .get(&self.id)
+            .is_some_and(|entry| entry.generation == self.generation)
+        {
+            sessions.remove(&self.id);
+        }
     }
 }
 
@@ -344,19 +374,60 @@ fn session_id_from(headers: &HeaderMap, params: &HashMap<String, String>) -> Opt
         })
 }
 
-/// Create a session (or reuse an existing one) for `initialize`.
+fn next_session_generation() -> u64 {
+    static NEXT_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn prune_stale_sessions(sessions: &mut HashMap<String, SessionEntry>, now: Instant) {
+    // Active streams are never pruned; only idle registry entries expire.
+    sessions.retain(|_, entry| {
+        entry.streaming || now.saturating_duration_since(entry.last_seen) < SESSION_IDLE_TTL
+    });
+}
+
+/// Evict the least-recently-seen non-streaming session. Returns false when
+/// every remaining session is an active stream, which must never be pruned.
+fn evict_oldest_idle_session(sessions: &mut HashMap<String, SessionEntry>) -> bool {
+    let oldest = sessions
+        .iter()
+        .filter(|(_, entry)| !entry.streaming)
+        .min_by_key(|(_, entry)| (entry.last_seen, entry.created_at))
+        .map(|(id, _)| id.clone());
+    match oldest {
+        Some(id) => sessions.remove(&id).is_some(),
+        None => false,
+    }
+}
+
+/// Create a session (or reuse an existing server-issued one) for `initialize`.
+///
+/// A client-supplied `Mcp-Session-Id` is only honored when the server already
+/// knows it. Any other value is discarded and replaced with a fresh UUID v4 so
+/// callers cannot fixate or guess a brand-new session id.
 fn ensure_session(state: &AppState, preferred: Option<String>) -> String {
     let mut sessions = lock_sessions(&state.sessions);
-    if let Some(id) = preferred.as_deref().filter(|id| sessions.contains_key(*id)) {
-        return id.to_string();
+    let now = Instant::now();
+
+    prune_stale_sessions(&mut sessions, now);
+
+    if let Some((id, entry)) = preferred
+        .as_deref()
+        .and_then(|id| sessions.get_mut(id).map(|entry| (id.to_string(), entry)))
+    {
+        entry.last_seen = now;
+        return id;
     }
 
-    let mut id = preferred
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(new_session_id);
-    while sessions.contains_key(&id) {
-        id = new_session_id();
-    }
+    while sessions.len() >= MAX_SESSIONS && evict_oldest_idle_session(&mut sessions) {}
+
+    let id = loop {
+        let candidate = new_session_id();
+        if !sessions.contains_key(&candidate) {
+            break candidate;
+        }
+    };
 
     let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
     sessions.insert(
@@ -365,6 +436,9 @@ fn ensure_session(state: &AppState, preferred: Option<String>) -> String {
             tx,
             rx: Some(rx),
             streaming: false,
+            created_at: now,
+            last_seen: now,
+            generation: next_session_generation(),
         },
     );
     id
@@ -383,8 +457,8 @@ fn attach_sse(
     ),
     StatusCode,
 > {
-    let (id, tx, rx) = if let Some(id) = preferred.filter(|id| !id.is_empty()) {
-        let (tx, rx) = {
+    let (id, tx, rx, generation) = if let Some(id) = preferred.filter(|id| !id.is_empty()) {
+        let (tx, rx, generation) = {
             let mut sessions = lock_sessions(&state.sessions);
             let Some(entry) = sessions.get_mut(&id) else {
                 return Err(StatusCode::NOT_FOUND);
@@ -393,11 +467,14 @@ fn attach_sse(
                 return Err(StatusCode::CONFLICT);
             };
             entry.streaming = true;
-            (entry.tx.clone(), rx)
+            entry.last_seen = Instant::now();
+            (entry.tx.clone(), rx, entry.generation)
         };
-        (id, tx, rx)
+        (id, tx, rx, generation)
     } else {
         let id = new_session_id();
+        let now = Instant::now();
+        let generation = next_session_generation();
         let (tx, rx) = {
             let mut sessions = lock_sessions(&state.sessions);
             let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
@@ -407,14 +484,17 @@ fn attach_sse(
                     tx: tx.clone(),
                     rx: None,
                     streaming: true,
+                    created_at: now,
+                    last_seen: now,
+                    generation,
                 },
             );
             (tx, rx)
         };
-        (id, tx, rx)
+        (id, tx, rx, generation)
     };
 
-    let guard = SessionGuard::new(id.clone(), Arc::clone(&state.sessions));
+    let guard = SessionGuard::new(id.clone(), generation, Arc::clone(&state.sessions));
     Ok((id, tx, rx, guard))
 }
 
@@ -534,6 +614,22 @@ struct RpcOutcome {
     session_id: Option<String>,
 }
 
+/// Build the arguments for a remote MCP `tools/call`.
+///
+/// The transport is the trust boundary: `_origin` is always overwritten with
+/// `"mcp"` so an HTTP caller can never impersonate a local operator and lift
+/// the restrictions enforced by `node_control`.
+fn remote_tool_arguments(params: &Value) -> Value {
+    let mut arguments = match params.get("arguments") {
+        Some(Value::Object(object)) => Value::Object(object.clone()),
+        _ => json!({}),
+    };
+    if let Some(object) = arguments.as_object_mut() {
+        object.insert("_origin".to_string(), json!("mcp"));
+    }
+    arguments
+}
+
 fn dispatch_rpc(
     state: &AppState,
     request: JsonRpcRequest,
@@ -577,11 +673,7 @@ fn dispatch_rpc(
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let arguments = params
-                .get("arguments")
-                .filter(|value| !value.is_null())
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let arguments = remote_tool_arguments(&params);
             let result = tools::call_tool_with_policy_lock(state.policy.as_ref(), name, &arguments);
             JsonRpcResponse::ok(id, mcp_call_tool_result_for(name, result))
         }
@@ -643,6 +735,25 @@ fn mcp_call_tool_result_for(tool_name: &str, result: Result<Value, String>) -> V
         Err(message) => (json!({ "error": message }), true),
     };
 
+    // `read_media` (and similar tools) already build spec-shaped MCP content
+    // blocks. Forward them as-is instead of hiding images inside a JSON string.
+    let preformed_content = value
+        .get("content")
+        .and_then(Value::as_array)
+        .filter(|blocks| {
+            !blocks.is_empty()
+                && blocks
+                    .iter()
+                    .all(|block| block.get("type").and_then(Value::as_str).is_some())
+        })
+        .cloned();
+    if let Some(content) = preformed_content {
+        return json!({
+            "content": content,
+            "isError": is_error,
+        });
+    }
+
     let text = serde_json::to_string(&value).unwrap_or_else(|error| {
         format!("{{\"error\":\"failed to serialize tool result: {error}\"}}")
     });
@@ -677,6 +788,30 @@ fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+fn with_mcp_suffix(base_name: &str) -> String {
+    let trimmed = base_name.trim();
+    if trimmed.to_ascii_lowercase().ends_with("-mcp") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}-mcp")
+    }
+}
+
+fn load_or_create_token(path: &std::path::Path) -> anyhow::Result<String> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let token = Uuid::new_v4().to_string();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, format!("{token}\n"))?;
+    Ok(token)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -697,13 +832,30 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(server_name) = cli.server_name {
         policy.server_name = server_name;
+    } else {
+        policy.server_name = with_mcp_suffix(&policy.server_name);
     }
 
     // Utility tools (`mesh_status`, `system_vitals`, ...) keep a process-wide
     // view too; `node_control` keeps it in sync with the shared request policy.
     node_tools::initialize_node_state(policy.clone());
+    let server_name = policy.server_name.clone();
 
-    let state = AppState::new(policy, cli.token, cli.no_auth);
+    let explicit_token = cli
+        .token
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty());
+    let effective_token = if cli.no_auth {
+        None
+    } else if explicit_token.is_some() {
+        explicit_token
+    } else if cli.funnel {
+        Some(load_or_create_token(&cli.token_file)?)
+    } else {
+        None
+    };
+
+    let state = AppState::new(policy, effective_token.clone(), cli.no_auth);
     let auth_mode = if state.no_auth {
         "no-auth"
     } else if state.token.is_some() {
@@ -714,9 +866,55 @@ async fn main() -> anyhow::Result<()> {
     let app = build_router(state);
 
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
-    tracing::info!(%addr, auth = auth_mode, "rhm-node listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    tracing::info!(
+        %addr,
+        auth = auth_mode,
+        server = %server_name,
+        funnel = cli.funnel,
+        cloudflare = cli.cloudflare,
+        "rhm-node listening"
+    );
+
+    if cli.funnel {
+        let funnel_token = effective_token.as_deref().unwrap_or("");
+        tracing::info!(
+            hostname = %server_name,
+            port = cli.port,
+            token_file = %cli.token_file.display(),
+            "starting Tailscale Funnel via tsnet (watch output for login URL if not yet authorized)"
+        );
+        if !funnel_token.is_empty() {
+            println!("Security Token (Bearer): {funnel_token}");
+        }
+        rhm_node::tailscale_ffi::spawn_funnel(&server_name, "", cli.port, funnel_token);
+    }
+
+    let cf_handle = if cli.cloudflare {
+        tracing::info!(
+            port = cli.port,
+            "starting in-process Cloudflare Quick Tunnel (QUIC + capnp-RPC, no cloudflared binary)"
+        );
+        let handle = cloudflare_quick_tunnel::QuickTunnelManager::new(cli.port)
+            .start()
+            .await?;
+        tracing::info!(
+            url = %handle.url,
+            edge = %handle.location,
+            "Cloudflare Quick Tunnel active"
+        );
+        println!("Cloudflare Quick Tunnel URL: {}", handle.url);
+        println!("Cloudflare MCP Endpoint: {}/mcp", handle.url);
+        Some(handle)
+    } else {
+        None
+    };
+
+    let serve_result = axum::serve(listener, app).await;
+    if let Some(handle) = cf_handle {
+        let _ = handle.shutdown().await;
+    }
+    serve_result?;
     Ok(())
 }
 
@@ -846,6 +1044,29 @@ mod tests {
     }
 
     #[test]
+    fn preformed_image_content_blocks_are_forwarded_intact() {
+        let image = json!({
+            "type": "image",
+            "data": "aGVsbG8=",
+            "mimeType": "image/png"
+        });
+        let text = json!({ "type": "text", "text": "a media header" });
+        let result = mcp_call_tool_result_for(
+            "read_media",
+            Ok(json!({
+                "ok": true,
+                "kind": "image",
+                "content": [image.clone(), text.clone()]
+            })),
+        );
+
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["content"], json!([image, text]));
+        assert_eq!(result["content"][0]["type"], "image");
+        assert_eq!(result["content"][0]["mimeType"], "image/png");
+    }
+
+    #[test]
     fn initialize_returns_mcp_server_info_and_a_session_id() {
         let state = AppState::new(NodePolicy::default(), None, true);
         let outcome = dispatch_rpc(
@@ -872,6 +1093,123 @@ mod tests {
             json!(NodePolicy::default().server_name)
         );
         assert!(!outcome.session_id.unwrap().is_empty());
+    }
+
+    #[test]
+    fn initialize_rejects_client_supplied_session_fixation() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let fixed_id = "client-fixed-session";
+        let outcome = dispatch_rpc(
+            &state,
+            request(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "0" }
+                }
+            })),
+            Some(fixed_id.to_string()),
+        );
+
+        let session_id = outcome.session_id.expect("session id");
+        assert_ne!(session_id, fixed_id);
+        assert!(Uuid::parse_str(&session_id).is_ok());
+        assert!(!lock_sessions(&state.sessions).contains_key(fixed_id));
+    }
+
+    #[test]
+    fn initialize_reuses_an_existing_server_issued_session() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let existing = ensure_session(&state, None);
+        let outcome = dispatch_rpc(
+            &state,
+            request(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "0" }
+                }
+            })),
+            Some(existing.clone()),
+        );
+
+        assert_eq!(outcome.session_id.as_deref(), Some(existing.as_str()));
+    }
+
+    #[test]
+    fn ensure_session_evicts_the_oldest_idle_session_at_the_cap() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let oldest = ensure_session(&state, None);
+        {
+            let mut sessions = lock_sessions(&state.sessions);
+            let entry = sessions.get_mut(&oldest).expect("oldest session");
+            entry.last_seen = Instant::now() - Duration::from_secs(60);
+        }
+
+        for _ in 0..MAX_SESSIONS {
+            let _ = ensure_session(&state, None);
+        }
+
+        let sessions = lock_sessions(&state.sessions);
+        assert_eq!(sessions.len(), MAX_SESSIONS);
+        assert!(!sessions.contains_key(&oldest));
+    }
+
+    #[test]
+    fn ensure_session_prunes_idle_sessions_past_the_ttl() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let stale = ensure_session(&state, None);
+        {
+            let mut sessions = lock_sessions(&state.sessions);
+            let entry = sessions.get_mut(&stale).expect("stale session");
+            entry.last_seen = Instant::now() - SESSION_IDLE_TTL - Duration::from_secs(1);
+        }
+
+        let fresh = ensure_session(&state, Some(stale.clone()));
+        let sessions = lock_sessions(&state.sessions);
+        assert_ne!(fresh, stale);
+        assert!(!sessions.contains_key(&stale));
+        assert!(sessions.contains_key(&fresh));
+        assert_eq!(sessions.len(), 1);
+    }
+
+    #[test]
+    fn stale_session_guard_does_not_remove_a_recreated_session() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let (id, _tx, _rx, guard) = attach_sse(&state, None).expect("open session");
+
+        let replacement_generation = {
+            let mut sessions = lock_sessions(&state.sessions);
+            sessions.remove(&id);
+            let (tx, rx) = tokio::sync::mpsc::channel(SESSION_CHANNEL_CAPACITY);
+            let generation = next_session_generation();
+            let now = Instant::now();
+            sessions.insert(
+                id.clone(),
+                SessionEntry {
+                    tx,
+                    rx: Some(rx),
+                    streaming: false,
+                    created_at: now,
+                    last_seen: now,
+                    generation,
+                },
+            );
+            generation
+        };
+
+        drop(guard);
+        let sessions = lock_sessions(&state.sessions);
+        assert_eq!(
+            sessions.get(&id).map(|entry| entry.generation),
+            Some(replacement_generation)
+        );
     }
 
     #[test]
@@ -936,10 +1274,13 @@ mod tests {
     }
 
     #[test]
-    fn node_control_mode_persists_across_requests() {
+    fn remote_node_control_cannot_spoof_a_local_origin() {
         let directory = TestDir::new();
+        let nested = directory.path().join("nested");
+        fs::create_dir_all(&nested).expect("create nested directory");
         let state = test_state(directory.path());
 
+        // A remote call may tighten the node to read-only.
         let read_only = call_tool_rpc(
             &state,
             "node_control",
@@ -948,13 +1289,42 @@ mod tests {
         assert_eq!(read_only["isError"], false, "{read_only}");
         assert!(lock_policy(&state.policy).read_only);
 
-        let full = call_tool_rpc(
+        // The transport overwrites a forged `_origin`, so a remote caller can
+        // never use it to lift read-only mode.
+        let spoofed = call_tool_rpc(
             &state,
             "node_control",
-            json!({ "action": "mode", "mode": "full" }),
+            json!({ "action": "mode", "mode": "full", "_origin": "local" }),
         );
-        assert_eq!(full["isError"], false, "{full}");
-        assert!(!lock_policy(&state.policy).read_only);
+        assert_eq!(spoofed["isError"], true, "{spoofed}");
+        assert!(lock_policy(&state.policy).read_only);
+
+        // Remote-safe control actions still work.
+        let cd = call_tool_rpc(
+            &state,
+            "node_control",
+            json!({ "action": "cd", "path": nested.to_string_lossy() }),
+        );
+        assert_eq!(cd["isError"], false, "{cd}");
+    }
+
+    #[test]
+    fn remote_tool_arguments_always_stamp_mcp_origin() {
+        for params in [
+            json!({}),
+            json!({ "arguments": null }),
+            json!({ "arguments": { "_origin": "local", "action": "status" } }),
+            json!({ "arguments": "not-an-object" }),
+        ] {
+            let arguments = remote_tool_arguments(&params);
+            assert!(arguments.is_object(), "{arguments}");
+            assert_eq!(arguments["_origin"], "mcp", "{arguments}");
+        }
+
+        let stamped = remote_tool_arguments(&json!({
+            "arguments": { "_origin": "local", "action": "status" }
+        }));
+        assert_eq!(stamped["action"], "status");
     }
 
     #[test]
@@ -1063,5 +1433,55 @@ mod tests {
         assert_eq!(cli.token.as_deref(), Some("secret"));
         assert!(cli.no_auth);
         assert_eq!(cli.server_name.as_deref(), Some("node-a"));
+        assert!(!cli.funnel);
+        assert_eq!(cli.token_file, PathBuf::from("./.mcp_token"));
+    }
+
+    #[test]
+    fn cli_parses_funnel_and_token_file_flags() {
+        let cli = Cli::try_parse_from([
+            "rhm-node",
+            "--port",
+            "18096",
+            "--funnel",
+            "--token-file",
+            "custom.token",
+        ])
+        .expect("parse funnel CLI flags");
+
+        assert_eq!(cli.port, 18096);
+        assert!(cli.funnel);
+        assert_eq!(cli.token_file, PathBuf::from("custom.token"));
+    }
+
+    #[test]
+    fn load_or_create_token_persists_across_calls() {
+        let dir = TestDir::new();
+        let token_path = dir.path().join("nested").join(".mcp_token");
+        let first = load_or_create_token(&token_path).expect("create token");
+        assert!(!first.is_empty());
+        let second = load_or_create_token(&token_path).expect("reload token");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn with_mcp_suffix_always_appends_once() {
+        assert_eq!(with_mcp_suffix("MateBook16"), "MateBook16-mcp");
+        assert_eq!(with_mcp_suffix("matebook16-mcp"), "matebook16-mcp");
+        assert_eq!(with_mcp_suffix("MateBook16-MCP"), "MateBook16-MCP");
+    }
+
+    #[test]
+    fn cli_default_port_avoids_legacy_8096() {
+        let cli = Cli::try_parse_from(["rhm-node"]).expect("parse default CLI");
+        assert_eq!(cli.port, 18096);
+        assert!(!cli.cloudflare);
+    }
+
+    #[test]
+    fn cli_parses_cloudflare_flag() {
+        let cli = Cli::try_parse_from(["rhm-node", "--cloudflare"]).expect("parse --cloudflare");
+        assert!(cli.cloudflare);
+        assert!(!cli.funnel);
     }
 }
