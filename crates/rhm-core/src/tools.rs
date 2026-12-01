@@ -2,10 +2,12 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
+use crate::desktop_input;
 use crate::fs_index;
 use crate::fs_search;
 use crate::fs_tools;
 use crate::git_tools;
+use crate::media;
 use crate::node_tools;
 use crate::policy::NodePolicy;
 use crate::protocol::ToolDefinition;
@@ -134,6 +136,16 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     tools.extend(fs_index::fs_index_tool_definitions());
     tools.extend(node_tools::node_tool_definitions());
     tools.extend(win_places::win_places_tool_definitions());
+    if desktop_input::is_desktop_input_available() {
+        tools.extend(desktop_input::desktop_input_tool_definitions());
+    }
+    let has_display = media::has_graphical_display();
+    for def in media::media_tool_definitions() {
+        if def.name == "screen_capture" && !has_display {
+            continue;
+        }
+        tools.push(def);
+    }
     tools
 }
 
@@ -176,6 +188,9 @@ pub fn call_tool_with_policy_lock(
         "system_vitals" => tool_response(node_tools::system_vitals(args)),
         "schedule" => tool_response(node_tools::schedule(args)),
         "win_places" => tool_response(win_places::win_places(args)),
+        "desktop_input" => tool_response(desktop_input::desktop_input(&policy, args)),
+        "screen_capture" => tool_response(media::screen_capture(&policy, args)),
+        "read_media" => tool_response(media::read_media(&policy, args)),
         _ => Err(format!("unknown tool: {name}")),
     }
 }

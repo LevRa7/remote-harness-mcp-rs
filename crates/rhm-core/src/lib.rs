@@ -1,7 +1,9 @@
+pub mod desktop_input;
 pub mod fs_index;
 pub mod fs_search;
 pub mod fs_tools;
 pub mod git_tools;
+pub mod media;
 pub mod node_tools;
 pub mod policy;
 pub mod protocol;

@@ -4,6 +4,15 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+### 2026-12-02 — Wave 3 Complete + Live WSL2 (Xvfb + Openbox) X11 Verification (136 tests on Win & Linux)
+- **Ported & wired** cross-platform Computer Use & Media into `rhm-core` (**25 MCP tools total**):
+  - `desktop_input.rs`: native Win32 `SendInput`/`SetCursorPos` + COM `IUIAutomation` `get_tree` on Windows, AND pure-Rust X11 `x11rb` + `XTEST` + window tree `get_tree` on Linux (zero C deps).
+  - `media.rs`: native Win32 GDI `BitBlt` (Windows) and X11 `get_image` (Linux) `screen_capture` (in-memory PNG/JPEG resize + v0.7.6 `elapsed_ms`) + `read_media`.
+- **Upgraded** `crates/rhm-node/src/main.rs` (Streamable HTTP + SSE, live `Arc<Mutex<NodePolicy>>`, `--token`/`--no-auth`, v0.7.6 `job_output` `isError` rule) and added `crates/rhm-node/src/setup.rs` (Cloudflare Tunnel no-auth, release/SHA256SUMS checker).
+- **Verified on Windows 11**: **136/136 `rhm-core` tests pass**, `cargo clippy -p rhm-core --all-targets -- -D warnings` = **0 warnings**.
+- **Verified live on WSL2 (`Debian13Store`) with `Xvfb :99` + `openbox` WM + `xterm`** (`scripts/test-wsl-wm.sh`): **136/136 `rhm-core` tests pass on Linux** (including live X11 `desktop_input` + `screen_capture`); caught and fixed an async X11 `flush` vs `sync` race in `move_pointer`.
+- **Completed** Wave 2 Native Verifier audit (`NEEDS_FIX`): confirmed all Phase 1.2c fixes passed; logged 3 blockers (`glob_find` `use_index` wiring, `batch_read` Wave 2 allowlist, `NODE_STATE` vs `policy_lock` + `paused` enforcement) for Phase 2.3b.
+
 ### 2026-12-02 — Parallel Wave 2 Complete: Search, FTS5 Index, Node Tools, Win Places & v0.7.6 Parity (115 tests)
 - **Completed** Phase 1.2c fixes: process-tree kill on timeout/`job_kill` (`shell_tools.rs`), bounded capture + 20s timeout + `core.hooksPath=NUL` (`git_tools.rs`), `job_output` stderr pagination, and v0.7.6 `batch_read` allowlist (`git_status`, `git_diff`, `job_list`, `job_output` with `wait_ms=0`).
 - **Ported & wired** 4 new modules into `rhm-core` (22 MCP tools total):

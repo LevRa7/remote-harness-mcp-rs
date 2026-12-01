@@ -23,21 +23,24 @@
 ## Phase 2 — High-Speed Search & FTS5 Index (`rhm-core`)
 - [x] **2.1 Parallel Search** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/fs_search.rs` (`glob_find` & `grep_search` via `ignore` + `globset` + `grep-regex` + `grep-searcher`)
 - [x] **2.2 SQLite FTS5 Index** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/fs_index.rs` (`rusqlite` bundled + v0.7.6 auto-prune, `stale: true`, `MESH_FS_INDEX_DB`)
-- [ ] **2.3 Phase 2 Native Verification**
+- [x] **2.3 Wave 2 Native Verification** (`native-verifier`): verdict `NEEDS_FIX` — 1.2c fixes PASSED; 3 blockers logged (`glob_find` `use_index` wiring, `batch_read` Wave 2 allowlist, `NODE_STATE` vs `policy_lock` + `paused` enforcement)
+- [ ] **2.3b Fix Wave 2 Native Verifier Findings** (`dsh:deepseek-v4.1-flash`, `high`)
 
 ## Phase 3 — Standalone HTTP/SSE MCP Server, Shares & Node Utilities (`rhm-node`)
-- [ ] **3.1 Streamable HTTP + SSE Transport & No-Auth / Token Modes** (`dsh`, `high`)
+- [x] **3.1 Streamable HTTP + SSE Transport, Live `Mutex<NodePolicy>` & v0.7.6 Auto-Profile** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-node/src/main.rs` written (pending Go/gcc in parallel `tsnet` `build.rs` to run `rhm-node` tests)
 - [x] **3.2 Node Control, System Info/Vitals & Schedule** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/node_tools.rs` (v0.7.6 standalone `online: true`, dynamic `cd` workspace sync, POSIX disk & Linux TUN telemetry)
 - [ ] **3.3 `share_file`, `serve_dir`, `share_gdrive`** (`dsh`, `high`)
 - [ ] **3.4 Phase 3 Native Verification**
 
-## Phase 4 — Native Windows Computer Use & Media (`rhm-core`)
-- [ ] **4.1 Native Win32 `desktop_input` + COM UIA `get_tree`** (`dsh`, `high`)
+## Phase 4 — Cross-Platform Computer Use (Windows + Linux X11) & Media (`rhm-core`)
+- [x] **4.1 Cross-Platform `desktop_input`** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/desktop_input.rs` — Windows Win32 `SendInput` + COM `IUIAutomation` `get_tree`, AND Linux pure-Rust X11 `x11rb` XTEST + X11 window tree `get_tree`
 - [x] **4.2a `win_places`** (`dsh:deepseek-v4.1-flash`, `low`): `crates/rhm-core/src/win_places.rs` (v0.7.6 `$*` filter, non-empty drives, XDG + WSL2 `/mnt/[a-z]`)
-- [ ] **4.2b Native DXGI `screen_capture` + `read_media`** (`dsh`, `high`)
-- [ ] **4.3 Phase 4 Native Verification**
+- [x] **4.2b Cross-Platform `screen_capture` (Windows GDI + Linux X11) + `read_media`** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/media.rs` (v0.7.6 `elapsed_ms`, JPEG/PNG resize via `image`); **136/136 `rhm-core` tests pass on Windows, 0 clippy warnings**
+- [x] **4.3 WSL2 (`Debian13Store`) + Xvfb + Openbox Live WM Integration Test** (`scripts/test-wsl-wm.sh`): **136/136 `rhm-core` tests PASS on Linux** (live X11 `desktop_input` `get_cursor`/`move`/`get_tree` + live X11 `screen_capture` under `openbox` + `xterm`; caught and fixed X11 `conn.sync()` race!)
 
-## Phase 5 — Tailscale Funnel & Cloudflare Tunnel Setup, Self-Updater & Releases
-- [ ] **5.1 Tailscale Funnel & Cloudflare Tunnel (no-auth) Setup CLI** (`dsh`, `high`)
+## Phase 5 — Tailscale Funnel (tsnet/CGO) & Cloudflare Tunnel, Self-Updater
+- [/] **5.1 In-Process Tailscale Funnel (tsnet + CGO)** (`dsh`, `high`): Userspace networking proxy via `tsnet` CGO embed
 - [ ] **5.2 Single-Binary Self-Updater & Cross-Platform Release CI** (`dsh`, `low`)
 - [ ] **5.3 Final End-to-End Native Verification**
+
+> **Status:** The primary agent is currently actively working on implementing Phase 5.1 (tsnet + CGO). Please do not overwrite or modify Tailscale-related build systems (`build.rs`, `go/` directory) while this is in progress.
