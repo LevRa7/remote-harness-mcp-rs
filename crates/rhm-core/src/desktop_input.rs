@@ -10,7 +10,9 @@
 //! `get_cursor`, `get_tree`, `move`, `click`, `drag`, `scroll`, `type_text`,
 //! `key_press`, `wait` and `sequence` (at most 25 steps).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(windows, target_os = "linux"))]
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
@@ -63,6 +65,7 @@ impl MouseButton {
         }
     }
 
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     fn as_str(self) -> &'static str {
         match self {
             Self::Left => "left",
@@ -416,6 +419,7 @@ fn click_count(args: &Value) -> Result<u32, String> {
     Ok(count.clamp(1, 3) as u32)
 }
 
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 fn max_tree_items(args: &Value) -> usize {
     let raw = match args.get("max_items") {
         None | Some(Value::Null) => DEFAULT_MAX_TREE_ITEMS as i64,
