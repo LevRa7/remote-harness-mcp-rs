@@ -9,7 +9,7 @@ use clap::Parser;
 use rhm_core::policy::NodePolicy;
 use rhm_core::protocol::{JsonRpcRequest, JsonRpcResponse};
 use rhm_core::tools;
-use serde_json::json;
+use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 use tracing_subscriber::EnvFilter;
 
@@ -75,15 +75,39 @@ async fn mcp_rpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match tools::call_tool(&state.policy, name, &args) {
-                Ok(result) => JsonRpcResponse::ok(req.id, result),
-                Err(msg) => JsonRpcResponse::err(req.id, -32602, msg),
-            }
+            JsonRpcResponse::ok(
+                req.id,
+                mcp_call_tool_result(tools::call_tool(&state.policy, name, &args)),
+            )
         }
         other => JsonRpcResponse::err(req.id, -32601, format!("method not found: {other}")),
     };
 
     Json(response)
+}
+
+/// Wrap a tool result in the MCP `CallToolResult` envelope.
+///
+/// Tool implementations return raw structured JSON; the transport is the single
+/// place that turns it into the spec-mandated content block. A tool-level
+/// `{"error": ...}` value (or a dispatch error) marks the result as `isError`.
+fn mcp_call_tool_result(result: Result<Value, String>) -> Value {
+    let (value, is_error) = match result {
+        Ok(value) => {
+            let is_error = value.get("error").is_some();
+            (value, is_error)
+        }
+        Err(message) => (json!({ "error": message }), true),
+    };
+
+    let text = serde_json::to_string(&value).unwrap_or_else(|error| {
+        format!("{{\"error\":\"failed to serialize tool result: {error}\"}}")
+    });
+
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+    })
 }
 
 #[tokio::main]
@@ -121,4 +145,36 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn content_payload(result: &Value) -> Value {
+        assert_eq!(result["content"][0]["type"], "text");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn successful_tool_results_use_the_call_tool_result_envelope() {
+        let result = mcp_call_tool_result(Ok(json!({ "ok": true, "bytes": 7 })));
+        assert_eq!(result["isError"], false);
+        assert_eq!(content_payload(&result)["bytes"], 7);
+    }
+
+    #[test]
+    fn tool_errors_set_is_error() {
+        let result = mcp_call_tool_result(Ok(json!({ "error": "nope" })));
+        assert_eq!(result["isError"], true);
+        assert_eq!(content_payload(&result)["error"], "nope");
+    }
+
+    #[test]
+    fn dispatch_errors_are_returned_as_tool_errors() {
+        let result = mcp_call_tool_result(Err("unknown tool: missing".to_string()));
+        assert_eq!(result["isError"], true);
+        let payload = content_payload(&result);
+        assert!(payload["error"].as_str().unwrap().contains("unknown tool"));
+    }
 }

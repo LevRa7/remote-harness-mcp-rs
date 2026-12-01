@@ -40,6 +40,10 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// Write `data` atomically: a unique temporary file in the target directory is
 /// flushed, then renamed over `path`.
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
+    atomic_write_with_mode(path, data, None)
+}
+
+fn atomic_write_with_mode(path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), String> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -69,10 +73,35 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let mode = fs::metadata(path)
-                        .map(|metadata| metadata.permissions().mode())
+                    // Explicit caller mode wins; otherwise preserve the mode of
+                    // the file being replaced, as the Python implementation does.
+                    let effective = mode
+                        .or_else(|| {
+                            fs::metadata(path)
+                                .ok()
+                                .map(|metadata| metadata.permissions().mode() & 0o7777)
+                        })
                         .unwrap_or(0o644);
-                    let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(mode));
+                    let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(effective));
+                }
+
+                #[cfg(windows)]
+                {
+                    // Windows only has the read-only attribute. Mirror Python's
+                    // os.chmod() behaviour there so an explicit 0444 request
+                    // still has its documented effect.
+                    if let Some(mode) = mode {
+                        if let Ok(metadata) = fs::metadata(&temporary) {
+                            let mut permissions = metadata.permissions();
+                            permissions.set_readonly((mode & 0o200) == 0);
+                            let _ = fs::set_permissions(&temporary, permissions);
+                        }
+                    }
+                }
+
+                #[cfg(not(any(unix, windows)))]
+                {
+                    let _ = mode;
                 }
 
                 match fs::rename(&temporary, path) {
@@ -89,6 +118,67 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     }
 
     Err("create temp file failed: too many collisions".to_string())
+}
+
+/// Permission bits actually held by `path`, masked to the POSIX `0o777` range.
+///
+/// Windows has no POSIX mode bits, so its read-only attribute is translated to
+/// the mode Python's `os.stat()` reports there (0444 or 0666).
+fn effective_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .ok()
+            .map(|metadata| metadata.permissions().mode() & 0o777)
+    }
+    #[cfg(windows)]
+    {
+        fs::metadata(path).ok().map(|metadata| {
+            if metadata.permissions().readonly() {
+                0o444
+            } else {
+                0o666
+            }
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Parse the `mode` argument: an octal string such as `"0644"` / `"644"` or an
+/// integer, matching the Python tool's `_parse_mode`.
+fn parse_mode(value: Option<&Value>) -> Result<Option<u32>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(_)) => Err("invalid mode".to_string()),
+        Some(Value::Number(number)) => {
+            let raw = number.as_i64().ok_or_else(|| "invalid mode".to_string())?;
+            if raw < 0 {
+                return Err("invalid mode".to_string());
+            }
+            u32::try_from(raw)
+                .map(Some)
+                .map_err(|_| "invalid mode".to_string())
+        }
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Ok(None);
+            }
+            let digits = text
+                .strip_prefix("0o")
+                .or_else(|| text.strip_prefix("0O"))
+                .unwrap_or(text);
+            u32::from_str_radix(digits, 8)
+                .map(Some)
+                .map_err(|_| format!("invalid mode: {text}"))
+        }
+        Some(_) => Err("invalid mode".to_string()),
+    }
 }
 
 fn temporary_path(parent: &Path) -> PathBuf {
@@ -112,6 +202,7 @@ pub fn write_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         Some(_) => return Err("content must be a string".to_string()),
     };
 
+    let requested_mode = parse_mode(args.get("mode"))?;
     let target = policy.resolve_path(&raw_path);
     policy.check_write(&target, Some(&raw_path))?;
 
@@ -134,13 +225,36 @@ pub fn write_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     }
 
     let data = content.as_bytes();
-    atomic_write(&target, data)?;
-    Ok(json!({
+    atomic_write_with_mode(&target, data, requested_mode)?;
+
+    let mut result = json!({
         "ok": true,
         "path": target.to_string_lossy(),
         "bytes": data.len(),
         "sha256": sha256_hex(data),
-    }))
+    });
+
+    if let Some(requested) = requested_mode {
+        let effective = effective_mode(&target);
+        result["mode"] = match effective {
+            Some(mode) => Value::String(format!("0{mode:o}")),
+            None => Value::Null,
+        };
+
+        if cfg!(windows) {
+            result["mode_applied"] = json!(false);
+            result["mode_note"] = json!(
+                "Windows has no POSIX permission bits: chmod only toggles the \
+                 read-only attribute, so the execute bit was not set. Run scripts \
+                 through their interpreter (python script.py) or give them a \
+                 recognised extension (.ps1/.bat/.cmd)."
+            );
+        } else {
+            result["mode_applied"] = json!(effective == Some(requested));
+        }
+    }
+
+    Ok(result)
 }
 
 /// `edit_file` MCP tool implementation (exact byte substring replacement).
@@ -224,9 +338,14 @@ pub fn list_dir(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         entries.push(if is_dir { format!("{name}/") } else { name });
     }
     entries.sort();
+    let count = entries.len();
+    let content = entries.join("\n");
 
     Ok(json!({
-        "content": [{ "type": "text", "text": entries.join("\n") }]
+        "path": target.to_string_lossy(),
+        "entries": entries,
+        "count": count,
+        "content": content,
     }))
 }
 
@@ -247,6 +366,8 @@ pub fn read_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         .and_then(Value::as_u64)
         .map(|value| value as usize);
 
+    let total_lines = content.lines().count();
+    let end_line = end.unwrap_or(total_lines).min(total_lines);
     let lines: Vec<String> = content
         .lines()
         .enumerate()
@@ -255,15 +376,21 @@ pub fn read_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
             if line_number < start {
                 return None;
             }
-            if end.is_some_and(|end| line_number > end) {
+            if line_number > end_line {
                 return None;
             }
             Some(format!("{line_number:>4} | {line}"))
         })
         .collect();
+    let rendered = lines.join("\n");
 
     Ok(json!({
-        "content": [{ "type": "text", "text": lines.join("\n") }]
+        "path": target.to_string_lossy(),
+        "content": rendered,
+        "lines": lines,
+        "start_line": start,
+        "end_line": end_line,
+        "total_lines": total_lines,
     }))
 }
 
@@ -858,6 +985,96 @@ mod tests {
     }
 
     #[test]
+    fn list_dir_and_read_file_return_raw_structured_json() {
+        let dir = TestDir::new("raw-json");
+        let policy = dir.policy();
+        let target = dir.path().join("alpha.txt");
+        fs::write(&target, "alpha\nbeta\n").unwrap();
+
+        let listing = list_dir(&policy, &json!({ "path": path_string(dir.path()) })).unwrap();
+        let entries = listing["entries"].as_array().unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.as_str() == Some("alpha.txt")));
+        assert_eq!(listing["count"], 1);
+        assert!(listing["content"].is_string());
+        assert!(listing["content"].as_array().is_none());
+
+        let file = read_file(&policy, &json!({ "path": path_string(&target) })).unwrap();
+        assert!(file["content"].as_str().unwrap().contains("alpha"));
+        assert_eq!(file["lines"].as_array().unwrap().len(), 2);
+        assert_eq!(file["start_line"], 1);
+        assert_eq!(file["end_line"], 2);
+        assert_eq!(file["total_lines"], 2);
+        assert!(file["content"].as_array().is_none());
+    }
+
+    #[test]
+    fn write_file_rejects_an_invalid_mode() {
+        let dir = TestDir::new("invalid-mode");
+        let policy = dir.policy();
+        let target = dir.path().join("invalid.txt");
+        let mut args = write_args(&target, "data");
+        args["mode"] = json!(true);
+
+        let error = write_file(&policy, &args).unwrap_err();
+        assert!(error.contains("invalid mode"));
+        assert!(!target.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_applies_octal_and_integer_modes_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new("write-mode-unix");
+        let policy = dir.policy();
+        let target = dir.path().join("script.sh");
+
+        let mut args = write_args(&target, "#!/bin/sh\n");
+        args["mode"] = json!("0755");
+        let result = write_file(&policy, &args).unwrap();
+        assert_eq!(result["mode_applied"], true);
+        assert_eq!(result["mode"], "0755");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let mut args = write_args(&target, "data\n");
+        args["mode"] = json!(0o640);
+        let result = write_file(&policy, &args).unwrap();
+        assert_eq!(result["mode_applied"], true);
+        assert_eq!(result["mode"], "0640");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let mut args = write_args(&target, "plain\n");
+        args["mode"] = json!("644");
+        let result = write_file(&policy, &args).unwrap();
+        assert_eq!(result["mode_applied"], true);
+        assert_eq!(result["mode"], "0644");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_file_reports_mode_not_applied_on_windows() {
+        let dir = TestDir::new("write-mode-windows");
+        let policy = dir.policy();
+        let target = dir.path().join("script.sh");
+
+        let mut args = write_args(&target, "#!/bin/sh\n");
+        args["mode"] = json!("0755");
+        let result = write_file(&policy, &args).unwrap();
+        assert_eq!(result["mode_applied"], false);
+        assert!(result["mode"].as_str().is_some());
+        let note = result["mode_note"].as_str().unwrap();
+        assert!(note.contains("execute bit"));
+    }
+
+    #[test]
     fn edit_file_replaces_a_single_occurrence() {
         let dir = TestDir::new("edit-single");
         let policy = dir.policy();
@@ -1070,17 +1287,17 @@ mod tests {
         let results = result["results"].as_array().unwrap();
         assert_eq!(results[0]["id"], "list");
         assert_eq!(results[0]["ok"], true);
-        assert!(results[0]["data"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("alpha.txt"));
+        let entries = results[0]["data"]["entries"].as_array().unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.as_str() == Some("alpha.txt")));
+        let content = results[0]["data"]["content"].as_str().unwrap();
+        assert!(content.contains("alpha.txt"));
 
         assert_eq!(results[1]["id"], "read");
         assert_eq!(results[1]["ok"], true);
-        assert!(results[1]["data"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("alpha"));
+        let content = results[1]["data"]["content"].as_str().unwrap();
+        assert!(content.contains("alpha"));
     }
 
     #[test]

@@ -4,6 +4,12 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+### 2026-12-02 — Phase 1.1b Fixes, Phase 1.2 Integration & Native Audit (71 tests)
+- **Fixed** all 4 Phase 1.1 Native Verifier findings via DSH (`deepseek-v4.1-flash`, `high`): MCP `CallToolResult` envelope with `isError` in `rhm-node`, consecutive `..` handling in `normalize_lexically`, Windows case-insensitive `write_roots` + verbatim prefix normalization, and optional `mode` parameter on `write_file`.
+- **Wired** `shell_tools.rs` (`bash_exec`, `run_job`, `job_list`, `job_output`, `job_kill`) and `git_tools.rs` (`git_status`, `git_diff`) into `rhm-core/src/tools.rs` and removed `crates/rhm-gateway` from the workspace (`ea3db49`).
+- **Verified** `cargo test --workspace` (**71 passed**, 0 failed: 68 in `rhm-core`, 3 in `rhm-node`) and `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings).
+- **Completed** Phase 1.2 Native Verifier audit (`NEEDS_FIX`): logged blocking fixes for process-tree termination on timeout/`job_kill` (`shell_tools.rs`) and bounded capture + timeout (`git_tools.rs`), plus `job_output` stderr pagination and `core.hooksPath=NUL`/`/dev/null`.
+
 ### 2026-12-02 — Scope Update & Phase 1.1 Native Audit
 - **Updated** `docs/PORT_PLAN.md` and `./TASKS.md` to drop the VPS bridge/gateway (`rhm-gateway`) and WebSocket tunnel mode; the Rust port now targets standalone `rhm-node` exposed exclusively via **Tailscale Funnel** or **Cloudflare Tunnel (no auth)**.
 - **Completed** Phase 1.1 implementation (`policy.rs`, `fs_tools.rs`, `tools.rs`, `rhm-node` CLI `--write-root`), replaced temporary `vendor/sha2` with crates.io `sha2 = "0.10.9"` (32/32 tests pass, 0 clippy warnings).

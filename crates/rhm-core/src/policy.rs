@@ -73,6 +73,7 @@ impl NodePolicy {
             } else {
                 self.workspace.join(root)
             };
+            let resolved_root = normalize_lexically(&resolved_root);
             let root = canonicalize_lossy(&resolved_root);
             if path_contains(&root, &target) {
                 return true;
@@ -113,7 +114,19 @@ pub fn normalize_lexically(path: &Path) -> PathBuf {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !result.pop() && !result.has_root() {
+                let (pop_last, push_parent) = {
+                    let last = result.components().next_back();
+                    (
+                        matches!(last, Some(Component::Normal(_))),
+                        matches!(last, None | Some(Component::ParentDir)),
+                    )
+                };
+                if pop_last {
+                    result.pop();
+                } else if push_parent && !result.has_root() {
+                    // Consecutive `..` components must survive normalization:
+                    // popping one with another `..` would silently rewrite
+                    // `../../secret.txt` into `../secret.txt`.
                     result.push("..");
                 }
             }
@@ -164,8 +177,45 @@ fn normalize_git_part(part: &str) -> String {
     cleaned
 }
 
+#[cfg(windows)]
+fn path_contains(root: &Path, candidate: &Path) -> bool {
+    let root: Vec<String> = root.components().map(windows_component_key).collect();
+    let candidate: Vec<String> = candidate.components().map(windows_component_key).collect();
+
+    candidate.len() >= root.len() && candidate[..root.len()] == root[..]
+}
+
+#[cfg(not(windows))]
 fn path_contains(root: &Path, candidate: &Path) -> bool {
     candidate == root || candidate.starts_with(root)
+}
+
+/// Key used for component-wise Windows path containment.
+///
+/// Canonicalization returns `\\?\` verbatim paths while configured write roots
+/// often do not, and Windows filesystems are case-insensitive. Dropping the
+/// verbatim prefix, mapping verbatim UNC paths back to their normal form and
+/// lowercasing every component makes both sides comparable without treating
+/// `C:\foo` and `C:\foobar` as the same parent.
+#[cfg(windows)]
+fn windows_component_key(component: Component<'_>) -> String {
+    match component {
+        Component::Prefix(prefix) => {
+            let raw = prefix.as_os_str().to_string_lossy();
+            let normalized = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{rest}")
+            } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                rest.to_string()
+            } else {
+                raw.into_owned()
+            };
+            normalized.to_lowercase()
+        }
+        Component::RootDir => "\\".to_string(),
+        Component::CurDir => ".".to_string(),
+        Component::ParentDir => "..".to_string(),
+        Component::Normal(part) => part.to_string_lossy().to_lowercase(),
+    }
 }
 
 /// Canonicalize as much of `path` as exists, then append the missing tail. This
@@ -240,6 +290,30 @@ mod tests {
     }
 
     #[test]
+    fn normalize_lexically_preserves_consecutive_parent_components() {
+        assert_eq!(
+            normalize_lexically(Path::new("../../secret.txt")),
+            PathBuf::from("../../secret.txt")
+        );
+        assert_eq!(
+            normalize_lexically(Path::new("a/../../../b")),
+            PathBuf::from("../../b")
+        );
+        assert_eq!(
+            normalize_lexically(Path::new("a/../..")),
+            PathBuf::from("..")
+        );
+    }
+
+    #[test]
+    fn normalize_lexically_does_not_escape_a_root() {
+        let normalized = normalize_lexically(Path::new("/../../secret.txt"));
+        assert!(normalized.has_root());
+        assert!(normalized.ends_with("secret.txt"));
+        assert!(!normalized.to_string_lossy().contains(".."));
+    }
+
+    #[test]
     fn check_write_blocks_read_only_and_git_paths() {
         let read_only = NodePolicy {
             read_only: true,
@@ -274,6 +348,56 @@ mod tests {
             .check_write(Path::new("workspace/outside.txt"), None)
             .unwrap_err();
         assert!(error.contains("outside allowed write roots"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_contains_compares_components_case_insensitively() {
+        assert!(!path_contains(
+            Path::new(r"C:\foo"),
+            Path::new(r"C:\foobar")
+        ));
+        assert!(path_contains(
+            Path::new(r"C:\foo"),
+            Path::new(r"C:\Foo\Bar")
+        ));
+        assert!(path_contains(
+            Path::new(r"C:\foo"),
+            Path::new(r"\\?\C:\FOO\bar")
+        ));
+        assert!(path_contains(
+            Path::new(r"\\?\C:\foo"),
+            Path::new(r"C:\Foo\bar")
+        ));
+        assert!(!path_contains(Path::new(r"C:\foo"), Path::new(r"C:\bar")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_write_roots_accept_case_insensitive_missing_subdirs() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let base = std::env::temp_dir().join(format!(
+            "rhm-policy-write-roots-{}-{unique}",
+            std::process::id()
+        ));
+        let allowed = base.join("Allowed");
+        std::fs::create_dir_all(&allowed).expect("create allowed root");
+
+        let policy = NodePolicy {
+            workspace: base.clone(),
+            write_roots: vec![allowed.clone()],
+            ..NodePolicy::default()
+        };
+        // `allowed` differs in case from the real directory and `Missing` does
+        // not exist yet; canonicalize_lossy preserves that missing tail.
+        let target = base.join("allowed").join("Missing").join("file.txt");
+        let result = policy.check_write(&target, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(result.is_ok(), "expected write root match, got {result:?}");
     }
 
     #[cfg(windows)]

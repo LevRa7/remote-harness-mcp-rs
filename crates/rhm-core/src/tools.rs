@@ -39,7 +39,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "path": { "type": "string" },
                     "content": { "type": "string" },
-                    "create_dirs": { "type": "boolean" }
+                    "create_dirs": { "type": "boolean" },
+                    "mode": {
+                        "type": ["string", "integer"],
+                        "description": "Unix permission bits, as an octal string (e.g. \"0644\") or integer."
+                    }
                 },
                 "required": ["path", "content"],
                 "additionalProperties": false
@@ -216,6 +220,12 @@ mod tests {
 
         assert_eq!(schema("write_file")["required"], json!(["path", "content"]));
         assert_eq!(
+            schema("write_file")["properties"]["mode"]["type"],
+            json!(["string", "integer"])
+        );
+        let write_required = schema("write_file")["required"].as_array().unwrap();
+        assert!(!write_required.contains(&json!("mode")));
+        assert_eq!(
             schema("edit_file")["required"],
             json!(["path", "old_string", "new_string"])
         );
@@ -275,6 +285,17 @@ mod tests {
         assert_eq!(edited["ok"], true);
         assert_eq!(edited["replacements"], 1);
         assert_eq!(fs::read_to_string(&target).unwrap(), "world");
+
+        let listing = call_tool(&policy, "list_dir", &json!({})).unwrap();
+        let entries = listing["entries"].as_array().unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.as_str() == Some("routed.txt")));
+        assert!(listing["content"].is_string());
+
+        let file = call_tool(&policy, "read_file", &json!({ "path": target_text })).unwrap();
+        assert!(file["content"].as_str().unwrap().contains("world"));
+        assert!(file["lines"].is_array());
 
         let read = call_tool(
             &policy,

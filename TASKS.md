@@ -14,10 +14,11 @@
 ## Phase 1 — Core Filesystem, Batch, Shell & Git Tools (`rhm-core`)
 - [x] **1.1 Filesystem & Batch Tools** (`dsh:deepseek-v4.1-flash`, `high`): implemented `write_file`, `edit_file`, `batch_read`, `batch_edit`, `NodePolicy` guards (32/32 tests pass, 0 clippy warnings)
 - [x] **1.1 Native Verification** (`native-verifier`): verdict `NEEDS_FIX` — found 4 parity/correctness bugs (MCP `tools/call` envelope, `normalize_lexically` consecutive `..`, Windows `write_roots` casing/normalization, `write_file` `mode` param)
-- [ ] **1.1b Fix Native Verifier Findings** (`dsh:deepseek-v4.1-flash`, `high`)
-- [/] **1.2a Shell & Job Tools** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/shell_tools.rs`
-- [/] **1.2b Read-Only Git Tools** (`dsh:deepseek-v4.1-flash`, `low`): `crates/rhm-core/src/git_tools.rs`
-- [ ] **1.3 Wire 1.2a/1.2b into `tools.rs`, remove `crates/rhm-gateway`, & Native Verification**
+- [x] **1.1b Fix Native Verifier Findings** (`dsh:deepseek-v4.1-flash`, `high`): all 4 findings fixed (MCP `CallToolResult` envelope + `isError`, `normalize_lexically` `..`, Windows `write_roots` case-insensitivity, `write_file` `mode`); **71/71 tests pass, 0 clippy warnings**
+- [x] **1.2a Shell & Job Tools** (`dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/shell_tools.rs` wired into `tools.rs`
+- [x] **1.2b Read-Only Git Tools** (`dsh:deepseek-v4.1-flash`, `low`): `crates/rhm-core/src/git_tools.rs` wired into `tools.rs`; `crates/rhm-gateway` removed
+- [x] **1.2 Native Verification** (`native-verifier`): verdict `NEEDS_FIX` — 2 blocking issues (process-tree kill in `shell_tools.rs`, bounded output + timeout in `git_tools.rs`) + 2 medium items (`job_output` stderr pagination, `core.hooksPath=NUL`)
+- [ ] **1.2c Fix Phase 1.2 Native Verifier Findings** (`dsh:deepseek-v4.1-flash`, `high`)
 
 ## Phase 2 — High-Speed Search & FTS5 Index (`rhm-core`)
 - [ ] **2.1 Parallel Search** (`dsh`, `high`): `glob_find` & `grep_search` (`ignore` + `grep`)
