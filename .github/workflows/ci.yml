@@ -15,13 +15,47 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install X11 test environment (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb openbox xterm
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test (Linux with Xvfb + openbox)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          Xvfb :99 -screen 0 1280x720x24 -ac >/tmp/xvfb.log 2>&1 &
+          XVFB_PID=$!
+          OB_PID=""
+          XTERM_PID=""
+          cleanup() {
+            [ -n "$XTERM_PID" ] && kill "$XTERM_PID" 2>/dev/null || true
+            [ -n "$OB_PID" ] && kill "$OB_PID" 2>/dev/null || true
+            kill "$XVFB_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sleep 1
+          export DISPLAY=:99
+          openbox >/tmp/openbox.log 2>&1 &
+          OB_PID=$!
+          sleep 1
+          xterm -title "RHM-WM-Test" -geometry 80x24+100+100 -e "sleep 300" >/tmp/xterm.log 2>&1 &
+          XTERM_PID=$!
+          sleep 1
+          cargo test --workspace
       - name: Test
+        if: runner.os != 'Linux'
         run: cargo test --workspace

@@ -1,7 +1,35 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn resolve_go_bin(target_os: &str) -> PathBuf {
+    if let Ok(go_env) = env::var("GO") {
+        let trimmed = go_env.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    let exe_name = if cfg!(windows) { "go.exe" } else { "go" };
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+
+    if target_os == "windows" || cfg!(windows) {
+        let fallback = Path::new(r"C:\Program Files\Go\bin\go.exe");
+        if fallback.is_file() {
+            return fallback.to_path_buf();
+        }
+    }
+
+    PathBuf::from(exe_name)
+}
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -21,11 +49,7 @@ fn main() {
         new_path = format!("C:\\msys64\\mingw64\\bin;{new_path}");
     }
 
-    let go_bin = if target_os == "windows" {
-        "C:\\Program Files\\Go\\bin\\go.exe"
-    } else {
-        "go"
-    };
+    let go_bin = resolve_go_bin(&target_os);
 
     if target_os == "windows" {
         // On Windows with x86_64-pc-windows-msvc, static linking a MinGW c-archive
@@ -109,5 +133,16 @@ fn main() {
 
         println!("cargo:rustc-link-search=native={}", out_dir.display());
         println!("cargo:rustc-link-lib=static=tsfunnel");
+        if target_os == "macos" {
+            println!("cargo:rustc-link-lib=framework=CoreFoundation");
+            println!("cargo:rustc-link-lib=framework=Security");
+            println!("cargo:rustc-link-lib=framework=SystemConfiguration");
+            println!("cargo:rustc-link-lib=resolv");
+        } else if target_os == "linux" {
+            println!("cargo:rustc-link-lib=pthread");
+            println!("cargo:rustc-link-lib=dl");
+            println!("cargo:rustc-link-lib=m");
+            println!("cargo:rustc-link-lib=resolv");
+        }
     }
 }
