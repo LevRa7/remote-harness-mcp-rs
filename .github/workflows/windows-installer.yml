@@ -85,14 +85,14 @@ jobs:
           if ("${{ matrix.cc }}" -ne "") {
             $env:CC = "${{ matrix.cc }}"
           }
-          $argsList = @(
-            "-Target", "${{ matrix.target }}",
-            "-ArchLabel", "${{ matrix.arch }}"
-          )
-          if ("${{ matrix.tsnet }}" -ne "true") {
-            $argsList += "-NoTsnet"
+          $buildParams = @{
+            Target    = "${{ matrix.target }}"
+            ArchLabel = "${{ matrix.arch }}"
           }
-          & .\scripts\build-win-installer.ps1 @argsList
+          if ("${{ matrix.tsnet }}" -ne "true") {
+            $buildParams.NoTsnet = $true
+          }
+          & .\scripts\build-win-installer.ps1 @buildParams
 
       - name: Verify staged artifacts
         shell: pwsh
