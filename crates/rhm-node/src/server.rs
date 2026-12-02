@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -124,6 +125,7 @@ pub struct NodeHandle {
     bearer_token: Option<String>,
     cloudflare_url: Option<String>,
     policy: Arc<Mutex<NodePolicy>>,
+    tool_calls: Arc<AtomicU64>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: JoinHandle<anyhow::Result<()>>,
 }
@@ -161,6 +163,80 @@ impl NodeHandle {
             policy.clone()
         };
         node_tools::initialize_node_state(policy);
+    }
+
+    /// Total number of MCP `tools/call` requests handled by this server instance.
+    pub fn tool_calls_count(&self) -> u64 {
+        self.tool_calls.load(Ordering::Relaxed)
+    }
+
+    /// Update the active workspace path live without restarting the server.
+    pub fn set_workspace(&self, workspace: PathBuf) {
+        let policy = {
+            let mut policy = lock_policy(&self.policy);
+            policy.workspace = workspace;
+            policy.clone()
+        };
+        node_tools::initialize_node_state(policy);
+    }
+
+    /// Pause or resume the node live.
+    pub fn set_paused(&self, paused: bool) {
+        let mut state = node_tools::node_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.paused = paused;
+    }
+
+    /// Toggle whether remote MCP/cabinet callers may mutate node switches.
+    pub fn set_remote_control(&self, enabled: bool) {
+        let mut state = node_tools::node_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.remote_control = enabled;
+    }
+
+    /// Configure container isolation (Docker/Podman sandbox) state live.
+    pub fn set_sandbox(&self, enabled: bool, network: bool) {
+        let workspace = lock_policy(&self.policy).workspace.clone();
+        let mut state = node_tools::node_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.sandbox = if enabled {
+            Some(node_tools::SandboxState {
+                enabled: true,
+                workspace: Some(workspace),
+                runtime: "docker".to_string(),
+                container: String::new(),
+                network,
+            })
+        } else {
+            None
+        };
+    }
+
+    /// Snapshot of the live runtime policy and switches:
+    /// `(read_only, workspace, paused, remote_control, sandbox_enabled, sandbox_network)`.
+    pub fn runtime_snapshot(&self) -> (bool, PathBuf, bool, bool, bool, bool) {
+        let (read_only, workspace) = {
+            let policy = lock_policy(&self.policy);
+            (policy.read_only, policy.workspace.clone())
+        };
+        let state = node_tools::node_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (sandbox_enabled, sandbox_network) = match &state.sandbox {
+            Some(sb) => (sb.enabled, sb.network),
+            None => (false, false),
+        };
+        (
+            read_only,
+            workspace,
+            state.paused,
+            state.remote_control,
+            sandbox_enabled,
+            sandbox_network,
+        )
     }
 
     /// Stop the HTTP server, shut down the Quick Tunnel (if any), and wait for
@@ -261,6 +337,7 @@ pub async fn start_node(
     }
     .to_string();
     let shared_policy = Arc::clone(&state.policy);
+    let tool_calls = Arc::clone(&state.tool_calls);
     let app = build_router(state);
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
@@ -393,6 +470,7 @@ pub async fn start_node(
         bearer_token: effective_token,
         cloudflare_url,
         policy: shared_policy,
+        tool_calls,
         shutdown_tx: Some(shutdown_tx),
         join_handle,
     })
@@ -455,6 +533,7 @@ struct AppState {
     token: Option<Arc<str>>,
     no_auth: bool,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+    tool_calls: Arc<AtomicU64>,
 }
 
 impl AppState {
@@ -468,6 +547,7 @@ impl AppState {
             token,
             no_auth,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            tool_calls: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -976,6 +1056,7 @@ fn dispatch_rpc(
         "ping" => JsonRpcResponse::ok(id, json!({})),
         "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tools::list_tools() })),
         "tools/call" => {
+            state.tool_calls.fetch_add(1, Ordering::Relaxed);
             let name = params
                 .get("name")
                 .and_then(Value::as_str)

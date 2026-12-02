@@ -1,0 +1,1336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Remote Harness MCP</title>
+<style>
+  :root {
+    --bg: #0E1414;
+    --surface: #141C1C;
+    --surface-variant: #1E2929;
+    --surface-elevated: #233030;
+    --primary: #80CBC4;
+    --on-primary: #003733;
+    --primary-container: #00504A;
+    --on-primary-container: #A7F3EB;
+    --secondary: #B1CCC8;
+    --text: #E2ECEA;
+    --text-muted: #8FA8A4;
+    --error: #FFB4AB;
+    --error-container: #6E1A18;
+    --on-error-container: #FFDAD6;
+    --online: #22C55E;
+    --warn: #F59E0B;
+    --offline: #647474;
+    --border: rgba(128, 203, 196, 0.14);
+    --border-strong: rgba(128, 203, 196, 0.28);
+    --radius-lg: 20px;
+    --radius-md: 16px;
+    --radius-sm: 12px;
+    --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+  }
+
+  /* Top App Bar */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 20px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .status-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    background: var(--offline);
+    flex-shrink: 0;
+    transition: background 0.2s ease, box-shadow 0.2s ease;
+  }
+  .status-dot.online {
+    background: var(--online);
+    box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18);
+  }
+  .status-dot.starting, .status-dot.paused {
+    background: var(--warn);
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.18);
+  }
+  .status-dot.error {
+    background: var(--error);
+    box-shadow: 0 0 0 3px rgba(255, 180, 171, 0.2);
+  }
+
+  .brand-title {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+
+  .brand-tag {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--primary);
+    background: rgba(128, 203, 196, 0.1);
+    border: 1px solid var(--border);
+    padding: 2px 7px;
+    border-radius: 999px;
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .nav-tabs {
+    display: inline-flex;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px;
+    gap: 2px;
+  }
+
+  .nav-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 5px 14px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+
+  .nav-tab:hover {
+    color: var(--text);
+  }
+
+  .nav-tab.active {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+  }
+
+  .tab-badge {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: rgba(14, 20, 20, 0.45);
+    color: inherit;
+  }
+
+  /* Scrollable Main Area */
+  .main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 20px 24px;
+  }
+
+  .main::-webkit-scrollbar {
+    width: 8px;
+  }
+  .main::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .main::-webkit-scrollbar-thumb {
+    background: rgba(128, 203, 196, 0.18);
+    border-radius: 999px;
+  }
+  .main::-webkit-scrollbar-thumb:hover {
+    background: rgba(128, 203, 196, 0.32);
+  }
+
+  .view {
+    display: none;
+    max-width: 980px;
+    margin: 0 auto;
+  }
+  .view.active {
+    display: block;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 14px;
+  }
+
+  @media (max-width: 760px) {
+    .grid-2 {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  /* Cards */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
+  }
+
+  .card-hero {
+    background: linear-gradient(135deg, rgba(30, 41, 41, 0.92), rgba(20, 28, 28, 0.98));
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    padding: 18px 20px;
+  }
+
+  .card-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+  }
+
+  .card-title {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--secondary);
+  }
+
+  /* Hero Layout */
+  .hero-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .hero-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .hero-title-line {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+  }
+
+  .status-pill.online {
+    background: rgba(34, 197, 94, 0.14);
+    color: #4ADE80;
+    border-color: rgba(34, 197, 94, 0.3);
+  }
+  .status-pill.paused, .status-pill.starting {
+    background: rgba(245, 158, 11, 0.14);
+    color: #FBBF24;
+    border-color: rgba(245, 158, 11, 0.3);
+  }
+  .status-pill.stopped {
+    background: rgba(143, 168, 164, 0.12);
+    color: var(--text-muted);
+    border-color: rgba(143, 168, 164, 0.22);
+  }
+  .status-pill.error {
+    background: rgba(255, 180, 171, 0.14);
+    color: var(--error);
+    border-color: rgba(255, 180, 171, 0.3);
+  }
+
+  .node-name {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text);
+  }
+
+  .hero-sub {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    flex-wrap: wrap;
+  }
+
+  .usage-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--on-primary-container);
+    background: rgba(0, 80, 74, 0.55);
+    border: 1px solid rgba(128, 203, 196, 0.22);
+    padding: 2px 9px;
+    border-radius: 999px;
+  }
+
+  .hero-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 8px 15px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.08s ease, opacity 0.15s ease;
+    white-space: nowrap;
+  }
+
+  .btn:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .btn-primary {
+    background: var(--primary);
+    color: var(--on-primary);
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: #96D7D1;
+  }
+
+  .btn-tonal {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+  }
+  .btn-tonal:hover:not(:disabled) {
+    background: #00665E;
+  }
+
+  .btn-danger {
+    background: var(--error-container);
+    color: var(--on-error-container);
+  }
+  .btn-danger:hover:not(:disabled) {
+    background: #87211E;
+  }
+
+  .btn-outlined {
+    background: transparent;
+    color: var(--text);
+    border-color: var(--border-strong);
+  }
+  .btn-outlined:hover:not(:disabled) {
+    background: rgba(128, 203, 196, 0.08);
+    border-color: var(--primary);
+  }
+
+  .btn-sm {
+    font-size: 12px;
+    padding: 6px 11px;
+    border-radius: 10px;
+  }
+
+  .btn-icon {
+    padding: 6px 9px;
+    background: transparent;
+    color: var(--text-muted);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .btn-icon:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
+    background: rgba(128, 203, 196, 0.08);
+  }
+
+  /* Banners inside Hero */
+  .banner {
+    margin-top: 12px;
+    padding: 10px 14px;
+    border-radius: var(--radius-sm);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12.5px;
+  }
+  .banner-error {
+    background: rgba(110, 26, 24, 0.55);
+    border: 1px solid rgba(255, 180, 171, 0.35);
+    color: var(--error);
+  }
+  .banner-auth {
+    background: rgba(0, 80, 74, 0.5);
+    border: 1px solid rgba(128, 203, 196, 0.35);
+    color: var(--on-primary-container);
+  }
+
+  .hidden {
+    display: none !important;
+  }
+
+  /* Segmented Control (M3 SingleChoiceSegmentedButtonRow) */
+  .segmented {
+    display: flex;
+    width: 100%;
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--bg);
+  }
+
+  .seg-btn {
+    flex: 1;
+    border: none;
+    border-right: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 8px 10px;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .seg-btn:last-child {
+    border-right: none;
+  }
+
+  .seg-btn:hover:not(:disabled):not(.active) {
+    background: rgba(128, 203, 196, 0.06);
+    color: var(--text);
+  }
+
+  .seg-btn.active {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+    font-weight: 600;
+  }
+
+  .seg-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* Form Fields */
+  .field-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 12px;
+  }
+
+  .field-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  .input-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+
+  .input {
+    width: 100%;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 8px 11px;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    outline: none;
+    transition: border-color 0.15s ease;
+    user-select: text;
+  }
+
+  .input:focus {
+    border-color: var(--primary);
+  }
+
+  .input:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .input-mono {
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+
+  /* M3 Switch Row */
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 12px;
+    margin-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+
+  .toggle-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .toggle-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 44px;
+    height: 24px;
+    flex-shrink: 0;
+  }
+
+  .switch input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+  }
+
+  .slider {
+    position: absolute;
+    inset: 0;
+    background: var(--surface-variant);
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.18s ease, border-color 0.18s ease;
+  }
+
+  .slider::before {
+    content: "";
+    position: absolute;
+    height: 16px;
+    width: 16px;
+    left: 3px;
+    top: 3px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    transition: transform 0.18s ease, background 0.18s ease;
+  }
+
+  .switch input:checked + .slider {
+    background: var(--primary);
+    border-color: var(--primary);
+  }
+
+  .switch input:checked + .slider::before {
+    transform: translateX(20px);
+    background: var(--on-primary);
+  }
+
+  .switch input:disabled + .slider {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* MCP Endpoint & QR Card */
+  .mcp-card {
+    margin-top: 14px;
+  }
+
+  .mcp-layout {
+    display: grid;
+    grid-template-columns: 1fr 164px;
+    gap: 18px;
+    align-items: center;
+  }
+
+  @media (max-width: 680px) {
+    .mcp-layout {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .code-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 10px;
+  }
+
+  .code-text {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--on-primary-container);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: text;
+    flex: 1;
+  }
+
+  .code-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .qr-preview-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .qr-box {
+    width: 152px;
+    height: 152px;
+    background: #FFFFFF;
+    border-radius: 16px;
+    padding: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .qr-box:hover {
+    transform: scale(1.02);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  }
+
+  .qr-box svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .qr-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  /* Logs View */
+  .logs-shell {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    display: flex;
+    flex-direction: column;
+    height: calc(100vh - 108px);
+    overflow: hidden;
+  }
+
+  .logs-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .logs-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 16px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    user-select: text;
+  }
+
+  .log-line {
+    display: flex;
+    gap: 8px;
+    padding: 3px 0;
+    border-bottom: 1px solid rgba(128, 203, 196, 0.05);
+    word-break: break-word;
+  }
+
+  .log-ts { color: var(--text-muted); flex-shrink: 0; }
+  .log-lvl { font-weight: 700; flex-shrink: 0; }
+  .log-lvl.INFO { color: var(--primary); }
+  .log-lvl.WARN { color: var(--warn); }
+  .log-lvl.ERROR { color: var(--error); }
+  .log-lvl.DEBUG { color: var(--text-muted); }
+  .log-msg { color: var(--text); }
+
+  /* QR Modal Dialog (matching Android QrCodeDialog.kt) */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(6, 10, 10, 0.72);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+  }
+
+  .modal {
+    width: 390px;
+    max-width: calc(100vw - 32px);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 24px;
+    padding: 20px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  }
+
+  .modal-title {
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .modal-qr {
+    width: 224px;
+    height: 224px;
+    margin: 0 auto;
+    background: #FFFFFF;
+    border-radius: 16px;
+    padding: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .modal-qr svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .modal-payload {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    max-height: 84px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+    user-select: text;
+  }
+
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  /* Snackbar */
+  .snackbar {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%) translateY(20px);
+    background: var(--surface-elevated);
+    color: var(--on-primary-container);
+    border: 1px solid var(--border-strong);
+    padding: 9px 16px;
+    border-radius: 12px;
+    font-size: 12.5px;
+    font-weight: 500;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    z-index: 80;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  }
+
+  .snackbar.show {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Top App Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <span id="topDot" class="status-dot"></span>
+      <span class="brand-title">Remote Harness MCP</span>
+      <span class="brand-tag">rhm</span>
+    </div>
+    <div class="topbar-right">
+      <div class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-tab="dashboard" onclick="switchTab('dashboard')">Node</button>
+        <button class="nav-tab" data-tab="logs" onclick="switchTab('logs')">
+          Logs <span id="logCountBadge" class="tab-badge">0</span>
+        </button>
+      </div>
+      <button class="btn btn-icon btn-sm" title="Quit Remote Harness" onclick="send({cmd:'quit_app'})">Quit</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- Dashboard View -->
+    <section id="view-dashboard" class="view active">
+      <!-- 1. Hero Status & Control Card -->
+      <div class="card-hero">
+        <div class="hero-top">
+          <div class="hero-meta">
+            <div class="hero-title-line">
+              <span id="statusPill" class="status-pill stopped">STOPPED</span>
+              <span id="heroNodeName" class="node-name">matebook</span>
+            </div>
+            <div class="hero-sub">
+              <span id="heroSubtitle">127.0.0.1:18096</span>
+              <span id="usageChip" class="usage-chip">0 calls today</span>
+            </div>
+          </div>
+          <div class="hero-actions">
+            <button id="btnStartStop" class="btn btn-primary" onclick="toggleStartStop()">Start</button>
+            <button id="btnPauseResume" class="btn btn-tonal" onclick="togglePause()" disabled>Pause</button>
+            <button id="btnRestart" class="btn btn-outlined" onclick="send({cmd:'restart_node'})">Restart</button>
+          </div>
+        </div>
+
+        <div id="errorBanner" class="banner banner-error hidden">
+          <span id="errorBannerText"></span>
+        </div>
+
+        <div id="tailscaleAuthBanner" class="banner banner-auth hidden">
+          <span>Tailscale login approval required to activate Funnel.</span>
+          <button class="btn btn-tonal btn-sm" onclick="openTailscaleAuth()">Approve Tailscale Login</button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- 2. Tunnel / Exposure Card -->
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title">Tunnel &amp; Exposure</span>
+            <span id="tunnelBadge" class="brand-tag">Localhost</span>
+          </div>
+
+          <div class="segmented" role="group" aria-label="Tunnel Mode">
+            <button id="tm-tailscale" class="seg-btn" onclick="setTunnel('tailscale_funnel')">Tailscale Funnel</button>
+            <button id="tm-cloudflare" class="seg-btn" onclick="setTunnel('cloudflare')">Cloudflare</button>
+            <button id="tm-localhost" class="seg-btn" onclick="setTunnel('localhost')">Localhost</button>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">Public / Active URL</span>
+            <div class="code-box">
+              <span id="tunnelUrlText" class="code-text">http://127.0.0.1:18096</span>
+              <button class="btn btn-outlined btn-sm" onclick="copyActiveBaseUrl()">Copy</button>
+            </div>
+          </div>
+
+          <div class="input-row" style="margin-top: 12px;">
+            <div style="flex: 1.6;">
+              <label class="field-label" for="inputServerName">Node Name</label>
+              <input id="inputServerName" class="input" type="text" placeholder="matebook16" onchange="commitServerName()" />
+            </div>
+            <div style="flex: 0.9;">
+              <label class="field-label" for="inputPort">Port</label>
+              <input id="inputPort" class="input input-mono" type="number" min="1" max="65535" onchange="commitPort()" />
+            </div>
+          </div>
+
+          <div id="noAuthRow" class="toggle-row hidden">
+            <div>
+              <div class="toggle-title">No-Auth (Cloudflare only)</div>
+              <div class="toggle-sub">Disable bearer token for quick clients</div>
+            </div>
+            <label class="switch">
+              <input id="chkNoAuth" type="checkbox" onchange="send({cmd:'set_no_auth', no_auth: this.checked})" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- 3. Access & Security Settings Card -->
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title">Access &amp; Security</span>
+            <span class="brand-tag">Live</span>
+          </div>
+
+          <div>
+            <span class="field-label">Mode</span>
+            <div class="segmented" style="margin-top: 6px;">
+              <button id="mode-ro" class="seg-btn" onclick="send({cmd:'set_read_only', read_only: true})">Read-only</button>
+              <button id="mode-full" class="seg-btn" onclick="send({cmd:'set_read_only', read_only: false})">Full access</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="inputWorkspace">Home / Workspace</label>
+            <div class="input-row">
+              <input id="inputWorkspace" class="input input-mono" type="text" onkeydown="if(event.key==='Enter') commitWorkspace()" />
+              <button class="btn btn-outlined btn-sm" onclick="send({cmd:'pick_workspace'})">Browse…</button>
+              <button class="btn btn-tonal btn-sm" onclick="commitWorkspace()">Set</button>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <span class="field-label">Isolation (Docker / Podman Sandbox)</span>
+            <div class="segmented">
+              <button id="iso-off" class="seg-btn" onclick="send({cmd:'set_isolation', mode:'off'})">OFF</button>
+              <button id="iso-strict" class="seg-btn" onclick="send({cmd:'set_isolation', mode:'strict'})">Strict</button>
+              <button id="iso-net" class="seg-btn" onclick="send({cmd:'set_isolation', mode:'with_network'})">With network</button>
+            </div>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">Remote Control</div>
+              <div class="toggle-sub">Allow cabinet / MCP to change switches remotely</div>
+            </div>
+            <label class="switch">
+              <input id="chkRemoteControl" type="checkbox" onchange="send({cmd:'set_remote_control', enabled: this.checked})" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4. MCP Connection & QR Card -->
+      <div class="card mcp-card">
+        <div class="card-title-row">
+          <span class="card-title">MCP Connection &amp; QR</span>
+          <span id="authModeBadge" class="brand-tag">bearer</span>
+        </div>
+
+        <div class="mcp-layout">
+          <div>
+            <div class="field-group" style="margin-top: 0;">
+              <span class="field-label">MCP Endpoint</span>
+              <div class="code-box">
+                <span id="mcpEndpointText" class="code-text">http://127.0.0.1:18096/mcp</span>
+                <div class="code-actions">
+                  <button class="btn btn-outlined btn-sm" onclick="copyEndpoint()">Copy</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Bearer Token</span>
+              <div class="code-box">
+                <span id="tokenText" class="code-text">••••••••••••••••</span>
+                <div class="code-actions">
+                  <button id="btnRevealToken" class="btn btn-outlined btn-sm" onclick="toggleRevealToken()">Reveal</button>
+                  <button id="btnCopyToken" class="btn btn-outlined btn-sm" onclick="copyToken()">Copy</button>
+                  <button class="btn btn-outlined btn-sm" onclick="send({cmd:'regenerate_token'})">Regenerate</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="input-row" style="margin-top: 12px; flex-wrap: wrap;">
+              <button class="btn btn-tonal btn-sm" onclick="copyClientJson()">Copy Client JSON (Claude / Gemini / Cursor)</button>
+              <button class="btn btn-outlined btn-sm" onclick="openQrModal()">Expand QR Code</button>
+            </div>
+          </div>
+
+          <div class="qr-preview-wrap">
+            <div id="inlineQrBox" class="qr-box" title="Click to expand QR dialog" onclick="openQrModal()"></div>
+            <span class="qr-hint">Click to switch URL / JSON</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Live Logs View -->
+    <section id="view-logs" class="view">
+      <div class="logs-shell">
+        <div class="logs-header">
+          <span id="logsSummary" class="field-label">0 events</span>
+          <div class="input-row">
+            <button class="btn btn-outlined btn-sm" onclick="copyAllLogs()">Copy Logs</button>
+            <button class="btn btn-outlined btn-sm" onclick="send({cmd:'clear_logs'})">Clear</button>
+          </div>
+        </div>
+        <div id="logsList" class="logs-list"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- QR Code Modal Dialog -->
+<div id="qrModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeQrModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
+    <div id="qrModalTitle" class="modal-title">Connect MCP Client</div>
+    <div class="segmented">
+      <button id="qrModeUrl" class="seg-btn active" onclick="setQrMode('url')">MCP URL</button>
+      <button id="qrModeJson" class="seg-btn" onclick="setQrMode('json')">Client JSON</button>
+    </div>
+    <div id="modalQrSvg" class="modal-qr"></div>
+    <div id="modalPayload" class="modal-payload"></div>
+    <div class="modal-actions">
+      <button class="btn btn-tonal btn-sm" onclick="copyModalPayload()">Copy</button>
+      <button class="btn btn-outlined btn-sm" onclick="closeQrModal()">Close</button>
+    </div>
+  </div>
+</div>
+
+<div id="snackbar" class="snackbar"></div>
+
+<script>
+  let state = null;
+  let revealToken = false;
+  let qrMode = 'url';
+  let toastTimer = null;
+
+  function send(payload) {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage(JSON.stringify(payload));
+    }
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById('snackbar');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  function switchTab(tab) {
+    document.querySelectorAll('.nav-tab').forEach(b => {
+      b.classList.toggle('active', b.dataset.tab === tab);
+    });
+    document.getElementById('view-dashboard').classList.toggle('active', tab === 'dashboard');
+    document.getElementById('view-logs').classList.toggle('active', tab === 'logs');
+    if (tab === 'logs') {
+      const list = document.getElementById('logsList');
+      list.scrollTop = list.scrollHeight;
+    }
+  }
+
+  function toggleStartStop() {
+    if (!state) return;
+    const running = state.status === 'online' || state.status === 'paused' || state.status === 'starting';
+    send({ cmd: running ? 'stop_node' : 'start_node' });
+  }
+
+  function togglePause() {
+    if (!state) return;
+    send({ cmd: 'set_paused', paused: !state.paused });
+  }
+
+  function setTunnel(mode) {
+    send({ cmd: 'set_tunnel_mode', mode });
+  }
+
+  function commitWorkspace() {
+    const val = document.getElementById('inputWorkspace').value.trim();
+    if (val) {
+      send({ cmd: 'set_workspace', path: val });
+      showToast('Workspace updated');
+    }
+  }
+
+  function commitServerName() {
+    const val = document.getElementById('inputServerName').value.trim();
+    if (val) send({ cmd: 'set_server_name', name: val });
+  }
+
+  function commitPort() {
+    const port = parseInt(document.getElementById('inputPort').value, 10);
+    if (port > 0 && port <= 65535) send({ cmd: 'set_port', port });
+  }
+
+  function toggleRevealToken() {
+    revealToken = !revealToken;
+    renderToken();
+  }
+
+  function copyWithFeedback(label, text) {
+    if (!text) return;
+    send({ cmd: 'copy_text', label, text });
+    showToast(label + ' copied');
+  }
+
+  function copyActiveBaseUrl() {
+    if (!state) return;
+    copyWithFeedback('URL', state.public_url || state.local_url);
+  }
+
+  function copyEndpoint() {
+    if (!state) return;
+    copyWithFeedback('MCP Endpoint', state.mcp_endpoint);
+  }
+
+  function copyToken() {
+    if (!state || !state.token) return;
+    copyWithFeedback('Bearer Token', state.token);
+  }
+
+  function copyClientJson() {
+    if (!state) return;
+    copyWithFeedback('Client Config JSON', state.client_config_json);
+  }
+
+  function copyAllLogs() {
+    if (!state || !state.logs.length) return;
+    const dump = state.logs.map(l => `[${l.timestamp}] [${l.level}] ${l.message}`).join('\n');
+    copyWithFeedback('Logs', dump);
+  }
+
+  function openTailscaleAuth() {
+    if (state && state.tailscale_auth_url) {
+      send({ cmd: 'open_url', url: state.tailscale_auth_url });
+    }
+  }
+
+  function openQrModal() {
+    document.getElementById('qrModal').classList.remove('hidden');
+    renderQrModal();
+  }
+
+  function closeQrModal() {
+    document.getElementById('qrModal').classList.add('hidden');
+  }
+
+  function setQrMode(mode) {
+    qrMode = mode;
+    document.getElementById('qrModeUrl').classList.toggle('active', mode === 'url');
+    document.getElementById('qrModeJson').classList.toggle('active', mode === 'json');
+    renderQrModal();
+  }
+
+  function copyModalPayload() {
+    if (!state) return;
+    if (qrMode === 'url') {
+      copyWithFeedback('MCP URL', state.mcp_endpoint);
+    } else {
+      copyWithFeedback('Client JSON', state.client_config_json);
+    }
+  }
+
+  function renderQrModal() {
+    if (!state) return;
+    const svgBox = document.getElementById('modalQrSvg');
+    const payloadBox = document.getElementById('modalPayload');
+    if (qrMode === 'url') {
+      svgBox.innerHTML = state.qr_url_svg || '';
+      payloadBox.textContent = state.mcp_endpoint || '';
+    } else {
+      svgBox.innerHTML = state.qr_json_svg || '';
+      payloadBox.textContent = state.client_config_json || '';
+    }
+  }
+
+  function renderToken() {
+    if (!state) return;
+    const tokenEl = document.getElementById('tokenText');
+    const revealBtn = document.getElementById('btnRevealToken');
+    const copyBtn = document.getElementById('btnCopyToken');
+    if (!state.token) {
+      tokenEl.textContent = 'Disabled (no-auth)';
+      revealBtn.disabled = true;
+      copyBtn.disabled = true;
+    } else {
+      revealBtn.disabled = false;
+      copyBtn.disabled = false;
+      tokenEl.textContent = revealToken ? state.token : '•'.repeat(28);
+      revealBtn.textContent = revealToken ? 'Hide' : 'Reveal';
+    }
+  }
+
+  function escapeHtml(str) {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  window.__rhmUpdateState = function(next) {
+    state = next;
+    const isRunning = next.status === 'online' || next.status === 'paused' || next.status === 'starting';
+
+    // Top bar & Hero status
+    const dot = document.getElementById('topDot');
+    dot.className = 'status-dot ' + next.status;
+
+    const pill = document.getElementById('statusPill');
+    pill.className = 'status-pill ' + next.status;
+    pill.textContent = next.status_label;
+
+    document.getElementById('heroNodeName').textContent = next.node_name;
+    document.getElementById('heroSubtitle').textContent =
+      (next.public_url ? next.public_url + '  •  ' : '') + '127.0.0.1:' + next.port;
+    document.getElementById('usageChip').textContent =
+      next.usage_today + (next.usage_today === 1 ? ' call today' : ' calls today');
+
+    const btnStartStop = document.getElementById('btnStartStop');
+    btnStartStop.textContent = isRunning ? 'Stop' : 'Start';
+    btnStartStop.className = isRunning ? 'btn btn-danger' : 'btn btn-primary';
+
+    const btnPause = document.getElementById('btnPauseResume');
+    btnPause.disabled = !(next.status === 'online' || next.status === 'paused');
+    btnPause.textContent = next.paused ? 'Resume' : 'Pause';
+
+    // Banners
+    const errBanner = document.getElementById('errorBanner');
+    if (next.last_error) {
+      errBanner.classList.remove('hidden');
+      document.getElementById('errorBannerText').textContent = next.last_error;
+    } else {
+      errBanner.classList.add('hidden');
+    }
+
+    const authBanner = document.getElementById('tailscaleAuthBanner');
+    authBanner.classList.toggle('hidden', !next.tailscale_auth_url);
+
+    // Tunnel Card
+    document.getElementById('tm-tailscale').classList.toggle('active', next.tunnel_mode === 'tailscale_funnel');
+    document.getElementById('tm-cloudflare').classList.toggle('active', next.tunnel_mode === 'cloudflare');
+    document.getElementById('tm-localhost').classList.toggle('active', next.tunnel_mode === 'localhost');
+
+    let tunnelBadgeText = 'Localhost';
+    if (next.tunnel_mode === 'tailscale_funnel') {
+      tunnelBadgeText = next.public_url ? 'Funnel ON' : (next.tailscale_state || 'Tailscale');
+    } else if (next.tunnel_mode === 'cloudflare') {
+      tunnelBadgeText = next.cloudflare_edge ? ('CF • ' + next.cloudflare_edge) : 'Cloudflare';
+    }
+    document.getElementById('tunnelBadge').textContent = tunnelBadgeText;
+    document.getElementById('tunnelUrlText').textContent = next.public_url || next.local_url;
+
+    const nameInput = document.getElementById('inputServerName');
+    if (document.activeElement !== nameInput) nameInput.value = next.node_name;
+    nameInput.disabled = isRunning;
+
+    const portInput = document.getElementById('inputPort');
+    if (document.activeElement !== portInput) portInput.value = next.port;
+    portInput.disabled = isRunning;
+
+    const noAuthRow = document.getElementById('noAuthRow');
+    noAuthRow.classList.toggle('hidden', next.tunnel_mode !== 'cloudflare');
+    const chkNoAuth = document.getElementById('chkNoAuth');
+    chkNoAuth.checked = !!next.no_auth;
+    chkNoAuth.disabled = isRunning;
+
+    // Access & Security Card
+    document.getElementById('mode-ro').classList.toggle('active', !!next.read_only);
+    document.getElementById('mode-full').classList.toggle('active', !next.read_only);
+
+    const wsInput = document.getElementById('inputWorkspace');
+    if (document.activeElement !== wsInput) wsInput.value = next.workspace || '';
+
+    document.getElementById('iso-off').classList.toggle('active', next.isolation === 'off');
+    document.getElementById('iso-strict').classList.toggle('active', next.isolation === 'strict');
+    document.getElementById('iso-net').classList.toggle('active', next.isolation === 'with_network');
+
+    document.getElementById('chkRemoteControl').checked = !!next.remote_control;
+
+    // MCP & QR Card
+    document.getElementById('authModeBadge').textContent = next.auth_mode || 'bearer';
+    document.getElementById('mcpEndpointText').textContent = next.mcp_endpoint || '';
+    renderToken();
+
+    document.getElementById('inlineQrBox').innerHTML = next.qr_url_svg || '';
+    if (!document.getElementById('qrModal').classList.contains('hidden')) {
+      renderQrModal();
+    }
+
+    // Logs
+    const logs = next.logs || [];
+    document.getElementById('logCountBadge').textContent = String(logs.length);
+    document.getElementById('logsSummary').textContent =
+      logs.length + (logs.length === 1 ? ' event' : ' events');
+    const logsList = document.getElementById('logsList');
+    const atBottom = logsList.scrollHeight - logsList.scrollTop - logsList.clientHeight < 40;
+    logsList.innerHTML = logs.map(l =>
+      `<div class="log-line"><span class="log-ts">${escapeHtml(l.timestamp)}</span>` +
+      `<span class="log-lvl ${escapeHtml(l.level)}">[${escapeHtml(l.level)}]</span>` +
+      `<span class="log-msg">${escapeHtml(l.message)}</span></div>`
+    ).join('');
+    if (atBottom) logsList.scrollTop = logsList.scrollHeight;
+  };
+
+  window.__rhmToast = function(msg) {
+    showToast(msg);
+  };
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeQrModal();
+  });
+
+  window.addEventListener('DOMContentLoaded', () => {
+    send({ cmd: 'get_state' });
+  });
+</script>
+</body>
+</html>

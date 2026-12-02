@@ -1,0 +1,90 @@
+//! UI state snapshot types serialized across the Rust -> WebView2 IPC bridge.
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{IsolationMode, TunnelMode};
+
+/// High-level lifecycle state of the embedded `rhm-node` instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeStatus {
+    #[default]
+    Stopped,
+    Starting,
+    Online,
+    Paused,
+    Error,
+}
+
+impl NodeStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stopped => "STOPPED",
+            Self::Starting => "STARTING",
+            Self::Online => "ONLINE",
+            Self::Paused => "PAUSED",
+            Self::Error => "ERROR",
+        }
+    }
+
+    pub fn is_running(self) -> bool {
+        matches!(self, Self::Online | Self::Paused | Self::Starting)
+    }
+}
+
+/// One line in the real-time desktop log viewer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub level: String,
+    pub message: String,
+}
+
+/// Complete state payload pushed to the WebView2 UI and used to refresh the
+/// Windows system tray menu.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopStateSnapshot {
+    pub status: NodeStatus,
+    pub status_label: String,
+    pub node_name: String,
+    pub port: u16,
+    pub usage_today: u64,
+    pub tunnel_mode: TunnelMode,
+    pub public_url: Option<String>,
+    pub local_url: String,
+    pub mcp_base_url: String,
+    pub mcp_endpoint: String,
+    pub tailscale_state: Option<String>,
+    pub tailscale_auth_url: Option<String>,
+    pub cloudflare_edge: Option<String>,
+    pub last_error: Option<String>,
+    pub read_only: bool,
+    pub paused: bool,
+    pub workspace: String,
+    pub isolation: IsolationMode,
+    pub remote_control: bool,
+    pub no_auth: bool,
+    pub token: Option<String>,
+    pub auth_mode: String,
+    pub qr_url_svg: String,
+    pub qr_json_svg: String,
+    pub client_config_json: String,
+    pub logs: Vec<LogEntry>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_labels_match_expected_ui_pills() {
+        assert_eq!(NodeStatus::Online.label(), "ONLINE");
+        assert_eq!(NodeStatus::Paused.label(), "PAUSED");
+        assert_eq!(NodeStatus::Starting.label(), "STARTING");
+        assert_eq!(NodeStatus::Stopped.label(), "STOPPED");
+        assert_eq!(NodeStatus::Error.label(), "ERROR");
+        assert!(NodeStatus::Online.is_running());
+        assert!(NodeStatus::Paused.is_running());
+        assert!(!NodeStatus::Stopped.is_running());
+    }
+}
