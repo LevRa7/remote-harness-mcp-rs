@@ -3,7 +3,9 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 use crate::desktop_input;
+use crate::device_actions;
 use crate::device_bridge;
+use crate::device_info;
 use crate::fs_index;
 use crate::fs_search;
 use crate::fs_tools;
@@ -14,6 +16,7 @@ use crate::policy::NodePolicy;
 use crate::protocol::ToolDefinition;
 use crate::shares;
 use crate::shell_tools;
+use crate::termux_api;
 use crate::updater;
 use crate::win_places;
 
@@ -146,6 +149,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     }
     if device_bridge::active_device_bridge().is_some() {
         tools.extend(device_bridge::device_bridge_tool_definitions());
+    } else {
+        tools.extend(device_info::device_info_tool_definitions());
+        if termux_api::is_termux_env() {
+            tools.extend(device_actions::device_action_tool_definitions());
+        }
     }
     let has_display = media::has_graphical_display();
     for def in media::media_tool_definitions() {
@@ -219,10 +227,37 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         "share_list" => tool_response(shares::share_list()),
         "unshare" => tool_response(shares::unshare(&policy, args)),
         "share_gdrive" => tool_response(shares::share_gdrive(&policy, args)),
-        "device_info" | "device_control" | "device_capture" | "device_messages" => tool_response(
-            device_bridge::dispatch_device_tool(policy.read_only, name, args)
-                .unwrap_or_else(|| Err(format!("unknown tool: {name}"))),
-        ),
+        "device_info" => {
+            if device_bridge::active_device_bridge().is_some() {
+                tool_response(
+                    device_bridge::dispatch_device_tool(policy.read_only, name, args)
+                        .unwrap_or_else(|| Err(format!("unknown tool: {name}"))),
+                )
+            } else {
+                tool_response(device_info::device_info(&policy, args))
+            }
+        }
+        "device_control" | "device_capture" | "device_messages" => {
+            if device_bridge::active_device_bridge().is_some() {
+                tool_response(
+                    device_bridge::dispatch_device_tool(policy.read_only, name, args)
+                        .unwrap_or_else(|| Err(format!("unknown tool: {name}"))),
+                )
+            } else if termux_api::is_termux_env() {
+                let res = match name {
+                    "device_control" => device_actions::device_control(&policy, args),
+                    "device_capture" => device_actions::device_capture(&policy, args),
+                    "device_messages" => device_actions::device_messages(&policy, args),
+                    _ => unreachable!(),
+                };
+                tool_response(res)
+            } else {
+                tool_response(
+                    device_bridge::dispatch_device_tool(policy.read_only, name, args)
+                        .unwrap_or_else(|| Err(format!("unknown tool: {name}"))),
+                )
+            }
+        }
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -352,23 +387,29 @@ mod tests {
         let _guard = DeviceBridgeTestGuard::new();
 
         let names = registered_names();
-        for hidden in [
-            "device_info",
-            "device_control",
-            "device_capture",
-            "device_messages",
-        ] {
-            assert!(
-                !names.contains(&hidden),
-                "device tool should be hidden without a bridge: {hidden}"
-            );
-        }
+        assert!(
+            names.contains(&"device_info"),
+            "cross-platform device_info should be advertised without a native bridge"
+        );
+        if !termux_api::is_termux_env() {
+            for hidden in ["device_control", "device_capture", "device_messages"] {
+                assert!(
+                    !names.contains(&hidden),
+                    "device action tool should be hidden without a bridge: {hidden}"
+                );
+            }
 
-        // Direct dispatch still resolves a known device tool to the explicit
-        // "unavailable" fallback rather than an unknown-tool error.
-        let fallback = call_tool(&NodePolicy::default(), "device_info", &json!({})).unwrap();
-        assert_eq!(fallback["available"], false);
-        assert_eq!(fallback["tool"], "device_info");
+            // Direct dispatch still resolves a known device action tool to the explicit
+            // "unavailable" fallback rather than an unknown-tool error.
+            let fallback = call_tool(
+                &NodePolicy::default(),
+                "device_control",
+                &json!({ "action": "volume_get" }),
+            )
+            .unwrap();
+            assert_eq!(fallback["available"], false);
+            assert_eq!(fallback["tool"], "device_control");
+        }
     }
 
     #[test]
