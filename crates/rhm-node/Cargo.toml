@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["tsnet"]
+tsnet = []
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true

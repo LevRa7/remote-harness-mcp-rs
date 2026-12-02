@@ -36,6 +36,12 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
 
+    // Skip Go/CGO tsnet build when the `tsnet` feature is disabled or when
+    // targeting Android/Termux (where Go c-archive + bionic is unavailable).
+    if env::var_os("CARGO_FEATURE_TSNET").is_none() || target_os == "android" {
+        return;
+    }
+
     let go_dir = manifest_dir.parent().unwrap().parent().unwrap().join("go");
 
     println!(

@@ -689,18 +689,41 @@ fn resolve_cwd(policy: &NodePolicy, args: &Value) -> Result<PathBuf, String> {
     Ok(cwd)
 }
 
+#[cfg(not(windows))]
+fn unix_shell_binary() -> PathBuf {
+    // On Android/Termux there is no `/bin/sh`; prefer `$PREFIX/bin/sh` or
+    // the standard Termux prefix before falling back to `sh` in `PATH`.
+    if let Ok(prefix) = std::env::var("PREFIX") {
+        let candidate = PathBuf::from(prefix).join("bin").join("sh");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if cfg!(target_os = "android") {
+        let termux_sh = PathBuf::from("/data/data/com.termux/files/usr/bin/sh");
+        if termux_sh.is_file() {
+            return termux_sh;
+        }
+        let system_sh = PathBuf::from("/system/bin/sh");
+        if system_sh.is_file() {
+            return system_sh;
+        }
+    }
+    PathBuf::from("sh")
+}
+
 fn build_shell_command(command: &str) -> Command {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
         let mut builder = Command::new("powershell");
         builder.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            builder.creation_flags(CREATE_NO_WINDOW);
-        }
+        builder.creation_flags(CREATE_NO_WINDOW);
         builder
-    } else {
-        let mut builder = Command::new("sh");
+    }
+    #[cfg(not(windows))]
+    {
+        let mut builder = Command::new(unix_shell_binary());
         builder.arg("-c").arg(command);
         #[cfg(unix)]
         {

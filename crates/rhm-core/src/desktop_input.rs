@@ -65,7 +65,7 @@ impl MouseButton {
         }
     }
 
-    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+    #[cfg(any(windows, target_os = "linux"))]
     fn as_str(self) -> &'static str {
         match self {
             Self::Left => "left",
@@ -419,7 +419,7 @@ fn click_count(args: &Value) -> Result<u32, String> {
     Ok(count.clamp(1, 3) as u32)
 }
 
-#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn max_tree_items(args: &Value) -> usize {
     let raw = match args.get("max_items") {
         None | Some(Value::Null) => DEFAULT_MAX_TREE_ITEMS as i64,
