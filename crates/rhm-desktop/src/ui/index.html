@@ -602,18 +602,23 @@
   /* MCP Endpoint & QR Card */
   .mcp-card {
     margin-top: 14px;
+    overflow: hidden;
   }
 
   .mcp-layout {
     display: grid;
-    grid-template-columns: 1fr 164px;
+    grid-template-columns: minmax(0, 1fr) 168px;
     gap: 18px;
     align-items: center;
   }
 
+  .mcp-layout > * {
+    min-width: 0;
+  }
+
   @media (max-width: 680px) {
     .mcp-layout {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 
@@ -622,6 +627,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 10px;
@@ -632,6 +640,7 @@
     font-family: var(--font-mono);
     font-size: 12px;
     color: var(--on-primary-container);
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -741,6 +750,8 @@
   .modal {
     width: 390px;
     max-width: calc(100vw - 32px);
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
     background: var(--surface);
     border: 1px solid var(--border-strong);
     border-radius: 24px;

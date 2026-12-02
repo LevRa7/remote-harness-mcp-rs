@@ -136,6 +136,7 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     let mut last_tray_status = NodeStatus::Stopped;
+    let mut last_opened_auth_url: Option<String> = None;
     let id_show_hide = item_show_hide.id().clone();
     let id_pause = item_pause.id().clone();
     let id_mode = item_mode.id().clone();
@@ -188,6 +189,17 @@ pub fn run() -> anyhow::Result<()> {
                     }
                     let _ = tray_icon
                         .set_tooltip(Some(format!("Remote Harness MCP — {}", snap.status_label)));
+                }
+
+                // Auto-open Tailscale login URL in browser once per unique auth URL
+                // so first-run setup immediately guides the user through authorization.
+                if let Some(ref auth_url) = snap.tailscale_auth_url {
+                    if last_opened_auth_url.as_deref() != Some(auth_url.as_str()) {
+                        last_opened_auth_url = Some(auth_url.clone());
+                        open_url_in_browser(auth_url);
+                    }
+                } else {
+                    last_opened_auth_url = None;
                 }
 
                 // Push state JSON to WebView2

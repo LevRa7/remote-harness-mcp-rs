@@ -210,7 +210,7 @@ try {
 
     Write-Host ""
     Write-Host "=== $distDir Artifacts ===" -ForegroundColor Cyan
-    Get-ChildItem -Path $distDir | ForEach-Object {
+    Get-ChildItem -Path $distDir -File | ForEach-Object {
         $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.Substring(0, 16)
         $kb = [math]::Round($_.Length / 1KB, 1)
         Write-Host ("  {0,-40} {1,8} KB   sha256:{2}..." -f $_.Name, $kb, $hash)
