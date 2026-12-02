@@ -50,6 +50,7 @@ pub struct DesktopStateSnapshot {
     pub port: u16,
     pub usage_today: u64,
     pub tunnel_mode: TunnelMode,
+    pub tunnel_verified: bool,
     pub public_url: Option<String>,
     pub local_url: String,
     pub mcp_base_url: String,

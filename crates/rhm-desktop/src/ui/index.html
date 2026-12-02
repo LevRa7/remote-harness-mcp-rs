@@ -110,6 +110,16 @@
     padding: 2px 7px;
     border-radius: 999px;
   }
+  .brand-tag.warn {
+    color: #FBBF24;
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.35);
+  }
+  .brand-tag.online {
+    color: #4ADE80;
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(34, 197, 94, 0.3);
+  }
 
   .topbar-right {
     display: flex;
@@ -457,6 +467,11 @@
     background: rgba(0, 80, 74, 0.5);
     border: 1px solid rgba(128, 203, 196, 0.35);
     color: var(--on-primary-container);
+  }
+  .banner-warn {
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    color: #FBBF24;
   }
 
   .hidden {
@@ -919,8 +934,12 @@
         </div>
 
         <div id="tailscaleAuthBanner" class="banner banner-auth hidden">
-          <span data-i18n="tailscaleAuthText">Tailscale login approval required to activate Funnel.</span>
-          <button class="btn btn-tonal btn-sm" data-i18n="tailscaleAuthBtn" onclick="openTailscaleAuth()">Approve Tailscale Login</button>
+          <span id="tailscaleAuthText" data-i18n="tailscaleAuthText">Tailscale login approval required to activate Funnel.</span>
+          <button id="tailscaleAuthBtn" class="btn btn-tonal btn-sm" data-i18n="tailscaleAuthBtn" onclick="openTailscaleAuth()">Approve Tailscale Login</button>
+        </div>
+
+        <div id="tunnelWarmupBanner" class="banner banner-warn hidden">
+          <span id="tunnelWarmupText" data-i18n="tunnelWarmupText">Link created — it may take up to 10 minutes to become reachable while TLS &amp; Funnel propagate. Verifying connection with token…</span>
         </div>
       </div>
 
@@ -1106,6 +1125,7 @@
       status_paused: 'PAUSED',
       status_stopped: 'STOPPED',
       status_starting: 'STARTING',
+      status_verifying: 'VERIFYING',
       status_error: 'ERROR',
       start: 'Start',
       stop: 'Stop',
@@ -1114,6 +1134,11 @@
       restart: 'Restart',
       tailscaleAuthText: 'Tailscale login approval required to activate Funnel.',
       tailscaleAuthBtn: 'Approve Tailscale Login',
+      tailscaleHttpsText: 'One-time setup: enable HTTPS Certificates on the Tailscale DNS page, then return here — connection resumes automatically.',
+      tailscaleHttpsBtn: 'Enable HTTPS in Tailscale',
+      tailscaleFunnelText: 'One-time setup: approve Funnel for this device in Tailscale, then return here — connection resumes automatically.',
+      tailscaleFunnelBtn: 'Enable Funnel in Tailscale',
+      tunnelWarmupText: 'Link created — it may take up to 10 minutes to become reachable while TLS & Funnel propagate. Verifying connection with token…',
       tunnelTitle: 'Tunnel & Exposure',
       tmTailscale: 'Tailscale Funnel',
       tmCloudflare: 'Cloudflare',
@@ -1178,6 +1203,7 @@
       status_paused: 'ПАУЗА',
       status_stopped: 'ОСТАНОВЛЕН',
       status_starting: 'ЗАПУСК',
+      status_verifying: 'ПРОВЕРКА',
       status_error: 'ОШИБКА',
       start: 'Запустить',
       stop: 'Остановить',
@@ -1186,6 +1212,11 @@
       restart: 'Перезапуск',
       tailscaleAuthText: 'Требуется подтверждение входа в Tailscale для запуска Funnel.',
       tailscaleAuthBtn: 'Подтвердить вход в Tailscale',
+      tailscaleHttpsText: 'Разовая настройка: включите HTTPS-сертификаты на странице DNS в Tailscale и вернитесь — подключение продолжится автоматически.',
+      tailscaleHttpsBtn: 'Включить HTTPS в Tailscale',
+      tailscaleFunnelText: 'Разовая настройка: разрешите Funnel для этого устройства в Tailscale и вернитесь — подключение продолжится автоматически.',
+      tailscaleFunnelBtn: 'Включить Funnel в Tailscale',
+      tunnelWarmupText: 'Ссылка создана, но может заработать в течение 10 минут (выпуск TLS-сертификата и активация Funnel). Проверяем связь с токеном…',
       tunnelTitle: 'Туннель и доступ',
       tmTailscale: 'Tailscale Funnel',
       tmCloudflare: 'Cloudflare',
@@ -1477,7 +1508,11 @@
 
     const pill = document.getElementById('statusPill');
     pill.className = 'status-pill ' + next.status;
-    pill.textContent = t('status_' + next.status) || next.status_label;
+    if (next.status === 'starting' && next.public_url && !next.tunnel_verified) {
+      pill.textContent = t('status_verifying');
+    } else {
+      pill.textContent = t('status_' + next.status) || next.status_label;
+    }
 
     document.getElementById('heroNodeName').textContent = next.node_name;
     document.getElementById('heroSubtitle').textContent =
@@ -1503,19 +1538,57 @@
 
     const authBanner = document.getElementById('tailscaleAuthBanner');
     authBanner.classList.toggle('hidden', !next.tailscale_auth_url);
+    if (next.tailscale_auth_url) {
+      const authTextEl = document.getElementById('tailscaleAuthText');
+      const authBtnEl = document.getElementById('tailscaleAuthBtn');
+      if (next.tailscale_state === 'NeedsHTTPS') {
+        authTextEl.textContent = t('tailscaleHttpsText');
+        authBtnEl.textContent = t('tailscaleHttpsBtn');
+      } else if (next.tailscale_state === 'NeedsFunnel') {
+        authTextEl.textContent = t('tailscaleFunnelText');
+        authBtnEl.textContent = t('tailscaleFunnelBtn');
+      } else {
+        authTextEl.textContent = t('tailscaleAuthText');
+        authBtnEl.textContent = t('tailscaleAuthBtn');
+      }
+    }
+
+    const warmupBanner = document.getElementById('tunnelWarmupBanner');
+    const showWarmup =
+      next.tunnel_mode === 'tailscale_funnel' &&
+      !!next.public_url &&
+      !next.tunnel_verified &&
+      !next.last_error;
+    warmupBanner.classList.toggle('hidden', !showWarmup);
 
     // Tunnel Card
     document.getElementById('tm-tailscale').classList.toggle('active', next.tunnel_mode === 'tailscale_funnel');
     document.getElementById('tm-cloudflare').classList.toggle('active', next.tunnel_mode === 'cloudflare');
     document.getElementById('tm-localhost').classList.toggle('active', next.tunnel_mode === 'localhost');
 
+    const tunnelBadge = document.getElementById('tunnelBadge');
     let tunnelBadgeText = t('tunnelBadgeLocalhost');
+    let tunnelBadgeClass = 'brand-tag';
     if (next.tunnel_mode === 'tailscale_funnel') {
-      tunnelBadgeText = next.public_url ? t('tunnelBadgeFunnelOn') : (next.tailscale_state || 'Tailscale');
+      if (next.tunnel_verified) {
+        tunnelBadgeText = t('tunnelBadgeFunnelOn');
+        tunnelBadgeClass = 'brand-tag online';
+      } else {
+        tunnelBadgeText = next.tailscale_state || 'Tailscale';
+        if (isRunning || next.tailscale_state) {
+          tunnelBadgeClass = 'brand-tag warn';
+        }
+      }
     } else if (next.tunnel_mode === 'cloudflare') {
       tunnelBadgeText = next.cloudflare_edge ? ('CF • ' + next.cloudflare_edge) : 'Cloudflare';
+      if (next.tunnel_verified) {
+        tunnelBadgeClass = 'brand-tag online';
+      } else if (isRunning) {
+        tunnelBadgeClass = 'brand-tag warn';
+      }
     }
-    document.getElementById('tunnelBadge').textContent = tunnelBadgeText;
+    tunnelBadge.textContent = tunnelBadgeText;
+    tunnelBadge.className = tunnelBadgeClass;
     document.getElementById('tunnelUrlText').textContent = next.public_url || next.local_url;
 
     const nameInput = document.getElementById('inputServerName');

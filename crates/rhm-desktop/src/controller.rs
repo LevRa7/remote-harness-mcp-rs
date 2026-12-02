@@ -36,6 +36,7 @@ struct RuntimeView {
     bound_port: Option<u16>,
     usage_today: u64,
     public_url: Option<String>,
+    tunnel_verified: bool,
     tailscale_state: Option<String>,
     tailscale_auth_url: Option<String>,
     cloudflare_edge: Option<String>,
@@ -147,6 +148,7 @@ impl NodeController {
             rt_view.status = NodeStatus::Starting;
             rt_view.last_error = None;
             rt_view.public_url = None;
+            rt_view.tunnel_verified = false;
             rt_view.tailscale_auth_url = None;
             rt_view.tailscale_state = None;
             rt_view.cloudflare_edge = None;
@@ -213,14 +215,42 @@ impl NodeController {
                         view.bound_port = Some(bound_port);
                         view.auth_mode = auth_mode;
                         view.active_token = bearer;
-                        if let Some(url) = cf_url {
-                            view.public_url = Some(url);
+                        if let Some(url) = cf_url.as_ref() {
+                            view.public_url = Some(url.clone());
                         }
-                        view.status = if view.paused {
-                            NodeStatus::Paused
-                        } else {
-                            NodeStatus::Online
-                        };
+                        match cfg.tunnel_mode {
+                            TunnelMode::Localhost => {
+                                view.tunnel_verified = true;
+                                view.status = if view.paused {
+                                    NodeStatus::Paused
+                                } else {
+                                    NodeStatus::Online
+                                };
+                            }
+                            TunnelMode::Cloudflare => {
+                                if cf_url.is_some() || view.public_url.is_some() {
+                                    view.tunnel_verified = true;
+                                    view.status = if view.paused {
+                                        NodeStatus::Paused
+                                    } else {
+                                        NodeStatus::Online
+                                    };
+                                } else if !matches!(view.status, NodeStatus::Paused) {
+                                    view.status = NodeStatus::Starting;
+                                }
+                            }
+                            TunnelMode::TailscaleFunnel => {
+                                if view.tunnel_verified {
+                                    view.status = if view.paused {
+                                        NodeStatus::Paused
+                                    } else {
+                                        NodeStatus::Online
+                                    };
+                                } else if !matches!(view.status, NodeStatus::Paused) {
+                                    view.status = NodeStatus::Starting;
+                                }
+                            }
+                        }
                     }
                     ctrl.notify_changed();
                 }
@@ -251,6 +281,7 @@ impl NodeController {
                     let mut view = lock(&ctrl.runtime);
                     view.status = NodeStatus::Stopped;
                     view.public_url = None;
+                    view.tunnel_verified = false;
                     view.tailscale_auth_url = None;
                     view.tailscale_state = None;
                     view.cloudflare_edge = None;
@@ -261,6 +292,7 @@ impl NodeController {
         } else {
             let mut view = lock(&self.runtime);
             view.status = NodeStatus::Stopped;
+            view.tunnel_verified = false;
             drop(view);
             self.notify_changed();
         }
@@ -294,13 +326,38 @@ impl NodeController {
                 auth_mode,
                 bearer_token,
             } => {
+                let tunnel_mode = lock(&self.config).tunnel_mode;
                 {
                     let mut view = lock(&self.runtime);
                     view.bound_port = Some(addr.port());
                     view.auth_mode = auth_mode.clone();
                     view.active_token = bearer_token;
-                    if !matches!(view.status, NodeStatus::Paused) {
-                        view.status = NodeStatus::Online;
+                    match tunnel_mode {
+                        TunnelMode::Localhost => {
+                            view.tunnel_verified = true;
+                            if !matches!(view.status, NodeStatus::Paused) {
+                                view.status = NodeStatus::Online;
+                            }
+                        }
+                        TunnelMode::Cloudflare => {
+                            if view.tunnel_verified || view.public_url.is_some() {
+                                view.tunnel_verified = true;
+                                if !matches!(view.status, NodeStatus::Paused) {
+                                    view.status = NodeStatus::Online;
+                                }
+                            } else if !matches!(view.status, NodeStatus::Paused) {
+                                view.status = NodeStatus::Starting;
+                            }
+                        }
+                        TunnelMode::TailscaleFunnel => {
+                            if view.tunnel_verified {
+                                if !matches!(view.status, NodeStatus::Paused) {
+                                    view.status = NodeStatus::Online;
+                                }
+                            } else if !matches!(view.status, NodeStatus::Paused) {
+                                view.status = NodeStatus::Starting;
+                            }
+                        }
                     }
                 }
                 self.push_log(
@@ -313,6 +370,13 @@ impl NodeController {
                     let mut view = lock(&self.runtime);
                     view.public_url = Some(url.clone());
                     view.cloudflare_edge = Some(edge.clone());
+                    view.tunnel_verified = true;
+                    if !matches!(
+                        view.status,
+                        NodeStatus::Paused | NodeStatus::Stopped | NodeStatus::Error
+                    ) {
+                        view.status = NodeStatus::Online;
+                    }
                 }
                 self.push_log(
                     "INFO",
@@ -333,6 +397,16 @@ impl NodeController {
                 {
                     let mut view = lock(&self.runtime);
                     view.tailscale_state = Some(state.clone());
+                    if state == "Verified" {
+                        view.tunnel_verified = true;
+                        view.tailscale_auth_url = None;
+                        if !matches!(
+                            view.status,
+                            NodeStatus::Paused | NodeStatus::Stopped | NodeStatus::Error
+                        ) {
+                            view.status = NodeStatus::Online;
+                        }
+                    }
                 }
                 self.push_log("DEBUG", format!("Tailscale state: {state}"));
             }
@@ -348,7 +422,15 @@ impl NodeController {
                     let mut view = lock(&self.runtime);
                     view.public_url = Some(url.clone());
                     view.tailscale_auth_url = None;
-                    view.tailscale_state = Some("Online".to_string());
+                    if !view.tunnel_verified {
+                        view.tailscale_state = Some("Verifying".to_string());
+                        if !matches!(
+                            view.status,
+                            NodeStatus::Paused | NodeStatus::Stopped | NodeStatus::Error
+                        ) {
+                            view.status = NodeStatus::Starting;
+                        }
+                    }
                 }
                 self.push_log("INFO", format!("Tailscale Funnel ready: {url}"));
             }
@@ -365,6 +447,7 @@ impl NodeController {
                     let mut view = lock(&self.runtime);
                     view.status = NodeStatus::Stopped;
                     view.public_url = None;
+                    view.tunnel_verified = false;
                     view.tailscale_auth_url = None;
                     view.tailscale_state = None;
                 }
@@ -389,7 +472,7 @@ impl NodeController {
         let isolation = IsolationMode::from_flags(sb_enabled, sb_network);
 
         let mut changed = false;
-        {
+        let tunnel_mode = {
             let mut cfg = lock(&self.config);
             if cfg.read_only != read_only {
                 cfg.read_only = read_only;
@@ -410,7 +493,8 @@ impl NodeController {
             if changed {
                 self.persist_config(&cfg);
             }
-        }
+            cfg.tunnel_mode
+        };
         {
             let mut view = lock(&self.runtime);
             if view.usage_today != calls {
@@ -419,11 +503,13 @@ impl NodeController {
             }
             if view.paused != paused {
                 view.paused = paused;
-                view.status = if paused {
-                    NodeStatus::Paused
+                if paused {
+                    view.status = NodeStatus::Paused;
+                } else if view.tunnel_verified || tunnel_mode == TunnelMode::Localhost {
+                    view.status = NodeStatus::Online;
                 } else {
-                    NodeStatus::Online
-                };
+                    view.status = NodeStatus::Starting;
+                }
                 changed = true;
             }
         }
@@ -673,6 +759,7 @@ impl NodeController {
             port: effective_port,
             usage_today: view.usage_today,
             tunnel_mode: cfg.tunnel_mode,
+            tunnel_verified: view.tunnel_verified,
             public_url: view.public_url.clone(),
             local_url,
             mcp_base_url,
@@ -808,7 +895,78 @@ mod tests {
         assert_eq!(decoded["node_name"], "test-node");
         assert_eq!(decoded["status"], "stopped");
         assert_eq!(decoded["status_label"], "STOPPED");
+        assert_eq!(decoded["tunnel_verified"], false);
         assert!(decoded["mcp_endpoint"].as_str().unwrap().contains("/mcp"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailscale_funnel_stays_starting_until_verified() {
+        let (ctrl, dir) = test_controller("ts-verify");
+        assert_eq!(
+            ctrl.handle_command(UiCommand::SetTunnelMode {
+                mode: TunnelMode::TailscaleFunnel,
+            }),
+            CommandOutcome::Handled
+        );
+
+        {
+            let mut view = lock(&ctrl.runtime);
+            view.status = NodeStatus::Starting;
+            view.tunnel_verified = false;
+        }
+
+        // Listening on local socket must keep TailscaleFunnel in Starting (yellow).
+        ctrl.on_node_event(NodeEvent::Listening {
+            addr: "127.0.0.1:18096".parse().unwrap(),
+            server_name: "test-node".to_string(),
+            auth_mode: "bearer".to_string(),
+            bearer_token: Some("tok".to_string()),
+        });
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.status, NodeStatus::Starting);
+        assert!(!snap.tunnel_verified);
+
+        // NeedsHTTPS / NeedsFunnel auth URLs are surfaced while remaining Starting.
+        ctrl.on_node_event(NodeEvent::TailscaleState {
+            state: "NeedsHTTPS".to_string(),
+        });
+        ctrl.on_node_event(NodeEvent::TailscaleAuthUrl {
+            url: "https://login.tailscale.com/admin/dns".to_string(),
+        });
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.status, NodeStatus::Starting);
+        assert_eq!(snap.tailscale_state.as_deref(), Some("NeedsHTTPS"));
+        assert_eq!(
+            snap.tailscale_auth_url.as_deref(),
+            Some("https://login.tailscale.com/admin/dns")
+        );
+
+        // TailscaleReady sets public_url & "Verifying", but stays Starting (yellow).
+        ctrl.on_node_event(NodeEvent::TailscaleReady {
+            url: "https://test-node.tail123.ts.net".to_string(),
+            mcp_url: "https://test-node.tail123.ts.net/mcp".to_string(),
+        });
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.status, NodeStatus::Starting);
+        assert!(!snap.tunnel_verified);
+        assert_eq!(
+            snap.public_url.as_deref(),
+            Some("https://test-node.tail123.ts.net")
+        );
+        assert_eq!(snap.tailscale_state.as_deref(), Some("Verifying"));
+        assert!(snap.tailscale_auth_url.is_none());
+
+        // TailscaleState("Verified") flips tunnel_verified = true and status = Online (green).
+        ctrl.on_node_event(NodeEvent::TailscaleState {
+            state: "Verified".to_string(),
+        });
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.status, NodeStatus::Online);
+        assert!(snap.tunnel_verified);
+        assert_eq!(snap.tailscale_state.as_deref(), Some("Verified"));
+        assert!(snap.tailscale_auth_url.is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

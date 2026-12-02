@@ -131,6 +131,24 @@ async fn main() -> anyhow::Result<()> {
         }
         NodeEvent::TailscaleState { state } => {
             tracing::info!(%state, "Tailscale state changed");
+            match state.as_str() {
+                "NeedsHTTPS" => {
+                    println!(
+                        "Action required: Enable Tailscale HTTPS certificates at https://login.tailscale.com/admin/dns (waiting...)"
+                    );
+                }
+                "NeedsFunnel" => {
+                    println!(
+                        "Action required: Enable Tailscale Funnel for this node in the Tailscale admin console (waiting...)"
+                    );
+                }
+                "Verified" => {
+                    println!(
+                        "Tailscale Funnel verified and online! Public MCP endpoint with token is reachable."
+                    );
+                }
+                _ => {}
+            }
         }
         NodeEvent::TailscaleAuthUrl { url } => {
             println!("Tailscale Authorization URL: {url}");
@@ -138,6 +156,9 @@ async fn main() -> anyhow::Result<()> {
         NodeEvent::TailscaleReady { url, mcp_url } => {
             println!("Tailscale Funnel URL: {url}");
             println!("Tailscale MCP Endpoint: {mcp_url}");
+            println!(
+                "Note: The public Funnel link may take up to 10 minutes to become reachable while DNS/TLS propagates and the connection is verified with your token."
+            );
         }
         NodeEvent::TailscaleError { message } => {
             eprintln!("Tailscale Funnel error: {message}");
