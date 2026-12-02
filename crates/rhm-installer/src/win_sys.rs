@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
-use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ};
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, KEY_WRITE, REG_EXPAND_SZ};
 use winreg::{RegKey, RegValue};
 
 use crate::config::{APP_KEY, APP_NAME, PUBLISHER, UNINSTALLER_FILENAME};
@@ -29,9 +29,14 @@ pub struct RealSystemHooks;
 impl SystemHooks for RealSystemHooks {
     fn add_user_path(&self, dir: &Path) -> Result<bool> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let (env_key, _) = hkcu
-            .create_subkey("Environment")
-            .context("Failed to open HKCU\\Environment")?;
+        let env_key = match hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
+            Ok(k) => k,
+            Err(_) => {
+                hkcu.create_subkey_with_flags("Environment", KEY_READ | KEY_WRITE)
+                    .context("Failed to open HKCU\\Environment")?
+                    .0
+            }
+        };
         let current: String = env_key.get_value("Path").unwrap_or_default();
         let target = dir.to_string_lossy();
         let (updated, changed) = add_to_path(&current, &target);
@@ -113,17 +118,24 @@ impl SystemHooks for RealSystemHooks {
 
     fn set_autostart(&self, enabled: bool, launch_exe: &Path) -> Result<()> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let (run_key, _) = hkcu
-            .create_subkey(RUN_SUBKEY)
-            .context("Failed to open HKCU Run key")?;
-        if enabled {
-            let value = format!("\"{}\"", launch_exe.display());
-            run_key
-                .set_value(APP_KEY, &value)
-                .context("Failed to write autostart registry value")?;
-        } else {
-            let _ = run_key.delete_value(APP_KEY);
+        if !enabled {
+            if let Ok(run_key) = hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_SET_VALUE) {
+                let _ = run_key.delete_value(APP_KEY);
+            }
+            return Ok(());
         }
+        let run_key = match hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_SET_VALUE) {
+            Ok(k) => k,
+            Err(_) => {
+                hkcu.create_subkey_with_flags(RUN_SUBKEY, KEY_SET_VALUE)
+                    .context("Failed to open HKCU Run key")?
+                    .0
+            }
+        };
+        let value = format!("\"{}\"", launch_exe.display());
+        run_key
+            .set_value(APP_KEY, &value)
+            .context("Failed to write autostart registry value")?;
         Ok(())
     }
 
@@ -136,7 +148,7 @@ impl SystemHooks for RealSystemHooks {
     ) -> Result<()> {
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let (key, _) = hkcu
-            .create_subkey(UNINSTALL_SUBKEY)
+            .create_subkey_with_flags(UNINSTALL_SUBKEY, KEY_READ | KEY_WRITE)
             .context("Failed to create Uninstall registry key")?;
 
         let uninstall_cmd = format!("\"{}\" --uninstall", uninstaller_exe.display());
@@ -196,6 +208,19 @@ impl SystemHooks for RealSystemHooks {
             .spawn();
         Ok(())
     }
+}
+
+/// Returns true when the current process is running at Windows Low Integrity Level (S-1-16-4096),
+/// which blocks writes to Medium Integrity directories (%LOCALAPPDATA%, Desktop, Start Menu) and HKCU keys.
+pub fn is_low_integrity_process() -> bool {
+    let Ok(output) = Command::new("whoami")
+        .args(["/groups"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&output.stdout).contains("S-1-16-4096")
 }
 
 /// Reads the registered install location from the Windows Uninstall registry key, if present.

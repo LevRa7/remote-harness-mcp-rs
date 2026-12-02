@@ -75,14 +75,58 @@ try {
         Write-Host "[INFO] crates/rhm-desktop not present; skipping rhm-desktop build." -ForegroundColor DarkGray
     }
 
-    Write-Host "[BUILD] Building rhm-installer (release, arch=$ArchLabel)..." -ForegroundColor Cyan
-    & cargo build --release -p rhm-installer @targetArgs
-    if ($LASTEXITCODE -ne 0) { throw "rhm-installer release build failed" }
-
     $releaseDir = if (-not [string]::IsNullOrWhiteSpace($Target)) {
         Join-Path $repoRoot "target\$Target\release"
     } else {
         Join-Path $repoRoot "target\release"
+    }
+
+    # Pack rhm-node.exe, rhm-desktop.exe, and tsfunnel.dll into a compressed payload ZIP
+    # embedded directly inside rhm-installer.exe so the installer is a single self-contained .exe.
+    $payloadFiles = New-Object System.Collections.Generic.List[string]
+    foreach ($pbin in @("rhm-node.exe", "rhm-desktop.exe")) {
+        $psrc = Join-Path $releaseDir $pbin
+        if (Test-Path $psrc) {
+            $payloadFiles.Add($psrc)
+        }
+    }
+    $tsfunnelPath = $null
+    if (-not $NoTsnet) {
+        $directDll = Join-Path $releaseDir "tsfunnel.dll"
+        if (Test-Path $directDll) {
+            $tsfunnelPath = $directDll
+        } else {
+            $buildDll = Get-ChildItem -Path (Join-Path $releaseDir "build") -Filter "tsfunnel.dll" -Recurse -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            if ($buildDll) {
+                $tsfunnelPath = $buildDll.FullName
+            } elseif (-not $isArchScoped) {
+                $goDllEarly = Get-ChildItem -Path (Join-Path $repoRoot "go") -Filter "tsfunnel.dll" -Recurse -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+                if ($goDllEarly) {
+                    $tsfunnelPath = $goDllEarly.FullName
+                }
+            }
+        }
+        if ($tsfunnelPath) {
+            $payloadFiles.Add($tsfunnelPath)
+        }
+    }
+
+    $payloadZip = Join-Path $localTmp "rhm-payload-$ArchLabel.zip"
+    if (Test-Path $payloadZip) { Remove-Item -Force $payloadZip }
+    if ($payloadFiles.Count -gt 0) {
+        Write-Host "[PACK] Embedding $($payloadFiles.Count) payload file(s) into $payloadZip..." -ForegroundColor Cyan
+        Compress-Archive -Path $payloadFiles.ToArray() -DestinationPath $payloadZip -CompressionLevel Optimal
+        $env:RHM_EMBED_PAYLOAD_ZIP = $payloadZip
+    }
+
+    Write-Host "[BUILD] Building self-contained rhm-installer (release, arch=$ArchLabel)..." -ForegroundColor Cyan
+    try {
+        & cargo build --release -p rhm-installer @targetArgs
+        if ($LASTEXITCODE -ne 0) { throw "rhm-installer release build failed" }
+    } finally {
+        Remove-Item Env:RHM_EMBED_PAYLOAD_ZIP -ErrorAction SilentlyContinue
     }
 
     $staged = New-Object System.Collections.Generic.List[string]
@@ -96,6 +140,10 @@ try {
         if (Test-Path $src) {
             $dst = Join-Path $distDir $bin
             Copy-Item -Force $src $dst
+            # Ensure staged binaries do not inherit a Low Mandatory Integrity Level
+            # (e.g. when built inside a sandboxed folder), which would otherwise
+            # cause Windows to launch rhm-installer.exe at Low Integrity (os error 5).
+            try { & icacls $dst /setintegritylevel Medium 2>&1 | Out-Null } catch {}
             $staged.Add($dst)
             Write-Host "[STAGE] Copied $bin -> $dst" -ForegroundColor Green
         }
@@ -107,6 +155,7 @@ try {
         if ($goDll) {
             $dst = Join-Path $distDir "tsfunnel.dll"
             Copy-Item -Force $goDll.FullName $dst
+            try { & icacls $dst /setintegritylevel Medium 2>&1 | Out-Null } catch {}
             $staged.Add($dst)
             Write-Host "[STAGE] Copied tsfunnel.dll from $($goDll.FullName) -> $dst" -ForegroundColor Green
         }
@@ -119,6 +168,7 @@ try {
         }
         $namedInstaller = Join-Path $distDir "rhm-installer-windows-$ArchLabel.exe"
         Copy-Item -Force $installerSrc $namedInstaller
+        try { & icacls $namedInstaller /setintegritylevel Medium 2>&1 | Out-Null } catch {}
         Write-Host "[STAGE] Created $namedInstaller" -ForegroundColor Green
     }
 

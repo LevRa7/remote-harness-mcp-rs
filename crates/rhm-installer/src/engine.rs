@@ -148,10 +148,10 @@ where
         Some(options.install_dir.display().to_string()),
     );
     fs::create_dir_all(&options.install_dir).with_context(|| {
-        format!(
+        permission_hint(format!(
             "Failed to create install directory: {}",
             options.install_dir.display()
-        )
+        ))
     })?;
     emit(
         &mut on_progress,
@@ -171,6 +171,9 @@ where
         30,
         None,
     );
+    if existing.is_some() {
+        let _ = hooks.stop_running_processes();
+    }
     let (mut installed_files, downloaded_from_release) = stage_binaries(options)?;
 
     // Copy running installer binary as rhm-uninstall.exe when not already inside install_dir
@@ -507,6 +510,18 @@ fn emit<F: FnMut(ProgressEvent)>(
     });
 }
 
+fn permission_hint(base: String) -> String {
+    #[cfg(windows)]
+    {
+        if crate::win_sys::is_low_integrity_process() {
+            return format!(
+                "{base} (installer is running at Windows Low Integrity Level вЂ” copy it to Downloads or run `icacls <installer.exe> /setintegritylevel Medium`)"
+            );
+        }
+    }
+    base
+}
+
 fn paths_equivalent(a: &Path, b: &Path) -> bool {
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
@@ -539,29 +554,92 @@ fn resolve_source_dir(options: &InstallOptions) -> Option<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
-fn stage_binaries(options: &InstallOptions) -> Result<(Vec<String>, bool)> {
+#[cfg(rhm_embedded_payload)]
+const EMBEDDED_PAYLOAD_ZIP: &[u8] = include_bytes!(env!("RHM_EMBEDDED_PAYLOAD_PATH"));
+
+#[cfg_attr(not(rhm_embedded_payload), allow(dead_code))]
+fn extract_payload_zip(bytes: &[u8], install_dir: &Path) -> Result<Vec<String>> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    let mut allowed = vec![PRIMARY_BINARY];
+    allowed.extend_from_slice(OPTIONAL_BINARIES);
+
+    let mut installed = Vec::new();
+    for i in 0..archive.len() {
+        let mut file = archive.by_index(i)?;
+        let Some(file_name) = Path::new(file.name())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string)
+        else {
+            continue;
+        };
+        if allowed.iter().any(|a| a.eq_ignore_ascii_case(&file_name)) {
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            let dst = install_dir.join(&file_name);
+            let mut out = fs::File::create(&dst)
+                .with_context(|| permission_hint(format!("Failed to write {}", dst.display())))?;
+            io::copy(&mut Cursor::new(buf), &mut out)?;
+            installed.push(file_name);
+        }
+    }
+    Ok(installed)
+}
+
+fn copy_from_dir(src_dir: &Path, install_dir: &Path) -> Result<Vec<String>> {
     let mut copied = Vec::new();
+    let mut names = vec![PRIMARY_BINARY];
+    names.extend_from_slice(OPTIONAL_BINARIES);
 
-    if let Some(src_dir) = resolve_source_dir(options) {
-        let mut names = vec![PRIMARY_BINARY];
-        names.extend_from_slice(OPTIONAL_BINARIES);
+    for name in names {
+        let src = src_dir.join(name);
+        if src.is_file() {
+            let dst = install_dir.join(name);
+            if !paths_equivalent(&src, &dst) {
+                fs::copy(&src, &dst).with_context(|| {
+                    permission_hint(format!(
+                        "Failed to copy {} to {}",
+                        src.display(),
+                        dst.display()
+                    ))
+                })?;
+            }
+            copied.push(name.to_string());
+        }
+    }
+    Ok(copied)
+}
 
-        for name in names {
-            let src = src_dir.join(name);
-            if src.is_file() {
-                let dst = options.install_dir.join(name);
-                if !paths_equivalent(&src, &dst) {
-                    fs::copy(&src, &dst).with_context(|| {
-                        format!("Failed to copy {} to {}", src.display(), dst.display())
-                    })?;
-                }
-                copied.push(name.to_string());
+fn stage_binaries(options: &InstallOptions) -> Result<(Vec<String>, bool)> {
+    // 1. Explicit --source-dir takes highest precedence (tests & custom offline staging).
+    if let Some(ref explicit) = options.source_dir {
+        if explicit.is_dir() {
+            let copied = copy_from_dir(explicit, &options.install_dir)?;
+            if copied.iter().any(|f| f == PRIMARY_BINARY) {
+                return Ok((copied, false));
             }
         }
     }
 
-    if copied.iter().any(|f| f == PRIMARY_BINARY) {
-        return Ok((copied, false));
+    // 2. Self-contained embedded payload compiled into rhm-installer.exe.
+    #[cfg(rhm_embedded_payload)]
+    {
+        let extracted = extract_payload_zip(EMBEDDED_PAYLOAD_ZIP, &options.install_dir)
+            .context("Failed to extract embedded installer payload")?;
+        if extracted
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(PRIMARY_BINARY))
+        {
+            return Ok((extracted, false));
+        }
+    }
+
+    // 3. Loose binaries alongside the installer executable.
+    if let Some(src_dir) = resolve_source_dir(options) {
+        let copied = copy_from_dir(&src_dir, &options.install_dir)?;
+        if copied.iter().any(|f| f == PRIMARY_BINARY) {
+            return Ok((copied, false));
+        }
     }
 
     if !options.allow_download {

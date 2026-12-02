@@ -129,7 +129,6 @@ jobs:
           name: rhm-windows-${{ matrix.arch }}-installer
           path: |
             dist/windows/${{ matrix.arch }}/rhm-installer-windows-${{ matrix.arch }}.exe
-            dist/windows/${{ matrix.arch }}/RemoteHarnessMCP-Windows-${{ matrix.arch }}.zip
             dist/windows/${{ matrix.arch }}/SHA256SUMS-windows-${{ matrix.arch }}.txt
           if-no-files-found: error
           retention-days: 30
