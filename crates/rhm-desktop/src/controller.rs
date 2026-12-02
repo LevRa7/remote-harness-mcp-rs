@@ -1,7 +1,7 @@
 //! Cross-platform node lifecycle controller shared by the Windows GUI/tray shell
 //! and unit tests.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -57,6 +57,9 @@ struct RuntimeView {
     orchestrator_toast_seq: u64,
     last_orch_revision: u64,
     last_orch_output_notify: Option<Instant>,
+    expanded_run_ids: HashSet<String>,
+    qr_url_cache: Option<(String, String)>,
+    qr_json_cache: Option<(String, String)>,
 }
 
 /// Owns the embedded Tokio runtime, `NodeHandle`, persisted config, and logs.
@@ -1372,6 +1375,14 @@ impl NodeController {
                 self.notify_changed();
                 CommandOutcome::Handled
             }
+            UiCommand::SetExpandedRuns { run_ids } => {
+                {
+                    let mut view = lock(&self.runtime);
+                    view.expanded_run_ids = run_ids.into_iter().collect();
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
             UiCommand::QuitApp => CommandOutcome::QuitApp,
         }
     }
@@ -1379,7 +1390,7 @@ impl NodeController {
     /// Build a complete serializable UI state snapshot.
     pub fn snapshot(&self) -> DesktopStateSnapshot {
         let cfg = lock(&self.config).clone();
-        let view = lock(&self.runtime);
+        let mut view = lock(&self.runtime);
         let logs: Vec<LogEntry> = lock(&self.logs).iter().cloned().collect();
         let orchestrator_snap = orchestrator::snapshot();
         let mut raw_runs = orchestrator::list_runs(64, None);
@@ -1389,24 +1400,28 @@ impl NodeController {
         let orchestrator_runs: Vec<DesktopSubagentRun> = raw_runs
             .into_iter()
             .map(|run| {
-                let full_output = orchestrator::global_runtime()
-                    .handle_jobs(
-                        &default_policy,
-                        &serde_json::json!({
-                            "action": "output",
-                            "run_id": run.run_id,
-                            "cursor": 0,
-                            "max_chars": MAX_RUN_OUTPUT_CHARS,
-                        }),
-                    )
-                    .ok()
-                    .and_then(|val| {
-                        val.get("output")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    })
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| run.output_preview.clone());
+                let full_output = if view.expanded_run_ids.contains(&run.run_id) {
+                    orchestrator::global_runtime()
+                        .handle_jobs(
+                            &default_policy,
+                            &serde_json::json!({
+                                "action": "output",
+                                "run_id": run.run_id,
+                                "cursor": 0,
+                                "max_chars": MAX_RUN_OUTPUT_CHARS,
+                            }),
+                        )
+                        .ok()
+                        .and_then(|val| {
+                            val.get("output")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| run.output_preview.clone())
+                } else {
+                    String::new()
+                };
                 DesktopSubagentRun { run, full_output }
             })
             .collect();
@@ -1425,8 +1440,24 @@ impl NodeController {
         let mcp_endpoint = build_mcp_endpoint_url(base_origin, token.as_deref());
         let client_config_json =
             build_client_config_json(&cfg.server_name, &mcp_base_url, token.as_deref());
-        let qr_url_svg = render_qr_svg(&mcp_endpoint).unwrap_or_default();
-        let qr_json_svg = render_qr_svg(&client_config_json).unwrap_or_default();
+        let qr_url_svg = match &view.qr_url_cache {
+            Some((cached_input, cached_svg)) if cached_input == &mcp_endpoint => cached_svg.clone(),
+            _ => {
+                let svg = render_qr_svg(&mcp_endpoint).unwrap_or_default();
+                view.qr_url_cache = Some((mcp_endpoint.clone(), svg.clone()));
+                svg
+            }
+        };
+        let qr_json_svg = match &view.qr_json_cache {
+            Some((cached_input, cached_svg)) if cached_input == &client_config_json => {
+                cached_svg.clone()
+            }
+            _ => {
+                let svg = render_qr_svg(&client_config_json).unwrap_or_default();
+                view.qr_json_cache = Some((client_config_json.clone(), svg.clone()));
+                svg
+            }
+        };
 
         DesktopStateSnapshot {
             status: view.status,

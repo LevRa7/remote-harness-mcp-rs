@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,7 @@ const MCP_SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SESSION_CHANNEL_CAPACITY: usize = 64;
 const MAX_SESSIONS: usize = 256;
+const MAX_ACTIVE_SSE_STREAMS: usize = 64;
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Configuration for one embedded MCP server instance.
@@ -584,6 +585,36 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Reserves one slot in the bounded active-SSE-stream pool and releases it when
+/// the response stream (and therefore this guard) is dropped.
+struct SseStreamGuard(Arc<AtomicUsize>);
+
+impl SseStreamGuard {
+    fn acquire(counter: Arc<AtomicUsize>) -> Option<Self> {
+        let mut active = counter.load(Ordering::Acquire);
+        loop {
+            if active >= MAX_ACTIVE_SSE_STREAMS {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(next) => active = next,
+            }
+        }
+    }
+}
+
+impl Drop for SseStreamGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     /// Shared with every request so `node_control` changes survive the request.
@@ -591,6 +622,7 @@ struct AppState {
     token: Option<Arc<str>>,
     no_auth: bool,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+    active_sse_streams: Arc<AtomicUsize>,
     tool_calls: Arc<AtomicU64>,
     landing_lang: Arc<Mutex<String>>,
     bound_port: Arc<AtomicU16>,
@@ -614,6 +646,7 @@ impl AppState {
             token,
             no_auth,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            active_sse_streams: Arc::new(AtomicUsize::new(0)),
             tool_calls: Arc::new(AtomicU64::new(0)),
             landing_lang: Arc::new(Mutex::new(initial_landing_lang())),
             bound_port: Arc::new(AtomicU16::new(0)),
@@ -1147,28 +1180,42 @@ fn payload_to_event(payload: SsePayload) -> Event {
 
 fn sse_stream(
     rx: mpsc::Receiver<SsePayload>,
-    guard: SessionGuard,
+    session_guard: SessionGuard,
+    stream_guard: SseStreamGuard,
 ) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
-    stream::unfold((rx, guard), |(mut rx, guard)| async move {
-        match rx.recv().await {
-            Some(payload) => {
-                let event = Ok::<Event, Infallible>(payload_to_event(payload));
-                Some((event, (rx, guard)))
+    stream::unfold(
+        (rx, session_guard, stream_guard),
+        |(mut rx, session_guard, stream_guard)| async move {
+            match rx.recv().await {
+                Some(payload) => {
+                    let event = Ok::<Event, Infallible>(payload_to_event(payload));
+                    Some((event, (rx, session_guard, stream_guard)))
+                }
+                None => None,
             }
-            None => None,
-        }
-    })
+        },
+    )
 }
 
 fn sse_response(state: &AppState, endpoint_path: &str, preferred: Option<String>) -> Response {
+    let Some(stream_guard) =
+        SseStreamGuard::acquire(Arc::clone(&state.active_sse_streams))
+    else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many active SSE streams" })),
+        )
+            .into_response();
+    };
+
     match attach_sse(state, preferred) {
-        Ok((id, tx, rx, guard)) => {
+        Ok((id, tx, rx, session_guard)) => {
             let endpoint = format!("{endpoint_path}?session_id={id}");
             let _ = tx.try_send(SsePayload {
                 event: Some("endpoint"),
                 data: endpoint,
             });
-            let stream = sse_stream(rx, guard);
+            let stream = sse_stream(rx, session_guard, stream_guard);
             Sse::new(stream)
                 .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
                 .into_response()
@@ -1429,15 +1476,12 @@ async fn dispatch_rpc_async(
     request: JsonRpcRequest,
     requested_session: Option<String>,
 ) -> RpcOutcome {
-    let is_orchestrator_call = request.id.is_some()
-        && request.method == "tools/call"
-        && request
-            .params
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|name| name.starts_with("orchestrator_"));
+    // Every request-bearing `tools/call` is offloaded: tools such as
+    // `bash_exec`, `grep_search`, `fs_index` and `glob_find` block for a long
+    // time and must never occupy a Tokio async worker thread.
+    let is_tool_call = request.id.is_some() && request.method == "tools/call";
 
-    if !is_orchestrator_call {
+    if !is_tool_call {
         return dispatch_rpc(state, request, requested_session);
     }
 
@@ -1469,7 +1513,7 @@ async fn dispatch_rpc_async(
         tools::call_tool_with_policy_lock(policy.as_ref(), &name_for_task, &arguments)
     })
     .await
-    .unwrap_or_else(|err| Err(format!("orchestrator tool task failed: {err}")));
+    .unwrap_or_else(|err| Err(format!("tool task failed: {err}")));
     if rhm_core::orchestrator::state_revision() != rev_before {
         state.notify_tools_list_changed();
     }
@@ -1552,12 +1596,76 @@ fn is_sensitive_arg_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower.contains("token")
         || lower.contains("password")
+        || lower.contains("passwd")
         || lower.contains("secret")
         || lower.contains("auth_key")
         || lower.contains("api_key")
+        || lower.contains("api-key")
         || lower.contains("authorization")
         || lower.contains("bearer")
         || lower.contains("extra_headers")
+        || lower.contains("private_key")
+        || lower.contains("credentials")
+        || lower.contains("cookie")
+}
+
+/// Prefixes of well-known credential formats that can appear inside free-form
+/// text (command output, error messages, log lines).
+const SECRET_PREFIXES: &[&str] = &["sk-", "ghp_", "oc_", "glpat-", "xoxb-"];
+
+/// Mask credential-shaped tokens embedded in arbitrary text.
+///
+/// A prefix only counts at a token boundary (start of string or after a
+/// non-alphanumeric character) and only when at least 12 token characters
+/// follow it. Matching is done on char boundaries so multi-byte UTF-8 text is
+/// preserved intact.
+fn redact_secret_patterns(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut copied_until = 0usize;
+    let mut idx = 0usize;
+    let mut prev: Option<char> = None;
+
+    while idx < s.len() {
+        let ch = s[idx..].chars().next().expect("index is a char boundary");
+        let at_boundary = prev.map_or(true, |prev| !prev.is_ascii_alphanumeric());
+        let mut matched = None;
+
+        if at_boundary {
+            for prefix in SECRET_PREFIXES {
+                if !s[idx..].starts_with(prefix) {
+                    continue;
+                }
+                let token_start = idx + prefix.len();
+                let token_len: usize = s[token_start..]
+                    .chars()
+                    .take_while(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+                    })
+                    .map(char::len_utf8)
+                    .sum();
+                if token_len >= 12 {
+                    matched = Some((*prefix, token_start + token_len));
+                    break;
+                }
+            }
+        }
+
+        if let Some((prefix, token_end)) = matched {
+            out.push_str(&s[copied_until..idx]);
+            out.push_str(prefix);
+            out.push_str("...[REDACTED]");
+            copied_until = token_end;
+            idx = token_end;
+            prev = s[..idx].chars().next_back();
+            continue;
+        }
+
+        idx += ch.len_utf8();
+        prev = Some(ch);
+    }
+
+    out.push_str(&s[copied_until..]);
+    out
 }
 
 const MAX_FULL_LOG_CHARS: usize = 16_000;
@@ -1576,6 +1684,7 @@ fn redact_sensitive_json(val: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(arr) => Value::Array(arr.iter().map(redact_sensitive_json).collect()),
+        Value::String(s) => Value::String(redact_secret_patterns(s)),
         other => other.clone(),
     }
 }
@@ -1604,7 +1713,7 @@ fn format_tool_args_full(args: &Value) -> String {
 
 fn format_tool_result_full(result: &Result<Value, String>) -> String {
     match result {
-        Err(e) => cap_full_log_text(e.clone()),
+        Err(e) => cap_full_log_text(redact_secret_patterns(e)),
         Ok(v) => {
             let redacted = redact_sensitive_json(v);
             let formatted = serde_json::to_string_pretty(&redacted)
@@ -3148,6 +3257,87 @@ mod tests {
         let huge = "x".repeat(MAX_FULL_LOG_CHARS + 500);
         let capped = format_tool_result_full(&Err(huge));
         assert!(capped.ends_with("\n[...truncated at 16KB]"));
+    }
+
+    #[test]
+    fn sensitive_arg_keys_cover_common_credential_names() {
+        for key in [
+            "private_key",
+            "PRIVATE_KEY",
+            "credentials",
+            "access_token",
+            "refresh_token",
+            "cookie",
+            "Cookie",
+            "passwd",
+            "client_secret",
+            "api-key",
+            "x-api-key",
+        ] {
+            assert!(is_sensitive_arg_key(key), "expected sensitive key: {key}");
+        }
+        for key in ["path", "command", "model", "user"] {
+            assert!(!is_sensitive_arg_key(key), "unexpected sensitive key: {key}");
+        }
+    }
+
+    #[test]
+    fn redact_secret_patterns_masks_known_credential_prefixes() {
+        for (input, expected) in [
+            (
+                "token sk-abcdefghijklmnop1234 end",
+                "token sk-...[REDACTED] end",
+            ),
+            ("ghp_ABCDEFGHIJKLMNOP1234", "ghp_...[REDACTED]"),
+            ("oc_abcdefghijklmnop1234", "oc_...[REDACTED]"),
+            ("glpat-abcdefghijklmnop1234", "glpat-...[REDACTED]"),
+            ("xoxb-abcdefghijklmnop1234", "xoxb-...[REDACTED]"),
+        ] {
+            assert_eq!(redact_secret_patterns(input), expected);
+        }
+
+        // Too short to be a credential token.
+        assert_eq!(redact_secret_patterns("sk-short"), "sk-short");
+        // The prefix must start at a token boundary.
+        assert_eq!(
+            redact_secret_patterns("task-abcdefghijklmnop"),
+            "task-abcdefghijklmnop"
+        );
+        // Ordinary text is untouched.
+        assert_eq!(
+            redact_secret_patterns("ordinary output with no secrets"),
+            "ordinary output with no secrets"
+        );
+        // Multi-byte UTF-8 around the secret survives intact.
+        assert_eq!(
+            redact_secret_patterns("ключ: sk-abcdefghijklmnop1234 — готово"),
+            "ключ: sk-...[REDACTED] — готово"
+        );
+    }
+
+    #[test]
+    fn redact_sensitive_json_masks_secret_patterns_inside_strings() {
+        let redacted = redact_sensitive_json(&json!({
+            "stdout": "using sk-abcdefghijklmnop1234 here",
+            "stderr": "fatal: ghp_ABCDEFGHIJKLMNOP1234",
+            "nested": ["oc_abcdefghijklmnop1234"],
+            "keep": "normal command output",
+            "path": "crates/rhm-node/src/server.rs"
+        }));
+
+        let rendered = redacted.to_string();
+        assert!(rendered.contains("sk-...[REDACTED]"));
+        assert!(rendered.contains("ghp_...[REDACTED]"));
+        assert!(rendered.contains("oc_...[REDACTED]"));
+        assert!(!rendered.contains("abcdefghijklmnop1234"));
+        assert!(!rendered.contains("ABCDEFGHIJKLMNOP1234"));
+        assert_eq!(redacted["keep"], json!("normal command output"));
+        assert_eq!(redacted["path"], json!("crates/rhm-node/src/server.rs"));
+
+        let err_full = format_tool_result_full(&Err(
+            "request failed for sk-abcdefghijklmnop1234".to_string(),
+        ));
+        assert_eq!(err_full, "request failed for sk-...[REDACTED]");
     }
 
     #[test]

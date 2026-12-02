@@ -120,6 +120,10 @@ pub enum UiCommand {
         run_id: String,
     },
     ClearFinishedSubagents,
+    SetExpandedRuns {
+        #[serde(default)]
+        run_ids: Vec<String>,
+    },
     QuitApp,
 }
 
@@ -322,6 +326,12 @@ mod tests {
         assert_eq!(
             parse_command(r#"{"cmd":"clear_finished_subagents"}"#).unwrap(),
             UiCommand::ClearFinishedSubagents
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"set_expanded_runs","run_ids":["run-1","run-2"]}"#).unwrap(),
+            UiCommand::SetExpandedRuns {
+                run_ids: vec!["run-1".to_string(), "run-2".to_string()]
+            }
         );
     }
 }

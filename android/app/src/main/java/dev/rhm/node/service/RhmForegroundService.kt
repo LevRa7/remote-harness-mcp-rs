@@ -79,6 +79,7 @@ class RhmForegroundService : Service() {
     override fun onDestroy() {
         observerJob?.cancel()
         RhmEngineBridge.stop()
+        RhmEngineBridge.shutdownDeviceBridge()
         releaseLocks()
         isInForeground = false
         serviceScope.cancel()
@@ -132,7 +133,7 @@ class RhmForegroundService : Service() {
                 "RemoteHarnessMCP::NodeWakeLock"
             ).apply {
                 setReferenceCounted(false)
-                acquire()
+                acquire(WAKE_LOCK_TIMEOUT_MS)
             }
         }
         if (wifiLock?.isHeld != true) {
@@ -166,6 +167,7 @@ class RhmForegroundService : Service() {
             ).apply {
                 description = "Keeps the local MCP server and tunnel active in the background"
                 setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_SECRET
             }
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(channel)
@@ -215,29 +217,39 @@ class RhmForegroundService : Service() {
             if (state.paused) append(" • Paused")
         }
 
+        val roAction = NotificationCompat.Action.Builder(
+            0,
+            if (state.readOnly) "Allow Writes" else "Read-Only",
+            roIntent
+        ).setAuthenticationRequired(true).build()
+        val pauseAction = NotificationCompat.Action.Builder(
+            0,
+            if (state.paused) "Resume" else "Pause",
+            pauseIntent
+        ).setAuthenticationRequired(true).build()
+        val stopAction = NotificationCompat.Action.Builder(
+            0,
+            "Stop",
+            stopIntent
+        ).setAuthenticationRequired(true).build()
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setContentTitle("${state.serverName} ($modeTag)")
             .setContentText(subtitle)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setOngoing(state.status == NodeStatus.RUNNING || state.status == NodeStatus.STARTING)
             .setContentIntent(openAppIntent)
-            .addAction(
-                0,
-                if (state.readOnly) "Allow Writes" else "Read-Only",
-                roIntent
-            )
-            .addAction(
-                0,
-                if (state.paused) "Resume" else "Pause",
-                pauseIntent
-            )
-            .addAction(0, "Stop", stopIntent)
+            .addAction(roAction)
+            .addAction(pauseAction)
+            .addAction(stopAction)
             .build()
     }
 
     companion object {
         private const val CHANNEL_ID = "rhm_node_channel"
         private const val NOTIFICATION_ID = 4201
+        private const val WAKE_LOCK_TIMEOUT_MS = 12L * 60L * 60L * 1000L
         const val ACTION_START = "dev.rhm.node.action.START"
         const val ACTION_STOP = "dev.rhm.node.action.STOP"
         const val ACTION_TOGGLE_READ_ONLY = "dev.rhm.node.action.TOGGLE_READ_ONLY"

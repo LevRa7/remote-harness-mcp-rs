@@ -133,6 +133,9 @@ object RhmEngineBridge {
     @Volatile
     private var runtime: RhmAndroidRuntime? = null
 
+    @Volatile
+    private var deviceBridgeImpl: AndroidDeviceBridgeImpl? = null
+
     init {
         val loaded = tryLoadNativeLib()
         _state.update { it.copy(nativeLoaded = loaded) }
@@ -357,19 +360,21 @@ object RhmEngineBridge {
             allowPim = current.allowPim,
         )
 
-        val deviceBridgeImpl = AndroidDeviceBridgeImpl(appContext)
+        deviceBridgeImpl?.shutdown()
+        val bridgeImpl = AndroidDeviceBridgeImpl(appContext)
+        deviceBridgeImpl = bridgeImpl
         val deviceBridge = object : AndroidDeviceBridge {
             override fun deviceInfo(argsJson: String): String =
-                deviceBridgeImpl.deviceInfo(argsJson)
+                bridgeImpl.deviceInfo(argsJson)
 
             override fun deviceControl(argsJson: String): String =
-                deviceBridgeImpl.deviceControl(argsJson)
+                bridgeImpl.deviceControl(argsJson)
 
             override fun deviceCapture(argsJson: String): String =
-                deviceBridgeImpl.deviceCapture(argsJson)
+                bridgeImpl.deviceCapture(argsJson)
 
             override fun deviceMessages(argsJson: String): String =
-                deviceBridgeImpl.deviceMessages(argsJson)
+                bridgeImpl.deviceMessages(argsJson)
         }
 
         val listener = object : AndroidEventListener {
@@ -424,7 +429,14 @@ object RhmEngineBridge {
         }
     }
 
+    fun shutdownDeviceBridge() {
+        val bridge = deviceBridgeImpl
+        deviceBridgeImpl = null
+        bridge?.shutdown()
+    }
+
     fun stop() {
+        shutdownDeviceBridge()
         val currentStatus = _state.value.status
         if (currentStatus == NodeStatus.STOPPED && runtime?.isRunning() != true) return
         appendLog("INFO", "Stopping rhm-node...")

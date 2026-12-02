@@ -2422,6 +2422,8 @@
 
   let state = null;
   let currentLang = 'en';
+  let lastAppliedLanguage = null;
+  let lastInlineQrSvg = null;
   let revealToken = false;
   let qrMode = 'url';
   let toastTimer = null;
@@ -2435,6 +2437,7 @@
   const copiedLogTimers = new Map();
   let renderedLogEntries = [];
   let lastRenderedLogsSignature = '';
+  let lastRenderedRunsSignature = null;
   const harnessFilters = {};
   const harnessDisabledProviders = {};
   let formSelectedModels = new Set();
@@ -2479,6 +2482,7 @@
 
   function applyLanguage(lang) {
     currentLang = lang === 'ru' ? 'ru' : 'en';
+    lastAppliedLanguage = currentLang;
     document.documentElement.lang = currentLang;
 
     document.getElementById('lang-en').classList.toggle('active', currentLang === 'en');
@@ -3153,6 +3157,7 @@
   function toggleRunOpen(runId) {
     if (openRuns.has(runId)) openRuns.delete(runId);
     else openRuns.add(runId);
+    send({ cmd: 'set_expanded_runs', run_ids: Array.from(openRuns) });
     if (state) renderRunsList(state.orchestrator_runs || []);
   }
 
@@ -3372,6 +3377,20 @@
 
     const hasFinished = runs.some(r => r.status !== 'running' && r.status !== 'queued');
     document.getElementById('btnClearFinishedRuns').disabled = !hasFinished;
+
+    const nextRunsSignature =
+      runs
+        .map(
+          r =>
+            `${r.run_id}|${r.status}|${r.elapsed_ms || 0}|${r.output_chars || 0}|${(r.full_output || '').length}|${openRuns.has(r.run_id) ? 1 : 0}|${r.error || ''}`
+        )
+        .join('\n') +
+      '|' +
+      currentLang;
+    if (nextRunsSignature === lastRenderedRunsSignature) {
+      return;
+    }
+    lastRenderedRunsSignature = nextRunsSignature;
 
     if (!runs.length) {
       listEl.innerHTML = `<div class="empty-state">${escapeHtml(t('orchNoRuns'))}</div>`;
@@ -3635,7 +3654,11 @@
     document.getElementById('mcpEndpointText').textContent = next.mcp_endpoint || '';
     renderToken();
 
-    document.getElementById('inlineQrBox').innerHTML = next.qr_url_svg || '';
+    const nextInlineQrSvg = next.qr_url_svg || '';
+    if (nextInlineQrSvg !== lastInlineQrSvg) {
+      lastInlineQrSvg = nextInlineQrSvg;
+      document.getElementById('inlineQrBox').innerHTML = nextInlineQrSvg;
+    }
     if (!document.getElementById('qrModal').classList.contains('hidden')) {
       renderQrModal();
     }
@@ -3714,7 +3737,10 @@
 
   window.__rhmUpdateState = function(next) {
     state = next;
-    applyLanguage(next.language || 'en');
+    const nextLang = next.language || 'en';
+    if (nextLang !== lastAppliedLanguage) {
+      applyLanguage(nextLang);
+    }
     renderDynamicState(next);
   };
 

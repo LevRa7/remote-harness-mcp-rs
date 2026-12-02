@@ -97,6 +97,38 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
     private var micRecordingMaxSeconds: Int = 0
     private var micAutoStopFuture: ScheduledFuture<*>? = null
 
+    /**
+     * Releases any active recording, scheduled timer, or TTS resources held by this bridge.
+     * Safe to call multiple times.
+     */
+    fun shutdown() {
+        synchronized(micLock) {
+            stopRecorderLocked()
+            micRecordingPath = null
+            micRecordingStartedAt = 0L
+            micRecordingMaxSeconds = 0
+        }
+        try {
+            micScheduler.shutdownNow()
+        } catch (_: Exception) {
+        }
+        synchronized(ttsLock) {
+            val engine = tts
+            tts = null
+            ttsReady = false
+            if (engine != null) {
+                try {
+                    engine.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    engine.shutdown()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------
     // device_info
     // ------------------------------------------------------------------
@@ -885,7 +917,8 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
         val maxSide = args.optInt("max_side", 1600).coerceAtLeast(0)
         val requestedPath = args.optString("path", "").trim()
         val outputFile = if (requestedPath.isNotEmpty()) {
-            File(requestedPath)
+            resolveSafeCacheOutputFile(requestedPath)
+                ?: return errorObject("invalid path: output must stay within app cache directory")
         } else {
             File(appContext.cacheDir, "rhm_screen_${System.currentTimeMillis()}.$ext")
         }
@@ -895,6 +928,24 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
             quality = quality,
             maxSide = maxSide,
         )
+    }
+
+    private fun resolveSafeCacheOutputFile(requestedPath: String): File? {
+        if (requestedPath.contains('\u0000')) return null
+        return try {
+            val allowedDir = appContext.cacheDir.canonicalFile
+            val rawTarget = File(requestedPath)
+            val candidate = (if (rawTarget.isAbsolute) rawTarget else File(allowedDir, requestedPath))
+                .canonicalFile
+            val allowedPrefix = if (allowedDir.path.endsWith(File.separator)) {
+                allowedDir.path
+            } else {
+                allowedDir.path + File.separator
+            }
+            if (candidate.path.startsWith(allowedPrefix)) candidate else null
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun cameraPhotoAction(args: JSONObject): JSONObject {
@@ -1439,17 +1490,20 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
 
     private fun callAction(args: JSONObject): JSONObject {
         return try {
-            val number = args.optString("number", "").trim()
-            if (number.isEmpty()) {
+            val cleaned = args.optString("number", "").trim()
+            if (cleaned.isEmpty()) {
                 return errorObject("number is required")
             }
-            val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$number")).apply {
+            if (!PHONE_NUMBER_REGEX.matches(cleaned)) {
+                return errorObject("invalid phone number")
+            }
+            val intent = Intent(Intent.ACTION_CALL, Uri.fromParts("tel", cleaned, null)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             appContext.startActivity(intent)
             okObject()
                 .put("action", "call")
-                .put("number", number)
+                .put("number", cleaned)
         } catch (_: SecurityException) {
             errorObject("permission denied: CALL_PHONE permission not granted")
         } catch (error: Exception) {
@@ -1685,5 +1739,6 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
         const val MAX_PHOTO_PIXELS = 2_500_000L
         const val DEFAULT_MIC_SECONDS = 10
         const val MAX_MIC_SECONDS = 120
+        val PHONE_NUMBER_REGEX = Regex("^\\+?[0-9\\s\\-()]{3,20}$")
     }
 }

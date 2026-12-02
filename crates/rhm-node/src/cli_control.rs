@@ -721,6 +721,18 @@ async fn run_status(target: &ControlTarget, as_json: bool) -> Result<()> {
     }
 }
 
+/// Mask a bearer token for human-readable terminal output.
+fn mask_token(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() >= 12 {
+        let first: String = chars.iter().take(4).collect();
+        let last: String = chars.iter().skip(chars.len() - 4).collect();
+        format!("{first}...{last}")
+    } else {
+        "****".to_string()
+    }
+}
+
 fn print_endpoint(target: &ControlTarget, as_json: bool) -> Result<()> {
     let mcp_url = target.mcp_url();
     if as_json {
@@ -735,7 +747,10 @@ fn print_endpoint(target: &ControlTarget, as_json: bool) -> Result<()> {
         if target.no_auth {
             println!("Auth:     no-auth (authentication disabled)");
         } else if let Some(ref tok) = target.token {
-            println!("Token:    {tok}");
+            println!(
+                "Token:    {} (masked; use --json for full token)",
+                mask_token(tok)
+            );
         } else {
             println!("Token:    (not found — pass --token or check config.json / .mcp_token)");
         }
@@ -992,6 +1007,14 @@ mod tests {
         assert_eq!(no_auth_target.token, None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mask_token_hides_the_middle_of_long_tokens() {
+        assert_eq!(mask_token("abcdefghijkl"), "abcd...ijkl");
+        assert_eq!(mask_token("abcdefghijklmnop"), "abcd...mnop");
+        assert_eq!(mask_token("short"), "****");
+        assert_eq!(mask_token(""), "****");
     }
 
     #[test]

@@ -624,18 +624,34 @@ pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
         }
     }
 
-    if !is_https {
-        let lower = host.to_ascii_lowercase();
-        let is_loopback = lower == "127.0.0.1" || lower == "localhost" || lower == "[::1]";
-        if !is_loopback {
-            return Err(format!(
-                "plain http:// is only allowed for loopback hosts (127.0.0.1, localhost, [::1]); got '{host}'"
-            ));
-        }
+    if !is_https && !is_loopback_http_host(host) {
+        return Err(format!(
+            "plain http:// is only allowed for loopback hosts (127.0.0.1, localhost, [::1]); got '{host}'"
+        ));
     }
 
     let normalized = trimmed.trim_end_matches('/').to_string();
     Ok(normalized)
+}
+
+fn is_loopback_http_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" {
+        return true;
+    }
+    if let Some(inner) = lower.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return match inner.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V6(v6)) => {
+                let is_v4_mapped = matches!(v6.segments(), [0, 0, 0, 0, 0, 0xffff, _, _]);
+                v6.is_loopback() && !v6.is_unspecified() && !is_v4_mapped
+            }
+            _ => false,
+        };
+    }
+    match lower.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback() && !v4.is_unspecified(),
+        _ => false,
+    }
 }
 
 fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), String> {
@@ -659,5 +675,58 @@ fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), String> {
         Ok((host, Some(port)))
     } else {
         Ok((authority, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_endpoint_url;
+
+    #[test]
+    fn validate_endpoint_url_loopback_and_https_rules() {
+        // Allowed https:// remote endpoints
+        assert_eq!(
+            validate_endpoint_url("https://api.openai.com/v1/").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            validate_endpoint_url("https://192.168.1.50:8443/v1").unwrap(),
+            "https://192.168.1.50:8443/v1"
+        );
+
+        // Allowed http:// loopback endpoints
+        assert_eq!(
+            validate_endpoint_url("http://localhost:8080/v1/").unwrap(),
+            "http://localhost:8080/v1"
+        );
+        assert_eq!(
+            validate_endpoint_url("http://LOCALHOST:11434/v1").unwrap(),
+            "http://LOCALHOST:11434/v1"
+        );
+        assert_eq!(
+            validate_endpoint_url("http://127.0.0.1:11434/v1").unwrap(),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert_eq!(
+            validate_endpoint_url("http://127.0.0.2:8000/v1").unwrap(),
+            "http://127.0.0.2:8000/v1"
+        );
+        assert_eq!(
+            validate_endpoint_url("http://[::1]:11434/v1").unwrap(),
+            "http://[::1]:11434/v1"
+        );
+
+        // Explicitly rejected http:// hosts (unspecified, IPv4-mapped IPv6, numeric forms, remote)
+        assert!(validate_endpoint_url("http://0.0.0.0:8080/v1").is_err());
+        assert!(validate_endpoint_url("http://0.0.0.0/v1").is_err());
+        assert!(validate_endpoint_url("http://[::]:8080/v1").is_err());
+        assert!(validate_endpoint_url("http://[::ffff:127.0.0.1]:8080/v1").is_err());
+        assert!(validate_endpoint_url("http://[::ffff:7f00:1]:8080/v1").is_err());
+        assert!(validate_endpoint_url("http://[127.0.0.1]:8080/v1").is_err());
+        assert!(validate_endpoint_url("http://2130706433:8080/v1").is_err());
+        assert!(validate_endpoint_url("http://0x7f000001:8080/v1").is_err());
+        assert!(validate_endpoint_url("http://127.1:8080/v1").is_err());
+        assert!(validate_endpoint_url("http://192.168.1.10:8000/v1").is_err());
+        assert!(validate_endpoint_url("http://example.com/v1").is_err());
     }
 }

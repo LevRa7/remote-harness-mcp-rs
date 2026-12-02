@@ -177,7 +177,22 @@ impl RunEntry {
             let total = st.output_chars;
             let offset = cursor.min(total);
             let end = offset.saturating_add(max_chars).min(total);
-            let chunk: String = st.output.chars().skip(offset).take(end - offset).collect();
+            let chunk = if offset == end {
+                String::new()
+            } else {
+                let mut start_byte = st.output.len();
+                let mut end_byte = st.output.len();
+                for (char_idx, (byte_idx, _)) in st.output.char_indices().enumerate() {
+                    if char_idx == offset {
+                        start_byte = byte_idx;
+                    }
+                    if char_idx == end {
+                        end_byte = byte_idx;
+                        break;
+                    }
+                }
+                st.output[start_byte..end_byte].to_string()
+            };
             let next = if end < total { Some(end) } else { None };
             let snap = self.snapshot_from_state(&st);
             (snap, chunk, next, next.is_some() || st.truncated)
@@ -525,16 +540,47 @@ fn now_unix_ms() -> u64 {
 }
 
 fn preview_text(text: &str, max_chars: usize) -> String {
-    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let count = single_line.chars().count();
-    if count <= max_chars {
-        return single_line;
+    if max_chars == 0 {
+        return String::new();
     }
-    if max_chars <= 3 {
-        return single_line.chars().take(max_chars).collect();
+    let mut out = String::with_capacity(max_chars + 4);
+    let mut char_count = 0usize;
+    let mut truncated = false;
+    let mut trunc_byte_idx = 0usize;
+    let ellipsis_limit = max_chars.saturating_sub(3);
+
+    for (idx, word) in text.split_whitespace().enumerate() {
+        if idx > 0 {
+            if char_count == max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            char_count += 1;
+            if max_chars > 3 && char_count == ellipsis_limit {
+                trunc_byte_idx = out.len();
+            }
+        }
+        for ch in word.chars() {
+            if char_count == max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            char_count += 1;
+            if max_chars > 3 && char_count == ellipsis_limit {
+                trunc_byte_idx = out.len();
+            }
+        }
+        if truncated {
+            break;
+        }
     }
-    let mut out: String = single_line.chars().take(max_chars - 3).collect();
-    out.push_str("...");
+
+    if truncated && max_chars > 3 {
+        out.truncate(trunc_byte_idx);
+        out.push_str("...");
+    }
     out
 }
 
@@ -716,5 +762,52 @@ mod tests {
         handle.join().expect("background thread should join");
         assert_eq!(snap.status, RunStatus::Succeeded);
         assert_eq!(snap.output_preview, "done");
+    }
+
+    #[test]
+    fn preview_text_collapses_whitespace_and_truncates_utf8() {
+        assert_eq!(preview_text("  hello \n\t  world  ", 20), "hello world");
+        assert_eq!(preview_text("hello world", 11), "hello world");
+        assert_eq!(preview_text("hello   world!", 11), "hello wo...");
+        assert_eq!(preview_text("hello world", 5), "he...");
+        assert_eq!(preview_text("hello", 3), "hel");
+        assert_eq!(preview_text("hello", 0), "");
+        assert_eq!(preview_text("   \n\t ", 10), "");
+        assert_eq!(preview_text("🦀🦀🦀🦀🦀", 4), "🦀...");
+    }
+
+    #[test]
+    fn read_output_page_slices_ascii_and_utf8_boundaries() {
+        let mgr = RunManager::new(2);
+        let entry = mgr
+            .register_run(
+                None,
+                "target-page".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "pagination test",
+            )
+            .expect("register_run should succeed");
+        mgr.append_output(&entry, "a🦀b🎉cdef");
+
+        let p1 = entry.read_output_page(0, 3);
+        assert_eq!(p1.output, "a🦀b");
+        assert_eq!(p1.next_cursor, Some(3));
+        assert!(p1.truncated);
+
+        let p2 = entry.read_output_page(3, 4);
+        assert_eq!(p2.output, "🎉cde");
+        assert_eq!(p2.next_cursor, Some(7));
+        assert!(p2.truncated);
+
+        let p3 = entry.read_output_page(7, 10);
+        assert_eq!(p3.output, "f");
+        assert_eq!(p3.next_cursor, None);
+        assert!(!p3.truncated);
+
+        let p_end = entry.read_output_page(99, 10);
+        assert_eq!(p_end.output, "");
+        assert_eq!(p_end.next_cursor, None);
     }
 }

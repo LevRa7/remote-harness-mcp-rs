@@ -1,6 +1,7 @@
 //! OpenAI-compatible HTTP subagent runner supporting single-turn
 //! `prompt_response` and bounded ReAct `tool_use` modes.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,8 +18,28 @@ use crate::policy::NodePolicy;
 pub const DEFAULT_TOOL_USE_MAX_TURNS: usize = 8;
 pub const MAX_TOOL_USE_TURNS: usize = 16;
 const TOOL_RESULT_MAX_CHARS: usize = 32_768;
+const MAX_TOOL_LOOP_CONTEXT_CHARS: usize = 256_000;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const USER_AGENT: &str = concat!("remote-harness-mcp/", env!("CARGO_PKG_VERSION"));
+
+pub(crate) fn redact_all_secrets(
+    text: &str,
+    api_key: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+) -> String {
+    let mut out = redact_secret(text, api_key);
+    let mut secrets: Vec<&str> = extra_headers
+        .values()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|v| v.len() >= 6)
+        .collect();
+    secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
+    for secret in secrets {
+        out = out.replace(secret, "<redacted>");
+    }
+    out
+}
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -240,6 +261,7 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
             return run_decisions_request(
                 &base_url,
                 api_key,
+                &req.endpoint.extra_headers,
                 &request_headers,
                 &decision_body,
                 req.timeout_sec,
@@ -277,14 +299,17 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
     };
 
     let mut messages = Vec::new();
+    let mut context_chars = 0usize;
     if let Some(sys) = req
         .system_prompt
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        context_chars = context_chars.saturating_add(sys.chars().count());
         messages.push(json!({ "role": "system", "content": sys }));
     }
+    context_chars = context_chars.saturating_add(req.prompt.chars().count());
     messages.push(json!({ "role": "user", "content": req.prompt }));
 
     let mut turns_used = 0usize;
@@ -339,9 +364,10 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
                     turns_used,
                     output: last_text,
                     truncated: false,
-                    error: Some(redact_secret(
+                    error: Some(redact_all_secrets(
                         &format!("failed to build HTTP client: {err}"),
                         api_key,
+                        &req.endpoint.extra_headers,
                     )),
                 };
             }
@@ -369,7 +395,11 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
             Ok(r) => r,
             Err(err) => {
                 let is_timeout = err.is_timeout();
-                let msg = redact_secret(&format!("HTTP request failed: {err}"), api_key);
+                let msg = redact_all_secrets(
+                    &format!("HTTP request failed: {err}"),
+                    api_key,
+                    &req.endpoint.extra_headers,
+                );
                 return HttpRunOutcome {
                     status: if is_timeout {
                         RunStatus::TimedOut
@@ -388,9 +418,10 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
         let resp_text = resp.text().unwrap_or_default();
         if !status_code.is_success() {
             let preview: String = resp_text.chars().take(400).collect();
-            let msg = redact_secret(
+            let msg = redact_all_secrets(
                 &format!("endpoint returned HTTP {}: {preview}", status_code.as_u16()),
                 api_key,
+                &req.endpoint.extra_headers,
             );
             return HttpRunOutcome {
                 status: RunStatus::Failed,
@@ -409,9 +440,10 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
                     turns_used,
                     output: last_text,
                     truncated: false,
-                    error: Some(redact_secret(
+                    error: Some(redact_all_secrets(
                         &format!("invalid JSON response from endpoint: {err}"),
                         api_key,
+                        &req.endpoint.extra_headers,
                     )),
                 };
             }
@@ -447,6 +479,21 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
 
         if req.execution_mode == HttpExecutionMode::ToolUse {
             if let Some(calls) = tool_calls {
+                let assistant_msg_chars = serde_json::to_string(message)
+                    .map(|s| s.chars().count())
+                    .unwrap_or(0);
+                context_chars = context_chars.saturating_add(assistant_msg_chars);
+                if context_chars > MAX_TOOL_LOOP_CONTEXT_CHARS {
+                    return HttpRunOutcome {
+                        status: RunStatus::Succeeded,
+                        turns_used,
+                        output: last_text,
+                        truncated: true,
+                        error: Some(format!(
+                            "tool_use context limit exceeded ({MAX_TOOL_LOOP_CONTEXT_CHARS} chars)"
+                        )),
+                    };
+                }
                 messages.push(message.clone());
                 for call in calls {
                     if req.cancel.load(Ordering::Acquire) {
@@ -492,6 +539,40 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
                         serialized = serialized.chars().take(TOOL_RESULT_MAX_CHARS).collect();
                         serialized.push_str("...(truncated)");
                     }
+
+                    let remaining_budget =
+                        MAX_TOOL_LOOP_CONTEXT_CHARS.saturating_sub(context_chars);
+                    if remaining_budget == 0 {
+                        return HttpRunOutcome {
+                            status: RunStatus::Succeeded,
+                            turns_used,
+                            output: last_text,
+                            truncated: true,
+                            error: Some(format!(
+                                "tool_use context limit exceeded ({MAX_TOOL_LOOP_CONTEXT_CHARS} chars)"
+                            )),
+                        };
+                    }
+                    let added_chars = serialized.chars().count();
+                    if added_chars > remaining_budget {
+                        serialized = serialized.chars().take(remaining_budget).collect();
+                        serialized.push_str("...(truncated)");
+                        messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call_id,
+                            "content": serialized,
+                        }));
+                        return HttpRunOutcome {
+                            status: RunStatus::Succeeded,
+                            turns_used,
+                            output: last_text,
+                            truncated: true,
+                            error: Some(format!(
+                                "tool_use context limit exceeded ({MAX_TOOL_LOOP_CONTEXT_CHARS} chars)"
+                            )),
+                        };
+                    }
+                    context_chars = context_chars.saturating_add(added_chars);
 
                     messages.push(json!({
                         "role": "tool",
@@ -549,6 +630,7 @@ fn extract_message_text(message: &Value) -> String {
 fn run_decisions_request(
     base_url: &str,
     api_key: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
     request_headers: &[(String, String)],
     decision_body: &Value,
     timeout_sec: u64,
@@ -600,9 +682,10 @@ fn run_decisions_request(
                 turns_used: 0,
                 output: String::new(),
                 truncated: false,
-                error: Some(redact_secret(
+                error: Some(redact_all_secrets(
                     &format!("failed to build HTTP client: {err}"),
                     api_key,
+                    extra_headers,
                 )),
             };
         }
@@ -628,7 +711,11 @@ fn run_decisions_request(
         Ok(r) => r,
         Err(err) => {
             let is_timeout = err.is_timeout();
-            let msg = redact_secret(&format!("HTTP request failed: {err}"), api_key);
+            let msg = redact_all_secrets(
+                &format!("HTTP request failed: {err}"),
+                api_key,
+                extra_headers,
+            );
             return HttpRunOutcome {
                 status: if is_timeout {
                     RunStatus::TimedOut
@@ -647,9 +734,10 @@ fn run_decisions_request(
     let resp_text = resp.text().unwrap_or_default();
     if !status_code.is_success() {
         let preview: String = resp_text.chars().take(400).collect();
-        let msg = redact_secret(
+        let msg = redact_all_secrets(
             &format!("endpoint returned HTTP {}: {preview}", status_code.as_u16()),
             api_key,
+            extra_headers,
         );
         return HttpRunOutcome {
             status: RunStatus::Failed,
@@ -668,9 +756,10 @@ fn run_decisions_request(
                 turns_used: 1,
                 output: String::new(),
                 truncated: false,
-                error: Some(redact_secret(
+                error: Some(redact_all_secrets(
                     &format!("invalid JSON response from endpoint: {err}"),
                     api_key,
+                    extra_headers,
                 )),
             };
         }
@@ -822,5 +911,24 @@ mod tests {
         // Standard chat model with normal prompt stays on /chat/completions.
         let chat_route = prepare_decision_request("gpt-4o", "Summarize README.md");
         assert_eq!(chat_route, DecisionRoute::ChatCompletions);
+    }
+
+    #[test]
+    fn redact_all_secrets_redacts_api_key_and_extra_header_values() {
+        let mut extra = BTreeMap::new();
+        extra.insert("X-Custom-Token".to_string(), "tok_secret_987654".to_string());
+        extra.insert("X-Short".to_string(), "short".to_string());
+        extra.insert("X-Empty".to_string(), "   ".to_string());
+
+        let msg = "HTTP 401 for key sk-live-abcdef123456 with header tok_secret_987654 and tag short";
+        let redacted = redact_all_secrets(msg, Some("sk-live-abcdef123456"), &extra);
+
+        assert!(!redacted.contains("sk-live-abcdef123456"));
+        assert!(!redacted.contains("tok_secret_987654"));
+        assert!(redacted.contains("short"));
+        assert_eq!(
+            redacted,
+            "HTTP 401 for key <redacted> with header <redacted> and tag short"
+        );
     }
 }

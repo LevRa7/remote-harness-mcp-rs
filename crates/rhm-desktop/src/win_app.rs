@@ -445,10 +445,17 @@ fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
 
 fn open_url_in_browser(url: &str) {
     let trimmed = url.trim();
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return;
     }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\0' | '"') || c.is_whitespace())
+    {
+        return;
+    }
+    let _ = Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", trimmed])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
 }
