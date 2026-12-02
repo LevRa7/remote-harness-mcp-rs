@@ -7,7 +7,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rhm_core::device_bridge::{clear_device_bridge, register_device_bridge, DeviceBridge};
+use rhm_core::device_bridge::{
+    clear_device_bridge, register_device_bridge, set_device_bridge_policy, DeviceBridge,
+    DeviceBridgePolicy,
+};
 use rhm_node::server::{EventCallback, NodeConfig, NodeEvent, NodeHandle};
 use serde_json::Value;
 use tokio::runtime::Runtime;
@@ -29,6 +32,8 @@ pub struct AndroidNodeConfig {
     pub cloudflare: bool,
     pub token_file: String,
     pub state_dir: Option<String>,
+    pub allow_device_actions: bool,
+    pub allow_pim: bool,
 }
 
 /// Lifecycle events forwarded to Kotlin.
@@ -217,6 +222,11 @@ impl RhmAndroidRuntime {
             return Err(AndroidNodeError::new("rhm-node is already running"));
         }
 
+        set_device_bridge_policy(DeviceBridgePolicy {
+            allow_device_actions: config.allow_device_actions,
+            allow_pim: config.allow_pim,
+        });
+
         let bridge_registered = device_bridge.is_some();
         if let Some(bridge) = device_bridge {
             let bridge: Arc<dyn AndroidDeviceBridge> = Arc::from(bridge);
@@ -283,5 +293,19 @@ impl RhmAndroidRuntime {
 
     pub fn is_running(&self) -> bool {
         lock_handle(&self.handle).is_some()
+    }
+
+    pub fn set_device_bridge_policy(&self, allow_device_actions: bool, allow_pim: bool) {
+        rhm_core::device_bridge::set_device_bridge_policy(DeviceBridgePolicy {
+            allow_device_actions,
+            allow_pim,
+        });
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let mut state = rhm_core::node_tools::node_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.paused = paused;
     }
 }

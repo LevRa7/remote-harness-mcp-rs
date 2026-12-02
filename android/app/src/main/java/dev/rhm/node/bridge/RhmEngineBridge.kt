@@ -1,6 +1,7 @@
 package dev.rhm.node.bridge
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import android.os.Environment
 import kotlinx.coroutines.CoroutineScope
@@ -101,6 +102,20 @@ object RhmEngineBridge {
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
 
+    private const val PREFS_NAME = "rhm_node_prefs"
+    private const val KEY_TUNNEL_MODE = "tunnel_mode"
+    private const val KEY_PORT = "port"
+    private const val KEY_SERVER_NAME = "server_name"
+    private const val KEY_READ_ONLY = "read_only"
+    private const val KEY_ALLOW_DEVICE_ACTIONS = "allow_device_actions"
+    private const val KEY_ALLOW_PIM = "allow_pim"
+
+    @Volatile
+    private var prefs: SharedPreferences? = null
+
+    @Volatile
+    private var initialized = false
+
     @Volatile
     private var runtime: RhmAndroidRuntime? = null
 
@@ -112,6 +127,48 @@ object RhmEngineBridge {
             if (loaded) "Loaded native librhm_android.so"
             else "librhm_android.so not bundled yet"
         )
+    }
+
+    /**
+     * Load persisted settings from [SharedPreferences]. Safe to call from both
+     * `MainActivity.onCreate` and `RhmForegroundService.onCreate`.
+     */
+    fun init(context: Context) {
+        if (initialized) return
+        synchronized(this) {
+            if (initialized) return
+            val appContext = context.applicationContext ?: context
+            val sp = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefs = sp
+
+            val savedMode = sp.getString(KEY_TUNNEL_MODE, null)?.let { name ->
+                TunnelMode.entries.firstOrNull { it.name == name }
+            } ?: TunnelMode.CLOUDFLARE
+            val savedPort = sp.getInt(KEY_PORT, 18096).let { if (it in 1024..65535) it else 18096 }
+            val savedName = sp.getString(KEY_SERVER_NAME, null)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: defaultAndroidServerName()
+            val savedReadOnly = sp.getBoolean(KEY_READ_ONLY, false)
+            val savedDeviceActions = sp.getBoolean(KEY_ALLOW_DEVICE_ACTIONS, true)
+            val savedPim = sp.getBoolean(KEY_ALLOW_PIM, false)
+
+            _state.update {
+                it.copy(
+                    tunnelMode = savedMode,
+                    port = savedPort,
+                    serverName = savedName,
+                    readOnly = savedReadOnly,
+                    allowDeviceActions = savedDeviceActions,
+                    allowPim = savedPim,
+                )
+            }
+            initialized = true
+        }
+    }
+
+    private fun savePref(block: SharedPreferences.Editor.() -> Unit) {
+        prefs?.edit()?.apply(block)?.apply()
     }
 
     private fun tryLoadNativeLib(): Boolean = try {
@@ -137,20 +194,25 @@ object RhmEngineBridge {
                 lastError = null,
             )
         }
+        savePref { putString(KEY_TUNNEL_MODE, mode.name) }
     }
 
     fun updatePort(port: Int) {
         if (port in 1024..65535) {
             _state.update { it.copy(port = port) }
+            savePref { putInt(KEY_PORT, port) }
         }
     }
 
     fun updateServerName(name: String) {
-        _state.update { it.copy(serverName = name.trim()) }
+        val trimmed = name.trim()
+        _state.update { it.copy(serverName = trimmed) }
+        savePref { putString(KEY_SERVER_NAME, trimmed) }
     }
 
     fun setReadOnly(enabled: Boolean) {
         _state.update { it.copy(readOnly = enabled) }
+        savePref { putBoolean(KEY_READ_ONLY, enabled) }
         appendLog("INFO", "Policy updated: read_only=$enabled")
         engineScope.launch {
             try {
@@ -164,19 +226,42 @@ object RhmEngineBridge {
     fun setPaused(paused: Boolean) {
         _state.update { it.copy(paused = paused) }
         appendLog("INFO", if (paused) "Node paused (control/status only)" else "Node resumed")
+        engineScope.launch {
+            try {
+                runtime?.setPaused(paused)
+            } catch (error: Throwable) {
+                appendLog("WARN", "Failed to update native paused: ${error.message}")
+            }
+        }
     }
 
     fun setAllowDeviceActions(enabled: Boolean) {
         _state.update { it.copy(allowDeviceActions = enabled) }
+        savePref { putBoolean(KEY_ALLOW_DEVICE_ACTIONS, enabled) }
         appendLog("INFO", "Policy updated: allow_device_actions=$enabled")
+        syncDevicePolicyToNative()
     }
 
     fun setAllowPim(enabled: Boolean) {
         _state.update { it.copy(allowPim = enabled) }
+        savePref { putBoolean(KEY_ALLOW_PIM, enabled) }
         appendLog("INFO", "Policy updated: allow_pim=$enabled")
+        syncDevicePolicyToNative()
+    }
+
+    private fun syncDevicePolicyToNative() {
+        val snapshot = _state.value
+        engineScope.launch {
+            try {
+                runtime?.setDeviceBridgePolicy(snapshot.allowDeviceActions, snapshot.allowPim)
+            } catch (error: Throwable) {
+                appendLog("WARN", "Failed to update native device policy: ${error.message}")
+            }
+        }
     }
 
     fun start(context: Context) {
+        init(context)
         val current = _state.value
         if (current.status == NodeStatus.RUNNING || current.status == NodeStatus.STARTING) return
 
@@ -221,6 +306,8 @@ object RhmEngineBridge {
             cloudflare = isCloudflare,
             tokenFile = tokenFile.absolutePath,
             stateDir = stateDir.absolutePath,
+            allowDeviceActions = current.allowDeviceActions,
+            allowPim = current.allowPim,
         )
 
         val deviceBridgeImpl = AndroidDeviceBridgeImpl(appContext)

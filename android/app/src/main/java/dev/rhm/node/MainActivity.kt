@@ -6,12 +6,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.browser.customtabs.CustomTabsIntent
+import dev.rhm.node.bridge.RhmEngineBridge
 import dev.rhm.node.ui.RhmApp
 import dev.rhm.node.ui.theme.RhmTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        RhmEngineBridge.init(applicationContext)
         enableEdgeToEdge()
         setContent {
             RhmTheme {

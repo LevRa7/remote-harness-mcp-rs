@@ -37,6 +37,7 @@ class RhmForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        RhmEngineBridge.init(applicationContext)
         createNotificationChannel()
     }
 
