@@ -321,7 +321,7 @@ pub async fn start_node(
         None
     } else if explicit_token.is_some() {
         explicit_token
-    } else if funnel {
+    } else if funnel || cloudflare {
         Some(load_or_create_token(&token_file)?)
     } else {
         None
@@ -946,12 +946,23 @@ async fn sse_messages(
     sse_response(&state, "/messages", session_id_from(&headers, &params))
 }
 
+fn accepts_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| accept.to_ascii_lowercase().contains("text/event-stream"))
+}
+
 async fn sse_mcp(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    sse_response(&state, "/mcp", session_id_from(&headers, &params))
+    if accepts_event_stream(&headers) {
+        sse_response(&state, "/mcp", session_id_from(&headers, &params))
+    } else {
+        Json(health_payload(&state)).into_response()
+    }
 }
 
 async fn delete_session(
@@ -1765,10 +1776,44 @@ mod tests {
             .expect("health response after read-only update");
         assert_eq!(health["read_only"], json!(true));
 
+        // Browser GET /mcp (without Accept: text/event-stream) returns JSON status
+        // instead of hanging an open SSE stream.
+        let mcp_url = format!("http://{addr}/mcp");
+        let browser_mcp: Value = client
+            .get(&mcp_url)
+            .header(header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+            .send()
+            .await
+            .expect("browser GET /mcp")
+            .json()
+            .await
+            .expect("browser GET /mcp json");
+        assert_eq!(browser_mcp["read_only"], json!(true));
+
         handle.shutdown().await.expect("shutdown embedded node");
         let events = events.lock().expect("event mutex");
         assert!(events
             .iter()
             .any(|event| matches!(event, NodeEvent::Stopped)));
+    }
+
+    #[test]
+    fn accepts_event_stream_matches_only_sse_clients() {
+        let mut sse_headers = HeaderMap::new();
+        sse_headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        assert!(accepts_event_stream(&sse_headers));
+
+        let mut browser_headers = HeaderMap::new();
+        browser_headers.insert(
+            header::ACCEPT,
+            HeaderValue::from_static(
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            ),
+        );
+        assert!(!accepts_event_stream(&browser_headers));
+        assert!(!accepts_event_stream(&HeaderMap::new()));
     }
 }

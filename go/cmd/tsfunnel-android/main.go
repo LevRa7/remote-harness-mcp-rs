@@ -105,6 +105,14 @@ func main() {
 			if strings.Contains(msg, "login.tailscale.com") ||
 				strings.Contains(msg, "AuthURL") ||
 				strings.Contains(msg, "NeedsLogin") ||
+				strings.Contains(msg, "cert") ||
+				strings.Contains(msg, "Cert") ||
+				strings.Contains(msg, "acme") ||
+				strings.Contains(msg, "ACME") ||
+				strings.Contains(msg, "tls") ||
+				strings.Contains(msg, "TLS") ||
+				strings.Contains(msg, "funnel") ||
+				strings.Contains(msg, "Funnel") ||
 				strings.Contains(msg, "error") ||
 				strings.Contains(msg, "Error") ||
 				strings.Contains(msg, "fail") {
@@ -202,12 +210,37 @@ func main() {
 		}
 	}
 	close(stopPoll)
-	if dns != "" {
-		emit("funnel_ready", "https://"+dns)
-	} else {
+	if dns == "" {
 		emit("error", "Tailscale Funnel active but DNSName unavailable")
 		os.Exit(1)
 	}
+
+	// Pre-provision the Let's Encrypt TLS certificate before advertising funnel_ready
+	// so the first browser/client HTTPS request does not time out with ERR_SSL_PROTOCOL_ERROR.
+	if lc, lcErr := s.LocalClient(); lcErr == nil {
+		emit("state", "Provisioning TLS cert...")
+		var certErr error
+		for attempt := 1; attempt <= 3; attempt++ {
+			certCtx, certCancel := context.WithTimeout(context.Background(), 45*time.Second)
+			_, _, certErr = lc.CertPair(certCtx, dns)
+			certCancel()
+			if certErr == nil {
+				emit("state", "TLS cert ready")
+				fmt.Fprintf(os.Stderr, "[tsnet] TLS certificate ready for %s\n", dns)
+				break
+			}
+			fmt.Fprintf(os.Stderr, "[tsnet] CertPair attempt %d/3 for %s failed: %v\n", attempt, dns, certErr)
+			if attempt < 3 {
+				emit("state", fmt.Sprintf("TLS cert retry %d/3...", attempt+1))
+				time.Sleep(3 * time.Second)
+			}
+		}
+		if certErr != nil {
+			emit("state", fmt.Sprintf("TLS cert warning: %v", certErr))
+		}
+	}
+
+	emit("funnel_ready", "https://"+dns)
 
 	target := &url.URL{
 		Scheme: "http",

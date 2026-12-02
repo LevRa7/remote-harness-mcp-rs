@@ -60,9 +60,9 @@ data class NodeUiState(
     val nativeLoaded: Boolean = false,
     val logs: List<LogEntry> = emptyList(),
 ) {
-    /** Cloudflare Quick Tunnel is always No-Auth; Tailscale Funnel uses Bearer auth. */
+    /** Both Cloudflare Quick Tunnel and Tailscale Funnel use Bearer/query token auth. */
     val isNoAuth: Boolean
-        get() = tunnelMode == TunnelMode.CLOUDFLARE
+        get() = false
 
     /** Full shareable MCP URL, including `?token=...` when auth is enabled. */
     val fullEndpointUrl: String?
@@ -298,7 +298,6 @@ object RhmEngineBridge {
                 tailscaleState = null,
                 publicUrl = null,
                 mcpEndpoint = null,
-                bearerToken = if (isCloudflare) null else it.bearerToken,
             )
         }
         appendLog(
@@ -318,7 +317,7 @@ object RhmEngineBridge {
             readOnly = current.readOnly,
             noShell = false,
             token = null,
-            noAuth = isCloudflare,
+            noAuth = false,
             serverName = current.serverName.ifBlank { null },
             funnel = !isCloudflare,
             cloudflare = isCloudflare,
