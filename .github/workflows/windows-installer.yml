@@ -91,12 +91,12 @@ jobs:
           $msysSubdir = "${{ matrix.msys2_subdir }}"
           if ($msysRoot -ne "" -and $msysSubdir -ne "") {
             $msysBin = Join-Path $msysRoot "$msysSubdir\bin"
-            $env:PATH = "$msysBin;$env:PATH"
+            $env:RHM_MSYS_BIN = $msysBin
             if ("${{ matrix.cc }}" -ne "") {
-              $env:CC = Join-Path $msysBin "${{ matrix.cc }}.exe"
+              $env:RHM_GO_CC = Join-Path $msysBin "${{ matrix.cc }}.exe"
             }
           } elseif ("${{ matrix.cc }}" -ne "") {
-            $env:CC = "${{ matrix.cc }}"
+            $env:RHM_GO_CC = "${{ matrix.cc }}"
           }
           $buildParams = @{
             Target    = "${{ matrix.target }}"

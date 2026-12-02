@@ -50,15 +50,21 @@ fn main() {
         go_dir.join("ts_funnel.go").display()
     );
     println!("cargo:rerun-if-changed={}", go_dir.join("go.mod").display());
+    println!("cargo:rerun-if-env-changed=RHM_GO_CC");
+    println!("cargo:rerun-if-env-changed=RHM_MSYS_BIN");
 
     let mut new_path = env::var("PATH").unwrap_or_default();
     if target_os == "windows" {
-        let msys_bin = match target_arch.as_str() {
+        let default_msys_bin = match target_arch.as_str() {
             "x86" => r"C:\msys64\mingw32\bin",
             "aarch64" => r"C:\msys64\clangarm64\bin",
             _ => r"C:\msys64\mingw64\bin",
         };
-        if Path::new(msys_bin).is_dir() {
+        let msys_bin = env::var("RHM_MSYS_BIN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| default_msys_bin.to_string());
+        if Path::new(&msys_bin).is_dir() {
             new_path = format!("{msys_bin};{new_path}");
         }
     }
@@ -77,8 +83,8 @@ fn main() {
         // section so the Go runtime never initializes and CGO calls deadlock.
         // Building a c-shared DLL ensures DllMain initializes the Go runtime cleanly.
         let dll_path = out_dir.join("tsfunnel.dll");
-        let status = Command::new(go_bin)
-            .current_dir(&go_dir)
+        let mut cmd = Command::new(go_bin);
+        cmd.current_dir(&go_dir)
             .env("GOTMPDIR", &out_dir)
             .env("GOCACHE", &out_dir)
             .env("GOMODCACHE", &out_dir)
@@ -87,7 +93,18 @@ fn main() {
             .env("PATH", new_path)
             .env("GOOS", "windows")
             .env("GOARCH", go_arch)
-            .env("CGO_ENABLED", "1")
+            .env("CGO_ENABLED", "1");
+
+        // Use RHM_GO_CC when set so Go CGO gets the arch-specific MinGW/Clang compiler
+        // without overriding CC for Rust's cc-rs (which must stay on MSVC cl.exe).
+        if let Ok(go_cc) = env::var("RHM_GO_CC") {
+            let trimmed = go_cc.trim();
+            if !trimmed.is_empty() {
+                cmd.env("CC", trimmed);
+            }
+        }
+
+        let status = cmd
             .args([
                 "build",
                 "-buildmode=c-shared",
