@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rhm_node::server::{EventCallback, NodeConfig, NodeEvent, NodeHandle};
 use tokio::runtime::Runtime;
 
-use crate::config::{DesktopConfig, IsolationMode, TunnelMode};
+use crate::config::{normalize_language, DesktopConfig, IsolationMode, TunnelMode};
 use crate::ipc::UiCommand;
 use crate::qr::{build_client_config_json, build_mcp_endpoint_url, render_qr_svg};
 use crate::state::{DesktopStateSnapshot, LogEntry, NodeStatus};
@@ -58,6 +58,7 @@ pub struct NodeController {
 
 impl NodeController {
     pub fn new(mut config: DesktopConfig, config_path: PathBuf) -> anyhow::Result<Arc<Self>> {
+        config.language = normalize_language(&config.language);
         if !config.no_auth {
             let _ = config.ensure_token();
         }
@@ -198,6 +199,7 @@ impl NodeController {
         self.rt.spawn(async move {
             match rhm_node::server::start_node(node_cfg, Some(on_event)).await {
                 Ok(handle) => {
+                    handle.set_language(&cfg.language);
                     handle.set_remote_control(cfg.remote_control);
                     handle.set_sandbox(cfg.isolation.is_enabled(), cfg.isolation.has_network());
                     let bound_port = handle.local_addr().port();
@@ -599,6 +601,20 @@ impl NodeController {
                 self.notify_changed();
                 CommandOutcome::Handled
             }
+            UiCommand::SetLanguage { language } => {
+                let norm = normalize_language(&language);
+                {
+                    let mut cfg = lock(&self.config);
+                    cfg.language = norm.clone();
+                    self.persist_config(&cfg);
+                }
+                if let Some(handle) = lock(&self.handle).as_ref() {
+                    handle.set_language(&norm);
+                }
+                self.push_log("INFO", format!("Language switched to {norm}"));
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
             UiCommand::RegenerateToken => {
                 let fresh = {
                     let mut cfg = lock(&self.config);
@@ -676,6 +692,7 @@ impl NodeController {
             qr_url_svg,
             qr_json_svg,
             client_config_json,
+            language: normalize_language(&cfg.language),
             logs,
         }
     }
@@ -701,6 +718,35 @@ fn format_wall_clock() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_language_normalizes_and_persists() {
+        let (ctrl, dir) = test_controller("lang");
+
+        assert_eq!(
+            ctrl.handle_command(UiCommand::SetLanguage {
+                language: "ru-RU".to_string()
+            }),
+            CommandOutcome::Handled
+        );
+        assert_eq!(ctrl.snapshot().language, "ru");
+
+        let saved = DesktopConfig::load_from(&dir.join("config.json")).expect("saved config");
+        assert_eq!(saved.language, "ru");
+
+        assert_eq!(
+            ctrl.handle_command(UiCommand::SetLanguage {
+                language: "en".to_string()
+            }),
+            CommandOutcome::Handled
+        );
+        assert_eq!(ctrl.snapshot().language, "en");
+
+        let saved = DesktopConfig::load_from(&dir.join("config.json")).expect("saved config");
+        assert_eq!(saved.language, "en");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn test_controller(tag: &str) -> (Arc<NodeController>, PathBuf) {
         let dir =

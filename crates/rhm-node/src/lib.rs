@@ -1,3 +1,4 @@
+pub mod landing;
 pub mod server;
 pub mod setup;
 pub mod tailscale_api;

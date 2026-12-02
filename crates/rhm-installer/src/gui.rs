@@ -2,6 +2,43 @@ use anyhow::Result;
 
 use crate::cli::Cli;
 
+fn resolve_lang(env_override: Option<&str>, windows_lang_id: Option<u16>) -> &'static str {
+    if let Some(raw) = env_override {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.starts_with("ru") {
+            return "ru";
+        }
+        if lower.starts_with("en") {
+            return "en";
+        }
+    }
+    if let Some(lang_id) = windows_lang_id {
+        if (lang_id & 0x03ff) == 0x19 {
+            return "ru";
+        }
+    }
+    "en"
+}
+
+/// Detects initial UI language (`"ru"` or `"en"`).
+/// Respects `RHM_LANG` environment variable override when set, otherwise queries
+/// Windows `GetUserDefaultUILanguage()` (primary language ID `0x19` = Russian).
+pub fn detect_initial_lang() -> &'static str {
+    let env_val = std::env::var("RHM_LANG").ok();
+    #[cfg(windows)]
+    let win_lang_id = {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        Some(unsafe { GetUserDefaultUILanguage() })
+    };
+    #[cfg(not(windows))]
+    let win_lang_id: Option<u16> = None;
+
+    resolve_lang(env_val.as_deref(), win_lang_id)
+}
+
 #[cfg(windows)]
 pub fn run_gui(cli: Cli) -> Result<()> {
     win_gui::launch(cli)
@@ -60,6 +97,8 @@ mod win_gui {
         WindowDrag,
         BrowseDir {
             current: String,
+            #[serde(default)]
+            lang: Option<String>,
         },
         StartInstall {
             install_dir: String,
@@ -88,6 +127,8 @@ mod win_gui {
         create_shortcuts: bool,
         autostart_tray: bool,
         launch_after: bool,
+        #[serde(rename = "initialLang")]
+        initial_lang: String,
     }
 
     #[derive(Debug, Serialize)]
@@ -101,8 +142,14 @@ mod win_gui {
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
 
+        let window_title = if super::detect_initial_lang() == "ru" {
+            format!("{APP_NAME} — Установка")
+        } else {
+            format!("{APP_NAME} Setup")
+        };
+
         let window = WindowBuilder::new()
-            .with_title(format!("{APP_NAME} Setup"))
+            .with_title(window_title)
             .with_inner_size(LogicalSize::new(720.0, 520.0))
             .with_resizable(false)
             .with_decorations(false)
@@ -193,6 +240,7 @@ mod win_gui {
                     create_shortcuts: !cli.no_shortcuts,
                     autostart_tray: !cli.no_autostart,
                     launch_after: !cli.no_launch,
+                    initial_lang: super::detect_initial_lang().to_string(),
                 };
                 if let Ok(json) = serde_json::to_string(&payload) {
                     let _ = proxy.send_event(UserEvent::EvalJs(format!(
@@ -209,11 +257,19 @@ mod win_gui {
             IpcCommand::WindowDrag => {
                 let _ = proxy.send_event(UserEvent::DragWindow);
             }
-            IpcCommand::BrowseDir { current } => {
+            IpcCommand::BrowseDir { current, lang } => {
                 let proxy = proxy.clone();
+                let is_ru = lang
+                    .as_deref()
+                    .map(|l| l.eq_ignore_ascii_case("ru"))
+                    .unwrap_or_else(|| super::detect_initial_lang() == "ru");
+                let title = if is_ru {
+                    "Выберите папку установки Remote Harness MCP"
+                } else {
+                    "Choose Remote Harness MCP Install Folder"
+                };
                 thread::spawn(move || {
-                    let mut dialog = rfd::FileDialog::new()
-                        .set_title("Choose Remote Harness MCP Install Folder");
+                    let mut dialog = rfd::FileDialog::new().set_title(title);
                     let cur_path = PathBuf::from(&current);
                     if cur_path.is_dir() {
                         dialog = dialog.set_directory(&cur_path);
@@ -311,5 +367,29 @@ mod win_gui {
                 let _ = proxy.send_event(UserEvent::CloseWindow);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_lang;
+
+    #[test]
+    fn resolve_lang_detects_russian_windows_lcid() {
+        assert_eq!(resolve_lang(None, Some(0x0419)), "ru");
+        assert_eq!(resolve_lang(None, Some(0x0819)), "ru");
+        assert_eq!(resolve_lang(None, Some(0x0409)), "en");
+        assert_eq!(resolve_lang(None, None), "en");
+    }
+
+    #[test]
+    fn resolve_lang_respects_env_override() {
+        assert_eq!(resolve_lang(Some("ru"), Some(0x0409)), "ru");
+        assert_eq!(resolve_lang(Some("ru-RU"), Some(0x0409)), "ru");
+        assert_eq!(resolve_lang(Some("en"), Some(0x0419)), "en");
+        assert_eq!(resolve_lang(Some("EN_US"), Some(0x0419)), "en");
+        // Unrecognized or empty override falls back to Windows LCID
+        assert_eq!(resolve_lang(Some(""), Some(0x0419)), "ru");
+        assert_eq!(resolve_lang(Some("fr"), Some(0x0419)), "ru");
     }
 }

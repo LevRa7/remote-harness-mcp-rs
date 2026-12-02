@@ -108,6 +108,51 @@
     letter-spacing: 0.02em;
   }
 
+  .titlebar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  /* Material 3 Language Segmented Pill */
+  .lang-toggle {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--outline);
+    gap: 2px;
+  }
+
+  .lang-btn {
+    height: 22px;
+    min-width: 30px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    cursor: pointer;
+    transition: background 150ms ease, color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .lang-btn:hover:not(.active) {
+    color: var(--text);
+    background: var(--surface-variant);
+  }
+
+  .lang-btn.active {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+    box-shadow: inset 0 0 0 1px var(--outline-strong);
+  }
+
   .window-controls {
     display: flex;
     align-items: center;
@@ -160,6 +205,7 @@
     background: var(--surface);
     border: 1px solid var(--divider);
     transition: all 200ms ease;
+    white-space: nowrap;
   }
 
   .step-pill .num {
@@ -676,7 +722,7 @@
   .complete-sub {
     font-size: 13px;
     color: var(--text-muted);
-    max-width: 460px;
+    max-width: 480px;
   }
 
   .path-pill {
@@ -763,6 +809,7 @@
     cursor: pointer;
     border: 1px solid transparent;
     transition: background 150ms ease, border-color 150ms ease, opacity 150ms ease, transform 90ms ease;
+    white-space: nowrap;
   }
 
   .btn:active:not(:disabled) {
@@ -839,13 +886,19 @@
       <span class="titlebar-title">Remote Harness MCP</span>
       <span class="titlebar-badge" id="mode-badge">Setup</span>
     </div>
-    <div class="window-controls">
-      <button class="win-btn" id="btn-min" title="Minimize" aria-label="Minimize">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
-      </button>
-      <button class="win-btn close" id="btn-close" title="Close" aria-label="Close">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
-      </button>
+    <div class="titlebar-right">
+      <div class="lang-toggle" id="lang-toggle" role="group" aria-label="Language">
+        <button type="button" class="lang-btn active" data-lang="en" aria-pressed="true">EN</button>
+        <button type="button" class="lang-btn" data-lang="ru" aria-pressed="false">RU</button>
+      </div>
+      <div class="window-controls">
+        <button class="win-btn" id="btn-min" data-i18n-title="win_minimize" title="Minimize" aria-label="Minimize">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+        <button class="win-btn close" id="btn-close" data-i18n-title="win_close" title="Close" aria-label="Close">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+        </button>
+      </div>
     </div>
   </header>
 
@@ -873,8 +926,8 @@
               </svg>
             </div>
             <div>
-              <div class="hero-title">Remote Harness MCP for Windows</div>
-              <div class="hero-sub">Connect AI agents securely to your Windows workstation with zero admin prompts.</div>
+              <div class="hero-title" data-i18n="welcome_title">Remote Harness MCP for Windows</div>
+              <div class="hero-sub" data-i18n="welcome_sub">Connect AI agents securely to your Windows workstation with zero admin prompts.</div>
             </div>
           </div>
           <span class="version-pill" id="version-badge">v0.1.0</span>
@@ -885,7 +938,7 @@
             <div class="existing-title" id="existing-title">Already installed</div>
             <div class="existing-path" id="existing-path"></div>
           </div>
-          <button class="btn btn-danger btn-sm" id="btn-welcome-uninstall">Uninstall</button>
+          <button class="btn btn-danger btn-sm" id="btn-welcome-uninstall" data-i18n="btn_uninstall">Uninstall</button>
         </div>
       </div>
 
@@ -898,8 +951,8 @@
               <line x1="12" y1="16" x2="12" y2="20"/>
             </svg>
           </div>
-          <div class="feature-title">Standalone MCP Node</div>
-          <div class="feature-desc">Fast native Rust server exposing files, shell, UI tree, and device telemetry over MCP.</div>
+          <div class="feature-title" data-i18n="feat1_title">Standalone MCP Node</div>
+          <div class="feature-desc" data-i18n="feat1_desc">Fast native Rust server exposing files, shell, UI tree, and device telemetry over MCP.</div>
         </div>
         <div class="feature-card">
           <div class="feature-icon">
@@ -907,8 +960,8 @@
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
             </svg>
           </div>
-          <div class="feature-title">Embedded Tunnels</div>
-          <div class="feature-desc">Built-in Tailscale Funnel &amp; Cloudflare Quick Tunnel for instant HTTPS endpoints.</div>
+          <div class="feature-title" data-i18n="feat2_title">Embedded Tunnels</div>
+          <div class="feature-desc" data-i18n="feat2_desc">Built-in Tailscale Funnel &amp; Cloudflare Quick Tunnel for instant HTTPS endpoints.</div>
         </div>
         <div class="feature-card">
           <div class="feature-icon">
@@ -916,8 +969,8 @@
               <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
             </svg>
           </div>
-          <div class="feature-title">System Tray Control</div>
-          <div class="feature-desc">One-click Read-Only lock, pause switch, QR pairing, and quiet Windows autostart.</div>
+          <div class="feature-title" data-i18n="feat3_title">System Tray Control</div>
+          <div class="feature-desc" data-i18n="feat3_desc">One-click Read-Only lock, pause switch, QR pairing, and quiet Windows autostart.</div>
         </div>
       </div>
     </section>
@@ -925,8 +978,8 @@
     <!-- STEP 2: Destination & Options -->
     <section class="screen" id="screen-options">
       <div class="section-label">
-        <span>Installation Folder</span>
-        <span class="no-uac-tag">Per-user install · No UAC prompt</span>
+        <span data-i18n="opt_dir_label">Installation Folder</span>
+        <span class="no-uac-tag" data-i18n="opt_no_uac">Per-user install · No UAC prompt</span>
       </div>
       <div class="path-row">
         <input type="text" class="path-input" id="input-install-dir" spellcheck="false" />
@@ -934,15 +987,15 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
           </svg>
-          Browse
+          <span data-i18n="btn_browse">Browse…</span>
         </button>
       </div>
 
       <div class="options-card">
         <label class="toggle-row">
           <div class="toggle-text">
-            <span class="toggle-title">Add rhm-node to User PATH</span>
-            <span class="toggle-sub">Run rhm-node directly from PowerShell, cmd, or Windows Terminal</span>
+            <span class="toggle-title" data-i18n="opt_path_title">Add rhm-node to User PATH</span>
+            <span class="toggle-sub" data-i18n="opt_path_sub">Run rhm-node directly from PowerShell, cmd, or Windows Terminal</span>
           </div>
           <span class="m3-switch">
             <input type="checkbox" id="opt-path" checked />
@@ -951,8 +1004,8 @@
         </label>
         <label class="toggle-row">
           <div class="toggle-text">
-            <span class="toggle-title">Create Start Menu &amp; Desktop shortcuts</span>
-            <span class="toggle-sub">Adds launch and uninstall shortcuts for quick access</span>
+            <span class="toggle-title" data-i18n="opt_shortcuts_title">Create Start Menu &amp; Desktop shortcuts</span>
+            <span class="toggle-sub" data-i18n="opt_shortcuts_sub">Adds launch and uninstall shortcuts for quick access</span>
           </div>
           <span class="m3-switch">
             <input type="checkbox" id="opt-shortcuts" checked />
@@ -961,8 +1014,8 @@
         </label>
         <label class="toggle-row">
           <div class="toggle-text">
-            <span class="toggle-title">Start Remote Harness with Windows (Tray)</span>
-            <span class="toggle-sub">Registers HKCU\...\CurrentVersion\Run for automatic startup</span>
+            <span class="toggle-title" data-i18n="opt_autostart_title">Start in system tray on Windows sign-in</span>
+            <span class="toggle-sub" data-i18n="opt_autostart_sub">Registers HKCU\...\CurrentVersion\Run for automatic startup</span>
           </div>
           <span class="m3-switch">
             <input type="checkbox" id="opt-autostart" checked />
@@ -971,8 +1024,8 @@
         </label>
         <label class="toggle-row">
           <div class="toggle-text">
-            <span class="toggle-title">Launch after installation</span>
-            <span class="toggle-sub">Start Remote Harness MCP immediately when setup completes</span>
+            <span class="toggle-title" data-i18n="opt_launch_title">Launch after installation</span>
+            <span class="toggle-sub" data-i18n="opt_launch_sub">Start Remote Harness MCP immediately when setup completes</span>
           </div>
           <span class="m3-switch">
             <input type="checkbox" id="opt-launch" checked />
@@ -986,7 +1039,7 @@
     <section class="screen" id="screen-progress">
       <div class="progress-card">
         <div class="progress-header">
-          <span class="progress-title" id="progress-heading">Installing Remote Harness MCP...</span>
+          <span class="progress-title" id="progress-heading">Installing Remote Harness MCP…</span>
           <span class="progress-pct" id="progress-pct">0%</span>
         </div>
         <div class="progress-track">
@@ -1026,17 +1079,17 @@
               </svg>
             </div>
             <div>
-              <div class="hero-title">Uninstall Remote Harness MCP</div>
-              <div class="hero-sub">This will cleanly remove binaries, shortcuts, autostart, and PATH entries.</div>
+              <div class="hero-title" data-i18n="un_title">Uninstall Remote Harness MCP</div>
+              <div class="hero-sub" data-i18n="un_sub">This will cleanly remove binaries, shortcuts, autostart, and PATH entries.</div>
             </div>
           </div>
         </div>
         <div class="path-pill" id="uninstall-target-path"></div>
         <ul class="uninstall-list">
-          <li><span style="color: var(--error);">•</span> Stops any running rhm-node / rhm-desktop process</li>
-          <li><span style="color: var(--error);">•</span> Removes Start Menu &amp; Desktop shortcuts</li>
-          <li><span style="color: var(--error);">•</span> Cleans User PATH, Windows Run autostart, and Add/Remove Programs</li>
-          <li><span style="color: var(--error);">•</span> Deletes installed binaries from the installation folder</li>
+          <li><span style="color: var(--error);">•</span> <span data-i18n="un_item_1">Stops any running rhm-node / rhm-desktop process</span></li>
+          <li><span style="color: var(--error);">•</span> <span data-i18n="un_item_2">Removes Start Menu &amp; Desktop shortcuts</span></li>
+          <li><span style="color: var(--error);">•</span> <span data-i18n="un_item_3">Cleans User PATH, Windows Run autostart, and Add/Remove Programs</span></li>
+          <li><span style="color: var(--error);">•</span> <span data-i18n="un_item_4">Deletes installed binaries from the installation folder</span></li>
         </ul>
       </div>
     </section>
@@ -1051,23 +1104,202 @@
 
 <script>
 (function () {
-  const INSTALL_STEPS = [
-    { id: 'prepare', label: 'Preparing installation directory' },
-    { id: 'binaries', label: 'Copying rhm-node, tsfunnel & desktop binaries' },
-    { id: 'path', label: 'Updating User PATH' },
-    { id: 'shortcuts', label: 'Creating Start Menu & Desktop shortcuts' },
-    { id: 'register', label: 'Registering Uninstaller & Tray autostart' }
-  ];
+  const INSTALL_STEP_IDS = ['prepare', 'binaries', 'path', 'shortcuts', 'register'];
+  const UNINSTALL_STEP_IDS = ['stop_processes', 'shortcuts', 'registry', 'path', 'files'];
 
-  const UNINSTALL_STEPS = [
-    { id: 'stop_processes', label: 'Stopping running Remote Harness processes' },
-    { id: 'shortcuts', label: 'Removing Start Menu & Desktop shortcuts' },
-    { id: 'registry', label: 'Removing autostart & Add/Remove Programs entries' },
-    { id: 'path', label: 'Cleaning User PATH environment variable' },
-    { id: 'files', label: 'Removing installed binaries and manifest' }
-  ];
+  const I18N = {
+    en: {
+      doc_title: 'Remote Harness MCP Setup',
+      badge_setup: 'Setup',
+      badge_uninstall: 'Uninstall',
+      win_minimize: 'Minimize',
+      win_close: 'Close',
+
+      step_welcome: 'Welcome',
+      step_options: 'Options',
+      step_installing: 'Installing',
+      step_ready: 'Ready',
+      step_un_confirm: 'Confirm',
+      step_un_removing: 'Removing',
+      step_un_done: 'Done',
+
+      welcome_title: 'Remote Harness MCP for Windows',
+      welcome_sub: 'Connect AI agents securely to your Windows workstation with zero admin prompts.',
+      existing_title: (ver) => `Update / Repair available (v${ver} installed)`,
+      existing_unknown: 'unknown',
+
+      feat1_title: 'Standalone MCP Node',
+      feat1_desc: 'Fast native Rust server exposing files, shell, UI tree, and device telemetry over MCP.',
+      feat2_title: 'Embedded Tunnels',
+      feat2_desc: 'Built-in Tailscale Funnel & Cloudflare Quick Tunnel for instant HTTPS endpoints.',
+      feat3_title: 'System Tray Control',
+      feat3_desc: 'One-click Read-Only lock, pause switch, QR pairing, and quiet Windows autostart.',
+
+      opt_dir_label: 'Installation Folder',
+      opt_no_uac: 'Per-user install · No UAC prompt',
+      btn_browse: 'Browse…',
+      opt_path_title: 'Add rhm-node to User PATH',
+      opt_path_sub: 'Run rhm-node directly from PowerShell, cmd, or Windows Terminal',
+      opt_shortcuts_title: 'Create Start Menu & Desktop shortcuts',
+      opt_shortcuts_sub: 'Adds launch and uninstall shortcuts for quick access',
+      opt_autostart_title: 'Start in system tray on Windows sign-in',
+      opt_autostart_sub: 'Registers HKCU\\...\\CurrentVersion\\Run for automatic startup',
+      opt_launch_title: 'Launch after installation',
+      opt_launch_sub: 'Start Remote Harness MCP immediately when setup completes',
+
+      progress_installing: 'Installing Remote Harness MCP…',
+      progress_uninstalling: 'Uninstalling Remote Harness MCP…',
+      install_steps: {
+        prepare: 'Preparing installation directory',
+        binaries: 'Copying rhm-node, tsfunnel & desktop binaries',
+        path: 'Updating User PATH',
+        shortcuts: 'Creating Start Menu & Desktop shortcuts',
+        register: 'Registering Uninstaller & Tray autostart'
+      },
+      uninstall_steps: {
+        stop_processes: 'Stopping running Remote Harness processes',
+        shortcuts: 'Removing Start Menu & Desktop shortcuts',
+        registry: 'Removing autostart & Add/Remove Programs entries',
+        path: 'Cleaning User PATH environment variable',
+        files: 'Removing installed binaries and manifest'
+      },
+      detail_skipped: 'Skipped by user option',
+      detail_installed: (n) => `Installed ${n} file(s)`,
+      detail_downloaded: (n) => `Downloaded ${n} file(s) from GitHub`,
+
+      complete_title: 'Remote Harness MCP is ready',
+      complete_sub: (ver, n) => `Version v${ver} installed cleanly with ${n} file(s).`,
+      chip_path_updated: 'User PATH Updated',
+      chip_shortcuts_created: 'Shortcuts Created',
+      chip_tray_autostart: 'Windows Tray Autostart',
+      chip_arp_registered: 'Add/Remove Programs Registered',
+
+      un_title: 'Uninstall Remote Harness MCP',
+      un_sub: 'This will cleanly remove binaries, shortcuts, autostart, and PATH entries.',
+      un_item_1: 'Stops any running rhm-node / rhm-desktop process',
+      un_item_2: 'Removes Start Menu & Desktop shortcuts',
+      un_item_3: 'Cleans User PATH, Windows Run autostart, and Add/Remove Programs',
+      un_item_4: 'Deletes installed binaries from the installation folder',
+
+      un_complete_title: 'Remote Harness MCP removed',
+      un_complete_sub: 'All binaries, shortcuts, autostart keys, and User PATH entries have been cleaned up.',
+      chip_shortcuts_removed: 'Shortcuts Removed',
+      chip_path_cleaned: 'PATH Cleaned',
+      chip_registry_cleaned: 'Registry Cleaned',
+
+      btn_cancel: 'Cancel',
+      btn_continue: 'Continue',
+      btn_update_repair: 'Update / Repair',
+      btn_back: 'Back',
+      btn_install: 'Install',
+      btn_repair_now: 'Update / Repair',
+      btn_working: 'Working…',
+      btn_close: 'Close',
+      btn_finish: 'Finish',
+      btn_launch: 'Launch Remote Harness MCP',
+      btn_uninstall: 'Uninstall',
+
+      err_install_failed: 'Installation failed.',
+      err_uninstall_failed: 'Uninstallation failed.'
+    },
+    ru: {
+      doc_title: 'Установка Remote Harness MCP',
+      badge_setup: 'Установка',
+      badge_uninstall: 'Удаление',
+      win_minimize: 'Свернуть',
+      win_close: 'Закрыть',
+
+      step_welcome: 'Старт',
+      step_options: 'Параметры',
+      step_installing: 'Установка',
+      step_ready: 'Готово',
+      step_un_confirm: 'Подтверждение',
+      step_un_removing: 'Удаление',
+      step_un_done: 'Готово',
+
+      welcome_title: 'Remote Harness MCP для Windows',
+      welcome_sub: 'Безопасное подключение ИИ-агентов к вашему ПК на Windows без прав администратора.',
+      existing_title: (ver) => `Найдена версия v${ver} · Обновление или восстановление`,
+      existing_unknown: 'неизв.',
+
+      feat1_title: 'Автономный MCP-узел',
+      feat1_desc: 'Быстрый нативный сервер на Rust с доступом к файлам, оболочке, UI и телеметрии ПК.',
+      feat2_title: 'Встроенные туннели',
+      feat2_desc: 'Tailscale Funnel и Cloudflare Quick Tunnel из коробки для мгновенного HTTPS-доступа.',
+      feat3_title: 'Управление из трея',
+      feat3_desc: 'Режим «Только чтение», пауза в один клик, QR-подключение и тихий автозапуск.',
+
+      opt_dir_label: 'Папка установки',
+      opt_no_uac: 'Для текущего пользователя · Без UAC',
+      btn_browse: 'Обзор…',
+      opt_path_title: 'Добавить rhm-node в User PATH',
+      opt_path_sub: 'Запуск rhm-node напрямую из PowerShell, cmd и Windows Terminal',
+      opt_shortcuts_title: 'Создать ярлыки в меню «Пуск» и на рабочем столе',
+      opt_shortcuts_sub: 'Добавит ярлыки запуска и удаления для быстрого доступа',
+      opt_autostart_title: 'Запускать в системном трее при входе в Windows',
+      opt_autostart_sub: 'Регистрирует автозапуск в HKCU\\...\\CurrentVersion\\Run',
+      opt_launch_title: 'Запустить после установки',
+      opt_launch_sub: 'Сразу открыть Remote Harness MCP по завершении установки',
+
+      progress_installing: 'Установка Remote Harness MCP…',
+      progress_uninstalling: 'Удаление Remote Harness MCP…',
+      install_steps: {
+        prepare: 'Подготовка папки установки',
+        binaries: 'Копирование файлов rhm-node, tsfunnel и desktop',
+        path: 'Обновление переменной User PATH',
+        shortcuts: 'Создание ярлыков в «Пуск» и на рабочем столе',
+        register: 'Регистрация деинсталлятора и автозапуска'
+      },
+      uninstall_steps: {
+        stop_processes: 'Остановка запущенных процессов Remote Harness',
+        shortcuts: 'Удаление ярлыков из «Пуск» и с рабочего стола',
+        registry: 'Удаление автозапуска и записи в «Приложениях»',
+        path: 'Очистка переменной среды User PATH',
+        files: 'Удаление установленных файлов и манифеста'
+      },
+      detail_skipped: 'Пропущено по выбору',
+      detail_installed: (n) => `Установлено файлов: ${n}`,
+      detail_downloaded: (n) => `Загружено файлов с GitHub: ${n}`,
+
+      complete_title: 'Remote Harness MCP готов к работе',
+      complete_sub: (ver, n) => `Версия v${ver} успешно установлена (файлов: ${n}).`,
+      chip_path_updated: 'User PATH обновлён',
+      chip_shortcuts_created: 'Ярлыки созданы',
+      chip_tray_autostart: 'Автозапуск в трее',
+      chip_arp_registered: 'Добавлено в «Приложения»',
+
+      un_title: 'Удаление Remote Harness MCP',
+      un_sub: 'Будут полностью удалены файлы программы, ярлыки, автозапуск и записи PATH.',
+      un_item_1: 'Остановит запущенные процессы rhm-node и rhm-desktop',
+      un_item_2: 'Удалит ярлыки из меню «Пуск» и с рабочего стола',
+      un_item_3: 'Очистит User PATH, автозапуск Windows и список программ',
+      un_item_4: 'Удалит установленные файлы из папки установки',
+
+      un_complete_title: 'Remote Harness MCP удалён',
+      un_complete_sub: 'Все файлы, ярлыки, записи автозапуска и пути User PATH успешно удалены.',
+      chip_shortcuts_removed: 'Ярлыки удалены',
+      chip_path_cleaned: 'PATH очищен',
+      chip_registry_cleaned: 'Реестр очищен',
+
+      btn_cancel: 'Отмена',
+      btn_continue: 'Продолжить',
+      btn_update_repair: 'Обновить / Восстановить',
+      btn_back: 'Назад',
+      btn_install: 'Установить',
+      btn_repair_now: 'Обновить',
+      btn_working: 'Выполняется…',
+      btn_close: 'Закрыть',
+      btn_finish: 'Готово',
+      btn_launch: 'Запустить Remote Harness MCP',
+      btn_uninstall: 'Удалить',
+
+      err_install_failed: 'Ошибка установки.',
+      err_uninstall_failed: 'Ошибка удаления.'
+    }
+  };
 
   const state = {
+    lang: 'en',
     version: '0.1.0',
     installDir: '',
     existingInstalled: false,
@@ -1075,13 +1307,110 @@
     uninstallFlow: false,
     step: 'welcome', // welcome | options | installing | complete | uninstall_confirm | uninstalling | uninstalled
     lastError: null,
-    busy: false
+    lastErrorFallbackKey: null,
+    busy: false,
+    checklistMode: 'install', // 'install' | 'uninstall'
+    stepProgress: {}, // { [step_id]: { status, rawDetail, fallbackLabel } }
+    lastInstallResult: null,
+    lastUninstallResult: null
   };
+
+  function dict() {
+    return I18N[state.lang] || I18N.en;
+  }
+
+  function localizeDetail(raw) {
+    if (!raw) return '';
+    const d = dict();
+    if (raw === 'Skipped by user option') {
+      return d.detail_skipped;
+    }
+    const instMatch = /^Installed (\d+) file\(s\)$/.exec(raw);
+    if (instMatch) {
+      return d.detail_installed(instMatch[1]);
+    }
+    const dlMatch = /^Downloaded (\d+) file\(s\) from GitHub Release$/.exec(raw);
+    if (dlMatch) {
+      return d.detail_downloaded(dlMatch[1]);
+    }
+    return raw;
+  }
+
+  function stepLabelFor(mode, stepId, fallbackLabel) {
+    const d = dict();
+    const map = mode === 'uninstall' ? d.uninstall_steps : d.install_steps;
+    return (map && map[stepId]) || fallbackLabel || stepId;
+  }
 
   function post(payload) {
     if (window.ipc && typeof window.ipc.postMessage === 'function') {
       window.ipc.postMessage(JSON.stringify(payload));
     }
+  }
+
+  function applyLanguage(lang) {
+    state.lang = lang === 'ru' ? 'ru' : 'en';
+    const d = dict();
+
+    document.documentElement.lang = state.lang;
+    document.title = d.doc_title;
+
+    document.querySelectorAll('.lang-btn').forEach((btn) => {
+      const active = btn.dataset.lang === state.lang;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      const key = el.getAttribute('data-i18n');
+      if (typeof d[key] === 'string') {
+        el.textContent = d[key];
+      }
+    });
+
+    document.querySelectorAll('[data-i18n-title]').forEach((el) => {
+      const key = el.getAttribute('data-i18n-title');
+      if (typeof d[key] === 'string') {
+        el.setAttribute('title', d[key]);
+        el.setAttribute('aria-label', d[key]);
+      }
+    });
+
+    document.getElementById('mode-badge').textContent = state.uninstallFlow
+      ? d.badge_uninstall
+      : d.badge_setup;
+
+    renderExistingBanner();
+    renderStepper();
+    renderProgressHeading();
+    refreshChecklistLabels();
+    renderCompleteScreen();
+    renderFooter();
+
+    if (state.lastErrorFallbackKey && !state.lastError) {
+      document.getElementById('error-box').textContent = d[state.lastErrorFallbackKey];
+    }
+  }
+
+  function renderExistingBanner() {
+    const banner = document.getElementById('existing-banner');
+    if (state.existingInstalled) {
+      const d = dict();
+      banner.classList.add('visible');
+      const ver = state.existingVersion || d.existing_unknown;
+      document.getElementById('existing-title').textContent = d.existing_title(ver);
+      document.getElementById('existing-path').textContent = state.installDir;
+    } else {
+      banner.classList.remove('visible');
+    }
+  }
+
+  function renderProgressHeading() {
+    const d = dict();
+    const heading = document.getElementById('progress-heading');
+    if (!heading) return;
+    heading.textContent =
+      state.checklistMode === 'uninstall' ? d.progress_uninstalling : d.progress_installing;
   }
 
   // Titlebar controls
@@ -1093,9 +1422,18 @@
     if (e.button === 0) post({ cmd: 'window_drag' });
   });
 
+  document.querySelectorAll('.lang-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.lang;
+      if (target && target !== state.lang) {
+        applyLanguage(target);
+      }
+    });
+  });
+
   document.getElementById('btn-browse').addEventListener('click', () => {
     const current = document.getElementById('input-install-dir').value.trim();
-    post({ cmd: 'browse_dir', current });
+    post({ cmd: 'browse_dir', current, lang: state.lang });
   });
 
   document.getElementById('btn-welcome-uninstall').addEventListener('click', () => {
@@ -1104,18 +1442,19 @@
   });
 
   function renderStepper() {
+    const d = dict();
     const bar = document.getElementById('stepper-bar');
     const pills = state.uninstallFlow
       ? [
-          { key: 'uninstall_confirm', num: '1', label: 'Confirm' },
-          { key: 'uninstalling', num: '2', label: 'Removing' },
-          { key: 'uninstalled', num: '3', label: 'Done' }
+          { key: 'uninstall_confirm', num: '1', label: d.step_un_confirm },
+          { key: 'uninstalling', num: '2', label: d.step_un_removing },
+          { key: 'uninstalled', num: '3', label: d.step_un_done }
         ]
       : [
-          { key: 'welcome', num: '1', label: 'Welcome' },
-          { key: 'options', num: '2', label: 'Options' },
-          { key: 'installing', num: '3', label: 'Installing' },
-          { key: 'complete', num: '4', label: 'Ready' }
+          { key: 'welcome', num: '1', label: d.step_welcome },
+          { key: 'options', num: '2', label: d.step_options },
+          { key: 'installing', num: '3', label: d.step_installing },
+          { key: 'complete', num: '4', label: d.step_ready }
         ];
 
     const activeIdx = pills.findIndex((p) => p.key === state.step);
@@ -1129,20 +1468,77 @@
       .join('');
   }
 
-  function renderChecklist(steps) {
+  function initChecklist(mode) {
+    state.checklistMode = mode;
+    state.stepProgress = {};
+    const stepIds = mode === 'uninstall' ? UNINSTALL_STEP_IDS : INSTALL_STEP_IDS;
+    stepIds.forEach((id) => {
+      state.stepProgress[id] = { status: 'pending', rawDetail: '', fallbackLabel: '' };
+    });
+
     const list = document.getElementById('checklist');
-    list.innerHTML = steps
+    list.innerHTML = stepIds
       .map(
-        (s) => `
-        <div class="check-item pending" data-step="${s.id}">
+        (id) => `
+        <div class="check-item pending" data-step="${id}">
           <div class="check-left">
             <span class="check-icon">${iconForStatus('pending')}</span>
-            <span class="check-label">${s.label}</span>
+            <span class="check-label">${stepLabelFor(mode, id, '')}</span>
           </div>
           <span class="check-detail"></span>
         </div>`
       )
       .join('');
+  }
+
+  function refreshChecklistLabels() {
+    const rows = document.querySelectorAll('#checklist .check-item');
+    rows.forEach((row) => {
+      const id = row.getAttribute('data-step');
+      const info = state.stepProgress[id];
+      const labelEl = row.querySelector('.check-label');
+      const detailEl = row.querySelector('.check-detail');
+      if (labelEl) {
+        labelEl.textContent = stepLabelFor(
+          state.checklistMode,
+          id,
+          info ? info.fallbackLabel : ''
+        );
+      }
+      if (detailEl && info && info.rawDetail) {
+        detailEl.textContent = localizeDetail(info.rawDetail);
+      }
+    });
+  }
+
+  function renderCompleteScreen() {
+    const d = dict();
+    if (state.step === 'complete' && state.lastInstallResult) {
+      const data = state.lastInstallResult;
+      document.getElementById('complete-title').textContent = d.complete_title;
+      document.getElementById('complete-sub').textContent = d.complete_sub(
+        data.version,
+        data.installed_files.length
+      );
+      document.getElementById('complete-path').textContent = data.install_dir;
+
+      const chips = [];
+      if (data.added_to_path) chips.push(d.chip_path_updated);
+      if (data.created_shortcuts) chips.push(d.chip_shortcuts_created);
+      if (data.registered_autostart) chips.push(d.chip_tray_autostart);
+      chips.push(d.chip_arp_registered);
+      document.getElementById('summary-chips').innerHTML = chips
+        .map((c) => `<span class="chip">${c}</span>`)
+        .join('');
+    } else if (state.step === 'uninstalled' && state.lastUninstallResult) {
+      document.getElementById('complete-title').textContent = d.un_complete_title;
+      document.getElementById('complete-sub').textContent = d.un_complete_sub;
+      document.getElementById('complete-path').textContent = state.lastUninstallResult.install_dir;
+      const chips = [d.chip_shortcuts_removed, d.chip_path_cleaned, d.chip_registry_cleaned];
+      document.getElementById('summary-chips').innerHTML = chips
+        .map((c) => `<span class="chip">${c}</span>`)
+        .join('');
+    }
   }
 
   function iconForStatus(status) {
@@ -1162,6 +1558,7 @@
   }
 
   function setStep(step) {
+    const d = dict();
     state.step = step;
     document.querySelectorAll('.screen').forEach((el) => el.classList.remove('active'));
 
@@ -1177,71 +1574,76 @@
         : 'screen-uninstall-confirm';
 
     document.getElementById(screenId).classList.add('active');
-    document.getElementById('mode-badge').textContent = state.uninstallFlow ? 'Uninstall' : 'Setup';
+    document.getElementById('mode-badge').textContent = state.uninstallFlow
+      ? d.badge_uninstall
+      : d.badge_setup;
 
     if (step === 'uninstall_confirm') {
       document.getElementById('uninstall-target-path').textContent = state.installDir;
     }
 
     renderStepper();
+    renderCompleteScreen();
     renderFooter();
   }
 
   function renderFooter() {
+    const d = dict();
     const left = document.getElementById('footer-left');
     const right = document.getElementById('footer-right');
     left.innerHTML = '';
     right.innerHTML = '';
 
     if (state.step === 'welcome') {
-      left.innerHTML = `<button class="btn btn-outlined" id="f-cancel">Cancel</button>`;
-      const cta = state.existingInstalled ? 'Repair / Reinstall' : 'Install';
+      left.innerHTML = `<button class="btn btn-outlined" id="f-cancel">${d.btn_cancel}</button>`;
+      const cta = state.existingInstalled ? d.btn_update_repair : d.btn_continue;
       right.innerHTML = `<button class="btn btn-primary" id="f-next">${cta}</button>`;
       document.getElementById('f-cancel').onclick = () => post({ cmd: 'window_close' });
       document.getElementById('f-next').onclick = () => setStep('options');
     } else if (state.step === 'options') {
-      left.innerHTML = `<button class="btn btn-outlined" id="f-back">Back</button>`;
-      const cta = state.existingInstalled ? 'Repair Now' : 'Install Now';
+      left.innerHTML = `<button class="btn btn-outlined" id="f-back">${d.btn_back}</button>`;
+      const cta = state.existingInstalled ? d.btn_repair_now : d.btn_install;
       right.innerHTML = `<button class="btn btn-primary" id="f-install">${cta}</button>`;
       document.getElementById('f-back').onclick = () => setStep('welcome');
       document.getElementById('f-install').onclick = beginInstall;
     } else if (state.step === 'installing' || state.step === 'uninstalling') {
-      if (state.lastError) {
-        left.innerHTML = `<button class="btn btn-outlined" id="f-back-err">Back</button>`;
-        right.innerHTML = `<button class="btn btn-primary" id="f-close-err">Close</button>`;
+      if (state.lastError || state.lastErrorFallbackKey) {
+        left.innerHTML = `<button class="btn btn-outlined" id="f-back-err">${d.btn_back}</button>`;
+        right.innerHTML = `<button class="btn btn-primary" id="f-close-err">${d.btn_close}</button>`;
         document.getElementById('f-back-err').onclick = () => {
           state.lastError = null;
+          state.lastErrorFallbackKey = null;
           setStep(state.uninstallFlow ? 'uninstall_confirm' : 'options');
         };
         document.getElementById('f-close-err').onclick = () => post({ cmd: 'window_close' });
       } else {
-        right.innerHTML = `<button class="btn btn-outlined" disabled>Working...</button>`;
+        right.innerHTML = `<button class="btn btn-outlined" disabled>${d.btn_working}</button>`;
       }
     } else if (state.step === 'complete') {
-      left.innerHTML = `<button class="btn btn-outlined" id="f-close">Close</button>`;
+      left.innerHTML = `<button class="btn btn-outlined" id="f-close">${d.btn_finish}</button>`;
       right.innerHTML = `
         <button class="btn btn-primary" id="f-launch">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-          Launch Remote Harness
+          ${d.btn_launch}
         </button>`;
       document.getElementById('f-close').onclick = () => post({ cmd: 'window_close' });
       document.getElementById('f-launch').onclick = () =>
         post({ cmd: 'launch_app', install_dir: state.installDir });
     } else if (state.step === 'uninstall_confirm') {
       if (state.existingInstalled) {
-        left.innerHTML = `<button class="btn btn-outlined" id="f-un-back">Back</button>`;
+        left.innerHTML = `<button class="btn btn-outlined" id="f-un-back">${d.btn_back}</button>`;
         document.getElementById('f-un-back').onclick = () => {
           state.uninstallFlow = false;
           setStep('welcome');
         };
       } else {
-        left.innerHTML = `<button class="btn btn-outlined" id="f-un-cancel">Cancel</button>`;
+        left.innerHTML = `<button class="btn btn-outlined" id="f-un-cancel">${d.btn_cancel}</button>`;
         document.getElementById('f-un-cancel').onclick = () => post({ cmd: 'window_close' });
       }
-      right.innerHTML = `<button class="btn btn-danger" id="f-un-go">Uninstall</button>`;
+      right.innerHTML = `<button class="btn btn-danger" id="f-un-go">${d.btn_uninstall}</button>`;
       document.getElementById('f-un-go').onclick = beginUninstall;
     } else if (state.step === 'uninstalled') {
-      right.innerHTML = `<button class="btn btn-primary" id="f-done-close">Close</button>`;
+      right.innerHTML = `<button class="btn btn-primary" id="f-done-close">${d.btn_close}</button>`;
       document.getElementById('f-done-close').onclick = () => post({ cmd: 'window_close' });
     }
   }
@@ -1251,13 +1653,14 @@
     if (!dir) return;
     state.installDir = dir;
     state.lastError = null;
+    state.lastErrorFallbackKey = null;
     state.busy = true;
 
-    document.getElementById('progress-heading').textContent = 'Installing Remote Harness MCP...';
+    initChecklist('install');
+    renderProgressHeading();
     document.getElementById('progress-pct').textContent = '0%';
     document.getElementById('progress-fill').style.width = '0%';
     document.getElementById('error-box').classList.remove('visible');
-    renderChecklist(INSTALL_STEPS);
     setStep('installing');
 
     post({
@@ -1272,13 +1675,14 @@
 
   function beginUninstall() {
     state.lastError = null;
+    state.lastErrorFallbackKey = null;
     state.busy = true;
 
-    document.getElementById('progress-heading').textContent = 'Uninstalling Remote Harness MCP...';
+    initChecklist('uninstall');
+    renderProgressHeading();
     document.getElementById('progress-pct').textContent = '0%';
     document.getElementById('progress-fill').style.width = '0%';
     document.getElementById('error-box').classList.remove('visible');
-    renderChecklist(UNINSTALL_STEPS);
     setStep('uninstalling');
 
     post({
@@ -1295,6 +1699,9 @@
     state.existingVersion = cfg.existing_version || null;
     state.uninstallFlow = !!cfg.uninstall_mode;
 
+    const detectedLang = cfg.initialLang || cfg.initial_lang || 'en';
+    state.lang = detectedLang === 'ru' ? 'ru' : 'en';
+
     document.getElementById('version-badge').textContent = 'v' + state.version;
     document.getElementById('input-install-dir').value = state.installDir;
     document.getElementById('opt-path').checked = cfg.add_to_path !== false;
@@ -1302,16 +1709,7 @@
     document.getElementById('opt-autostart').checked = cfg.autostart_tray !== false;
     document.getElementById('opt-launch').checked = cfg.launch_after !== false;
 
-    const banner = document.getElementById('existing-banner');
-    if (state.existingInstalled) {
-      banner.classList.add('visible');
-      document.getElementById('existing-title').textContent =
-        'Installed copy detected (v' + (state.existingVersion || 'unknown') + ')';
-      document.getElementById('existing-path').textContent = state.installDir;
-    } else {
-      banner.classList.remove('visible');
-    }
-
+    applyLanguage(state.lang);
     setStep(state.uninstallFlow ? 'uninstall_confirm' : 'welcome');
   };
 
@@ -1325,12 +1723,27 @@
   window.__rhmOnProgress = function (ev) {
     document.getElementById('progress-pct').textContent = ev.percent + '%';
     document.getElementById('progress-fill').style.width = ev.percent + '%';
+
+    const prev = state.stepProgress[ev.step_id] || { status: 'pending', rawDetail: '', fallbackLabel: '' };
+    const nextDetail = ev.detail != null ? ev.detail : prev.rawDetail;
+    const nextFallback = ev.label || prev.fallbackLabel;
+    state.stepProgress[ev.step_id] = {
+      status: ev.status,
+      rawDetail: nextDetail,
+      fallbackLabel: nextFallback
+    };
+
     const row = document.querySelector(`.check-item[data-step="${ev.step_id}"]`);
     if (row) {
       row.className = 'check-item ' + ev.status;
       row.querySelector('.check-icon').innerHTML = iconForStatus(ev.status);
-      if (ev.detail) {
-        row.querySelector('.check-detail').textContent = ev.detail;
+      row.querySelector('.check-label').textContent = stepLabelFor(
+        state.checklistMode,
+        ev.step_id,
+        nextFallback
+      );
+      if (nextDetail) {
+        row.querySelector('.check-detail').textContent = localizeDetail(nextDetail);
       }
     }
   };
@@ -1338,61 +1751,43 @@
   window.__rhmOnInstallComplete = function (res) {
     state.busy = false;
     if (!res.ok) {
-      state.lastError = res.error || 'Installation failed.';
+      state.lastError = res.error || null;
+      state.lastErrorFallbackKey = res.error ? null : 'err_install_failed';
       const box = document.getElementById('error-box');
-      box.textContent = state.lastError;
+      box.textContent = state.lastError || dict().err_install_failed;
       box.classList.add('visible');
       renderFooter();
       return;
     }
 
-    const data = res.data;
-    state.installDir = data.install_dir;
-    document.getElementById('complete-title').textContent = 'Remote Harness MCP is ready';
-    document.getElementById('complete-sub').textContent =
-      `Version v${data.version} installed cleanly with ${data.installed_files.length} file(s).`;
-    document.getElementById('complete-path').textContent = data.install_dir;
-
-    const chips = [];
-    if (data.added_to_path) chips.push('User PATH Updated');
-    if (data.created_shortcuts) chips.push('Shortcuts Created');
-    if (data.registered_autostart) chips.push('Windows Tray Autostart');
-    chips.push('Add/Remove Programs Registered');
-    document.getElementById('summary-chips').innerHTML = chips
-      .map((c) => `<span class="chip">${c}</span>`)
-      .join('');
-
+    state.lastInstallResult = res.data;
+    state.installDir = res.data.install_dir;
     setStep('complete');
 
     if (document.getElementById('opt-launch').checked) {
       // Allow user to see confirmation briefly or click Launch manually;
-      // keep window open on Ready screen so Launch & Close are explicit.
+      // keep window open on Ready screen so Launch & Finish are explicit.
     }
   };
 
   window.__rhmOnUninstallComplete = function (res) {
     state.busy = false;
     if (!res.ok) {
-      state.lastError = res.error || 'Uninstallation failed.';
+      state.lastError = res.error || null;
+      state.lastErrorFallbackKey = res.error ? null : 'err_uninstall_failed';
       const box = document.getElementById('error-box');
-      box.textContent = state.lastError;
+      box.textContent = state.lastError || dict().err_uninstall_failed;
       box.classList.add('visible');
       renderFooter();
       return;
     }
 
-    document.getElementById('complete-title').textContent = 'Remote Harness MCP removed';
-    document.getElementById('complete-sub').textContent =
-      'All binaries, shortcuts, autostart keys, and User PATH entries have been cleaned up.';
-    document.getElementById('complete-path').textContent = res.data.install_dir;
-    document.getElementById('summary-chips').innerHTML =
-      '<span class="chip">Shortcuts Removed</span><span class="chip">PATH Cleaned</span><span class="chip">Registry Cleaned</span>';
+    state.lastUninstallResult = res.data;
     setStep('uninstalled');
   };
 
   // Boot
-  renderStepper();
-  renderFooter();
+  applyLanguage(state.lang);
   post({ cmd: 'init' });
 })();
 </script>

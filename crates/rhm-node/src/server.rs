@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -126,6 +126,7 @@ pub struct NodeHandle {
     cloudflare_url: Option<String>,
     policy: Arc<Mutex<NodePolicy>>,
     tool_calls: Arc<AtomicU64>,
+    landing_lang: Arc<Mutex<String>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: JoinHandle<anyhow::Result<()>>,
 }
@@ -168,6 +169,18 @@ impl NodeHandle {
     /// Total number of MCP `tools/call` requests handled by this server instance.
     pub fn tool_calls_count(&self) -> u64 {
         self.tool_calls.load(Ordering::Relaxed)
+    }
+
+    /// Update the landing page language (`"ru"` or `"en"`) live without restarting.
+    pub fn set_language(&self, lang: &str) {
+        let normalized = crate::landing::normalize_lang(lang);
+        let mut current = lock_lang(&self.landing_lang);
+        *current = normalized.to_string();
+    }
+
+    /// Current landing page language (`"ru"` or `"en"`).
+    pub fn language(&self) -> String {
+        lock_lang(&self.landing_lang).clone()
     }
 
     /// Update the active workspace path live without restarting the server.
@@ -338,11 +351,14 @@ pub async fn start_node(
     .to_string();
     let shared_policy = Arc::clone(&state.policy);
     let tool_calls = Arc::clone(&state.tool_calls);
+    let landing_lang = Arc::clone(&state.landing_lang);
+    let bound_port = Arc::clone(&state.bound_port);
     let app = build_router(state);
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound_addr = listener.local_addr()?;
+    bound_port.store(bound_addr.port(), Ordering::Relaxed);
     tracing::info!(
         %bound_addr,
         auth = %auth_mode,
@@ -363,10 +379,11 @@ pub async fn start_node(
     );
 
     if funnel {
+        let funnel_hostname = with_mcp_suffix(&server_name);
         let funnel_token = effective_token.as_deref().unwrap_or("");
         let state_dir = state_dir.as_deref().and_then(|path| path.to_str());
         tracing::info!(
-            hostname = %server_name,
+            hostname = %funnel_hostname,
             port = bound_addr.port(),
             token_file = %token_file.display(),
             state_dir = state_dir.unwrap_or("<default>"),
@@ -375,7 +392,7 @@ pub async fn start_node(
         emit_event(
             on_event.as_ref(),
             NodeEvent::TailscaleStarting {
-                hostname: server_name.clone(),
+                hostname: funnel_hostname.clone(),
                 port: bound_addr.port(),
             },
         );
@@ -406,7 +423,7 @@ pub async fn start_node(
             });
 
         crate::tailscale_ffi::spawn_funnel_ex(
-            &server_name,
+            &funnel_hostname,
             "",
             state_dir,
             bound_addr.port(),
@@ -475,6 +492,7 @@ pub async fn start_node(
         cloudflare_url,
         policy: shared_policy,
         tool_calls,
+        landing_lang,
         shutdown_tx: Some(shutdown_tx),
         join_handle,
     })
@@ -538,6 +556,13 @@ struct AppState {
     no_auth: bool,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     tool_calls: Arc<AtomicU64>,
+    landing_lang: Arc<Mutex<String>>,
+    bound_port: Arc<AtomicU16>,
+}
+
+fn initial_landing_lang() -> String {
+    let raw = std::env::var("RHM_LANG").unwrap_or_default();
+    crate::landing::normalize_lang(&raw).to_string()
 }
 
 impl AppState {
@@ -552,6 +577,8 @@ impl AppState {
             no_auth,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             tool_calls: Arc::new(AtomicU64::new(0)),
+            landing_lang: Arc::new(Mutex::new(initial_landing_lang())),
+            bound_port: Arc::new(AtomicU16::new(0)),
         }
     }
 }
@@ -570,9 +597,79 @@ fn lock_sessions(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn lock_lang(lang: &Mutex<String>) -> MutexGuard<'_, String> {
+    lang.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn first_header_token(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn public_base_from_headers(headers: &HeaderMap, fallback_port: u16) -> String {
+    let port = if fallback_port == 0 {
+        18096
+    } else {
+        fallback_port
+    };
+    let host = first_header_token(headers, "x-forwarded-host")
+        .or_else(|| first_header_token(headers, header::HOST.as_str()))
+        .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+    let host_without_port = host.split(':').next().unwrap_or(&host).to_ascii_lowercase();
+    let proto = first_header_token(headers, "x-forwarded-proto")
+        .map(|proto| proto.to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            if host_without_port.ends_with(".ts.net")
+                || host_without_port.ends_with(".trycloudflare.com")
+            {
+                "https".to_string()
+            } else {
+                "http".to_string()
+            }
+        });
+    format!("{proto}://{host}")
+}
+
+fn landing_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+) -> Response {
+    let public_base = public_base_from_headers(headers, state.bound_port.load(Ordering::Relaxed));
+    let token = if state.no_auth {
+        ""
+    } else {
+        params.get("token").map(String::as_str).unwrap_or("")
+    };
+    let lang = lock_lang(&state.landing_lang).clone();
+    let html = crate::landing::render_landing(&public_base, token, &lang);
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response()
+}
+
 // ---------------------------------------------------------------------------
-// Health
+// Health / Root
 // ---------------------------------------------------------------------------
+
+async fn root_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if crate::landing::is_browser(&headers) {
+        return landing_response(&state, &headers, &params);
+    }
+    Json(health_payload(&state)).into_response()
+}
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
     Json(health_payload(&state))
@@ -943,6 +1040,9 @@ async fn sse_messages(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if crate::landing::is_browser(&headers) {
+        return landing_response(&state, &headers, &params);
+    }
     sse_response(&state, "/messages", session_id_from(&headers, &params))
 }
 
@@ -958,6 +1058,9 @@ async fn sse_mcp(
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if crate::landing::is_browser(&headers) {
+        return landing_response(&state, &headers, &params);
+    }
     if accepts_event_stream(&headers) {
         sse_response(&state, "/mcp", session_id_from(&headers, &params))
     } else {
@@ -1178,7 +1281,7 @@ fn mcp_call_tool_result(result: Result<Value, String>) -> Value {
 
 fn build_router(state: AppState) -> Router {
     Router::new()
-        .route("/", get(health))
+        .route("/", get(root_handler))
         .route("/health", get(health))
         .route("/sse", get(sse_messages))
         .route("/messages", post(mcp_rpc))
@@ -1815,5 +1918,121 @@ mod tests {
         );
         assert!(!accepts_event_stream(&browser_headers));
         assert!(!accepts_event_stream(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn public_base_from_headers_infers_scheme_and_host() {
+        let mut ts_headers = HeaderMap::new();
+        ts_headers.insert(
+            header::HOST,
+            HeaderValue::from_static("matebook16-mcp.tail.ts.net"),
+        );
+        assert_eq!(
+            public_base_from_headers(&ts_headers, 18096),
+            "https://matebook16-mcp.tail.ts.net"
+        );
+
+        let mut cf_headers = HeaderMap::new();
+        cf_headers.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("demo.trycloudflare.com, proxy.local"),
+        );
+        assert_eq!(
+            public_base_from_headers(&cf_headers, 18096),
+            "https://demo.trycloudflare.com"
+        );
+
+        let mut forwarded = HeaderMap::new();
+        forwarded.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        forwarded.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("mcp.example.com"),
+        );
+        assert_eq!(
+            public_base_from_headers(&forwarded, 18096),
+            "https://mcp.example.com"
+        );
+
+        assert_eq!(
+            public_base_from_headers(&HeaderMap::new(), 19000),
+            "http://127.0.0.1:19000"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_requests_receive_bilingual_landing_page() {
+        let config = NodeConfig {
+            port: 0,
+            token: Some("tok-landing-42".to_string()),
+            ..NodeConfig::default()
+        };
+        let handle = start_node(config, None).await.expect("start node");
+        let addr = handle.local_addr();
+        handle.set_language("en");
+        assert_eq!(handle.language(), "en");
+
+        let client = reqwest::Client::new();
+
+        // Browser GET /mcp?token=... returns English HTML landing page.
+        let resp = client
+            .get(format!("http://{addr}/mcp?token=tok-landing-42"))
+            .header("sec-fetch-dest", "document")
+            .header(header::ACCEPT, "text/html,*/*")
+            .send()
+            .await
+            .expect("browser GET /mcp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let body = resp.text().await.expect("html body");
+        assert!(body.contains("<html lang=\"en\">"));
+        assert!(body.contains(&format!("http://{addr}/mcp?token=tok-landing-42")));
+        assert!(body.contains(&format!("http://{addr}/sse?token=tok-landing-42")));
+
+        // Switch language live to Russian and verify GET /sse and GET /.
+        handle.set_language("ru-RU");
+        assert_eq!(handle.language(), "ru");
+
+        let sse_html = client
+            .get(format!("http://{addr}/sse?token=tok-landing-42"))
+            .header("sec-fetch-mode", "navigate")
+            .send()
+            .await
+            .expect("browser GET /sse")
+            .text()
+            .await
+            .expect("sse html");
+        assert!(sse_html.contains("<html lang=\"ru\">"));
+        assert!(sse_html.contains("Ссылка с токеном - это пароль."));
+
+        let root_html = client
+            .get(format!("http://{addr}/"))
+            .header(header::ACCEPT, "text/html")
+            .header(header::USER_AGENT, "Mozilla/5.0")
+            .send()
+            .await
+            .expect("browser GET /")
+            .text()
+            .await
+            .expect("root html");
+        assert!(root_html.contains("<html lang=\"ru\">"));
+        assert!(!root_html.contains("?token="));
+
+        // Non-browser GET / still returns JSON status.
+        let root_json: Value = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("non-browser GET /")
+            .json()
+            .await
+            .expect("root json");
+        assert_eq!(root_json["status"], json!("ok"));
+
+        handle.shutdown().await.expect("shutdown node");
     }
 }

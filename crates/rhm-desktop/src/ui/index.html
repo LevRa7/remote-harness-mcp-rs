@@ -160,6 +160,39 @@
     color: inherit;
   }
 
+  /* Language Pill Switcher */
+  .lang-switch {
+    display: inline-flex;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px;
+    gap: 2px;
+  }
+
+  .lang-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    padding: 4px 9px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+
+  .lang-btn:hover:not(.active) {
+    color: var(--text);
+  }
+
+  .lang-btn.active {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+  }
+
   /* Scrollable Main Area */
   .main {
     flex: 1;
@@ -689,6 +722,7 @@
   .qr-hint {
     font-size: 11px;
     color: var(--text-muted);
+    text-align: center;
   }
 
   /* Logs View */
@@ -844,12 +878,16 @@
     </div>
     <div class="topbar-right">
       <div class="nav-tabs" role="tablist">
-        <button class="nav-tab active" data-tab="dashboard" onclick="switchTab('dashboard')">Node</button>
+        <button class="nav-tab active" data-tab="dashboard" onclick="switchTab('dashboard')" data-i18n="tabNode">Node</button>
         <button class="nav-tab" data-tab="logs" onclick="switchTab('logs')">
-          Logs <span id="logCountBadge" class="tab-badge">0</span>
+          <span data-i18n="tabLogs">Logs</span> <span id="logCountBadge" class="tab-badge">0</span>
         </button>
       </div>
-      <button class="btn btn-icon btn-sm" title="Quit Remote Harness" onclick="send({cmd:'quit_app'})">Quit</button>
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button id="lang-en" class="lang-btn active" onclick="setLanguage('en')">EN</button>
+        <button id="lang-ru" class="lang-btn" onclick="setLanguage('ru')">RU</button>
+      </div>
+      <button class="btn btn-icon btn-sm" data-i18n="btnQuit" data-i18n-title="btnQuitTitle" title="Quit Remote Harness" onclick="send({cmd:'quit_app'})">Quit</button>
     </div>
   </header>
 
@@ -872,7 +910,7 @@
           <div class="hero-actions">
             <button id="btnStartStop" class="btn btn-primary" onclick="toggleStartStop()">Start</button>
             <button id="btnPauseResume" class="btn btn-tonal" onclick="togglePause()" disabled>Pause</button>
-            <button id="btnRestart" class="btn btn-outlined" onclick="send({cmd:'restart_node'})">Restart</button>
+            <button id="btnRestart" class="btn btn-outlined" data-i18n="restart" onclick="send({cmd:'restart_node'})">Restart</button>
           </div>
         </div>
 
@@ -881,8 +919,8 @@
         </div>
 
         <div id="tailscaleAuthBanner" class="banner banner-auth hidden">
-          <span>Tailscale login approval required to activate Funnel.</span>
-          <button class="btn btn-tonal btn-sm" onclick="openTailscaleAuth()">Approve Tailscale Login</button>
+          <span data-i18n="tailscaleAuthText">Tailscale login approval required to activate Funnel.</span>
+          <button class="btn btn-tonal btn-sm" data-i18n="tailscaleAuthBtn" onclick="openTailscaleAuth()">Approve Tailscale Login</button>
         </div>
       </div>
 
@@ -890,39 +928,39 @@
         <!-- 2. Tunnel / Exposure Card -->
         <div class="card">
           <div class="card-title-row">
-            <span class="card-title">Tunnel &amp; Exposure</span>
+            <span class="card-title" data-i18n="tunnelTitle">Tunnel &amp; Exposure</span>
             <span id="tunnelBadge" class="brand-tag">Localhost</span>
           </div>
 
           <div class="segmented" role="group" aria-label="Tunnel Mode">
-            <button id="tm-tailscale" class="seg-btn" onclick="setTunnel('tailscale_funnel')">Tailscale Funnel</button>
-            <button id="tm-cloudflare" class="seg-btn" onclick="setTunnel('cloudflare')">Cloudflare</button>
-            <button id="tm-localhost" class="seg-btn" onclick="setTunnel('localhost')">Localhost</button>
+            <button id="tm-tailscale" class="seg-btn" data-i18n="tmTailscale" onclick="setTunnel('tailscale_funnel')">Tailscale Funnel</button>
+            <button id="tm-cloudflare" class="seg-btn" data-i18n="tmCloudflare" onclick="setTunnel('cloudflare')">Cloudflare</button>
+            <button id="tm-localhost" class="seg-btn" data-i18n="tmLocalhost" onclick="setTunnel('localhost')">Localhost</button>
           </div>
 
           <div class="field-group">
-            <span class="field-label">Public / Active URL</span>
+            <span class="field-label" data-i18n="publicActiveUrl">Public / Active URL</span>
             <div class="code-box">
               <span id="tunnelUrlText" class="code-text">http://127.0.0.1:18096</span>
-              <button class="btn btn-outlined btn-sm" onclick="copyActiveBaseUrl()">Copy</button>
+              <button class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyActiveBaseUrl()">Copy</button>
             </div>
           </div>
 
           <div class="input-row" style="margin-top: 12px;">
             <div style="flex: 1.6;">
-              <label class="field-label" for="inputServerName">Node Name</label>
+              <label class="field-label" for="inputServerName" data-i18n="nodeName">Node Name</label>
               <input id="inputServerName" class="input" type="text" placeholder="matebook16" onchange="commitServerName()" />
             </div>
             <div style="flex: 0.9;">
-              <label class="field-label" for="inputPort">Port</label>
+              <label class="field-label" for="inputPort" data-i18n="port">Port</label>
               <input id="inputPort" class="input input-mono" type="number" min="1" max="65535" onchange="commitPort()" />
             </div>
           </div>
 
           <div id="noAuthRow" class="toggle-row hidden">
             <div>
-              <div class="toggle-title">No-Auth (Cloudflare only)</div>
-              <div class="toggle-sub">Disable bearer token for quick clients</div>
+              <div class="toggle-title" data-i18n="noAuthTitle">No-Auth (Cloudflare only)</div>
+              <div class="toggle-sub" data-i18n="noAuthSub">Disable bearer token for quick clients</div>
             </div>
             <label class="switch">
               <input id="chkNoAuth" type="checkbox" onchange="send({cmd:'set_no_auth', no_auth: this.checked})" />
@@ -934,40 +972,40 @@
         <!-- 3. Access & Security Settings Card -->
         <div class="card">
           <div class="card-title-row">
-            <span class="card-title">Access &amp; Security</span>
-            <span class="brand-tag">Live</span>
+            <span class="card-title" data-i18n="accessTitle">Access &amp; Security</span>
+            <span class="brand-tag" data-i18n="liveBadge">Live</span>
           </div>
 
           <div>
-            <span class="field-label">Mode</span>
+            <span class="field-label" data-i18n="modeLabel">Mode</span>
             <div class="segmented" style="margin-top: 6px;">
-              <button id="mode-ro" class="seg-btn" onclick="send({cmd:'set_read_only', read_only: true})">Read-only</button>
-              <button id="mode-full" class="seg-btn" onclick="send({cmd:'set_read_only', read_only: false})">Full access</button>
+              <button id="mode-ro" class="seg-btn" data-i18n="modeReadOnly" onclick="send({cmd:'set_read_only', read_only: true})">Read-only</button>
+              <button id="mode-full" class="seg-btn" data-i18n="modeFull" onclick="send({cmd:'set_read_only', read_only: false})">Full access</button>
             </div>
           </div>
 
           <div class="field-group">
-            <label class="field-label" for="inputWorkspace">Home / Workspace</label>
+            <label class="field-label" for="inputWorkspace" data-i18n="workspaceLabel">Home / Workspace</label>
             <div class="input-row">
               <input id="inputWorkspace" class="input input-mono" type="text" onkeydown="if(event.key==='Enter') commitWorkspace()" />
-              <button class="btn btn-outlined btn-sm" onclick="send({cmd:'pick_workspace'})">Browse…</button>
-              <button class="btn btn-tonal btn-sm" onclick="commitWorkspace()">Set</button>
+              <button class="btn btn-outlined btn-sm" data-i18n="browse" onclick="send({cmd:'pick_workspace'})">Browse…</button>
+              <button class="btn btn-tonal btn-sm" data-i18n="set" onclick="commitWorkspace()">Set</button>
             </div>
           </div>
 
           <div class="field-group">
-            <span class="field-label">Isolation (Docker / Podman Sandbox)</span>
+            <span class="field-label" data-i18n="isolationLabel">Isolation (Docker / Podman Sandbox)</span>
             <div class="segmented">
-              <button id="iso-off" class="seg-btn" onclick="send({cmd:'set_isolation', mode:'off'})">OFF</button>
-              <button id="iso-strict" class="seg-btn" onclick="send({cmd:'set_isolation', mode:'strict'})">Strict</button>
-              <button id="iso-net" class="seg-btn" onclick="send({cmd:'set_isolation', mode:'with_network'})">With network</button>
+              <button id="iso-off" class="seg-btn" data-i18n="isoOff" onclick="send({cmd:'set_isolation', mode:'off'})">OFF</button>
+              <button id="iso-strict" class="seg-btn" data-i18n="isoStrict" onclick="send({cmd:'set_isolation', mode:'strict'})">Strict</button>
+              <button id="iso-net" class="seg-btn" data-i18n="isoNet" onclick="send({cmd:'set_isolation', mode:'with_network'})">With network</button>
             </div>
           </div>
 
           <div class="toggle-row">
             <div>
-              <div class="toggle-title">Remote Control</div>
-              <div class="toggle-sub">Allow cabinet / MCP to change switches remotely</div>
+              <div class="toggle-title" data-i18n="remoteControlTitle">Remote Control</div>
+              <div class="toggle-sub" data-i18n="remoteControlSub">Allow cabinet / MCP to change switches remotely</div>
             </div>
             <label class="switch">
               <input id="chkRemoteControl" type="checkbox" onchange="send({cmd:'set_remote_control', enabled: this.checked})" />
@@ -980,43 +1018,43 @@
       <!-- 4. MCP Connection & QR Card -->
       <div class="card mcp-card">
         <div class="card-title-row">
-          <span class="card-title">MCP Connection &amp; QR</span>
+          <span class="card-title" data-i18n="mcpTitle">MCP Connection &amp; QR</span>
           <span id="authModeBadge" class="brand-tag">bearer</span>
         </div>
 
         <div class="mcp-layout">
           <div>
             <div class="field-group" style="margin-top: 0;">
-              <span class="field-label">MCP Endpoint</span>
+              <span class="field-label" data-i18n="mcpEndpoint">MCP Endpoint</span>
               <div class="code-box">
                 <span id="mcpEndpointText" class="code-text">http://127.0.0.1:18096/mcp</span>
                 <div class="code-actions">
-                  <button class="btn btn-outlined btn-sm" onclick="copyEndpoint()">Copy</button>
+                  <button class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyEndpoint()">Copy</button>
                 </div>
               </div>
             </div>
 
             <div class="field-group">
-              <span class="field-label">Bearer Token</span>
+              <span class="field-label" data-i18n="bearerToken">Bearer Token</span>
               <div class="code-box">
                 <span id="tokenText" class="code-text">••••••••••••••••</span>
                 <div class="code-actions">
                   <button id="btnRevealToken" class="btn btn-outlined btn-sm" onclick="toggleRevealToken()">Reveal</button>
-                  <button id="btnCopyToken" class="btn btn-outlined btn-sm" onclick="copyToken()">Copy</button>
-                  <button class="btn btn-outlined btn-sm" onclick="send({cmd:'regenerate_token'})">Regenerate</button>
+                  <button id="btnCopyToken" class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyToken()">Copy</button>
+                  <button class="btn btn-outlined btn-sm" data-i18n="regenerate" onclick="send({cmd:'regenerate_token'})">Regenerate</button>
                 </div>
               </div>
             </div>
 
             <div class="input-row" style="margin-top: 12px; flex-wrap: wrap;">
-              <button class="btn btn-tonal btn-sm" onclick="copyClientJson()">Copy Client JSON (Claude / Gemini / Cursor)</button>
-              <button class="btn btn-outlined btn-sm" onclick="openQrModal()">Expand QR Code</button>
+              <button class="btn btn-tonal btn-sm" data-i18n="copyClientJson" onclick="copyClientJson()">Copy Client JSON (Claude / Gemini / Cursor)</button>
+              <button class="btn btn-outlined btn-sm" data-i18n="expandQr" onclick="openQrModal()">Expand QR Code</button>
             </div>
           </div>
 
           <div class="qr-preview-wrap">
-            <div id="inlineQrBox" class="qr-box" title="Click to expand QR dialog" onclick="openQrModal()"></div>
-            <span class="qr-hint">Click to switch URL / JSON</span>
+            <div id="inlineQrBox" class="qr-box" data-i18n-title="qrBoxTitle" title="Click to expand QR dialog" onclick="openQrModal()"></div>
+            <span class="qr-hint" data-i18n="qrHint">Click to switch URL / JSON</span>
           </div>
         </div>
       </div>
@@ -1028,8 +1066,8 @@
         <div class="logs-header">
           <span id="logsSummary" class="field-label">0 events</span>
           <div class="input-row">
-            <button class="btn btn-outlined btn-sm" onclick="copyAllLogs()">Copy Logs</button>
-            <button class="btn btn-outlined btn-sm" onclick="send({cmd:'clear_logs'})">Clear</button>
+            <button class="btn btn-outlined btn-sm" data-i18n="copyLogs" onclick="copyAllLogs()">Copy Logs</button>
+            <button class="btn btn-outlined btn-sm" data-i18n="clear" onclick="send({cmd:'clear_logs'})">Clear</button>
           </div>
         </div>
         <div id="logsList" class="logs-list"></div>
@@ -1041,16 +1079,16 @@
 <!-- QR Code Modal Dialog -->
 <div id="qrModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeQrModal()">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
-    <div id="qrModalTitle" class="modal-title">Connect MCP Client</div>
+    <div id="qrModalTitle" class="modal-title" data-i18n="qrModalTitle">Connect MCP Client</div>
     <div class="segmented">
-      <button id="qrModeUrl" class="seg-btn active" onclick="setQrMode('url')">MCP URL</button>
-      <button id="qrModeJson" class="seg-btn" onclick="setQrMode('json')">Client JSON</button>
+      <button id="qrModeUrl" class="seg-btn active" data-i18n="qrModeUrl" onclick="setQrMode('url')">MCP URL</button>
+      <button id="qrModeJson" class="seg-btn" data-i18n="qrModeJson" onclick="setQrMode('json')">Client JSON</button>
     </div>
     <div id="modalQrSvg" class="modal-qr"></div>
     <div id="modalPayload" class="modal-payload"></div>
     <div class="modal-actions">
-      <button class="btn btn-tonal btn-sm" onclick="copyModalPayload()">Copy</button>
-      <button class="btn btn-outlined btn-sm" onclick="closeQrModal()">Close</button>
+      <button class="btn btn-tonal btn-sm" data-i18n="copy" onclick="copyModalPayload()">Copy</button>
+      <button class="btn btn-outlined btn-sm" data-i18n="close" onclick="closeQrModal()">Close</button>
     </div>
   </div>
 </div>
@@ -1058,10 +1096,212 @@
 <div id="snackbar" class="snackbar"></div>
 
 <script>
+  const I18N = {
+    en: {
+      tabNode: 'Node',
+      tabLogs: 'Logs',
+      btnQuit: 'Quit',
+      btnQuitTitle: 'Quit Remote Harness',
+      status_online: 'ONLINE',
+      status_paused: 'PAUSED',
+      status_stopped: 'STOPPED',
+      status_starting: 'STARTING',
+      status_error: 'ERROR',
+      start: 'Start',
+      stop: 'Stop',
+      pause: 'Pause',
+      resume: 'Resume',
+      restart: 'Restart',
+      tailscaleAuthText: 'Tailscale login approval required to activate Funnel.',
+      tailscaleAuthBtn: 'Approve Tailscale Login',
+      tunnelTitle: 'Tunnel & Exposure',
+      tmTailscale: 'Tailscale Funnel',
+      tmCloudflare: 'Cloudflare',
+      tmLocalhost: 'Localhost',
+      tunnelBadgeLocalhost: 'Localhost',
+      tunnelBadgeFunnelOn: 'Funnel ON',
+      publicActiveUrl: 'Public / Active URL',
+      nodeName: 'Node Name',
+      port: 'Port',
+      noAuthTitle: 'No-Auth (Cloudflare only)',
+      noAuthSub: 'Disable bearer token for quick clients',
+      copy: 'Copy',
+      accessTitle: 'Access & Security',
+      liveBadge: 'Live',
+      modeLabel: 'Mode',
+      modeReadOnly: 'Read-only',
+      modeFull: 'Full access',
+      workspaceLabel: 'Home / Workspace',
+      browse: 'Browse…',
+      set: 'Set',
+      isolationLabel: 'Isolation (Docker / Podman Sandbox)',
+      isoOff: 'OFF',
+      isoStrict: 'Strict',
+      isoNet: 'With network',
+      remoteControlTitle: 'Remote Control',
+      remoteControlSub: 'Allow cabinet / MCP to change switches remotely',
+      mcpTitle: 'MCP Connection & QR',
+      authModeBearer: 'bearer',
+      authModeNoAuth: 'no-auth',
+      mcpEndpoint: 'MCP Endpoint',
+      bearerToken: 'Bearer Token',
+      tokenDisabled: 'Disabled (no-auth)',
+      reveal: 'Reveal',
+      hide: 'Hide',
+      regenerate: 'Regenerate',
+      copyClientJson: 'Copy Client JSON (Claude / Gemini / Cursor)',
+      expandQr: 'Expand QR Code',
+      qrBoxTitle: 'Click to expand QR dialog',
+      qrHint: 'Click to switch URL / JSON',
+      qrModalTitle: 'Connect MCP Client',
+      qrModeUrl: 'MCP URL',
+      qrModeJson: 'Client JSON',
+      close: 'Close',
+      copyLogs: 'Copy Logs',
+      clear: 'Clear',
+      toastWorkspaceUpdated: 'Workspace updated',
+      toastCopiedSuffix: ' copied',
+      labelUrl: 'URL',
+      labelMcpEndpoint: 'MCP Endpoint',
+      labelBearerToken: 'Bearer Token',
+      labelClientJson: 'Client Config JSON',
+      labelLogs: 'Logs',
+      labelMcpUrl: 'MCP URL',
+      labelClientJsonShort: 'Client JSON'
+    },
+    ru: {
+      tabNode: 'Узел',
+      tabLogs: 'Логи',
+      btnQuit: 'Выход',
+      btnQuitTitle: 'Выйти из Remote Harness',
+      status_online: 'ОНЛАЙН',
+      status_paused: 'ПАУЗА',
+      status_stopped: 'ОСТАНОВЛЕН',
+      status_starting: 'ЗАПУСК',
+      status_error: 'ОШИБКА',
+      start: 'Запустить',
+      stop: 'Остановить',
+      pause: 'Пауза',
+      resume: 'Продолжить',
+      restart: 'Перезапуск',
+      tailscaleAuthText: 'Требуется подтверждение входа в Tailscale для запуска Funnel.',
+      tailscaleAuthBtn: 'Подтвердить вход в Tailscale',
+      tunnelTitle: 'Туннель и доступ',
+      tmTailscale: 'Tailscale Funnel',
+      tmCloudflare: 'Cloudflare',
+      tmLocalhost: 'Локально',
+      tunnelBadgeLocalhost: 'Локально',
+      tunnelBadgeFunnelOn: 'Funnel ВКЛ',
+      publicActiveUrl: 'Публичный / активный URL',
+      nodeName: 'Имя узла',
+      port: 'Порт',
+      noAuthTitle: 'Без авторизации (только Cloudflare)',
+      noAuthSub: 'Отключить токен для быстрого подключения клиентов',
+      copy: 'Копировать',
+      accessTitle: 'Доступ и безопасность',
+      liveBadge: 'На лету',
+      modeLabel: 'Режим',
+      modeReadOnly: 'Только чтение',
+      modeFull: 'Полный доступ',
+      workspaceLabel: 'Рабочая папка',
+      browse: 'Обзор…',
+      set: 'Применить',
+      isolationLabel: 'Изоляция (Docker / Podman)',
+      isoOff: 'ВЫКЛ',
+      isoStrict: 'Строгая',
+      isoNet: 'С сетью',
+      remoteControlTitle: 'Удалённое управление',
+      remoteControlSub: 'Разрешить MCP-клиенту менять переключатели удалённо',
+      mcpTitle: 'Подключение MCP и QR',
+      authModeBearer: 'токен',
+      authModeNoAuth: 'без токена',
+      mcpEndpoint: 'MCP-эндпоинт',
+      bearerToken: 'Токен доступа',
+      tokenDisabled: 'Отключён (без авторизации)',
+      reveal: 'Показать',
+      hide: 'Скрыть',
+      regenerate: 'Обновить',
+      copyClientJson: 'Копировать JSON клиента (Claude / Gemini / Cursor)',
+      expandQr: 'Увеличить QR-код',
+      qrBoxTitle: 'Нажмите, чтобы увеличить QR-код',
+      qrHint: 'Нажмите для переключения URL / JSON',
+      qrModalTitle: 'Подключение MCP-клиента',
+      qrModeUrl: 'MCP URL',
+      qrModeJson: 'JSON клиента',
+      close: 'Закрыть',
+      copyLogs: 'Копировать логи',
+      clear: 'Очистить',
+      toastWorkspaceUpdated: 'Рабочая папка обновлена',
+      toastCopiedSuffix: ' — скопировано',
+      labelUrl: 'URL',
+      labelMcpEndpoint: 'MCP-эндпоинт',
+      labelBearerToken: 'Токен доступа',
+      labelClientJson: 'JSON-конфиг клиента',
+      labelLogs: 'Логи',
+      labelMcpUrl: 'MCP URL',
+      labelClientJsonShort: 'JSON клиента'
+    }
+  };
+
   let state = null;
+  let currentLang = 'en';
   let revealToken = false;
   let qrMode = 'url';
   let toastTimer = null;
+
+  function t(key) {
+    const dict = I18N[currentLang] || I18N.en;
+    return dict[key] !== undefined ? dict[key] : (I18N.en[key] || key);
+  }
+
+  function ruPlural(n, one, few, many) {
+    const mod100 = Math.abs(n) % 100;
+    const mod10 = mod100 % 10;
+    if (mod100 > 10 && mod100 < 20) return many;
+    if (mod10 === 1) return one;
+    if (mod10 >= 2 && mod10 <= 4) return few;
+    return many;
+  }
+
+  function formatCallsToday(n) {
+    if (currentLang === 'ru') {
+      return n + ' ' + ruPlural(n, 'вызов сегодня', 'вызова сегодня', 'вызовов сегодня');
+    }
+    return n + (n === 1 ? ' call today' : ' calls today');
+  }
+
+  function formatEventsCount(n) {
+    if (currentLang === 'ru') {
+      return n + ' ' + ruPlural(n, 'событие', 'события', 'событий');
+    }
+    return n + (n === 1 ? ' event' : ' events');
+  }
+
+  function applyLanguage(lang) {
+    currentLang = lang === 'ru' ? 'ru' : 'en';
+    document.documentElement.lang = currentLang;
+
+    document.getElementById('lang-en').classList.toggle('active', currentLang === 'en');
+    document.getElementById('lang-ru').classList.toggle('active', currentLang === 'ru');
+
+    document.querySelectorAll('[data-i18n]').forEach(el => {
+      const key = el.getAttribute('data-i18n');
+      if (key) el.textContent = t(key);
+    });
+    document.querySelectorAll('[data-i18n-title]').forEach(el => {
+      const key = el.getAttribute('data-i18n-title');
+      if (key) el.setAttribute('title', t(key));
+    });
+  }
+
+  function setLanguage(lang) {
+    const norm = lang === 'ru' ? 'ru' : 'en';
+    applyLanguage(norm);
+    send({ cmd: 'set_language', language: norm });
+    if (state) {
+      renderDynamicState(state);
+    }
+  }
 
   function send(payload) {
     if (window.ipc && typeof window.ipc.postMessage === 'function') {
@@ -1108,7 +1348,7 @@
     const val = document.getElementById('inputWorkspace').value.trim();
     if (val) {
       send({ cmd: 'set_workspace', path: val });
-      showToast('Workspace updated');
+      showToast(t('toastWorkspaceUpdated'));
     }
   }
 
@@ -1130,33 +1370,33 @@
   function copyWithFeedback(label, text) {
     if (!text) return;
     send({ cmd: 'copy_text', label, text });
-    showToast(label + ' copied');
+    showToast(label + t('toastCopiedSuffix'));
   }
 
   function copyActiveBaseUrl() {
     if (!state) return;
-    copyWithFeedback('URL', state.public_url || state.local_url);
+    copyWithFeedback(t('labelUrl'), state.public_url || state.local_url);
   }
 
   function copyEndpoint() {
     if (!state) return;
-    copyWithFeedback('MCP Endpoint', state.mcp_endpoint);
+    copyWithFeedback(t('labelMcpEndpoint'), state.mcp_endpoint);
   }
 
   function copyToken() {
     if (!state || !state.token) return;
-    copyWithFeedback('Bearer Token', state.token);
+    copyWithFeedback(t('labelBearerToken'), state.token);
   }
 
   function copyClientJson() {
     if (!state) return;
-    copyWithFeedback('Client Config JSON', state.client_config_json);
+    copyWithFeedback(t('labelClientJson'), state.client_config_json);
   }
 
   function copyAllLogs() {
     if (!state || !state.logs.length) return;
     const dump = state.logs.map(l => `[${l.timestamp}] [${l.level}] ${l.message}`).join('\n');
-    copyWithFeedback('Logs', dump);
+    copyWithFeedback(t('labelLogs'), dump);
   }
 
   function openTailscaleAuth() {
@@ -1184,9 +1424,9 @@
   function copyModalPayload() {
     if (!state) return;
     if (qrMode === 'url') {
-      copyWithFeedback('MCP URL', state.mcp_endpoint);
+      copyWithFeedback(t('labelMcpUrl'), state.mcp_endpoint);
     } else {
-      copyWithFeedback('Client JSON', state.client_config_json);
+      copyWithFeedback(t('labelClientJsonShort'), state.client_config_json);
     }
   }
 
@@ -1209,14 +1449,15 @@
     const revealBtn = document.getElementById('btnRevealToken');
     const copyBtn = document.getElementById('btnCopyToken');
     if (!state.token) {
-      tokenEl.textContent = 'Disabled (no-auth)';
+      tokenEl.textContent = t('tokenDisabled');
+      revealBtn.textContent = t('reveal');
       revealBtn.disabled = true;
       copyBtn.disabled = true;
     } else {
       revealBtn.disabled = false;
       copyBtn.disabled = false;
       tokenEl.textContent = revealToken ? state.token : '•'.repeat(28);
-      revealBtn.textContent = revealToken ? 'Hide' : 'Reveal';
+      revealBtn.textContent = revealToken ? t('hide') : t('reveal');
     }
   }
 
@@ -1227,8 +1468,7 @@
       .replace(/>/g, '&gt;');
   }
 
-  window.__rhmUpdateState = function(next) {
-    state = next;
+  function renderDynamicState(next) {
     const isRunning = next.status === 'online' || next.status === 'paused' || next.status === 'starting';
 
     // Top bar & Hero status
@@ -1237,21 +1477,20 @@
 
     const pill = document.getElementById('statusPill');
     pill.className = 'status-pill ' + next.status;
-    pill.textContent = next.status_label;
+    pill.textContent = t('status_' + next.status) || next.status_label;
 
     document.getElementById('heroNodeName').textContent = next.node_name;
     document.getElementById('heroSubtitle').textContent =
       (next.public_url ? next.public_url + '  •  ' : '') + '127.0.0.1:' + next.port;
-    document.getElementById('usageChip').textContent =
-      next.usage_today + (next.usage_today === 1 ? ' call today' : ' calls today');
+    document.getElementById('usageChip').textContent = formatCallsToday(next.usage_today);
 
     const btnStartStop = document.getElementById('btnStartStop');
-    btnStartStop.textContent = isRunning ? 'Stop' : 'Start';
+    btnStartStop.textContent = isRunning ? t('stop') : t('start');
     btnStartStop.className = isRunning ? 'btn btn-danger' : 'btn btn-primary';
 
     const btnPause = document.getElementById('btnPauseResume');
     btnPause.disabled = !(next.status === 'online' || next.status === 'paused');
-    btnPause.textContent = next.paused ? 'Resume' : 'Pause';
+    btnPause.textContent = next.paused ? t('resume') : t('pause');
 
     // Banners
     const errBanner = document.getElementById('errorBanner');
@@ -1270,9 +1509,9 @@
     document.getElementById('tm-cloudflare').classList.toggle('active', next.tunnel_mode === 'cloudflare');
     document.getElementById('tm-localhost').classList.toggle('active', next.tunnel_mode === 'localhost');
 
-    let tunnelBadgeText = 'Localhost';
+    let tunnelBadgeText = t('tunnelBadgeLocalhost');
     if (next.tunnel_mode === 'tailscale_funnel') {
-      tunnelBadgeText = next.public_url ? 'Funnel ON' : (next.tailscale_state || 'Tailscale');
+      tunnelBadgeText = next.public_url ? t('tunnelBadgeFunnelOn') : (next.tailscale_state || 'Tailscale');
     } else if (next.tunnel_mode === 'cloudflare') {
       tunnelBadgeText = next.cloudflare_edge ? ('CF • ' + next.cloudflare_edge) : 'Cloudflare';
     }
@@ -1307,7 +1546,8 @@
     document.getElementById('chkRemoteControl').checked = !!next.remote_control;
 
     // MCP & QR Card
-    document.getElementById('authModeBadge').textContent = next.auth_mode || 'bearer';
+    document.getElementById('authModeBadge').textContent =
+      next.auth_mode === 'no-auth' ? t('authModeNoAuth') : t('authModeBearer');
     document.getElementById('mcpEndpointText').textContent = next.mcp_endpoint || '';
     renderToken();
 
@@ -1319,8 +1559,7 @@
     // Logs
     const logs = next.logs || [];
     document.getElementById('logCountBadge').textContent = String(logs.length);
-    document.getElementById('logsSummary').textContent =
-      logs.length + (logs.length === 1 ? ' event' : ' events');
+    document.getElementById('logsSummary').textContent = formatEventsCount(logs.length);
     const logsList = document.getElementById('logsList');
     const atBottom = logsList.scrollHeight - logsList.scrollTop - logsList.clientHeight < 40;
     logsList.innerHTML = logs.map(l =>
@@ -1329,6 +1568,12 @@
       `<span class="log-msg">${escapeHtml(l.message)}</span></div>`
     ).join('');
     if (atBottom) logsList.scrollTop = logsList.scrollHeight;
+  }
+
+  window.__rhmUpdateState = function(next) {
+    state = next;
+    applyLanguage(next.language || 'en');
+    renderDynamicState(next);
   };
 
   window.__rhmToast = function(msg) {

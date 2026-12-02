@@ -60,6 +60,46 @@ impl IsolationMode {
     }
 }
 
+/// Normalize a language code to `"ru"` or `"en"`.
+pub fn normalize_language(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "ru"
+        || trimmed.starts_with("ru-")
+        || trimmed.starts_with("ru_")
+        || trimmed == "russian"
+    {
+        "ru".to_string()
+    } else {
+        "en".to_string()
+    }
+}
+
+/// Detect the default UI language (`"ru"` or `"en"`) from environment or OS locale.
+pub fn default_language() -> String {
+    for key in ["RHM_LANG", "LC_ALL", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return normalize_language(trimmed);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // PRIMARYLANGID(LANGID) == lang_id & 0x03ff; LANG_RUSSIAN == 0x19.
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // SAFETY: Win32 GetUserDefaultUILanguage takes no parameters and returns a u16 LANGID.
+        let lang_id = unsafe { GetUserDefaultUILanguage() };
+        if (lang_id & 0x03ff) == 0x19 {
+            return "ru".to_string();
+        }
+    }
+    "en".to_string()
+}
+
 /// User-facing settings persisted between desktop app launches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +114,8 @@ pub struct DesktopConfig {
     pub remote_control: bool,
     pub token: Option<String>,
     pub auto_start: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 impl Default for DesktopConfig {
@@ -97,6 +139,7 @@ impl Default for DesktopConfig {
             remote_control: true,
             token: None,
             auto_start: true,
+            language: default_language(),
         }
     }
 }
@@ -157,8 +200,9 @@ impl DesktopConfig {
     pub fn load_from(path: &Path) -> anyhow::Result<Self> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config at {}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&raw)
+        let mut cfg: Self = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse config JSON at {}", path.display()))?;
+        cfg.language = normalize_language(&cfg.language);
         Ok(cfg)
     }
 
@@ -189,6 +233,19 @@ pub fn generate_token() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn normalize_language_handles_variants() {
+        assert_eq!(normalize_language("ru"), "ru");
+        assert_eq!(normalize_language("RU"), "ru");
+        assert_eq!(normalize_language("ru-RU"), "ru");
+        assert_eq!(normalize_language("ru_RU.UTF-8"), "ru");
+        assert_eq!(normalize_language("russian"), "ru");
+        assert_eq!(normalize_language("en"), "en");
+        assert_eq!(normalize_language("en_US.UTF-8"), "en");
+        assert_eq!(normalize_language(""), "en");
+        assert_eq!(normalize_language("fr"), "en");
+    }
+
     fn temp_config_path(tag: &str) -> PathBuf {
         std::env::temp_dir()
             .join(format!("rhm-desktop-test-{}-{tag}", std::process::id()))
@@ -211,6 +268,7 @@ mod tests {
             remote_control: false,
             token: Some("abc123def456".to_string()),
             auto_start: false,
+            language: "ru".to_string(),
         };
 
         original.save_to(&path).expect("save config");

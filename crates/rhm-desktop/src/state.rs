@@ -69,6 +69,7 @@ pub struct DesktopStateSnapshot {
     pub qr_url_svg: String,
     pub qr_json_svg: String,
     pub client_config_json: String,
+    pub language: String,
     pub logs: Vec<LogEntry>,
 }
 

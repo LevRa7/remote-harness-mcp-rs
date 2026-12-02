@@ -36,6 +36,8 @@ enum UserEvent {
 pub fn run() -> anyhow::Result<()> {
     let config = DesktopConfig::load();
     let auto_start = config.auto_start;
+    let initial_lang = config.language.clone();
+    let init_ru = initial_lang == "ru";
     let config_path = DesktopConfig::default_config_path();
     let controller = NodeController::new(config, config_path)?;
 
@@ -84,13 +86,53 @@ pub fn run() -> anyhow::Result<()> {
 
     // Windows System Tray Menu
     let tray_menu = Menu::new();
-    let item_show_hide = MenuItem::new("Show / Hide Remote Harness", true, None);
-    let item_status = MenuItem::new("Status: STOPPED", false, None);
-    let item_pause = MenuItem::new("Pause", false, None);
-    let item_mode = MenuItem::new("Mode: Full access", true, None);
-    let item_copy_mcp = MenuItem::new("Copy MCP Endpoint", true, None);
-    let item_restart = MenuItem::new("Restart Node", true, None);
-    let item_quit = MenuItem::new("Quit", true, None);
+    let item_show_hide = MenuItem::new(
+        if init_ru {
+            "Показать / скрыть Remote Harness"
+        } else {
+            "Show / Hide Remote Harness"
+        },
+        true,
+        None,
+    );
+    let item_status = MenuItem::new(
+        if init_ru {
+            "Статус: ОСТАНОВЛЕН"
+        } else {
+            "Status: STOPPED"
+        },
+        false,
+        None,
+    );
+    let item_pause = MenuItem::new(if init_ru { "Пауза" } else { "Pause" }, false, None);
+    let item_mode = MenuItem::new(
+        if init_ru {
+            "Режим: Полный доступ"
+        } else {
+            "Mode: Full access"
+        },
+        true,
+        None,
+    );
+    let item_copy_mcp = MenuItem::new(
+        if init_ru {
+            "Копировать MCP-эндпоинт"
+        } else {
+            "Copy MCP Endpoint"
+        },
+        true,
+        None,
+    );
+    let item_restart = MenuItem::new(
+        if init_ru {
+            "Перезапустить узел"
+        } else {
+            "Restart Node"
+        },
+        true,
+        None,
+    );
+    let item_quit = MenuItem::new(if init_ru { "Выход" } else { "Quit" }, true, None);
 
     tray_menu.append(&item_show_hide)?;
     tray_menu.append(&PredefinedMenuItem::separator())?;
@@ -136,6 +178,7 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     let mut last_tray_status = NodeStatus::Stopped;
+    let mut last_tray_lang = initial_lang;
     let mut last_opened_auth_url: Option<String> = None;
     let id_show_hide = item_show_hide.id().clone();
     let id_pause = item_pause.id().clone();
@@ -166,17 +209,45 @@ pub fn run() -> anyhow::Result<()> {
 
             Event::UserEvent(UserEvent::StateUpdated) => {
                 let snap = controller.snapshot();
+                let is_ru = snap.language == "ru";
+                let status_text = localized_status(snap.status, is_ru);
 
-                // Update tray menu items
-                item_status.set_text(format!("Status: {}", snap.status_label));
+                // Update localized tray menu items
+                item_show_hide.set_text(if is_ru {
+                    "Показать / скрыть Remote Harness"
+                } else {
+                    "Show / Hide Remote Harness"
+                });
+                item_status.set_text(if is_ru {
+                    format!("Статус: {status_text}")
+                } else {
+                    format!("Status: {status_text}")
+                });
                 let can_pause = matches!(snap.status, NodeStatus::Online | NodeStatus::Paused);
                 item_pause.set_enabled(can_pause);
-                item_pause.set_text(if snap.paused { "Resume" } else { "Pause" });
-                item_mode.set_text(if snap.read_only {
-                    "Mode: Read-only (click for Full)"
-                } else {
-                    "Mode: Full access (click for Read-only)"
+                item_pause.set_text(match (snap.paused, is_ru) {
+                    (true, true) => "Продолжить",
+                    (false, true) => "Пауза",
+                    (true, false) => "Resume",
+                    (false, false) => "Pause",
                 });
+                item_mode.set_text(match (snap.read_only, is_ru) {
+                    (true, true) => "Режим: Только чтение (нажмите для полного)",
+                    (false, true) => "Режим: Полный доступ (нажмите для чтения)",
+                    (true, false) => "Mode: Read-only (click for Full)",
+                    (false, false) => "Mode: Full access (click for Read-only)",
+                });
+                item_copy_mcp.set_text(if is_ru {
+                    "Копировать MCP-эндпоинт"
+                } else {
+                    "Copy MCP Endpoint"
+                });
+                item_restart.set_text(if is_ru {
+                    "Перезапустить узел"
+                } else {
+                    "Restart Node"
+                });
+                item_quit.set_text(if is_ru { "Выход" } else { "Quit" });
 
                 if snap.status != last_tray_status {
                     last_tray_status = snap.status;
@@ -187,9 +258,13 @@ pub fn run() -> anyhow::Result<()> {
                     if let Ok(win_ic) = WindowIcon::from_rgba(rgba, ICON_SIZE, ICON_SIZE) {
                         window.set_window_icon(Some(win_ic));
                     }
-                    let _ = tray_icon
-                        .set_tooltip(Some(format!("Remote Harness MCP — {}", snap.status_label)));
+                    let _ =
+                        tray_icon.set_tooltip(Some(format!("Remote Harness MCP — {status_text}")));
+                } else if snap.language != last_tray_lang {
+                    let _ =
+                        tray_icon.set_tooltip(Some(format!("Remote Harness MCP — {status_text}")));
                 }
+                last_tray_lang = snap.language.clone();
 
                 // Auto-open Tailscale login URL in browser once per unique auth URL
                 // so first-run setup immediately guides the user through authorization.
@@ -223,10 +298,15 @@ pub fn run() -> anyhow::Result<()> {
                     CommandOutcome::PickWorkspace => {
                         let ctrl = Arc::clone(&controller);
                         let proxy = proxy.clone();
-                        let current = ctrl.snapshot().workspace;
+                        let snap = ctrl.snapshot();
+                        let current = snap.workspace;
+                        let is_ru = snap.language == "ru";
                         std::thread::spawn(move || {
-                            let mut dialog =
-                                rfd::FileDialog::new().set_title("Select Workspace Folder");
+                            let mut dialog = rfd::FileDialog::new().set_title(if is_ru {
+                                "Выберите рабочую папку"
+                            } else {
+                                "Select Workspace Folder"
+                            });
                             let cur_path = std::path::PathBuf::from(&current);
                             if cur_path.is_dir() {
                                 dialog = dialog.set_directory(cur_path);
@@ -235,16 +315,25 @@ pub fn run() -> anyhow::Result<()> {
                                 let chosen = folder.to_string_lossy().into_owned();
                                 let _ =
                                     ctrl.handle_command(UiCommand::SetWorkspace { path: chosen });
-                                let _ = proxy
-                                    .send_event(UserEvent::Toast("Workspace updated".to_string()));
+                                let msg = if is_ru {
+                                    "Рабочая папка обновлена"
+                                } else {
+                                    "Workspace updated"
+                                };
+                                let _ = proxy.send_event(UserEvent::Toast(msg.to_string()));
                             }
                         });
                     }
                     CommandOutcome::CopyText { label, text } => {
                         if let Err(err) = copy_to_clipboard(&text) {
                             controller.push_log("WARN", format!("Clipboard error: {err}"));
-                            let _ = proxy
-                                .send_event(UserEvent::Toast(format!("Failed to copy {label}")));
+                            let is_ru = controller.snapshot().language == "ru";
+                            let msg = if is_ru {
+                                format!("Не удалось скопировать: {label}")
+                            } else {
+                                format!("Failed to copy {label}")
+                            };
+                            let _ = proxy.send_event(UserEvent::Toast(msg));
                         }
                     }
                     CommandOutcome::OpenUrl { url } => {
@@ -274,10 +363,14 @@ pub fn run() -> anyhow::Result<()> {
                     let ro = controller.snapshot().read_only;
                     let _ = controller.handle_command(UiCommand::SetReadOnly { read_only: !ro });
                 } else if id == id_copy_mcp {
-                    let endpoint = controller.snapshot().mcp_endpoint;
-                    if copy_to_clipboard(&endpoint).is_ok() {
-                        let _ =
-                            proxy.send_event(UserEvent::Toast("MCP Endpoint copied".to_string()));
+                    let snap = controller.snapshot();
+                    if copy_to_clipboard(&snap.mcp_endpoint).is_ok() {
+                        let msg = if snap.language == "ru" {
+                            "MCP-эндпоинт скопирован"
+                        } else {
+                            "MCP Endpoint copied"
+                        };
+                        let _ = proxy.send_event(UserEvent::Toast(msg.to_string()));
                     }
                 } else if id == id_restart {
                     let _ = controller.handle_command(UiCommand::RestartNode);
@@ -290,6 +383,20 @@ pub fn run() -> anyhow::Result<()> {
             _ => {}
         }
     });
+}
+
+fn localized_status(status: NodeStatus, is_ru: bool) -> &'static str {
+    if is_ru {
+        match status {
+            NodeStatus::Stopped => "ОСТАНОВЛЕН",
+            NodeStatus::Starting => "ЗАПУСК",
+            NodeStatus::Online => "ОНЛАЙН",
+            NodeStatus::Paused => "ПАУЗА",
+            NodeStatus::Error => "ОШИБКА",
+        }
+    } else {
+        status.label()
+    }
 }
 
 fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {

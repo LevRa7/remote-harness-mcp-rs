@@ -12,19 +12,46 @@ pub enum UiCommand {
     StartNode,
     StopNode,
     RestartNode,
-    SetPaused { paused: bool },
-    SetReadOnly { read_only: bool },
-    SetWorkspace { path: String },
+    SetPaused {
+        paused: bool,
+    },
+    SetReadOnly {
+        read_only: bool,
+    },
+    SetWorkspace {
+        path: String,
+    },
     PickWorkspace,
-    SetIsolation { mode: IsolationMode },
-    SetRemoteControl { enabled: bool },
-    SetTunnelMode { mode: TunnelMode },
-    SetNoAuth { no_auth: bool },
-    SetServerName { name: String },
-    SetPort { port: u16 },
+    SetIsolation {
+        mode: IsolationMode,
+    },
+    SetRemoteControl {
+        enabled: bool,
+    },
+    SetTunnelMode {
+        mode: TunnelMode,
+    },
+    SetNoAuth {
+        no_auth: bool,
+    },
+    SetServerName {
+        name: String,
+    },
+    SetPort {
+        port: u16,
+    },
+    #[serde(rename = "set_language")]
+    SetLanguage {
+        language: String,
+    },
     RegenerateToken,
-    CopyText { label: String, text: String },
-    OpenUrl { url: String },
+    CopyText {
+        label: String,
+        text: String,
+    },
+    OpenUrl {
+        url: String,
+    },
     ClearLogs,
     QuitApp,
 }
@@ -37,6 +64,22 @@ pub fn parse_command(raw: &str) -> Result<UiCommand, serde_json::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_set_language_command() {
+        assert_eq!(
+            parse_command(r#"{"cmd":"set_language","language":"ru"}"#).unwrap(),
+            UiCommand::SetLanguage {
+                language: "ru".to_string()
+            }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"set_language","language":"en"}"#).unwrap(),
+            UiCommand::SetLanguage {
+                language: "en".to_string()
+            }
+        );
+    }
 
     #[test]
     fn parses_all_core_ipc_commands() {
