@@ -1,0 +1,90 @@
+name: Linux DEB
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "go/**"
+      - "scripts/build-deb.sh"
+      - ".github/workflows/linux-deb.yml"
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-deb-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-deb:
+    name: Build .deb (${{ matrix.deb_arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RHM_GDRIVE_CLIENT_ID: ${{ secrets.RHM_GDRIVE_CLIENT_ID }}
+      RHM_GDRIVE_CLIENT_SECRET: ${{ secrets.RHM_GDRIVE_CLIENT_SECRET }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-deb-${{ matrix.deb_arch }}
+
+      - name: Build rhm-node
+        run: cargo build --release --package rhm-node --target ${{ matrix.target }}
+
+      - name: Package .deb
+        shell: bash
+        run: |
+          chmod +x scripts/build-deb.sh
+          ./scripts/build-deb.sh \
+            --binary "target/${{ matrix.target }}/release/rhm-node" \
+            --arch "${{ matrix.deb_arch }}" \
+            --out-dir dist
+
+      - name: Verify .deb installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEB="$(find dist -maxdepth 1 -name '*.deb' -print -quit)"
+          test -n "$DEB"
+          sudo apt-get update
+          sudo apt-get install -y "$DEB"
+          rhm-node --version
+          rhm --version
+          test -f /usr/lib/systemd/user/rhm-node.service
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rhm-node-deb-${{ matrix.deb_arch }}
+          path: dist/*.deb
+          if-no-files-found: error

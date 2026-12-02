@@ -22,6 +22,11 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset_name: rhm-node-linux-x86_64
+            deb_arch: amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset_name: rhm-node-linux-aarch64
+            deb_arch: arm64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset_name: rhm-node-windows-x86_64.exe
@@ -73,6 +78,16 @@ jobs:
           cp "target/${{ matrix.target }}/release/rhm-node" "dist/${{ matrix.asset_name }}"
           chmod +x "dist/${{ matrix.asset_name }}"
 
+      - name: Package Linux .deb
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          chmod +x scripts/build-deb.sh
+          ./scripts/build-deb.sh \
+            --binary "target/${{ matrix.target }}/release/rhm-node" \
+            --arch "${{ matrix.deb_arch }}" \
+            --out-dir dist
+
       - name: Stage Windows binary and bundle
         if: runner.os == 'Windows'
         shell: pwsh
@@ -103,7 +118,7 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: dist
-        run: sha256sum rhm-node-* > SHA256SUMS
+        run: sha256sum rhm-node* > SHA256SUMS
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
