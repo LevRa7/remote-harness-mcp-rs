@@ -2,9 +2,11 @@ package dev.rhm.node.bridge
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
 import android.os.Build
 import android.os.Environment
 import android.system.Os
+import java.net.Inet4Address
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -183,6 +185,17 @@ object RhmEngineBridge {
         prefs?.edit()?.apply(block)?.apply()
     }
 
+    private fun resolveAndroidDnsServers(context: Context): String = try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val linkProps = cm?.activeNetwork?.let { cm.getLinkProperties(it) }
+        val servers = linkProps?.dnsServers.orEmpty()
+        // Prefer IPv4 DNS servers first so Go avoids unreachable IPv6 routes on Wi-Fi-only networks.
+        val sorted = servers.sortedBy { if (it is Inet4Address) 0 else 1 }
+        sorted.mapNotNull { it.hostAddress?.takeIf(String::isNotBlank) }.distinct().joinToString(",")
+    } catch (_: Throwable) {
+        ""
+    }
+
     private fun tryLoadNativeLib(): Boolean = try {
         System.loadLibrary("rhm_android")
         true
@@ -283,8 +296,12 @@ object RhmEngineBridge {
         val tsFunnelBin = File(appContext.applicationInfo.nativeLibraryDir, "libtsfunnel.so")
         try {
             Os.setenv("RHM_TSFUNNEL_BIN", tsFunnelBin.absolutePath, true)
+            val dnsList = resolveAndroidDnsServers(appContext)
+            if (dnsList.isNotEmpty()) {
+                Os.setenv("RHM_ANDROID_DNS", dnsList, true)
+            }
         } catch (error: Throwable) {
-            appendLog("WARN", "Failed to set RHM_TSFUNNEL_BIN: ${error.message}")
+            appendLog("WARN", "Failed to set tsfunnel env: ${error.message}")
         }
         val workspaceDir = Environment.getExternalStorageDirectory()?.absolutePath
             ?: appContext.filesDir.absolutePath

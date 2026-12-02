@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -67,7 +68,62 @@ func sanitizeHostname(raw string) string {
 	return res
 }
 
+func configureAndroidNetwork() {
+	// Android 14+ stores updated root CAs under /apex/com.android.conscrypt/cacerts.
+	if os.Getenv("SSL_CERT_DIR") == "" {
+		if info, err := os.Stat("/apex/com.android.conscrypt/cacerts"); err == nil && info.IsDir() {
+			_ = os.Setenv("SSL_CERT_DIR", "/apex/com.android.conscrypt/cacerts")
+		}
+	}
+
+	// Android has no /etc/resolv.conf, so Go's pure-Go resolver (CGO_ENABLED=0)
+	// defaults to [::1]:53 / 127.0.0.1:53 and fails to resolve ACME (Let's Encrypt)
+	// and Tailscale endpoints. Wire net.DefaultResolver to system DNS + public fallbacks.
+	var servers []string
+	seen := make(map[string]bool)
+	addServer := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if _, _, err := net.SplitHostPort(raw); err != nil {
+			raw = net.JoinHostPort(raw, "53")
+		}
+		if !seen[raw] {
+			seen[raw] = true
+			servers = append(servers, raw)
+		}
+	}
+	if envDNS := os.Getenv("RHM_ANDROID_DNS"); envDNS != "" {
+		for _, part := range strings.Split(envDNS, ",") {
+			addServer(part)
+		}
+	}
+	addServer("8.8.8.8:53")
+	addServer("1.1.1.1:53")
+	addServer("8.8.4.4:53")
+
+	fmt.Fprintf(os.Stderr, "[tsnet] Configured Android DNS resolvers: %s\n", strings.Join(servers, ", "))
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 4 * time.Second}
+			var lastErr error
+			for _, srv := range servers {
+				conn, err := d.DialContext(ctx, network, srv)
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		},
+	}
+}
+
 func main() {
+	configureAndroidNetwork()
+
 	hostnameFlag := flag.String("hostname", "rhm-android", "Tailscale hostname")
 	authKeyFlag := flag.String("auth-key", "", "Optional Tailscale auth key")
 	stateDirFlag := flag.String("state-dir", "./.tsnet-state", "tsnet state directory")
