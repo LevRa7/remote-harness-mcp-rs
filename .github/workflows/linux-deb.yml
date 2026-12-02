@@ -80,6 +80,13 @@ jobs:
           rhm-node --version
           rhm --version
           test -f /usr/lib/systemd/user/rhm-node.service
+          rm -rf /tmp/rhm-deb-smoke
+          mkdir -p /tmp/rhm-deb-smoke
+          set +e
+          timeout 25s rhm-node --port 18296 --funnel --state-dir /tmp/rhm-deb-smoke/tsnet --token-file /tmp/rhm-deb-smoke/.mcp_token > /tmp/rhm-deb-smoke/out.log 2>&1
+          set -e
+          cat /tmp/rhm-deb-smoke/out.log
+          grep -q "https://login.tailscale.com/" /tmp/rhm-deb-smoke/out.log
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4

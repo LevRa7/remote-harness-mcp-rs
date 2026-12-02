@@ -1,10 +1,16 @@
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use clap::Parser;
-use rhm_node::cli_control::{resolve_target, run_control_command, Commands, DEFAULT_NODE_PORT};
+use rhm_node::cli_control::{
+    default_config_dir, resolve_target, run_control_command, Commands, ControlTarget,
+    DEFAULT_NODE_PORT,
+};
 use rhm_node::server::{start_node, EventCallback, NodeConfig, NodeEvent};
+use rhm_node::tui::UiLang;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -92,9 +98,161 @@ fn has_server_start_flags(cli: &Cli) -> bool {
         || cli.state_dir.is_some()
 }
 
+const TAILSCALE_HTTPS_ADMIN_URL: &str = "https://login.tailscale.com/admin/dns";
+
+fn open_url_in_browser(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return false;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(trimmed)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let has_gui = std::env::var_os("DISPLAY").is_some()
+            || std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var_os("WSL_DISTRO_NAME").is_some();
+        if !has_gui {
+            return false;
+        }
+        let candidates: &[(&str, &[&str])] = &[
+            ("xdg-open", &[]),
+            ("gio", &["open"]),
+            ("wslview", &[]),
+            ("sensible-browser", &[]),
+        ];
+        for (bin, prefix) in candidates {
+            let mut cmd = Command::new(bin);
+            cmd.args(*prefix)
+                .arg(trimmed)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if cmd.spawn().is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+async fn is_node_online(target: &ControlTarget) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_millis(900))
+        .no_proxy()
+        .build()
+    else {
+        return false;
+    };
+    client
+        .get(target.health_url())
+        .send()
+        .await
+        .map(|resp| resp.status().is_success())
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailscaleGuideKind {
+    Login,
+    NeedsHttps,
+    NeedsFunnel,
+}
+
+fn format_tailscale_guidance(
+    kind: TailscaleGuideKind,
+    url: &str,
+    lang: UiLang,
+    opened_browser: bool,
+) -> String {
+    let browser_note = match (lang, opened_browser) {
+        (UiLang::Ru, true) => "Ссылка автоматически открыта в браузере.",
+        (UiLang::Ru, false) => "Откройте ссылку в браузере вручную:",
+        (UiLang::En, true) => "The link was opened in your browser automatically.",
+        (UiLang::En, false) => "Open this link in your browser:",
+    };
+    match (kind, lang) {
+        (TailscaleGuideKind::Login, UiLang::Ru) => format!(
+            "\n==================================================\n\
+             Требуется авторизация в Tailscale\n\
+             {browser_note}\n\
+             Ссылка для входа: {url}\n\
+             Войдите в свой аккаунт Tailscale и подтвердите устройство. Ожидаем завершения...\n\
+             ==================================================\n"
+        ),
+        (TailscaleGuideKind::Login, UiLang::En) => format!(
+            "\n==================================================\n\
+             Tailscale Authorization Required\n\
+             {browser_note}\n\
+             Login URL: {url}\n\
+             Sign in to your Tailscale account and approve this device. Waiting...\n\
+             ==================================================\n"
+        ),
+        (TailscaleGuideKind::NeedsHttps, UiLang::Ru) => format!(
+            "\n==================================================\n\
+             Нужно включить HTTPS в Tailscale\n\
+             {browser_note}\n\
+             Ссылка на настройки: {url}\n\
+             Что сделать: откройте раздел DNS -> HTTPS Certificates, убедитесь что включён MagicDNS и нажмите «Enable HTTPS».\n\
+             Ожидаем включения HTTPS...\n\
+             ==================================================\n"
+        ),
+        (TailscaleGuideKind::NeedsHttps, UiLang::En) => format!(
+            "\n==================================================\n\
+             Tailscale HTTPS Certificates Required\n\
+             {browser_note}\n\
+             Settings URL: {url}\n\
+             What to do: open DNS -> HTTPS Certificates, ensure MagicDNS is enabled, and click \"Enable HTTPS\".\n\
+             Waiting for HTTPS to be enabled...\n\
+             ==================================================\n"
+        ),
+        (TailscaleGuideKind::NeedsFunnel, UiLang::Ru) => format!(
+            "\n==================================================\n\
+             Нужно включить Tailscale Funnel\n\
+             {browser_note}\n\
+             Ссылка на настройки: {url}\n\
+             Что сделать: нажмите «Enable Funnel» для этого устройства (или разрешите Funnel в ACL).\n\
+             Ожидаем включения Funnel...\n\
+             ==================================================\n"
+        ),
+        (TailscaleGuideKind::NeedsFunnel, UiLang::En) => format!(
+            "\n==================================================\n\
+             Tailscale Funnel Required\n\
+             {browser_note}\n\
+             Settings URL: {url}\n\
+             What to do: click \"Enable Funnel\" for this device (or allow Funnel in ACLs).\n\
+             Waiting for Funnel to be enabled...\n\
+             ==================================================\n"
+        ),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    let is_tty = std::io::stdout().is_terminal();
+    let mut interactive_tui_after_ready = false;
 
     match cli.command {
         Some(ref cmd) if !matches!(cmd, Commands::Start) => {
@@ -115,19 +273,52 @@ async fn main() -> anyhow::Result<()> {
                 cli.no_auth,
                 &cli.token_file,
             );
-            if std::io::stdout().is_terminal() {
+            if !is_tty {
+                return run_control_command(&Commands::Status { json: false }, &target).await;
+            }
+            if is_node_online(&target).await {
                 return rhm_node::tui::run_tui(&target).await;
             }
-            return run_control_command(&Commands::Status { json: false }, &target).await;
+            // No running node detected in an interactive terminal: launch embedded node
+            // with Tailscale Funnel onboarding and enter the main TUI menu once ready.
+            cli.funnel = true;
+            if cli.state_dir.is_none() {
+                if let Some(cfg_dir) = default_config_dir() {
+                    cli.state_dir = Some(cfg_dir.join("tsnet-state"));
+                    if cli.token_file == std::path::Path::new("./.mcp_token") {
+                        cli.token_file = cfg_dir.join(".mcp_token");
+                    }
+                }
+            }
+            interactive_tui_after_ready = true;
         }
-        _ => {}
+        _ => {
+            if is_tty && cli.funnel {
+                interactive_tui_after_ready = true;
+            }
+        }
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
-        .init();
+    if interactive_tui_after_ready {
+        // Keep stdout clean for guided Tailscale onboarding and the interactive TUI.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::from_default_env().add_directive("warn".parse()?))
+            .with_writer(std::io::sink)
+            .try_init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
+            .init();
+    }
 
+    let lang = UiLang::detect_initial();
     let print_funnel_token = cli.funnel;
+    let host_for_target = cli.host.clone();
+    let port_for_target = cli.port;
+    let no_auth_for_target = cli.no_auth;
+    let token_file_for_target = cli.token_file.clone();
+    let cli_token_for_target = cli.token.clone();
+
     let config = NodeConfig {
         host: cli.host,
         port: cli.port,
@@ -144,12 +335,31 @@ async fn main() -> anyhow::Result<()> {
         state_dir: cli.state_dir,
     };
 
+    if interactive_tui_after_ready {
+        match lang {
+            UiLang::Ru => println!("Запуск Remote Harness MCP и подключение к Tailscale..."),
+            UiLang::En => println!("Starting Remote Harness MCP and connecting to Tailscale..."),
+        }
+    }
+
+    let ready_notify = Arc::new(tokio::sync::Notify::new());
+    let ready_notify_cb = Arc::clone(&ready_notify);
+    let live_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(cli_token_for_target));
+    let live_token_cb = Arc::clone(&live_token);
+    let last_state: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let last_opened_url: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
     let on_event: EventCallback = Arc::new(move |event| match event {
         NodeEvent::Listening {
             bearer_token: Some(token),
             ..
-        } if print_funnel_token => {
-            println!("Security Token (Bearer): {token}");
+        } => {
+            if let Ok(mut guard) = live_token_cb.lock() {
+                *guard = Some(token.clone());
+            }
+            if print_funnel_token && !interactive_tui_after_ready {
+                println!("Security Token (Bearer): {token}");
+            }
         }
         NodeEvent::CloudflareReady { url, mcp_url, .. } => {
             println!("Cloudflare Quick Tunnel URL: {url}");
@@ -157,18 +367,64 @@ async fn main() -> anyhow::Result<()> {
         }
         NodeEvent::TailscaleState { state } => {
             tracing::info!(%state, "Tailscale state changed");
+            let state_changed = last_state
+                .lock()
+                .map(|mut prev| {
+                    if *prev == state {
+                        false
+                    } else {
+                        *prev = state.clone();
+                        true
+                    }
+                })
+                .unwrap_or(true);
+            if !state_changed {
+                return;
+            }
             match state.as_str() {
                 "NeedsHTTPS" => {
+                    let opened = if is_tty {
+                        let first = last_opened_url
+                            .lock()
+                            .map(|mut prev| {
+                                if *prev == TAILSCALE_HTTPS_ADMIN_URL {
+                                    false
+                                } else {
+                                    *prev = TAILSCALE_HTTPS_ADMIN_URL.to_string();
+                                    true
+                                }
+                            })
+                            .unwrap_or(false);
+                        first && open_url_in_browser(TAILSCALE_HTTPS_ADMIN_URL)
+                    } else {
+                        false
+                    };
                     println!(
-                        "Action required: Enable Tailscale HTTPS certificates at https://login.tailscale.com/admin/dns (waiting...)"
+                        "{}",
+                        format_tailscale_guidance(
+                            TailscaleGuideKind::NeedsHttps,
+                            TAILSCALE_HTTPS_ADMIN_URL,
+                            lang,
+                            opened
+                        )
                     );
                 }
                 "NeedsFunnel" => {
-                    println!(
-                        "Action required: Enable Tailscale Funnel for this node in the Tailscale admin console (waiting...)"
-                    );
+                    // Wait for the specific node Funnel URL in TailscaleAuthUrl, or print a hint.
+                    match lang {
+                        UiLang::Ru => println!(
+                            "Требуется включить Tailscale Funnel — ожидаем ссылку на настройки..."
+                        ),
+                        UiLang::En => println!(
+                            "Tailscale Funnel needs to be enabled — preparing settings link..."
+                        ),
+                    }
                 }
-                "Verified" => {
+                "Provisioning TLS cert..." => match lang {
+                    UiLang::Ru => println!("Выпускаем TLS-сертификат Tailscale..."),
+                    UiLang::En => println!("Provisioning Tailscale TLS certificate..."),
+                },
+                "Verified" if !interactive_tui_after_ready => {
                     println!(
                         "Tailscale Funnel verified and online! Public MCP endpoint with token is reachable."
                     );
@@ -177,14 +433,52 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         NodeEvent::TailscaleAuthUrl { url } => {
-            println!("Tailscale Authorization URL: {url}");
+            let is_new_url = last_opened_url
+                .lock()
+                .map(|mut prev| {
+                    if *prev == url {
+                        false
+                    } else {
+                        *prev = url.clone();
+                        true
+                    }
+                })
+                .unwrap_or(true);
+            if !is_new_url {
+                return;
+            }
+            let current_state = last_state.lock().map(|s| s.clone()).unwrap_or_default();
+            let kind = if current_state == "NeedsHTTPS" || url.contains("/admin/dns") {
+                TailscaleGuideKind::NeedsHttps
+            } else if current_state == "NeedsFunnel"
+                || url.contains("/f/funnel")
+                || url.contains("/admin/acls")
+            {
+                TailscaleGuideKind::NeedsFunnel
+            } else {
+                TailscaleGuideKind::Login
+            };
+            let opened = is_tty && open_url_in_browser(&url);
+            println!("{}", format_tailscale_guidance(kind, &url, lang, opened));
         }
         NodeEvent::TailscaleReady { url, mcp_url } => {
-            println!("Tailscale Funnel URL: {url}");
-            println!("Tailscale MCP Endpoint: {mcp_url}");
-            println!(
-                "Note: The public Funnel link may take up to 10 minutes to become reachable while DNS/TLS propagates and the connection is verified with your token."
-            );
+            if interactive_tui_after_ready {
+                match lang {
+                    UiLang::Ru => {
+                        println!("Tailscale Funnel готов: {url}\nОткрываем главное меню...")
+                    }
+                    UiLang::En => {
+                        println!("Tailscale Funnel ready: {url}\nOpening main menu...")
+                    }
+                }
+                ready_notify_cb.notify_one();
+            } else {
+                println!("Tailscale Funnel URL: {url}");
+                println!("Tailscale MCP Endpoint: {mcp_url}");
+                println!(
+                    "Note: The public Funnel link may take up to 10 minutes to become reachable while DNS/TLS propagates and the connection is verified with your token."
+                );
+            }
         }
         NodeEvent::TailscaleError { message } => {
             eprintln!("Tailscale Funnel error: {message}");
@@ -193,6 +487,25 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let handle = start_node(config, Some(on_event)).await?;
+
+    if interactive_tui_after_ready {
+        tokio::select! {
+            _ = ready_notify.notified() => {
+                let resolved_token = live_token.lock().ok().and_then(|g| g.clone());
+                let target = resolve_target(
+                    &host_for_target,
+                    port_for_target,
+                    resolved_token.as_deref(),
+                    no_auth_for_target,
+                    &token_file_for_target,
+                );
+                let _ = rhm_node::tui::run_tui(&target).await;
+            }
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        return handle.shutdown().await;
+    }
+
     tokio::signal::ctrl_c().await?;
     handle.shutdown().await
 }
@@ -369,5 +682,36 @@ mod tests {
 
         let ws = Cli::try_parse_from(["rhm-node", "--workspace", "."]).expect("parse workspace");
         assert!(has_server_start_flags(&ws));
+    }
+
+    #[test]
+    fn tailscale_guidance_includes_url_and_instructions_in_ru_and_en() {
+        let login_ru = format_tailscale_guidance(
+            TailscaleGuideKind::Login,
+            "https://login.tailscale.com/a/abc123",
+            UiLang::Ru,
+            true,
+        );
+        assert!(login_ru.contains("https://login.tailscale.com/a/abc123"));
+        assert!(login_ru.contains("авторизация в Tailscale"));
+
+        let https_ru = format_tailscale_guidance(
+            TailscaleGuideKind::NeedsHttps,
+            TAILSCALE_HTTPS_ADMIN_URL,
+            UiLang::Ru,
+            true,
+        );
+        assert!(https_ru.contains(TAILSCALE_HTTPS_ADMIN_URL));
+        assert!(https_ru.contains("Enable HTTPS"));
+        assert!(https_ru.contains("MagicDNS"));
+
+        let funnel_en = format_tailscale_guidance(
+            TailscaleGuideKind::NeedsFunnel,
+            "https://login.tailscale.com/f/funnel?node=n123",
+            UiLang::En,
+            false,
+        );
+        assert!(funnel_en.contains("https://login.tailscale.com/f/funnel?node=n123"));
+        assert!(funnel_en.contains("Enable Funnel"));
     }
 }
