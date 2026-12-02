@@ -41,10 +41,14 @@
 
 ## Phase 5 — Tailscale Funnel (tsnet/CGO) & Cloudflare Tunnel, CI, Termux & Self-Updater
 - [x] **5.1 In-Process Tailscale Funnel (tsnet + CGO) & Cloudflare Quick Tunnel** (`821834d`, parallel team): Userspace networking proxy via `tsnet` CGO embed + `cloudflare-quick-tunnel` (44 `rhm-node` tests)
-- [/] **5.2a Fix GitHub CI & Thorough Local Pre-Push Verification**: Fix `.github/workflows/ci.yml` (`setup-go`, CGO/MinGW/macOS linker, `xvfb` on Ubuntu) + `scripts/check-local.ps1` & pre-push hook so all fmt/clippy/Win/Linux errors are caught locally before push
-- [ ] **5.2b Single-Binary Self-Updater & Cross-Platform Release CI** (`dsh`, `low`)
-- [/] **5.4 Android / Termux Port & Live ADB Testing** (`feat/termux-android` worktree, `adb -s 76a03ee2`): Port & verify `rhm-core`/`rhm-node` (and Termux API device tools) live on connected Android 14 `aarch64` (`PHY110`)
+- [x] **5.2a Fix GitHub CI & Thorough Local Pre-Push Verification** (`eb74274`, `a0390d3`): Fixed `.github/workflows/ci.yml` (`setup-go`, CGO/MinGW/macOS linker, `xvfb` on Ubuntu) + `scripts/check-local.ps1` & `.git/hooks/pre-push`
+- [x] **5.2b Single-Binary Self-Updater & Cross-Platform Release CI** (`21d4f66`, `dsh:deepseek-v4.1-flash`, `high`): `crates/rhm-core/src/updater.rs` (`mesh_update`: `status`/`check`/`apply`, fail-closed `SHA256SUMS`, atomic `.bak` swap + rollback) + `.github/workflows/release.yml`
+- [x] **5.4 Android / Termux Port, Audit & Live ADB Testing** (`05b9d8f`, `51eb849`, `8db4437`, `c02fc93`): `termux_api.rs`, `device_info.rs`, `device_actions.rs` ported via DSH, audited by native verifier (all 9 High/Medium findings resolved), integrated with Phase 6 `DeviceBridge` priority, verified live on `PHY110` (`228/228` native Termux tests + live E2E)
 - [ ] **5.3 Final End-to-End Native Verification**
+
+## Phase 7 — Windows Desktop GUI, System Tray & Installer (Material 3 Dark Teal, Matching Android)
+- [x] **7.1 Windows Desktop Settings GUI & System Tray (`crates/rhm-desktop`)** (`519c1bf`, native designer): `tao` + `wry` WebView2 + `tray-icon` app matching Android `Theme.kt`/`RhmApp.kt`/`QrCodeDialog.kt`, replacing TUI with all original settings (Status, Usage, Tailscale Funnel/Cloudflare, Read-only/Full access, Workspace picker, Isolation, Remote control, MCP endpoint/token/QR, live logs) + Windows System Tray menu (13 tests)
+- [x] **7.2 Windows GUI Installer & Uninstaller (`crates/rhm-installer`)** (`7fb044f`, native designer): 4-step Material 3 wizard (`Welcome` → `Options` → `Installing` → `Ready`), User PATH + shortcuts + Tray autostart + Windows Add/Remove Programs uninstaller, silent CLI mode, and `scripts/build-win-installer.ps1` (17 tests)
 
 ## Phase 6 — Native Android APK (Kotlin/Compose + Rust UniFFI, Replacing Termux)
 - [x] **6.1a Reusable `rhm-node` Library API (`server.rs`)** (`dsh:deepseek-v4.1-flash`, `high`): verified externally — `cargo fmt`, `cargo clippy -p rhm-node --all-targets -- -D warnings` (0 warnings), `cargo test -p rhm-node` (45/45 pass, incl. `start_node` live HTTP + `set_read_only` + `shutdown` test)

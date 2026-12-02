@@ -4,6 +4,13 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+### 2026-12-02 — Windows Desktop GUI + Tray, Windows Installer, Self-Updater & Audited Termux Tools (296 Win / 223 Linux tests)
+- **Added** `crates/rhm-desktop` (native Material 3 Dark Teal GUI & Windows System Tray app matching Android `Theme.kt`/`RhmApp.kt`/`QrCodeDialog.kt`): replaces the TUI with full live controls (`Status`, `Usage today`, `Tailscale Funnel`/`Cloudflare`/`Localhost`, `Read-only`/`Full access`, `Workspace` folder picker, `Isolation: OFF/Strict/With network`, `Remote control`, `MCP endpoint` + `Token` + `QR code`, live logs) and dynamic Windows tray icon/menu, wired to live `NodeHandle` methods in `crates/rhm-node/src/server.rs`.
+- **Added** `crates/rhm-installer` & `scripts/build-win-installer.ps1` (native Material 3 Dark Teal 4-step Windows GUI installer & uninstaller): User PATH, Start Menu/Desktop shortcuts, Tray autostart (`HKCU\...\Run`), Windows Add/Remove Programs registration, and `--silent`/`--uninstall` CLI modes.
+- **Added** Phase 5.2b self-updater (`crates/rhm-core/src/updater.rs` — `mesh_update` MCP tool with fail-closed `SHA256SUMS` verification and atomic `.bak` swap/rollback) and `.github/workflows/release.yml` (cross-platform release binaries + `SHA256SUMS`).
+- **Integrated** audited Android/Termux modules (`termux_api.rs`, `device_info.rs`, `device_actions.rs`) with all 9 High/Medium Native Verifier findings resolved and Phase 6 `DeviceBridge` precedence preserved in `tools.rs`.
+- **Verified locally (`scripts/check-local.ps1`)**: `cargo fmt --check` clean, `cargo clippy --workspace --all-targets -- -D warnings` = **0 warnings** across all 5 crates, **296/296 tests PASS on Windows 11** (`rhm-core`: 221, `rhm-desktop`: 13, `rhm-installer`: 17, `rhm-node`: 45), and **223/223 `rhm-core` tests PASS live on WSL2 `Debian13Store`** under `Xvfb` + `openbox`.
+
 ### 2026-12-02 — Phase 3.4b Wave 3 Audit Fixes & Full Cross-Platform Verification (193 Win / 151 Linux tests)
 - **Fixed** all 5 Wave 3 Native Verifier findings:
   - `crates/rhm-node/src/main.rs`: always stamps `_origin="mcp"` on remote tool calls, hardens `ensure_session` against session fixation with 256-session cap / 30m idle TTL / generation guard, and forwards pre-formed `read_media` MCP `image` blocks intact.
