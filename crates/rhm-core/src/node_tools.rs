@@ -750,8 +750,9 @@ pub fn system_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         "cwd": workspace,
         "workspace": workspace,
         "shell": std::env::var("SHELL")
-            .or_else(|_| std::env::var("COMSPEC"))
-            .unwrap_or_default(),
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| shell.clone()),
         "command_shell": shell,
         "uptime": uptime,
         "uptime_seconds": uptime,

@@ -1699,6 +1699,7 @@ fn build_router(state: AppState) -> Router {
         .route("/", get(root_handler))
         .route("/health", get(health))
         .route("/share/{slug}", get(share_root_handler))
+        .route("/share/{slug}/", get(share_root_handler))
         .route("/share/{slug}/{*rest}", get(share_subpath_handler))
         .route("/sse", get(sse_messages))
         .route("/messages", post(mcp_rpc))

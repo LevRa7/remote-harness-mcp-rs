@@ -1135,20 +1135,21 @@ fn component_key(component: Component<'_>) -> String {
     }
 }
 
-/// Return the active public base URL from `MESH_PUBLIC_URL` or the runtime
-/// tunnel URL set via [`set_public_base_url`].
+/// Return the active public base URL from the runtime tunnel URL set via
+/// [`set_public_base_url`] (Tailscale Funnel or Cloudflare Quick Tunnel),
+/// falling back to `MESH_PUBLIC_URL` when no embedded tunnel is active.
 pub fn configured_public_base() -> Option<String> {
-    if let Some(env_url) = std::env::var("MESH_PUBLIC_URL")
-        .ok()
-        .map(|value| value.trim().trim_end_matches('/').to_string())
-        .filter(|value| !value.is_empty())
-    {
-        return Some(env_url);
-    }
-    public_base_slot()
+    if let Some(runtime_url) = public_base_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+    {
+        return Some(runtime_url);
+    }
+    std::env::var("MESH_PUBLIC_URL")
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn public_link(slug: &str, suffix: &str, port: u16) -> String {
