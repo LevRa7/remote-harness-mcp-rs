@@ -62,8 +62,51 @@ pub enum Commands {
     },
     /// Open the interactive console TUI attached to the running local node.
     Tui,
+    /// Manage Orchestrator Mode on the running local node.
+    Orchestrator {
+        #[command(subcommand)]
+        action: OrchestratorAction,
+    },
     /// Explicitly start the standalone MCP node server.
     Start,
+}
+
+/// Subcommands for `rhm orchestrator`.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum OrchestratorAction {
+    /// Show Orchestrator Mode status and summary.
+    Status {
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Enable Orchestrator Mode on the running local node.
+    On,
+    /// Disable Orchestrator Mode on the running local node.
+    Off,
+    /// Scan for installed CLI harnesses on the local node.
+    Scan {
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List configured CLI harnesses and API endpoints.
+    List {
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// List recent Orchestrator subagent runs/tasks.
+    Tasks {
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Cancel an active Orchestrator subagent run.
+    Cancel {
+        /// Run ID to cancel.
+        run_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -385,8 +428,179 @@ pub async fn run_control_command(cmd: &Commands, target: &ControlTarget) -> Resu
             Ok(())
         }
         Commands::Tui => crate::tui::run_tui(target).await,
+        Commands::Orchestrator { action } => run_orchestrator_command(action, target).await,
         Commands::Start => {
             bail!("`rhm start` must be handled by the server entrypoint")
+        }
+    }
+}
+
+async fn run_orchestrator_command(
+    action: &OrchestratorAction,
+    target: &ControlTarget,
+) -> Result<()> {
+    match action {
+        OrchestratorAction::Status { json } => {
+            let result = call_node_control(
+                target,
+                json!({
+                    "action": "orchestrator",
+                    "op": "status",
+                }),
+            )
+            .await?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                let enabled = result
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let cli_count = result
+                    .get("cli_harnesses")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let api_count = result
+                    .get("api_endpoints")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let active_runs = result
+                    .get("runs")
+                    .and_then(|r| r.get("active"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let total_runs = result
+                    .get("runs")
+                    .and_then(|r| r.get("total"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                println!("Orchestrator: {}", if enabled { "ON" } else { "OFF" });
+                println!("CLI harnesses: {cli_count}");
+                println!("API endpoints: {api_count}");
+                println!("Runs:          {active_runs} active / {total_runs} total");
+            }
+            Ok(())
+        }
+        OrchestratorAction::On => {
+            let result = call_node_control(
+                target,
+                json!({
+                    "action": "orchestrator",
+                    "op": "set_enabled",
+                    "enabled": true,
+                }),
+            )
+            .await?;
+            print_control_result(&result);
+            Ok(())
+        }
+        OrchestratorAction::Off => {
+            let result = call_node_control(
+                target,
+                json!({
+                    "action": "orchestrator",
+                    "op": "set_enabled",
+                    "enabled": false,
+                }),
+            )
+            .await?;
+            print_control_result(&result);
+            Ok(())
+        }
+        OrchestratorAction::Scan { json } => {
+            let result = call_node_control(
+                target,
+                json!({
+                    "action": "orchestrator",
+                    "op": "scan",
+                }),
+            )
+            .await?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                print_control_result(&result);
+            }
+            Ok(())
+        }
+        OrchestratorAction::List { json } => {
+            let result = call_node_control(
+                target,
+                json!({
+                    "action": "orchestrator",
+                    "op": "list",
+                }),
+            )
+            .await?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                let harnesses = result
+                    .get("cli_harnesses")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let endpoints = result
+                    .get("api_endpoints")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                println!("CLI harnesses ({}):", harnesses.len());
+                for h in &harnesses {
+                    let id = h.get("id").and_then(Value::as_str).unwrap_or("?");
+                    let detected = h.get("detected").and_then(Value::as_bool).unwrap_or(false);
+                    let enabled = h.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                    println!("  - {id} (detected={detected}, enabled={enabled})");
+                }
+                println!("API endpoints ({}):", endpoints.len());
+                for e in &endpoints {
+                    let id = e.get("id").and_then(Value::as_str).unwrap_or("?");
+                    let enabled = e.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                    let base_url = e.get("base_url").and_then(Value::as_str).unwrap_or("");
+                    println!("  - {id} (enabled={enabled}, url={base_url})");
+                }
+            }
+            Ok(())
+        }
+        OrchestratorAction::Tasks { json } => {
+            let result = call_node_control(
+                target,
+                json!({
+                    "action": "orchestrator",
+                    "op": "tasks",
+                }),
+            )
+            .await?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                let runs = result
+                    .get("runs")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                println!("Orchestrator tasks ({}):", runs.len());
+                for run in &runs {
+                    let id = run.get("id").and_then(Value::as_str).unwrap_or("?");
+                    let status = run.get("status").and_then(Value::as_str).unwrap_or("?");
+                    let target_id = run.get("target_id").and_then(Value::as_str).unwrap_or("?");
+                    println!("  - {id} [{status}] ({target_id})");
+                }
+            }
+            Ok(())
+        }
+        OrchestratorAction::Cancel { run_id } => {
+            let result = call_node_control(
+                target,
+                json!({
+                    "action": "orchestrator",
+                    "op": "cancel",
+                    "run_id": run_id,
+                }),
+            )
+            .await?;
+            print_control_result(&result);
+            Ok(())
         }
     }
 }
@@ -773,5 +987,69 @@ mod tests {
         assert_eq!(AccessModeArg::Full.as_str(), "full");
         assert!(ToggleArg::On.is_enabled());
         assert!(!ToggleArg::Off.is_enabled());
+    }
+
+    #[test]
+    fn orchestrator_cli_subcommands_parse_cleanly() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: Commands,
+        }
+
+        let cases = [
+            (
+                vec!["rhm", "orchestrator", "status"],
+                OrchestratorAction::Status { json: false },
+            ),
+            (
+                vec!["rhm", "orchestrator", "status", "--json"],
+                OrchestratorAction::Status { json: true },
+            ),
+            (vec!["rhm", "orchestrator", "on"], OrchestratorAction::On),
+            (vec!["rhm", "orchestrator", "off"], OrchestratorAction::Off),
+            (
+                vec!["rhm", "orchestrator", "scan"],
+                OrchestratorAction::Scan { json: false },
+            ),
+            (
+                vec!["rhm", "orchestrator", "scan", "--json"],
+                OrchestratorAction::Scan { json: true },
+            ),
+            (
+                vec!["rhm", "orchestrator", "list"],
+                OrchestratorAction::List { json: false },
+            ),
+            (
+                vec!["rhm", "orchestrator", "list", "--json"],
+                OrchestratorAction::List { json: true },
+            ),
+            (
+                vec!["rhm", "orchestrator", "tasks"],
+                OrchestratorAction::Tasks { json: false },
+            ),
+            (
+                vec!["rhm", "orchestrator", "tasks", "--json"],
+                OrchestratorAction::Tasks { json: true },
+            ),
+            (
+                vec!["rhm", "orchestrator", "cancel", "run-abc-123"],
+                OrchestratorAction::Cancel {
+                    run_id: "run-abc-123".to_string(),
+                },
+            ),
+        ];
+
+        for (argv, expected) in cases {
+            let parsed = TestCli::try_parse_from(&argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert_eq!(
+                parsed.cmd,
+                Commands::Orchestrator { action: expected },
+                "mismatch for {argv:?}"
+            );
+        }
     }
 }

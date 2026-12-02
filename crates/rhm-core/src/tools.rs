@@ -12,6 +12,7 @@ use crate::fs_tools;
 use crate::git_tools;
 use crate::media;
 use crate::node_tools;
+use crate::orchestrator;
 use crate::policy::NodePolicy;
 use crate::protocol::{ToolAnnotations, ToolDefinition};
 use crate::shares;
@@ -164,6 +165,9 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         }
         tools.push(def);
     }
+    if orchestrator::is_enabled() {
+        tools.extend(orchestrator::orchestrator_tool_definitions());
+    }
     tools
 }
 
@@ -172,16 +176,28 @@ pub fn list_tools() -> Vec<ToolDefinition> {
 pub fn tool_annotations(name: &str) -> ToolAnnotations {
     match name {
         // Read-only, idempotent, closed-world tools
-        "list_dir" | "read_file" | "batch_read" | "glob_find" | "grep_search" | "git_status"
-        | "git_diff" | "job_list" | "job_output" | "mesh_status" | "system_info"
-        | "system_vitals" | "device_info" | "win_places" | "share_list" | "read_media" => {
-            ToolAnnotations {
-                read_only_hint: true,
-                destructive_hint: false,
-                idempotent_hint: true,
-                open_world_hint: false,
-            }
-        }
+        "list_dir"
+        | "read_file"
+        | "batch_read"
+        | "glob_find"
+        | "grep_search"
+        | "git_status"
+        | "git_diff"
+        | "job_list"
+        | "job_output"
+        | "mesh_status"
+        | "system_info"
+        | "system_vitals"
+        | "device_info"
+        | "win_places"
+        | "share_list"
+        | "read_media"
+        | "orchestrator_status" => ToolAnnotations {
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: true,
+            open_world_hint: false,
+        },
         // Read-only screen capture (non-idempotent because screen contents change)
         "screen_capture" => ToolAnnotations {
             read_only_hint: true,
@@ -203,7 +219,7 @@ pub fn tool_annotations(name: &str) -> ToolAnnotations {
             open_world_hint: false,
         },
         // Arbitrary shell / background execution
-        "bash_exec" | "run_job" => ToolAnnotations {
+        "bash_exec" | "run_job" | "orchestrator_dispatch" => ToolAnnotations {
             read_only_hint: false,
             destructive_hint: true,
             idempotent_hint: false,
@@ -222,7 +238,7 @@ pub fn tool_annotations(name: &str) -> ToolAnnotations {
             idempotent_hint: true,
             open_world_hint: false,
         },
-        "schedule" | "device_control" | "device_capture" => ToolAnnotations {
+        "schedule" | "device_control" | "device_capture" | "orchestrator_jobs" => ToolAnnotations {
             read_only_hint: false,
             destructive_hint: false,
             idempotent_hint: false,
@@ -314,6 +330,13 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         "share_list" => tool_response(shares::share_list()),
         "unshare" => tool_response(shares::unshare(&policy, args)),
         "share_gdrive" => tool_response(shares::share_gdrive(&policy, args)),
+        "orchestrator_status" => {
+            tool_response(orchestrator::tool_orchestrator_status(&policy, args))
+        }
+        "orchestrator_dispatch" => {
+            tool_response(orchestrator::tool_orchestrator_dispatch(&policy, args))
+        }
+        "orchestrator_jobs" => tool_response(orchestrator::tool_orchestrator_jobs(&policy, args)),
         "device_info" => {
             if device_bridge::active_device_bridge().is_some() {
                 tool_response(

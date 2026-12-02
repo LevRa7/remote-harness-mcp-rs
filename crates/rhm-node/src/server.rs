@@ -132,6 +132,7 @@ pub struct NodeHandle {
     bearer_token: Option<String>,
     cloudflare_url: Option<String>,
     policy: Arc<Mutex<NodePolicy>>,
+    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     tool_calls: Arc<AtomicU64>,
     landing_lang: Arc<Mutex<String>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -259,6 +260,11 @@ impl NodeHandle {
         )
     }
 
+    /// Notify all active SSE MCP sessions that the tool list has changed.
+    pub fn notify_tools_list_changed(&self) {
+        broadcast_tools_list_changed(&self.sessions);
+    }
+
     /// Stop the HTTP server, shut down the Quick Tunnel (if any), and wait for
     /// the server task to emit [`NodeEvent::Stopped`].
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
@@ -358,6 +364,7 @@ pub async fn start_node(
     }
     .to_string();
     let shared_policy = Arc::clone(&state.policy);
+    let sessions = Arc::clone(&state.sessions);
     let tool_calls = Arc::clone(&state.tool_calls);
     let landing_lang = Arc::clone(&state.landing_lang);
     let bound_port = Arc::clone(&state.bound_port);
@@ -504,6 +511,7 @@ pub async fn start_node(
         bearer_token: effective_token,
         cloudflare_url,
         policy: shared_policy,
+        sessions,
         tool_calls,
         landing_lang,
         shutdown_tx: Some(shutdown_tx),
@@ -597,6 +605,29 @@ impl AppState {
             public_url: Arc::new(Mutex::new(None)),
             on_event: None,
         }
+    }
+
+    fn notify_tools_list_changed(&self) {
+        broadcast_tools_list_changed(&self.sessions);
+    }
+}
+
+fn broadcast_tools_list_changed(sessions: &Mutex<HashMap<String, SessionEntry>>) {
+    let notification = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/tools/list_changed"
+    })
+    .to_string();
+    let senders: Vec<mpsc::Sender<SsePayload>> = lock_sessions(sessions)
+        .values()
+        .filter(|entry| entry.streaming)
+        .map(|entry| entry.tx.clone())
+        .collect();
+    for sender in senders {
+        let _ = sender.try_send(SsePayload {
+            event: None,
+            data: notification.clone(),
+        });
     }
 }
 
@@ -728,6 +759,56 @@ fn health_payload(state: &AppState) -> Value {
     let public_url = lock_public_url(&state.public_url).clone();
     let language = lock_lang(&state.landing_lang).clone();
 
+    let orch_summary = rhm_core::orchestrator::health_summary();
+    let orch_snap = rhm_core::orchestrator::snapshot();
+    let orchestrator_enabled = orch_summary
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(orch_snap.enabled);
+    let orchestrator_harnesses = orch_summary
+        .get("cli_harnesses_enabled")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let orchestrator_endpoints = orch_summary
+        .get("api_endpoints_enabled")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let orchestrator_running = orch_summary
+        .get("active_runs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cli_models: usize = orch_snap
+        .cli_harnesses
+        .iter()
+        .filter(|h| h.enabled && h.detected)
+        .map(|h| {
+            if !h.allowed_models.is_empty() {
+                h.allowed_models.len()
+            } else if h.default_model.is_some() {
+                1
+            } else {
+                0
+            }
+        })
+        .sum();
+    let api_models: usize = orch_snap
+        .api_endpoints
+        .iter()
+        .filter(|e| e.enabled)
+        .map(|e| {
+            if !e.allowed_models.is_empty() {
+                e.allowed_models.len()
+            } else if !e.discovered_models.is_empty() {
+                e.discovered_models.len()
+            } else if e.default_model.is_some() {
+                1
+            } else {
+                0
+            }
+        })
+        .sum();
+    let orchestrator_models = (cli_models + api_models) as u64;
+
     json!({
         "status": "ok",
         "ok": true,
@@ -745,6 +826,12 @@ fn health_payload(state: &AppState) -> Value {
         "usage_today": usage_today,
         "public_url": public_url,
         "language": language,
+        "orchestrator_enabled": orchestrator_enabled,
+        "orchestrator_harnesses": orchestrator_harnesses,
+        "orchestrator_endpoints": orchestrator_endpoints,
+        "orchestrator_models": orchestrator_models,
+        "orchestrator_running": orchestrator_running,
+        "orchestrator": orch_summary,
     })
 }
 
@@ -1184,6 +1271,55 @@ fn remote_tool_arguments(params: &Value) -> Value {
     arguments
 }
 
+fn cached_tools_list_payload() -> Value {
+    static CACHED_TOOLS_LIST: std::sync::OnceLock<Mutex<Option<(u64, Value)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHED_TOOLS_LIST.get_or_init(|| Mutex::new(None));
+    let rev = rhm_core::orchestrator::state_revision();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_rev, ref payload)) = *guard {
+        if cached_rev == rev {
+            return payload.clone();
+        }
+    }
+    let payload = json!({ "tools": tools::list_tools() });
+    *guard = Some((rev, payload.clone()));
+    payload
+}
+
+fn finish_tool_call(
+    state: &AppState,
+    id: Option<Value>,
+    name: &str,
+    args_summary: String,
+    started: Instant,
+    result: Result<Value, String>,
+) -> JsonRpcResponse {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let (ok, result_summary) = summarize_tool_result(name, &result);
+    tracing::info!(
+        tool = %name,
+        args = %args_summary,
+        ok,
+        elapsed_ms,
+        result = %result_summary,
+        "mcp tools/call"
+    );
+    emit_event(
+        state.on_event.as_ref(),
+        NodeEvent::ToolCall {
+            tool: name.to_string(),
+            args_summary,
+            result_summary,
+            ok,
+            elapsed_ms,
+        },
+    );
+    JsonRpcResponse::ok(id, mcp_call_tool_result_for(name, result))
+}
+
 fn dispatch_rpc(
     state: &AppState,
     request: JsonRpcRequest,
@@ -1206,26 +1342,25 @@ fn dispatch_rpc(
     let response = match method.as_str() {
         "initialize" => {
             let session = ensure_session(state, requested_session);
-            let server_name = lock_policy(&state.policy).server_name.clone();
+            let policy = lock_policy(&state.policy).clone();
+            let server_name = policy.server_name.clone();
+            let instructions = rhm_core::orchestrator::build_initialize_instructions(&policy);
             session_id = Some(session);
-            JsonRpcResponse::ok(
-                id,
-                json!({
-                    "protocolVersion": PROTOCOL_VERSION,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": server_name,
-                        "version": env!("CARGO_PKG_VERSION"),
-                    }
-                }),
-            )
+            let mut result = json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": { "tools": { "listChanged": true } },
+                "serverInfo": {
+                    "name": server_name,
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            });
+            if let (Some(instructions), Some(obj)) = (instructions, result.as_object_mut()) {
+                obj.insert("instructions".to_string(), Value::String(instructions));
+            }
+            JsonRpcResponse::ok(id, result)
         }
         "ping" => JsonRpcResponse::ok(id, json!({})),
-        "tools/list" => {
-            static CACHED_TOOLS_LIST: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-            let payload = CACHED_TOOLS_LIST.get_or_init(|| json!({ "tools": tools::list_tools() }));
-            JsonRpcResponse::ok(id, payload.clone())
-        }
+        "tools/list" => JsonRpcResponse::ok(id, cached_tools_list_payload()),
         "tools/call" => {
             state.tool_calls.fetch_add(1, Ordering::Relaxed);
             let name = params
@@ -1236,27 +1371,7 @@ fn dispatch_rpc(
             let args_summary = summarize_tool_args(&arguments);
             let started = Instant::now();
             let result = tools::call_tool_with_policy_lock(state.policy.as_ref(), name, &arguments);
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            let (ok, result_summary) = summarize_tool_result(name, &result);
-            tracing::info!(
-                tool = %name,
-                args = %args_summary,
-                ok,
-                elapsed_ms,
-                result = %result_summary,
-                "mcp tools/call"
-            );
-            emit_event(
-                state.on_event.as_ref(),
-                NodeEvent::ToolCall {
-                    tool: name.to_string(),
-                    args_summary,
-                    result_summary,
-                    ok,
-                    elapsed_ms,
-                },
-            );
-            JsonRpcResponse::ok(id, mcp_call_tool_result_for(name, result))
+            finish_tool_call(state, id, name, args_summary, started, result)
         }
         other => JsonRpcResponse::err(id, -32601, format!("method not found: {other}")),
     };
@@ -1267,6 +1382,54 @@ fn dispatch_rpc(
     }
 }
 
+async fn dispatch_rpc_async(
+    state: &AppState,
+    request: JsonRpcRequest,
+    requested_session: Option<String>,
+) -> RpcOutcome {
+    let is_orchestrator_call = request.id.is_some()
+        && request.method == "tools/call"
+        && request
+            .params
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name.starts_with("orchestrator_"));
+
+    if !is_orchestrator_call {
+        return dispatch_rpc(state, request, requested_session);
+    }
+
+    let JsonRpcRequest { id, params, .. } = request;
+    state.tool_calls.fetch_add(1, Ordering::Relaxed);
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let arguments = remote_tool_arguments(&params);
+    let args_summary = summarize_tool_args(&arguments);
+    let started = Instant::now();
+    let policy = Arc::clone(&state.policy);
+    let name_for_task = name.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        tools::call_tool_with_policy_lock(policy.as_ref(), &name_for_task, &arguments)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("orchestrator tool task failed: {err}")));
+
+    RpcOutcome {
+        response: Some(finish_tool_call(
+            state,
+            id,
+            &name,
+            args_summary,
+            started,
+            result,
+        )),
+        session_id: None,
+    }
+}
+
 async fn mcp_rpc(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1274,7 +1437,7 @@ async fn mcp_rpc(
     Json(request): Json<JsonRpcRequest>,
 ) -> Response {
     let requested_session = session_id_from(&headers, &params);
-    let outcome = dispatch_rpc(&state, request, requested_session.clone());
+    let outcome = dispatch_rpc_async(&state, request, requested_session.clone()).await;
 
     let Some(response) = outcome.response else {
         return StatusCode::ACCEPTED.into_response();
@@ -1332,6 +1495,9 @@ fn is_sensitive_arg_key(key: &str) -> bool {
         || lower.contains("password")
         || lower.contains("secret")
         || lower.contains("auth_key")
+        || lower.contains("api_key")
+        || lower.contains("authorization")
+        || lower.contains("bearer")
 }
 
 fn format_log_value(val: &Value, max_chars: usize) -> String {
@@ -1350,8 +1516,29 @@ fn summarize_tool_args(args: &Value) -> String {
         return String::new();
     };
     const PRIORITY_KEYS: &[&str] = &[
-        "action", "section", "path", "paths", "command", "pattern", "query", "url", "name", "id",
-        "job_id", "number", "stream", "on", "value", "mode", "dry_run", "ops",
+        "action",
+        "section",
+        "path",
+        "paths",
+        "command",
+        "pattern",
+        "query",
+        "url",
+        "name",
+        "id",
+        "job_id",
+        "run_id",
+        "target_id",
+        "harness",
+        "endpoint",
+        "model",
+        "number",
+        "stream",
+        "on",
+        "value",
+        "mode",
+        "dry_run",
+        "ops",
     ];
     let mut parts: Vec<String> = Vec::new();
     for key in PRIORITY_KEYS {
@@ -1430,10 +1617,17 @@ fn summarize_tool_args(args: &Value) -> String {
     truncate_for_log(&parts.join(", "), 220)
 }
 
+fn is_structured_job_payload(tool_name: &str, value: &Value) -> bool {
+    (tool_name == "job_output" || tool_name == "orchestrator_jobs")
+        && (value.get("status").is_some()
+            || value.get("run").is_some()
+            || value.get("runs").is_some())
+}
+
 fn summarize_tool_result(tool_name: &str, result: &Result<Value, String>) -> (bool, String) {
     let (value, is_error) = match result {
         Ok(value) => {
-            let is_job_output = tool_name == "job_output" && value.get("status").is_some();
+            let is_job_output = is_structured_job_payload(tool_name, value);
             let is_error = (value.get("error").is_some() && !is_job_output)
                 || value.get("ok").and_then(Value::as_bool) == Some(false);
             (value, is_error)
@@ -1520,7 +1714,7 @@ fn summarize_tool_result(tool_name: &str, result: &Result<Value, String>) -> (bo
 fn mcp_call_tool_result_for(tool_name: &str, result: Result<Value, String>) -> Value {
     let (value, is_error) = match result {
         Ok(value) => {
-            let is_job_output = tool_name == "job_output" && value.get("status").is_some();
+            let is_job_output = is_structured_job_payload(tool_name, &value);
             let is_error = value.get("error").is_some() && !is_job_output;
             (value, is_error)
         }
@@ -1593,6 +1787,100 @@ fn is_direct_loopback_request(headers: &HeaderMap) -> bool {
         || lower.starts_with("[::1]:")
 }
 
+async fn handle_local_orchestrator_control(
+    state: &AppState,
+    args: &Value,
+) -> Result<Value, String> {
+    let op = args
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("status")
+        .trim()
+        .to_ascii_lowercase();
+
+    match op.as_str() {
+        "status" => {
+            let policy = lock_policy(&state.policy).clone();
+            rhm_core::orchestrator::tool_orchestrator_status(&policy, &json!({}))
+        }
+        "set_enabled" => {
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "missing boolean 'enabled' field".to_string())?;
+            let snap = rhm_core::orchestrator::set_enabled(enabled)?;
+            state.notify_tools_list_changed();
+            Ok(json!({
+                "enabled": snap.enabled,
+                "state_revision": snap.state_revision,
+                "message": format!(
+                    "Orchestrator mode {}",
+                    if snap.enabled { "enabled" } else { "disabled" }
+                ),
+                "snapshot": snap,
+            }))
+        }
+        "scan" => {
+            let snap = tokio::task::spawn_blocking(rhm_core::orchestrator::scan_harnesses)
+                .await
+                .map_err(|err| format!("orchestrator scan task failed: {err}"))??;
+            state.notify_tools_list_changed();
+            let detected = snap.cli_harnesses.iter().filter(|h| h.detected).count();
+            Ok(json!({
+                "state_revision": snap.state_revision,
+                "cli_harnesses": snap.cli_harnesses,
+                "api_endpoints": snap.api_endpoints,
+                "message": format!("Scanned orchestrator harnesses ({detected} detected)"),
+                "snapshot": snap,
+            }))
+        }
+        "list" => {
+            let snap = rhm_core::orchestrator::snapshot();
+            Ok(json!({
+                "enabled": snap.enabled,
+                "state_revision": snap.state_revision,
+                "cli_harnesses": snap.cli_harnesses,
+                "api_endpoints": snap.api_endpoints,
+            }))
+        }
+        "tasks" => {
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(20)
+                .clamp(1, 64) as usize;
+            let batch_id = args
+                .get("batch_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let runs = rhm_core::orchestrator::list_runs(limit, batch_id);
+            Ok(json!({
+                "count": runs.len(),
+                "runs": runs,
+            }))
+        }
+        "cancel" => {
+            let run_id = args
+                .get("run_id")
+                .or_else(|| args.get("task_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing 'run_id' (or 'task_id')".to_string())?;
+            let run = rhm_core::orchestrator::cancel_run(run_id)?;
+            Ok(json!({
+                "ok": true,
+                "run": run,
+                "message": format!("Cancelled orchestrator run {run_id}"),
+            }))
+        }
+        other => Err(format!(
+            "unknown orchestrator op '{other}'; expected status, set_enabled, scan, list, tasks, or cancel"
+        )),
+    }
+}
+
 async fn local_control(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1607,6 +1895,16 @@ async fn local_control(
             })),
         )
             .into_response();
+    }
+    if args.get("action").and_then(Value::as_str) == Some("orchestrator") {
+        return match handle_local_orchestrator_control(&state, &args).await {
+            Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response(),
+        };
     }
     if let Some(obj) = args.as_object_mut() {
         obj.insert("_origin".to_string(), json!("local"));
@@ -1910,7 +2208,10 @@ mod tests {
         let response = outcome.response.expect("initialize response");
         let result = response.result.expect("initialize result");
         assert_eq!(result["protocolVersion"], PROTOCOL_VERSION);
-        assert_eq!(result["capabilities"]["tools"], json!({}));
+        assert_eq!(
+            result["capabilities"]["tools"],
+            json!({ "listChanged": true })
+        );
         assert_eq!(
             result["serverInfo"]["name"],
             json!(NodePolicy::default().server_name)
@@ -2480,5 +2781,185 @@ mod tests {
         assert_eq!(root_json["status"], json!("ok"));
 
         handle.shutdown().await.expect("shutdown node");
+    }
+
+    static ORCHESTRATOR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct OrchestratorEnabledGuard {
+        _lock: MutexGuard<'static, ()>,
+        previous: bool,
+    }
+
+    impl OrchestratorEnabledGuard {
+        fn acquire() -> Self {
+            let lock = ORCHESTRATOR_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = rhm_core::orchestrator::is_enabled();
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for OrchestratorEnabledGuard {
+        fn drop(&mut self) {
+            let _ = rhm_core::orchestrator::set_enabled(self.previous);
+        }
+    }
+
+    #[test]
+    fn health_includes_orchestrator_summary_fields() {
+        let _guard = OrchestratorEnabledGuard::acquire();
+        let directory = TestDir::new();
+        let state = test_state(directory.path());
+
+        rhm_core::orchestrator::set_enabled(false).expect("disable orchestrator");
+        let off = health_payload(&state);
+        assert_eq!(off["orchestrator_enabled"], json!(false));
+        assert!(off["orchestrator_harnesses"].is_u64());
+        assert!(off["orchestrator_endpoints"].is_u64());
+        assert!(off["orchestrator_models"].is_u64());
+        assert!(off["orchestrator_running"].is_u64());
+
+        rhm_core::orchestrator::set_enabled(true).expect("enable orchestrator");
+        let on = health_payload(&state);
+        assert_eq!(on["orchestrator_enabled"], json!(true));
+    }
+
+    #[test]
+    fn initialize_includes_instructions_when_orchestrator_enabled() {
+        let _guard = OrchestratorEnabledGuard::acquire();
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let init_req = || {
+            request(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "0" }
+                }
+            }))
+        };
+
+        rhm_core::orchestrator::set_enabled(false).expect("disable orchestrator");
+        let off = dispatch_rpc(&state, init_req(), None)
+            .response
+            .expect("initialize response")
+            .result
+            .expect("initialize result");
+        assert!(off.get("instructions").is_none());
+
+        rhm_core::orchestrator::set_enabled(true).expect("enable orchestrator");
+        let on = dispatch_rpc(&state, init_req(), None)
+            .response
+            .expect("initialize response")
+            .result
+            .expect("initialize result");
+        let instructions = on["instructions"]
+            .as_str()
+            .expect("initialize instructions when enabled");
+        assert!(instructions.contains("Orchestrator Mode"));
+    }
+
+    #[test]
+    fn tools_list_refreshes_dynamically_when_orchestrator_revision_changes() {
+        let _guard = OrchestratorEnabledGuard::acquire();
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let list_names = || -> Vec<String> {
+            let result = rpc_result(
+                &state,
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            );
+            result["tools"]
+                .as_array()
+                .expect("tools array")
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(ToString::to_string))
+                .collect()
+        };
+
+        rhm_core::orchestrator::set_enabled(false).expect("disable orchestrator");
+        let names_off = list_names();
+        assert!(!names_off.iter().any(|name| name == "orchestrator_dispatch"));
+
+        rhm_core::orchestrator::set_enabled(true).expect("enable orchestrator");
+        let names_on = list_names();
+        for expected in [
+            "orchestrator_status",
+            "orchestrator_dispatch",
+            "orchestrator_jobs",
+        ] {
+            assert!(
+                names_on.iter().any(|name| name == expected),
+                "missing orchestrator tool: {expected}"
+            );
+        }
+
+        rhm_core::orchestrator::set_enabled(false).expect("disable orchestrator again");
+        let names_off_again = list_names();
+        assert!(!names_off_again
+            .iter()
+            .any(|name| name == "orchestrator_dispatch"));
+    }
+
+    #[test]
+    fn notify_tools_list_changed_pushes_notification_to_active_sse_sessions() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let (_id, _tx, mut rx, _guard) = attach_sse(&state, None).expect("open session");
+        state.notify_tools_list_changed();
+
+        let payload = rx.try_recv().expect("sse notification");
+        let parsed: Value = serde_json::from_str(&payload.data).expect("valid JSON");
+        assert_eq!(
+            parsed,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed"
+            })
+        );
+    }
+
+    #[test]
+    fn orchestrator_jobs_structured_failure_is_not_promoted_to_is_error() {
+        let result = mcp_call_tool_result_for(
+            "orchestrator_jobs",
+            Ok(json!({
+                "status": "failed",
+                "error": "subagent exited non-zero"
+            })),
+        );
+        assert_eq!(result["isError"], false);
+    }
+
+    #[test]
+    fn sensitive_arg_keys_and_priority_keys_cover_orchestrator_fields() {
+        for key in [
+            "api_key",
+            "API_KEY",
+            "authorization",
+            "bearer_token",
+            "bearer",
+        ] {
+            assert!(is_sensitive_arg_key(key), "expected sensitive key: {key}");
+        }
+
+        let summary = summarize_tool_args(&json!({
+            "harness": "codex",
+            "endpoint": "local",
+            "model": "gpt-5",
+            "run_id": "run-42",
+            "target_id": "cli:codex",
+            "api_key": "sk-secret"
+        }));
+        assert!(summary.contains("harness=\"codex\""));
+        assert!(summary.contains("endpoint=\"local\""));
+        assert!(summary.contains("model=\"gpt-5\""));
+        assert!(summary.contains("run_id=\"run-42\""));
+        assert!(summary.contains("target_id=\"cli:codex\""));
+        assert!(!summary.contains("sk-secret"));
     }
 }

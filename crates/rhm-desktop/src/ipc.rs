@@ -1,5 +1,6 @@
 //! JSON IPC commands sent from the WebView2 frontend to the Rust host.
 
+use rhm_core::orchestrator::config::AgentRole;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{IsolationMode, TunnelMode};
@@ -53,6 +54,69 @@ pub enum UiCommand {
         url: String,
     },
     ClearLogs,
+    SetOrchestratorEnabled {
+        enabled: bool,
+    },
+    ScanHarnesses,
+    UpdateHarness {
+        id: String,
+        enabled: bool,
+        #[serde(default)]
+        allowed_models: Vec<String>,
+        #[serde(default)]
+        default_model: Option<String>,
+        #[serde(default)]
+        role: AgentRole,
+    },
+    AddCustomHarness {
+        name: String,
+        command: String,
+        #[serde(default)]
+        args_template: Vec<String>,
+        #[serde(default)]
+        models: Vec<String>,
+        #[serde(default)]
+        role: AgentRole,
+        #[serde(default)]
+        prompt_via_stdin: bool,
+    },
+    DeleteCustomHarness {
+        id: String,
+    },
+    UpsertApiEndpoint {
+        #[serde(default)]
+        id: Option<String>,
+        name: String,
+        base_url: String,
+        #[serde(default)]
+        api_key: Option<String>,
+        #[serde(default)]
+        enabled: bool,
+        #[serde(default)]
+        allowed_models: Vec<String>,
+        #[serde(default)]
+        default_model: Option<String>,
+        #[serde(default)]
+        role: AgentRole,
+    },
+    DeleteApiEndpoint {
+        id: String,
+    },
+    FetchEndpointModels {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        base_url: String,
+        #[serde(default)]
+        api_key: Option<String>,
+    },
+    TestApiEndpoint {
+        id: String,
+    },
+    CancelSubagent {
+        run_id: String,
+    },
+    ClearFinishedSubagents,
     QuitApp,
 }
 
@@ -153,5 +217,99 @@ mod tests {
     #[test]
     fn rejects_unknown_command() {
         assert!(parse_command(r#"{"cmd":"does_not_exist"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_all_orchestrator_ipc_commands() {
+        assert_eq!(
+            parse_command(r#"{"cmd":"set_orchestrator_enabled","enabled":true}"#).unwrap(),
+            UiCommand::SetOrchestratorEnabled { enabled: true }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"scan_harnesses"}"#).unwrap(),
+            UiCommand::ScanHarnesses
+        );
+        assert_eq!(
+            parse_command(
+                r#"{"cmd":"update_harness","id":"codex","enabled":true,"allowed_models":["o3"],"default_model":"o3","role":"reasoning"}"#
+            )
+            .unwrap(),
+            UiCommand::UpdateHarness {
+                id: "codex".to_string(),
+                enabled: true,
+                allowed_models: vec!["o3".to_string()],
+                default_model: Some("o3".to_string()),
+                role: AgentRole::Reasoning,
+            }
+        );
+        assert_eq!(
+            parse_command(
+                r#"{"cmd":"add_custom_harness","name":"My CLI","command":"mycli","args_template":["--prompt","{prompt}"],"models":["m1"],"role":"coding","prompt_via_stdin":false}"#
+            )
+            .unwrap(),
+            UiCommand::AddCustomHarness {
+                name: "My CLI".to_string(),
+                command: "mycli".to_string(),
+                args_template: vec!["--prompt".to_string(), "{prompt}".to_string()],
+                models: vec!["m1".to_string()],
+                role: AgentRole::Coding,
+                prompt_via_stdin: false,
+            }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"delete_custom_harness","id":"my-cli"}"#).unwrap(),
+            UiCommand::DeleteCustomHarness {
+                id: "my-cli".to_string()
+            }
+        );
+        assert_eq!(
+            parse_command(
+                r#"{"cmd":"upsert_api_endpoint","id":null,"name":"Local Ollama","base_url":"http://127.0.0.1:11434/v1","api_key":null,"enabled":true,"allowed_models":["qwen3"],"default_model":"qwen3","role":"fast"}"#
+            )
+            .unwrap(),
+            UiCommand::UpsertApiEndpoint {
+                id: None,
+                name: "Local Ollama".to_string(),
+                base_url: "http://127.0.0.1:11434/v1".to_string(),
+                api_key: None,
+                enabled: true,
+                allowed_models: vec!["qwen3".to_string()],
+                default_model: Some("qwen3".to_string()),
+                role: AgentRole::Fast,
+            }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"delete_api_endpoint","id":"local-ollama"}"#).unwrap(),
+            UiCommand::DeleteApiEndpoint {
+                id: "local-ollama".to_string()
+            }
+        );
+        assert_eq!(
+            parse_command(
+                r#"{"cmd":"fetch_endpoint_models","id":null,"base_url":"http://127.0.0.1:11434/v1","api_key":"sk-test"}"#
+            )
+            .unwrap(),
+            UiCommand::FetchEndpointModels {
+                id: None,
+                base_url: "http://127.0.0.1:11434/v1".to_string(),
+                api_key: Some("sk-test".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"test_api_endpoint","id":"local-ollama"}"#).unwrap(),
+            UiCommand::TestApiEndpoint {
+                id: "local-ollama".to_string()
+            }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"cancel_subagent","run_id":"run-123"}"#).unwrap(),
+            UiCommand::CancelSubagent {
+                run_id: "run-123".to_string()
+            }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"clear_finished_subagents"}"#).unwrap(),
+            UiCommand::ClearFinishedSubagents
+        );
     }
 }

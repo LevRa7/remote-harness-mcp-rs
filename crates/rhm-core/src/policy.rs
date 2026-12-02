@@ -22,6 +22,50 @@ pub fn default_server_name() -> String {
         .unwrap_or_else(|| "remote-harness-mcp-rs".to_string())
 }
 
+/// Default per-user configuration directory for RemoteHarnessMCP.
+///
+/// Resolves `%APPDATA%\RemoteHarnessMCP` on Windows and
+/// `$XDG_CONFIG_HOME/RemoteHarnessMCP` (or `~/.config/RemoteHarnessMCP`) on Unix.
+pub fn default_config_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("RemoteHarnessMCP");
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join("RemoteHarnessMCP");
+            }
+        }
+        std::env::temp_dir().join("RemoteHarnessMCP")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("RemoteHarnessMCP");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".config")
+                    .join("RemoteHarnessMCP");
+            }
+        }
+        PathBuf::from(".config").join("RemoteHarnessMCP")
+    }
+}
+
 impl Default for NodePolicy {
     fn default() -> Self {
         Self {

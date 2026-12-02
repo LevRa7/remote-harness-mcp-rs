@@ -4,8 +4,11 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use rhm_core::orchestrator::config::{CliHarnessConfig, CliHarnessKind};
+use rhm_core::orchestrator::runs::RunEvent;
+use rhm_core::orchestrator::{self, ApiEndpointUpsert, HarnessUpdate};
 use rhm_node::server::{EventCallback, NodeConfig, NodeEvent, NodeHandle};
 use tokio::runtime::Runtime;
 
@@ -44,6 +47,14 @@ struct RuntimeView {
     paused: bool,
     auth_mode: String,
     active_token: Option<String>,
+    orchestrator_scanning: bool,
+    orchestrator_fetching_models: bool,
+    orchestrator_testing_endpoint: Option<String>,
+    orchestrator_fetched_models: Vec<String>,
+    orchestrator_toast: Option<String>,
+    orchestrator_toast_seq: u64,
+    last_orch_revision: u64,
+    last_orch_output_notify: Option<Instant>,
 }
 
 /// Owns the embedded Tokio runtime, `NodeHandle`, persisted config, and logs.
@@ -83,14 +94,90 @@ impl NodeController {
                 status: NodeStatus::Stopped,
                 auth_mode,
                 active_token: initial_token,
+                last_orch_revision: orchestrator::state_revision(),
                 ..RuntimeView::default()
             }),
             handle: Mutex::new(None),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOGS)),
             on_change: Mutex::new(None),
         });
+
+        let weak = Arc::downgrade(&controller);
+        orchestrator::set_event_hook(Some(Arc::new(move |event: RunEvent| {
+            if let Some(ctrl) = weak.upgrade() {
+                ctrl.on_orchestrator_event(event);
+            }
+        })));
+
         controller.push_log("INFO", "Remote Harness MCP desktop initialized");
         Ok(controller)
+    }
+
+    fn is_ru(&self) -> bool {
+        lock(&self.config).language == "ru"
+    }
+
+    fn push_orchestrator_toast(&self, msg: impl Into<String>) {
+        let mut view = lock(&self.runtime);
+        view.orchestrator_toast_seq = view.orchestrator_toast_seq.wrapping_add(1);
+        view.orchestrator_toast = Some(msg.into());
+    }
+
+    fn on_orchestrator_event(&self, event: RunEvent) {
+        match event {
+            RunEvent::Started(run) => {
+                let model = run.model.as_deref().unwrap_or("default");
+                self.push_log(
+                    "ORCH",
+                    format!(
+                        "Started {} ({}/{}, {}): {}",
+                        run.run_id,
+                        run.target_id,
+                        model,
+                        run.role.as_str(),
+                        run.prompt_summary
+                    ),
+                );
+                self.notify_changed();
+            }
+            RunEvent::Output { .. } => {
+                let should_notify = {
+                    let mut view = lock(&self.runtime);
+                    let now = Instant::now();
+                    let ok = view
+                        .last_orch_output_notify
+                        .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(250));
+                    if ok {
+                        view.last_orch_output_notify = Some(now);
+                    }
+                    ok
+                };
+                if should_notify {
+                    self.notify_changed();
+                }
+            }
+            RunEvent::Finished(run) => {
+                let model = run.model.as_deref().unwrap_or("default");
+                let detail = run
+                    .error
+                    .as_deref()
+                    .map(|e| format!(" — {e}"))
+                    .or_else(|| run.exit_code.map(|c| format!(" (exit {c})")))
+                    .unwrap_or_default();
+                self.push_log(
+                    "ORCH",
+                    format!(
+                        "Finished {} ({}/{}) [{} {}ms]{detail}",
+                        run.run_id,
+                        run.target_id,
+                        model,
+                        run.status.as_str(),
+                        run.elapsed_ms
+                    ),
+                );
+                self.notify_changed();
+            }
+        }
     }
 
     pub fn set_on_change(&self, cb: StateChangedCallback) {
@@ -473,10 +560,29 @@ impl NodeController {
     /// Poll live counters and remote `node_control` changes from `NodeHandle`.
     /// Returns `true` when any visible field changed.
     pub fn sync_from_node(&self) -> bool {
+        let mut changed = false;
+
+        // Check orchestrator revision & live running subagents even when the
+        // embedded HTTP node isn't started yet.
+        let orch_rev = orchestrator::state_revision();
+        let has_active_runs = orchestrator::list_runs(64, None)
+            .iter()
+            .any(|r| !r.status.is_terminal());
+        {
+            let mut view = lock(&self.runtime);
+            if view.last_orch_revision != orch_rev {
+                view.last_orch_revision = orch_rev;
+                changed = true;
+            }
+        }
+        if has_active_runs {
+            changed = true;
+        }
+
         let (calls, snap) = {
             let guard = lock(&self.handle);
             let Some(handle) = guard.as_ref() else {
-                return false;
+                return changed;
             };
             (handle.tool_calls_count(), handle.runtime_snapshot())
         };
@@ -484,27 +590,28 @@ impl NodeController {
         let workspace_str = workspace.to_string_lossy().into_owned();
         let isolation = IsolationMode::from_flags(sb_enabled, sb_network);
 
-        let mut changed = false;
+        let mut cfg_changed = false;
         let tunnel_mode = {
             let mut cfg = lock(&self.config);
             if cfg.read_only != read_only {
                 cfg.read_only = read_only;
-                changed = true;
+                cfg_changed = true;
             }
             if cfg.workspace != workspace_str {
                 cfg.workspace = workspace_str;
-                changed = true;
+                cfg_changed = true;
             }
             if cfg.remote_control != remote_control {
                 cfg.remote_control = remote_control;
-                changed = true;
+                cfg_changed = true;
             }
             if cfg.isolation != isolation {
                 cfg.isolation = isolation;
-                changed = true;
+                cfg_changed = true;
             }
-            if changed {
+            if cfg_changed {
                 self.persist_config(&cfg);
+                changed = true;
             }
             cfg.tunnel_mode
         };
@@ -738,6 +845,420 @@ impl NodeController {
                 self.clear_logs();
                 CommandOutcome::Handled
             }
+            UiCommand::SetOrchestratorEnabled { enabled } => {
+                match orchestrator::set_enabled(enabled) {
+                    Ok(_) => {
+                        self.push_log(
+                            "ORCH",
+                            if enabled {
+                                "Orchestrator Mode enabled"
+                            } else {
+                                "Orchestrator Mode disabled"
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        self.push_log("WARN", format!("[ORCH] Failed to toggle mode: {err}"));
+                        self.push_orchestrator_toast(err);
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::ScanHarnesses => {
+                let already_scanning = {
+                    let mut view = lock(&self.runtime);
+                    if view.orchestrator_scanning {
+                        true
+                    } else {
+                        view.orchestrator_scanning = true;
+                        false
+                    }
+                };
+                if !already_scanning {
+                    self.push_log("ORCH", "Scanning machine for installed CLI harnesses...");
+                    self.notify_changed();
+                    let ctrl = Arc::clone(self);
+                    std::thread::spawn(move || {
+                        let res = orchestrator::scan_harnesses();
+                        {
+                            let mut view = lock(&ctrl.runtime);
+                            view.orchestrator_scanning = false;
+                        }
+                        match res {
+                            Ok(snap) => {
+                                let detected =
+                                    snap.cli_harnesses.iter().filter(|h| h.detected).count();
+                                ctrl.push_log(
+                                    "ORCH",
+                                    format!("Scan complete: {detected} CLI harness(es) detected"),
+                                );
+                                let msg = if ctrl.is_ru() {
+                                    format!("Сканирование завершено: найдено CLI ({detected})")
+                                } else {
+                                    format!("Scan complete: {detected} CLI harness(es) detected")
+                                };
+                                ctrl.push_orchestrator_toast(msg);
+                            }
+                            Err(err) => {
+                                ctrl.push_log("WARN", format!("[ORCH] Harness scan failed: {err}"));
+                                ctrl.push_orchestrator_toast(err);
+                            }
+                        }
+                        ctrl.notify_changed();
+                    });
+                }
+                CommandOutcome::Handled
+            }
+            UiCommand::UpdateHarness {
+                id,
+                enabled,
+                allowed_models,
+                default_model,
+                role,
+            } => {
+                let patch = HarnessUpdate {
+                    enabled: Some(enabled),
+                    allowed_models: Some(allowed_models),
+                    default_model: Some(default_model),
+                    role: Some(role),
+                    ..HarnessUpdate::default()
+                };
+                match orchestrator::update_harness(&id, patch) {
+                    Ok(_) => {
+                        self.push_log(
+                            "ORCH",
+                            format!(
+                                "Updated CLI harness '{id}' (enabled={enabled}, role={})",
+                                role.as_str()
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        self.push_log(
+                            "WARN",
+                            format!("[ORCH] Failed to update harness '{id}': {err}"),
+                        );
+                        self.push_orchestrator_toast(err);
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::AddCustomHarness {
+                name,
+                command,
+                args_template,
+                models,
+                role,
+                prompt_via_stdin,
+            } => {
+                let current = orchestrator::snapshot();
+                let existing_ids: Vec<&str> = current
+                    .cli_harnesses
+                    .iter()
+                    .map(|h| h.id.as_str())
+                    .collect();
+                let id = slugify_id(&name, "custom-cli", &existing_ids);
+                let cleaned_models: Vec<String> = models
+                    .into_iter()
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                let default_model = cleaned_models.first().cloned();
+                let cfg = CliHarnessConfig {
+                    id: id.clone(),
+                    name: name.trim().to_string(),
+                    kind: CliHarnessKind::Custom,
+                    enabled: true,
+                    command: command.trim().to_string(),
+                    version: None,
+                    detected: true,
+                    is_custom: true,
+                    args_template,
+                    prompt_via_stdin,
+                    providers: Vec::new(),
+                    discovered_models: cleaned_models.clone(),
+                    allowed_models: cleaned_models,
+                    default_model,
+                    role,
+                    mutates_workspace: true,
+                };
+                match orchestrator::add_custom_harness(cfg) {
+                    Ok(_) => {
+                        self.push_log("ORCH", format!("Added custom CLI harness '{id}'"));
+                        let msg = if self.is_ru() {
+                            format!("Добавлен CLI-агент: {id}")
+                        } else {
+                            format!("Added custom CLI harness: {id}")
+                        };
+                        self.push_orchestrator_toast(msg);
+                    }
+                    Err(err) => {
+                        self.push_log("WARN", format!("[ORCH] Failed to add custom CLI: {err}"));
+                        self.push_orchestrator_toast(err);
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::DeleteCustomHarness { id } => {
+                match orchestrator::delete_custom_harness(&id) {
+                    Ok(_) => {
+                        self.push_log("ORCH", format!("Deleted custom CLI harness '{id}'"));
+                        let msg = if self.is_ru() {
+                            format!("Удалён CLI-агент: {id}")
+                        } else {
+                            format!("Deleted custom CLI harness: {id}")
+                        };
+                        self.push_orchestrator_toast(msg);
+                    }
+                    Err(err) => {
+                        self.push_log(
+                            "WARN",
+                            format!("[ORCH] Failed to delete custom CLI '{id}': {err}"),
+                        );
+                        self.push_orchestrator_toast(err);
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::UpsertApiEndpoint {
+                id,
+                name,
+                base_url,
+                api_key,
+                enabled,
+                allowed_models,
+                default_model,
+                role,
+            } => {
+                let current = orchestrator::snapshot();
+                let is_update = id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|existing_id| {
+                        current.api_endpoints.iter().any(|e| e.id == existing_id)
+                    });
+                let resolved_id = id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        let existing_ids: Vec<&str> = current
+                            .api_endpoints
+                            .iter()
+                            .map(|e| e.id.as_str())
+                            .collect();
+                        slugify_id(&name, "api-endpoint", &existing_ids)
+                    });
+                let fetched_preview = if is_update {
+                    None
+                } else {
+                    let preview = lock(&self.runtime).orchestrator_fetched_models.clone();
+                    if preview.is_empty() {
+                        None
+                    } else {
+                        Some(preview)
+                    }
+                };
+                let upsert = ApiEndpointUpsert {
+                    id: resolved_id.clone(),
+                    name,
+                    base_url,
+                    api_key,
+                    enabled,
+                    discovered_models: fetched_preview,
+                    allowed_models,
+                    default_model,
+                    role,
+                };
+                match orchestrator::upsert_api_endpoint(upsert) {
+                    Ok(_) => {
+                        if !is_update {
+                            lock(&self.runtime).orchestrator_fetched_models.clear();
+                        }
+                        self.push_log("ORCH", format!("Saved API endpoint '{resolved_id}'"));
+                        let msg = if self.is_ru() {
+                            format!("API-эндпоинт сохранён: {resolved_id}")
+                        } else {
+                            format!("Saved API endpoint: {resolved_id}")
+                        };
+                        self.push_orchestrator_toast(msg);
+                    }
+                    Err(err) => {
+                        self.push_log(
+                            "WARN",
+                            format!("[ORCH] Failed to save API endpoint '{resolved_id}': {err}"),
+                        );
+                        self.push_orchestrator_toast(err);
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::DeleteApiEndpoint { id } => {
+                match orchestrator::delete_api_endpoint(&id) {
+                    Ok(_) => {
+                        self.push_log("ORCH", format!("Deleted API endpoint '{id}'"));
+                        let msg = if self.is_ru() {
+                            format!("API-эндпоинт удалён: {id}")
+                        } else {
+                            format!("Deleted API endpoint: {id}")
+                        };
+                        self.push_orchestrator_toast(msg);
+                    }
+                    Err(err) => {
+                        self.push_log(
+                            "WARN",
+                            format!("[ORCH] Failed to delete API endpoint '{id}': {err}"),
+                        );
+                        self.push_orchestrator_toast(err);
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::FetchEndpointModels {
+                id,
+                base_url,
+                api_key,
+            } => {
+                {
+                    let mut view = lock(&self.runtime);
+                    view.orchestrator_fetching_models = true;
+                }
+                self.notify_changed();
+                let ctrl = Arc::clone(self);
+                std::thread::spawn(move || {
+                    let saved_id = id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let res = if let Some(ep_id) = saved_id.as_deref() {
+                        if base_url.trim().is_empty() || api_key.is_none() {
+                            orchestrator::fetch_endpoint_models(ep_id)
+                        } else {
+                            orchestrator::discovery::fetch_endpoint_models(
+                                base_url.trim(),
+                                api_key.as_deref(),
+                            )
+                        }
+                    } else {
+                        orchestrator::discovery::fetch_endpoint_models(
+                            base_url.trim(),
+                            api_key.as_deref(),
+                        )
+                    };
+                    match res {
+                        Ok(models) => {
+                            let count = models.len();
+                            {
+                                let mut view = lock(&ctrl.runtime);
+                                view.orchestrator_fetching_models = false;
+                                if saved_id.is_none() {
+                                    view.orchestrator_fetched_models = models;
+                                }
+                            }
+                            ctrl.push_log(
+                                "ORCH",
+                                format!("Fetched {count} model(s) from endpoint"),
+                            );
+                            let msg = if ctrl.is_ru() {
+                                format!("Получено моделей: {count}")
+                            } else {
+                                format!("Fetched {count} model(s)")
+                            };
+                            ctrl.push_orchestrator_toast(msg);
+                        }
+                        Err(err) => {
+                            {
+                                let mut view = lock(&ctrl.runtime);
+                                view.orchestrator_fetching_models = false;
+                            }
+                            ctrl.push_log(
+                                "WARN",
+                                format!("[ORCH] Failed to fetch endpoint models: {err}"),
+                            );
+                            ctrl.push_orchestrator_toast(err);
+                        }
+                    }
+                    ctrl.notify_changed();
+                });
+                CommandOutcome::Handled
+            }
+            UiCommand::TestApiEndpoint { id } => {
+                {
+                    let mut view = lock(&self.runtime);
+                    view.orchestrator_testing_endpoint = Some(id.clone());
+                }
+                self.notify_changed();
+                let ctrl = Arc::clone(self);
+                std::thread::spawn(move || {
+                    let res = orchestrator::test_api_endpoint(&id);
+                    {
+                        let mut view = lock(&ctrl.runtime);
+                        if view.orchestrator_testing_endpoint.as_deref() == Some(id.as_str()) {
+                            view.orchestrator_testing_endpoint = None;
+                        }
+                    }
+                    match res {
+                        Ok((latency_ms, count)) => {
+                            ctrl.push_log(
+                                "ORCH",
+                                format!("API endpoint '{id}' OK ({latency_ms}ms, {count} models)"),
+                            );
+                            let msg = if ctrl.is_ru() {
+                                format!("{id}: OK ({latency_ms} мс, моделей: {count})")
+                            } else {
+                                format!("{id}: OK ({latency_ms}ms, {count} models)")
+                            };
+                            ctrl.push_orchestrator_toast(msg);
+                        }
+                        Err(err) => {
+                            ctrl.push_log(
+                                "WARN",
+                                format!("[ORCH] API endpoint '{id}' test failed: {err}"),
+                            );
+                            ctrl.push_orchestrator_toast(err);
+                        }
+                    }
+                    ctrl.notify_changed();
+                });
+                CommandOutcome::Handled
+            }
+            UiCommand::CancelSubagent { run_id } => {
+                match orchestrator::cancel_run(&run_id) {
+                    Ok(_) => {
+                        self.push_log("ORCH", format!("Cancellation requested for {run_id}"));
+                        let msg = if self.is_ru() {
+                            format!("Отмена задачи: {run_id}")
+                        } else {
+                            format!("Cancelled subagent: {run_id}")
+                        };
+                        self.push_orchestrator_toast(msg);
+                    }
+                    Err(err) => {
+                        self.push_log("WARN", format!("[ORCH] Failed to cancel {run_id}: {err}"));
+                        self.push_orchestrator_toast(err);
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::ClearFinishedSubagents => {
+                let cleared = orchestrator::clear_finished_runs();
+                self.push_log(
+                    "ORCH",
+                    format!("Cleared {cleared} finished subagent run(s)"),
+                );
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
             UiCommand::QuitApp => CommandOutcome::QuitApp,
         }
     }
@@ -747,6 +1268,9 @@ impl NodeController {
         let cfg = lock(&self.config).clone();
         let view = lock(&self.runtime);
         let logs: Vec<LogEntry> = lock(&self.logs).iter().cloned().collect();
+        let orchestrator_snap = orchestrator::snapshot();
+        let mut orchestrator_runs = orchestrator::list_runs(64, None);
+        orchestrator_runs.sort_by_key(|a| std::cmp::Reverse(a.started_at_unix_ms));
 
         let effective_port = view.bound_port.unwrap_or(cfg.port);
         let local_url = format!("http://127.0.0.1:{effective_port}");
@@ -794,8 +1318,42 @@ impl NodeController {
             client_config_json,
             language: normalize_language(&cfg.language),
             logs,
+            orchestrator: orchestrator_snap,
+            orchestrator_scanning: view.orchestrator_scanning,
+            orchestrator_fetching_models: view.orchestrator_fetching_models,
+            orchestrator_testing_endpoint: view.orchestrator_testing_endpoint.clone(),
+            orchestrator_fetched_models: view.orchestrator_fetched_models.clone(),
+            orchestrator_runs,
+            orchestrator_toast: view.orchestrator_toast.clone(),
+            orchestrator_toast_seq: view.orchestrator_toast_seq,
         }
     }
+}
+
+fn slugify_id(raw: &str, fallback: &str, existing: &[&str]) -> String {
+    let mut base = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            base.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !base.is_empty() {
+            base.push('-');
+            prev_dash = true;
+        }
+    }
+    let base = base.trim_matches('-');
+    let root = if base.is_empty() { fallback } else { base };
+    if !existing.contains(&root) {
+        return root.to_string();
+    }
+    for n in 2..1000 {
+        let candidate = format!("{root}-{n}");
+        if !existing.iter().any(|&e| e == candidate) {
+            return candidate;
+        }
+    }
+    format!("{root}-{}", uuid::Uuid::new_v4().simple())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -804,7 +1362,67 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[cfg(windows)]
 fn format_wall_clock() -> String {
+    #[repr(C)]
+    struct SystemTimeWin {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+
+    let mut st = std::mem::MaybeUninit::<SystemTimeWin>::zeroed();
+    // SAFETY: `GetLocalTime` populates the entire `SYSTEMTIME` struct.
+    let st = unsafe {
+        GetLocalTime(st.as_mut_ptr());
+        st.assume_init()
+    };
+    format!("{:02}:{:02}:{:02}", st.w_hour, st.w_minute, st.w_second)
+}
+
+#[cfg(all(unix, target_pointer_width = "64"))]
+fn format_wall_clock() -> String {
+    extern "C" {
+        fn time(tloc: *mut i64) -> i64;
+        fn localtime_r(timep: *const i64, result: *mut u8) -> *mut u8;
+        fn strftime(s: *mut u8, max: usize, format: *const u8, tm: *const u8) -> usize;
+    }
+
+    let now = unsafe { time(std::ptr::null_mut()) };
+    let mut tm_buf = [0_u64; 16];
+    let tm_ptr = unsafe { localtime_r(&now, tm_buf.as_mut_ptr().cast::<u8>()) };
+    if !tm_ptr.is_null() {
+        let mut out = [0_u8; 16];
+        let fmt = b"%H:%M:%S\0";
+        let len = unsafe { strftime(out.as_mut_ptr(), out.len(), fmt.as_ptr(), tm_ptr) };
+        if len == 8 {
+            if let Ok(s) = std::str::from_utf8(&out[..len]) {
+                return s.to_string();
+            }
+        }
+    }
+    format_wall_clock_utc()
+}
+
+#[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+fn format_wall_clock() -> String {
+    format_wall_clock_utc()
+}
+
+#[cfg(not(windows))]
+fn format_wall_clock_utc() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -818,6 +1436,122 @@ fn format_wall_clock() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_wall_clock_uses_local_timezone() {
+        let ts = format_wall_clock();
+        assert_eq!(ts.len(), 8, "expected HH:MM:SS, got {ts:?}");
+        let parts: Vec<&str> = ts.split(':').collect();
+        assert_eq!(parts.len(), 3, "expected 3 colon-separated parts: {ts:?}");
+        let h: i64 = parts[0].parse().expect("valid hour");
+        let m: i64 = parts[1].parse().expect("valid minute");
+        let s: i64 = parts[2].parse().expect("valid second");
+        assert!((0..24).contains(&h), "hour out of range: {h}");
+        assert!((0..60).contains(&m), "minute out of range: {m}");
+        assert!((0..60).contains(&s), "second out of range: {s}");
+
+        let actual_secs = h * 3600 + m * 60 + s;
+        let _ = actual_secs;
+
+        #[cfg(windows)]
+        {
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            #[repr(C)]
+            struct SystemTimeWin {
+                w_year: u16,
+                w_month: u16,
+                w_day_of_week: u16,
+                w_day: u16,
+                w_hour: u16,
+                w_minute: u16,
+                w_second: u16,
+                w_milliseconds: u16,
+            }
+
+            #[repr(C)]
+            struct TimeZoneInformation {
+                bias: i32,
+                standard_name: [u16; 32],
+                standard_date: SystemTimeWin,
+                standard_bias: i32,
+                daylight_name: [u16; 32],
+                daylight_date: SystemTimeWin,
+                daylight_bias: i32,
+            }
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetTimeZoneInformation(
+                    lp_time_zone_information: *mut TimeZoneInformation,
+                ) -> u32;
+            }
+
+            const TIME_ZONE_ID_STANDARD: u32 = 1;
+            const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+            const TIME_ZONE_ID_INVALID: u32 = 0xFFFF_FFFF;
+
+            let mut tzi = std::mem::MaybeUninit::<TimeZoneInformation>::zeroed();
+            let id = unsafe { GetTimeZoneInformation(tzi.as_mut_ptr()) };
+            assert_ne!(id, TIME_ZONE_ID_INVALID, "GetTimeZoneInformation failed");
+            let tzi = unsafe { tzi.assume_init() };
+            let effective_bias_mins = match id {
+                TIME_ZONE_ID_STANDARD => tzi.bias + tzi.standard_bias,
+                TIME_ZONE_ID_DAYLIGHT => tzi.bias + tzi.daylight_bias,
+                _ => tzi.bias,
+            };
+
+            let utc_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock after UNIX_EPOCH")
+                .as_secs() as i64;
+            // Win32 defines: UTC = local + bias, so local = UTC - bias.
+            let expected_secs = (utc_secs - i64::from(effective_bias_mins) * 60).rem_euclid(86_400);
+            let diff = (actual_secs - expected_secs).rem_euclid(86_400);
+            let delta = diff.min(86_400 - diff);
+            assert!(
+                delta <= 2,
+                "format_wall_clock() = {ts} ({actual_secs}s) did not match expected local time ({expected_secs}s, bias={effective_bias_mins}m)"
+            );
+        }
+
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        {
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            extern "C" {
+                fn time(tloc: *mut i64) -> i64;
+                fn localtime_r(timep: *const i64, result: *mut u8) -> *mut u8;
+                fn strftime(s: *mut u8, max: usize, format: *const u8, tm: *const u8) -> usize;
+            }
+
+            let now = unsafe { time(std::ptr::null_mut()) };
+            let mut tm_buf = [0_u64; 16];
+            let tm_ptr = unsafe { localtime_r(&now, tm_buf.as_mut_ptr().cast::<u8>()) };
+            assert!(!tm_ptr.is_null(), "localtime_r failed");
+            let mut out = [0_u8; 16];
+            let fmt = b"%z\0";
+            let len = unsafe { strftime(out.as_mut_ptr(), out.len(), fmt.as_ptr(), tm_ptr) };
+            let tz = std::str::from_utf8(&out[..len]).expect("valid utf8 %z");
+            if tz.len() == 5 {
+                let sign: i64 = if tz.starts_with('-') { -1 } else { 1 };
+                let tz_h: i64 = tz[1..3].parse().expect("tz hour");
+                let tz_m: i64 = tz[3..5].parse().expect("tz min");
+                let offset_secs = sign * (tz_h * 3600 + tz_m * 60);
+                let utc_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("system clock after UNIX_EPOCH")
+                    .as_secs() as i64;
+                let expected_secs = (utc_secs + offset_secs).rem_euclid(86_400);
+                let diff = (actual_secs - expected_secs).rem_euclid(86_400);
+                let delta = diff.min(86_400 - diff);
+                assert!(
+                    delta <= 2,
+                    "format_wall_clock() = {ts} ({actual_secs}s) did not match expected local time ({expected_secs}s, tz={tz})"
+                );
+            }
+        }
+    }
 
     #[test]
     fn set_language_normalizes_and_persists() {
@@ -910,7 +1644,23 @@ mod tests {
         assert_eq!(decoded["status_label"], "STOPPED");
         assert_eq!(decoded["tunnel_verified"], false);
         assert!(decoded["mcp_endpoint"].as_str().unwrap().contains("/mcp"));
+        assert!(decoded["orchestrator"].is_object());
+        assert_eq!(decoded["orchestrator_scanning"], false);
+        assert!(decoded["orchestrator_runs"].is_array());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slugify_id_normalizes_and_deduplicates() {
+        assert_eq!(
+            slugify_id("My Custom CLI!", "fallback", &[]),
+            "my-custom-cli"
+        );
+        assert_eq!(
+            slugify_id("Local Ollama", "api", &["local-ollama"]),
+            "local-ollama-2"
+        );
+        assert_eq!(slugify_id("   ", "custom-cli", &[]), "custom-cli");
     }
 
     #[test]

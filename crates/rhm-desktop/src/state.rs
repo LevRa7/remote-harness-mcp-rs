@@ -1,5 +1,7 @@
 //! UI state snapshot types serialized across the Rust -> WebView2 IPC bridge.
 
+use rhm_core::orchestrator::config::SanitizedOrchestratorSnapshot;
+use rhm_core::orchestrator::runs::SubagentRunSnapshot;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{IsolationMode, TunnelMode};
@@ -72,6 +74,14 @@ pub struct DesktopStateSnapshot {
     pub client_config_json: String,
     pub language: String,
     pub logs: Vec<LogEntry>,
+    pub orchestrator: SanitizedOrchestratorSnapshot,
+    pub orchestrator_scanning: bool,
+    pub orchestrator_fetching_models: bool,
+    pub orchestrator_testing_endpoint: Option<String>,
+    pub orchestrator_fetched_models: Vec<String>,
+    pub orchestrator_runs: Vec<SubagentRunSnapshot>,
+    pub orchestrator_toast: Option<String>,
+    pub orchestrator_toast_seq: u64,
 }
 
 #[cfg(test)]

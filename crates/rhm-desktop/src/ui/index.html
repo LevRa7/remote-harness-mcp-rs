@@ -782,7 +782,384 @@
   .log-lvl.WARN { color: var(--warn); }
   .log-lvl.ERROR { color: var(--error); }
   .log-lvl.DEBUG { color: var(--text-muted); }
+  .log-lvl.MCP { color: #93C5FD; }
+  .log-lvl.ORCH { color: var(--on-primary-container); }
   .log-msg { color: var(--text); }
+
+  /* Orchestrator View */
+  .orch-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .orch-hero-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .orch-master-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 12px;
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+  }
+
+  .orch-master-label {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+  .orch-master-label.on {
+    color: #4ADE80;
+  }
+
+  .accordion-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .acc-item {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+    transition: border-color 0.15s ease;
+  }
+  .acc-item.enabled {
+    border-color: var(--border-strong);
+  }
+  .acc-item.undetected {
+    opacity: 0.68;
+  }
+
+  .acc-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    cursor: pointer;
+    transition: background 0.15s ease;
+  }
+  .acc-head:hover {
+    background: rgba(128, 203, 196, 0.05);
+  }
+
+  .acc-head-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .acc-chevron {
+    font-size: 11px;
+    color: var(--text-muted);
+    width: 14px;
+    text-align: center;
+    flex-shrink: 0;
+    transition: transform 0.15s ease;
+  }
+  .acc-item.open .acc-chevron {
+    transform: rotate(90deg);
+    color: var(--primary);
+  }
+
+  .acc-title-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .acc-title-line {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .acc-name {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .acc-sub {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: text;
+  }
+
+  .acc-head-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .acc-body {
+    display: none;
+    padding: 12px;
+    border-top: 1px solid var(--border);
+    background: rgba(20, 28, 28, 0.55);
+  }
+  .acc-item.open .acc-body {
+    display: block;
+  }
+
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .provider-chip {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(128, 203, 196, 0.1);
+    border: 1px solid var(--border);
+    color: var(--secondary);
+  }
+
+  .role-badge {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(0, 80, 74, 0.55);
+    color: var(--on-primary-container);
+    border: 1px solid rgba(128, 203, 196, 0.22);
+  }
+
+  .model-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+    flex-wrap: wrap;
+  }
+
+  .model-filter {
+    flex: 1;
+    min-width: 140px;
+    max-width: 240px;
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+
+  .model-chips-box {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-height: 168px;
+    overflow-y: auto;
+    padding: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+
+  .model-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    user-select: none;
+  }
+  .model-chip:hover {
+    border-color: var(--border-strong);
+    color: var(--text);
+  }
+  .model-chip.checked {
+    background: var(--primary-container);
+    border-color: var(--primary);
+    color: var(--on-primary-container);
+  }
+  .model-chip input {
+    accent-color: var(--primary);
+    cursor: pointer;
+    margin: 0;
+  }
+
+  .select-input {
+    width: 100%;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 7px 10px;
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    outline: none;
+  }
+  .select-input:focus {
+    border-color: var(--primary);
+  }
+
+  .controls-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+  @media (max-width: 640px) {
+    .controls-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .api-form {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+    margin-bottom: 12px;
+  }
+
+  .api-form-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.6fr;
+    gap: 10px;
+  }
+  @media (max-width: 680px) {
+    .api-form-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .empty-state {
+    padding: 16px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    background: var(--bg);
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-sm);
+  }
+
+  /* Subagent Run Monitor */
+  .run-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .run-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .run-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .run-meta {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .run-prompt {
+    font-size: 12.5px;
+    color: var(--text);
+    word-break: break-word;
+    user-select: text;
+  }
+
+  .run-output {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 180px;
+    overflow-y: auto;
+    user-select: text;
+  }
+
+  .run-error {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--error);
+    user-select: text;
+  }
+
+  .status-pill.running, .status-pill.queued {
+    background: rgba(245, 158, 11, 0.14);
+    color: #FBBF24;
+    border-color: rgba(245, 158, 11, 0.3);
+  }
+  .status-pill.succeeded {
+    background: rgba(34, 197, 94, 0.14);
+    color: #4ADE80;
+    border-color: rgba(34, 197, 94, 0.3);
+  }
+  .status-pill.failed, .status-pill.timed_out {
+    background: rgba(255, 180, 171, 0.14);
+    color: var(--error);
+    border-color: rgba(255, 180, 171, 0.3);
+  }
+  .status-pill.cancelled {
+    background: rgba(143, 168, 164, 0.12);
+    color: var(--text-muted);
+    border-color: rgba(143, 168, 164, 0.22);
+  }
+
+  .modal-wide {
+    width: 460px;
+  }
+
+  .textarea-input {
+    resize: vertical;
+    min-height: 62px;
+    line-height: 1.4;
+  }
 
   /* QR Modal Dialog (matching Android QrCodeDialog.kt) */
   .modal-backdrop {
@@ -894,6 +1271,9 @@
     <div class="topbar-right">
       <div class="nav-tabs" role="tablist">
         <button class="nav-tab active" data-tab="dashboard" onclick="switchTab('dashboard')" data-i18n="tabNode">Node</button>
+        <button class="nav-tab" data-tab="orchestrator" onclick="switchTab('orchestrator')">
+          <span data-i18n="tabOrchestrator">Orchestrator</span> <span id="orchTabBadge" class="tab-badge">OFF</span>
+        </button>
         <button class="nav-tab" data-tab="logs" onclick="switchTab('logs')">
           <span data-i18n="tabLogs">Logs</span> <span id="logCountBadge" class="tab-badge">0</span>
         </button>
@@ -1079,6 +1459,135 @@
       </div>
     </section>
 
+    <!-- Orchestrator View -->
+    <section id="view-orchestrator" class="view">
+      <div class="orch-stack">
+        <!-- 1. Master Hero Card -->
+        <div class="card-hero">
+          <div class="hero-top">
+            <div class="hero-meta">
+              <div class="hero-title-line">
+                <span id="orchStatusPill" class="status-pill stopped">OFF</span>
+                <span class="node-name" data-i18n="orchTitle">Orchestrator Mode</span>
+              </div>
+              <div class="hero-sub">
+                <span id="orchHeroSummary">0 harnesses · 0 APIs · 0 models</span>
+              </div>
+            </div>
+            <div class="orch-hero-right">
+              <div class="orch-master-toggle">
+                <span id="orchMasterLabel" class="orch-master-label">OFF</span>
+                <label class="switch">
+                  <input id="chkOrchEnabled" type="checkbox" onchange="send({cmd:'set_orchestrator_enabled', enabled: this.checked})" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <button id="btnScanMachine" class="btn btn-tonal" data-i18n="orchScanMachine" onclick="send({cmd:'scan_harnesses'})">Scan Machine</button>
+            </div>
+          </div>
+
+          <div id="orchZeroModelsBanner" class="banner banner-warn hidden">
+            <span data-i18n="orchZeroModelsWarn">Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.</span>
+          </div>
+        </div>
+
+        <!-- 2. Installed CLI Harnesses Accordion Card -->
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title" data-i18n="orchCliTitle">Installed CLI Harnesses</span>
+            <div class="input-row">
+              <span id="orchCliCountBadge" class="brand-tag">0</span>
+              <button class="btn btn-outlined btn-sm" data-i18n="orchAddCustomCli" onclick="openCustomCliModal()">+ Add Custom CLI</button>
+            </div>
+          </div>
+          <div id="orchHarnessesList" class="accordion-list"></div>
+        </div>
+
+        <!-- 3. Custom API Endpoints Card -->
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title" data-i18n="orchApiTitle">Custom API Endpoints</span>
+            <span id="orchApiCountBadge" class="brand-tag">0</span>
+          </div>
+
+          <div class="api-form">
+            <div class="card-title-row" style="margin-bottom: 8px;">
+              <span id="apiFormHeading" class="field-label" style="font-weight: 600; color: var(--text);" data-i18n="orchAddEndpointTitle">Add OpenAI-Compatible Endpoint</span>
+              <button id="btnApiFormReset" class="btn btn-icon btn-sm hidden" data-i18n="orchCancelEdit" onclick="resetApiForm()">Cancel Edit</button>
+            </div>
+            <input id="apiEditId" type="hidden" value="" />
+            <div class="api-form-grid">
+              <div class="field-group" style="margin-top: 0;">
+                <label class="field-label" for="apiName" data-i18n="orchNameLabel">Name</label>
+                <input id="apiName" class="input" type="text" placeholder="Local Ollama / OpenRouter" />
+              </div>
+              <div class="field-group" style="margin-top: 0;">
+                <label class="field-label" for="apiBaseUrl" data-i18n="orchBaseUrlLabel">Base URL</label>
+                <input id="apiBaseUrl" class="input input-mono" type="text" placeholder="https://api.openai.com/v1 or http://127.0.0.1:11434/v1" />
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="apiKey" data-i18n="orchApiKeyLabel">API Key (optional for localhost)</label>
+              <div class="input-row">
+                <input id="apiKey" class="input input-mono" type="password" placeholder="sk-..." autocomplete="off" />
+                <button id="btnToggleApiKey" class="btn btn-outlined btn-sm" type="button" onclick="toggleApiKeyVis()" data-i18n="reveal">Reveal</button>
+              </div>
+            </div>
+
+            <div class="controls-grid">
+              <div class="field-group" style="margin-top: 0;">
+                <label class="field-label" for="apiRole" data-i18n="orchRoleLabel">Role</label>
+                <select id="apiRole" class="select-input">
+                  <option value="fast" data-i18n="role_fast">Fast</option>
+                  <option value="coding" selected data-i18n="role_coding">Coding</option>
+                  <option value="review" data-i18n="role_review">Review</option>
+                  <option value="reasoning" data-i18n="role_reasoning">Reasoning</option>
+                </select>
+              </div>
+              <div class="field-group" style="margin-top: 0;">
+                <label class="field-label" for="apiDefaultModel" data-i18n="orchDefaultModelLabel">Default Model</label>
+                <select id="apiDefaultModel" class="select-input">
+                  <option value="" data-i18n="orchAutoModel">Auto (first allowed)</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="apiFetchedModelsWrap" class="field-group hidden">
+              <div class="model-toolbar">
+                <span class="field-label" data-i18n="orchAllowedModelsLabel">Allowed Models</span>
+                <div class="input-row">
+                  <button type="button" class="btn btn-outlined btn-sm" data-i18n="orchSelectAll" onclick="setFormModelsAll(true)">Select All</button>
+                  <button type="button" class="btn btn-outlined btn-sm" data-i18n="orchClearSel" onclick="setFormModelsAll(false)">Clear</button>
+                </div>
+              </div>
+              <div id="apiFormModelsBox" class="model-chips-box"></div>
+            </div>
+
+            <div class="input-row" style="margin-top: 12px; flex-wrap: wrap;">
+              <button id="btnFetchFormModels" type="button" class="btn btn-outlined btn-sm" data-i18n="orchFetchModels" onclick="fetchFormEndpointModels()">Fetch Models (GET /models)</button>
+              <button id="btnTestFormEndpoint" type="button" class="btn btn-outlined btn-sm hidden" data-i18n="orchTestEndpoint" onclick="testEditedEndpoint()">Test</button>
+              <button type="button" class="btn btn-primary btn-sm" data-i18n="orchSaveEndpoint" onclick="saveApiEndpointForm()">Save</button>
+            </div>
+          </div>
+
+          <div id="orchEndpointsList" class="accordion-list"></div>
+        </div>
+
+        <!-- 4. Live Subagent Monitor Card -->
+        <div class="card">
+          <div class="card-title-row">
+            <span class="card-title" data-i18n="orchRunsTitle">Live Subagent Monitor</span>
+            <div class="input-row">
+              <span id="orchRunsCountBadge" class="brand-tag">0</span>
+              <button id="btnClearFinishedRuns" class="btn btn-outlined btn-sm" data-i18n="orchClearFinished" onclick="send({cmd:'clear_finished_subagents'})">Clear Finished</button>
+            </div>
+          </div>
+          <div id="orchRunsList" class="run-list"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- 5. Live Logs View -->
     <section id="view-logs" class="view">
       <div class="logs-shell">
@@ -1112,12 +1621,66 @@
   </div>
 </div>
 
+<!-- Custom CLI Modal Dialog -->
+<div id="customCliModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeCustomCliModal()">
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="customCliModalTitle">
+    <div id="customCliModalTitle" class="modal-title" data-i18n="orchCustomCliModalTitle">Add Custom CLI Harness</div>
+
+    <div class="field-group" style="margin-top: 0;">
+      <label class="field-label" for="cliName" data-i18n="orchNameLabel">Name</label>
+      <input id="cliName" class="input" type="text" placeholder="My Agent CLI" />
+    </div>
+
+    <div class="field-group" style="margin-top: 0;">
+      <label class="field-label" for="cliCommand" data-i18n="orchCommandLabel">Executable / Path</label>
+      <input id="cliCommand" class="input input-mono" type="text" placeholder="my-agent or C:\Tools\agent.exe" />
+    </div>
+
+    <div class="field-group" style="margin-top: 0;">
+      <label class="field-label" for="cliArgs" data-i18n="orchArgsLabel">Args Template (space-separated, supports {prompt} &amp; {model})</label>
+      <input id="cliArgs" class="input input-mono" type="text" placeholder="--model {model} --prompt {prompt}" />
+    </div>
+
+    <div class="field-group" style="margin-top: 0;">
+      <label class="field-label" for="cliModels" data-i18n="orchModelsCsvLabel">Models (comma-separated, optional)</label>
+      <input id="cliModels" class="input input-mono" type="text" placeholder="model-a, model-b" />
+    </div>
+
+    <div class="field-group" style="margin-top: 0;">
+      <label class="field-label" for="cliRole" data-i18n="orchRoleLabel">Role</label>
+      <select id="cliRole" class="select-input">
+        <option value="fast" data-i18n="role_fast">Fast</option>
+        <option value="coding" selected data-i18n="role_coding">Coding</option>
+        <option value="review" data-i18n="role_review">Review</option>
+        <option value="reasoning" data-i18n="role_reasoning">Reasoning</option>
+      </select>
+    </div>
+
+    <div class="toggle-row" style="margin-top: 0;">
+      <div>
+        <div class="toggle-title" data-i18n="orchStdinTitle">Pass prompt via STDIN</div>
+        <div class="toggle-sub" data-i18n="orchStdinSub">Pipe the prompt to stdin instead of {prompt} argument</div>
+      </div>
+      <label class="switch">
+        <input id="cliStdin" type="checkbox" />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="modal-actions">
+      <button class="btn btn-outlined btn-sm" data-i18n="close" onclick="closeCustomCliModal()">Close</button>
+      <button class="btn btn-primary btn-sm" data-i18n="orchAddBtn" onclick="submitCustomCli()">Add</button>
+    </div>
+  </div>
+</div>
+
 <div id="snackbar" class="snackbar"></div>
 
 <script>
   const I18N = {
     en: {
       tabNode: 'Node',
+      tabOrchestrator: 'Orchestrator',
       tabLogs: 'Logs',
       btnQuit: 'Quit',
       btnQuitTitle: 'Quit Remote Harness',
@@ -1192,10 +1755,76 @@
       labelClientJson: 'Client Config JSON',
       labelLogs: 'Logs',
       labelMcpUrl: 'MCP URL',
-      labelClientJsonShort: 'Client JSON'
+      labelClientJsonShort: 'Client JSON',
+      orchTitle: 'Orchestrator Mode',
+      orchOn: 'ON',
+      orchOff: 'OFF',
+      orchScanMachine: 'Scan Machine',
+      orchScanning: 'Scanning…',
+      orchZeroModelsWarn: 'Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.',
+      orchCliTitle: 'Installed CLI Harnesses',
+      orchAddCustomCli: '+ Add Custom CLI',
+      orchCustomCliModalTitle: 'Add Custom CLI Harness',
+      orchCommandLabel: 'Executable / Path',
+      orchArgsLabel: 'Args Template (space-separated, supports {prompt} & {model})',
+      orchModelsCsvLabel: 'Models (comma-separated, optional)',
+      orchStdinTitle: 'Pass prompt via STDIN',
+      orchStdinSub: 'Pipe the prompt to stdin instead of {prompt} argument',
+      orchAddBtn: 'Add',
+      orchNoHarnesses: 'No CLI harnesses detected yet. Click "Scan Machine" to discover installed tools.',
+      orchDetected: 'Detected',
+      orchNotFound: 'Not found',
+      orchCustomBadge: 'Custom',
+      orchProvidersLabel: 'Providers',
+      orchAllowedModelsLabel: 'Allowed Models',
+      orchFilterModelsPlaceholder: 'Filter models…',
+      orchSelectAll: 'Select All',
+      orchClearSel: 'Clear',
+      orchNoModels: 'No models discovered yet',
+      orchDefaultModelLabel: 'Default Model',
+      orchAutoModel: 'Auto (first allowed)',
+      orchRoleLabel: 'Role',
+      role_fast: 'Fast',
+      role_coding: 'Coding',
+      role_review: 'Review',
+      role_reasoning: 'Reasoning',
+      orchDelete: 'Delete',
+      orchApiTitle: 'Custom API Endpoints',
+      orchAddEndpointTitle: 'Add OpenAI-Compatible Endpoint',
+      orchEditEndpointTitle: 'Edit API Endpoint',
+      orchCancelEdit: 'Cancel Edit',
+      orchNameLabel: 'Name',
+      orchBaseUrlLabel: 'Base URL',
+      orchApiKeyLabel: 'API Key (optional for localhost)',
+      orchApiKeyKeepHint: 'Leave blank to keep existing key',
+      orchFetchModels: 'Fetch Models (GET /models)',
+      orchFetching: 'Fetching…',
+      orchTestEndpoint: 'Test',
+      orchTesting: 'Testing…',
+      orchSaveEndpoint: 'Save',
+      orchEdit: 'Edit',
+      orchNoEndpoints: 'No custom API endpoints configured yet.',
+      orchUntested: 'Untested',
+      orchTestFail: 'Failed',
+      orchRunsTitle: 'Live Subagent Monitor',
+      orchClearFinished: 'Clear Finished',
+      orchNoRuns: 'No subagent runs yet. Dispatch tasks via MCP orchestrator_dispatch.',
+      orchCancelRun: 'Cancel',
+      orchOutputShow: 'Show output',
+      orchOutputHide: 'Hide output',
+      orchNoOutputYet: '(no output yet)',
+      run_queued: 'QUEUED',
+      run_running: 'RUNNING',
+      run_succeeded: 'SUCCEEDED',
+      run_failed: 'FAILED',
+      run_timed_out: 'TIMED OUT',
+      run_cancelled: 'CANCELLED',
+      toastCliRequired: 'Name and command are required',
+      toastApiRequired: 'Name and Base URL are required'
     },
     ru: {
       tabNode: 'Узел',
+      tabOrchestrator: 'Оркестратор',
       tabLogs: 'Логи',
       btnQuit: 'Выход',
       btnQuitTitle: 'Выйти из Remote Harness',
@@ -1270,7 +1899,72 @@
       labelClientJson: 'JSON-конфиг клиента',
       labelLogs: 'Логи',
       labelMcpUrl: 'MCP URL',
-      labelClientJsonShort: 'JSON клиента'
+      labelClientJsonShort: 'JSON клиента',
+      orchTitle: 'Режим оркестратора',
+      orchOn: 'ВКЛ',
+      orchOff: 'ВЫКЛ',
+      orchScanMachine: 'Сканировать ПК',
+      orchScanning: 'Сканирование…',
+      orchZeroModelsWarn: 'Оркестратор включён, но выбрано 0 моделей. Включите хотя бы один CLI-агент или API-эндпоинт с моделями ниже.',
+      orchCliTitle: 'Установленные CLI-агенты',
+      orchAddCustomCli: '+ Добавить CLI',
+      orchCustomCliModalTitle: 'Добавить свой CLI-агент',
+      orchCommandLabel: 'Команда / путь к файлу',
+      orchArgsLabel: 'Шаблон аргументов (через пробел, доступны {prompt} и {model})',
+      orchModelsCsvLabel: 'Модели (через запятую, опционально)',
+      orchStdinTitle: 'Передавать промпт через STDIN',
+      orchStdinSub: 'Отправлять текст в stdin вместо аргумента {prompt}',
+      orchAddBtn: 'Добавить',
+      orchNoHarnesses: 'CLI-агенты пока не найдены. Нажмите «Сканировать ПК» для поиска установленных утилит.',
+      orchDetected: 'Найден',
+      orchNotFound: 'Не найден',
+      orchCustomBadge: 'Свой',
+      orchProvidersLabel: 'Провайдеры',
+      orchAllowedModelsLabel: 'Разрешённые модели',
+      orchFilterModelsPlaceholder: 'Фильтр моделей…',
+      orchSelectAll: 'Выбрать все',
+      orchClearSel: 'Сбросить',
+      orchNoModels: 'Модели не обнаружены',
+      orchDefaultModelLabel: 'Модель по умолчанию',
+      orchAutoModel: 'Авто (первая из разрешённых)',
+      orchRoleLabel: 'Роль',
+      role_fast: 'Быстрая',
+      role_coding: 'Код',
+      role_review: 'Ревью',
+      role_reasoning: 'Рассуждения',
+      orchDelete: 'Удалить',
+      orchApiTitle: 'Пользовательские API-эндпоинты',
+      orchAddEndpointTitle: 'Добавить OpenAI-совместимый API',
+      orchEditEndpointTitle: 'Редактировать API-эндпоинт',
+      orchCancelEdit: 'Отмена',
+      orchNameLabel: 'Название',
+      orchBaseUrlLabel: 'Base URL',
+      orchApiKeyLabel: 'API-ключ (опционально для localhost)',
+      orchApiKeyKeepHint: 'Оставьте пустым, чтобы сохранить текущий ключ',
+      orchFetchModels: 'Загрузить модели (GET /models)',
+      orchFetching: 'Загрузка…',
+      orchTestEndpoint: 'Тест',
+      orchTesting: 'Проверка…',
+      orchSaveEndpoint: 'Сохранить',
+      orchEdit: 'Изменить',
+      orchNoEndpoints: 'Пользовательские API-эндпоинты ещё не добавлены.',
+      orchUntested: 'Не проверен',
+      orchTestFail: 'Ошибка',
+      orchRunsTitle: 'Монитор субагентов',
+      orchClearFinished: 'Очистить завершённые',
+      orchNoRuns: 'Запусков субагентов пока нет. Отправляйте задачи через MCP orchestrator_dispatch.',
+      orchCancelRun: 'Отменить',
+      orchOutputShow: 'Показать вывод',
+      orchOutputHide: 'Скрыть вывод',
+      orchNoOutputYet: '(вывода пока нет)',
+      run_queued: 'В ОЧЕРЕДИ',
+      run_running: 'ВЫПОЛНЯЕТСЯ',
+      run_succeeded: 'ГОТОВО',
+      run_failed: 'ОШИБКА',
+      run_timed_out: 'ТАЙМАУТ',
+      run_cancelled: 'ОТМЕНЁН',
+      toastCliRequired: 'Укажите название и команду',
+      toastApiRequired: 'Укажите название и Base URL'
     }
   };
 
@@ -1279,6 +1973,17 @@
   let revealToken = false;
   let qrMode = 'url';
   let toastTimer = null;
+  let lastOrchToastSeq = 0;
+
+  // Orchestrator client-side UI state preserved across state pushes
+  const openHarnesses = new Set();
+  const openEndpoints = new Set();
+  const openRuns = new Set();
+  const harnessFilters = {};
+  let formSelectedModels = new Set();
+  let formAvailableModels = [];
+  let lastFetchedModelsJson = '[]';
+  let apiKeyVisible = false;
 
   function t(key) {
     const dict = I18N[currentLang] || I18N.en;
@@ -1353,6 +2058,7 @@
       b.classList.toggle('active', b.dataset.tab === tab);
     });
     document.getElementById('view-dashboard').classList.toggle('active', tab === 'dashboard');
+    document.getElementById('view-orchestrator').classList.toggle('active', tab === 'orchestrator');
     document.getElementById('view-logs').classList.toggle('active', tab === 'logs');
     if (tab === 'logs') {
       const list = document.getElementById('logsList');
@@ -1493,10 +2199,715 @@
   }
 
   function escapeHtml(str) {
-    return str
+    return String(str == null ? '' : str)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
+  }
+
+  function escapeAttr(str) {
+    return escapeHtml(str).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function formatOrchSummary(harnesses, endpoints, models) {
+    if (currentLang === 'ru') {
+      const hWord = ruPlural(harnesses, 'CLI-агент', 'CLI-агента', 'CLI-агентов');
+      const eWord = ruPlural(endpoints, 'API', 'API', 'API');
+      const mWord = ruPlural(models, 'модель', 'модели', 'моделей');
+      return `${harnesses} ${hWord} · ${endpoints} ${eWord} · ${models} ${mWord}`;
+    }
+    const hWord = harnesses === 1 ? 'harness' : 'harnesses';
+    const eWord = endpoints === 1 ? 'API' : 'APIs';
+    const mWord = models === 1 ? 'model' : 'models';
+    return `${harnesses} ${hWord} · ${endpoints} ${eWord} · ${models} ${mWord}`;
+  }
+
+  function formatElapsedMs(ms) {
+    if (ms == null || ms < 0) return '0ms';
+    if (ms < 1000) return ms + 'ms';
+    const secs = ms / 1000;
+    if (secs < 60) return secs.toFixed(1) + 's';
+    const m = Math.floor(secs / 60);
+    const s = Math.floor(secs % 60);
+    return `${m}m ${s}s`;
+  }
+
+  function unionModels(discovered, allowed) {
+    const out = [];
+    const seen = new Set();
+    for (const m of (discovered || [])) {
+      if (m && !seen.has(m)) { seen.add(m); out.push(m); }
+    }
+    for (const m of (allowed || [])) {
+      if (m && !seen.has(m)) { seen.add(m); out.push(m); }
+    }
+    return out;
+  }
+
+  function effectiveModelCount(item) {
+    if (!item || !item.enabled) return 0;
+    if (item.allowed_models && item.allowed_models.length) return item.allowed_models.length;
+    if (item.discovered_models && item.discovered_models.length) return item.discovered_models.length;
+    if (item.default_model) return 1;
+    return 0;
+  }
+
+  function roleOptionsHtml(selectedRole) {
+    const roles = ['fast', 'coding', 'review', 'reasoning'];
+    return roles.map(r =>
+      `<option value="${r}" ${selectedRole === r ? 'selected' : ''}>${escapeHtml(t('role_' + r))}</option>`
+    ).join('');
+  }
+
+  // --- CLI Harnesses actions ---
+
+  function findHarness(id) {
+    return state && state.orchestrator && state.orchestrator.cli_harnesses
+      ? state.orchestrator.cli_harnesses.find(h => h.id === id)
+      : null;
+  }
+
+  function sendHarnessUpdate(h, overrides) {
+    if (!h) return;
+    const next = Object.assign({
+      id: h.id,
+      enabled: !!h.enabled,
+      allowed_models: (h.allowed_models || []).slice(),
+      default_model: h.default_model || null,
+      role: h.role || 'coding'
+    }, overrides || {});
+    send(Object.assign({ cmd: 'update_harness' }, next));
+  }
+
+  function toggleHarnessOpen(id) {
+    if (openHarnesses.has(id)) openHarnesses.delete(id);
+    else openHarnesses.add(id);
+    if (state) renderHarnessesList(state.orchestrator);
+  }
+
+  function toggleHarnessEnabled(id, enabled) {
+    const h = findHarness(id);
+    sendHarnessUpdate(h, { enabled: !!enabled });
+  }
+
+  function toggleHarnessModel(id, model, checked) {
+    const h = findHarness(id);
+    if (!h) return;
+    const set = new Set(h.allowed_models || []);
+    if (checked) set.add(model);
+    else set.delete(model);
+    const allowed = Array.from(set);
+    let defModel = h.default_model || null;
+    if (defModel && allowed.length && !set.has(defModel)) {
+      defModel = allowed[0];
+    }
+    sendHarnessUpdate(h, { allowed_models: allowed, default_model: defModel });
+  }
+
+  function setHarnessModelsAll(id, selectAll) {
+    const h = findHarness(id);
+    if (!h) return;
+    const all = unionModels(h.discovered_models, h.allowed_models);
+    const allowed = selectAll ? all : [];
+    const defModel = selectAll ? (h.default_model || all[0] || null) : null;
+    sendHarnessUpdate(h, { allowed_models: allowed, default_model: defModel });
+  }
+
+  function onHarnessFilterInput(id, value) {
+    harnessFilters[id] = value || '';
+    const box = document.getElementById('h-models-' + encodeURIComponent(id));
+    if (!box) return;
+    const q = harnessFilters[id].trim().toLowerCase();
+    box.querySelectorAll('.model-chip').forEach(chip => {
+      const m = (chip.dataset.model || '').toLowerCase();
+      chip.classList.toggle('hidden', !!q && !m.includes(q));
+    });
+  }
+
+  function setHarnessDefaultModel(id, model) {
+    const h = findHarness(id);
+    sendHarnessUpdate(h, { default_model: model || null });
+  }
+
+  function setHarnessRole(id, role) {
+    const h = findHarness(id);
+    sendHarnessUpdate(h, { role });
+  }
+
+  function deleteCustomHarness(id) {
+    send({ cmd: 'delete_custom_harness', id });
+  }
+
+  function openCustomCliModal() {
+    document.getElementById('cliName').value = '';
+    document.getElementById('cliCommand').value = '';
+    document.getElementById('cliArgs').value = '';
+    document.getElementById('cliModels').value = '';
+    document.getElementById('cliRole').value = 'coding';
+    document.getElementById('cliStdin').checked = false;
+    document.getElementById('customCliModal').classList.remove('hidden');
+  }
+
+  function closeCustomCliModal() {
+    document.getElementById('customCliModal').classList.add('hidden');
+  }
+
+  function submitCustomCli() {
+    const name = document.getElementById('cliName').value.trim();
+    const command = document.getElementById('cliCommand').value.trim();
+    if (!name || !command) {
+      showToast(t('toastCliRequired'));
+      return;
+    }
+    const argsRaw = document.getElementById('cliArgs').value.trim();
+    const args_template = argsRaw ? argsRaw.split(/\s+/).filter(Boolean) : [];
+    const modelsRaw = document.getElementById('cliModels').value.trim();
+    const models = modelsRaw ? modelsRaw.split(/[,\n]+/).map(s => s.trim()).filter(Boolean) : [];
+    const role = document.getElementById('cliRole').value || 'coding';
+    const prompt_via_stdin = !!document.getElementById('cliStdin').checked;
+    send({
+      cmd: 'add_custom_harness',
+      name,
+      command,
+      args_template,
+      models,
+      role,
+      prompt_via_stdin
+    });
+    closeCustomCliModal();
+  }
+
+  // --- API Endpoints actions ---
+
+  function findEndpoint(id) {
+    return state && state.orchestrator && state.orchestrator.api_endpoints
+      ? state.orchestrator.api_endpoints.find(e => e.id === id)
+      : null;
+  }
+
+  function toggleApiKeyVis() {
+    apiKeyVisible = !apiKeyVisible;
+    const inp = document.getElementById('apiKey');
+    const btn = document.getElementById('btnToggleApiKey');
+    inp.type = apiKeyVisible ? 'text' : 'password';
+    btn.textContent = apiKeyVisible ? t('hide') : t('reveal');
+  }
+
+  function renderFormModelsBox() {
+    const wrap = document.getElementById('apiFetchedModelsWrap');
+    const box = document.getElementById('apiFormModelsBox');
+    const defSelect = document.getElementById('apiDefaultModel');
+    const prevDef = defSelect.value;
+
+    wrap.classList.toggle('hidden', formAvailableModels.length === 0);
+    box.innerHTML = formAvailableModels.map(m => {
+      const checked = formSelectedModels.has(m);
+      return `<label class="model-chip ${checked ? 'checked' : ''}" data-model="${escapeAttr(m)}">` +
+        `<input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleFormModel(${escapeAttr(JSON.stringify(m))}, this.checked)" />` +
+        `<span>${escapeHtml(m)}</span></label>`;
+    }).join('');
+
+    const allowedList = formAvailableModels.filter(m => formSelectedModels.has(m));
+    const opts = allowedList.length ? allowedList : formAvailableModels;
+    defSelect.innerHTML = `<option value="">${escapeHtml(t('orchAutoModel'))}</option>` +
+      opts.map(m => `<option value="${escapeAttr(m)}">${escapeHtml(m)}</option>`).join('');
+    if (prevDef && opts.includes(prevDef)) {
+      defSelect.value = prevDef;
+    } else if (opts.length) {
+      defSelect.value = opts[0];
+    }
+  }
+
+  function toggleFormModel(model, checked) {
+    if (checked) formSelectedModels.add(model);
+    else formSelectedModels.delete(model);
+    renderFormModelsBox();
+  }
+
+  function setFormModelsAll(selectAll) {
+    formSelectedModels = selectAll ? new Set(formAvailableModels) : new Set();
+    renderFormModelsBox();
+  }
+
+  function fetchFormEndpointModels() {
+    const idVal = document.getElementById('apiEditId').value.trim();
+    const base_url = document.getElementById('apiBaseUrl').value.trim();
+    const keyRaw = document.getElementById('apiKey').value.trim();
+    if (!base_url && !idVal) {
+      showToast(t('toastApiRequired'));
+      return;
+    }
+    send({
+      cmd: 'fetch_endpoint_models',
+      id: idVal || null,
+      base_url,
+      api_key: keyRaw ? keyRaw : null
+    });
+  }
+
+  function testEditedEndpoint() {
+    const idVal = document.getElementById('apiEditId').value.trim();
+    if (idVal) send({ cmd: 'test_api_endpoint', id: idVal });
+  }
+
+  function saveApiEndpointForm() {
+    const idVal = document.getElementById('apiEditId').value.trim();
+    const name = document.getElementById('apiName').value.trim();
+    const base_url = document.getElementById('apiBaseUrl').value.trim();
+    if (!name || !base_url) {
+      showToast(t('toastApiRequired'));
+      return;
+    }
+    const keyRaw = document.getElementById('apiKey').value.trim();
+    const role = document.getElementById('apiRole').value || 'coding';
+    const default_model = document.getElementById('apiDefaultModel').value || null;
+    const allowed_models = Array.from(formSelectedModels);
+    const existing = idVal ? findEndpoint(idVal) : null;
+    send({
+      cmd: 'upsert_api_endpoint',
+      id: idVal || null,
+      name,
+      base_url,
+      api_key: keyRaw ? keyRaw : null,
+      enabled: existing ? !!existing.enabled : true,
+      allowed_models,
+      default_model,
+      role
+    });
+    resetApiForm();
+  }
+
+  function editApiEndpoint(id) {
+    const ep = findEndpoint(id);
+    if (!ep) return;
+    document.getElementById('apiEditId').value = ep.id;
+    document.getElementById('apiName').value = ep.name || '';
+    document.getElementById('apiBaseUrl').value = ep.base_url || '';
+    const keyInput = document.getElementById('apiKey');
+    keyInput.value = '';
+    keyInput.placeholder = ep.has_api_key
+      ? `${ep.api_key_hint || '****'} — ${t('orchApiKeyKeepHint')}`
+      : 'sk-...';
+    document.getElementById('apiRole').value = ep.role || 'coding';
+    formAvailableModels = unionModels(ep.discovered_models, ep.allowed_models);
+    formSelectedModels = new Set(ep.allowed_models || []);
+    renderFormModelsBox();
+    if (ep.default_model) {
+      document.getElementById('apiDefaultModel').value = ep.default_model;
+    }
+    document.getElementById('apiFormHeading').textContent = t('orchEditEndpointTitle');
+    document.getElementById('btnApiFormReset').classList.remove('hidden');
+    document.getElementById('btnTestFormEndpoint').classList.remove('hidden');
+  }
+
+  function resetApiForm() {
+    document.getElementById('apiEditId').value = '';
+    document.getElementById('apiName').value = '';
+    document.getElementById('apiBaseUrl').value = '';
+    const keyInput = document.getElementById('apiKey');
+    keyInput.value = '';
+    keyInput.placeholder = 'sk-...';
+    document.getElementById('apiRole').value = 'coding';
+    formAvailableModels = [];
+    formSelectedModels = new Set();
+    renderFormModelsBox();
+    document.getElementById('apiFormHeading').textContent = t('orchAddEndpointTitle');
+    document.getElementById('btnApiFormReset').classList.add('hidden');
+    document.getElementById('btnTestFormEndpoint').classList.add('hidden');
+  }
+
+  function sendEndpointUpdate(ep, overrides) {
+    if (!ep) return;
+    const next = Object.assign({
+      id: ep.id,
+      name: ep.name,
+      base_url: ep.base_url,
+      api_key: null,
+      enabled: !!ep.enabled,
+      allowed_models: (ep.allowed_models || []).slice(),
+      default_model: ep.default_model || null,
+      role: ep.role || 'coding'
+    }, overrides || {});
+    send(Object.assign({ cmd: 'upsert_api_endpoint' }, next));
+  }
+
+  function toggleEndpointOpen(id) {
+    if (openEndpoints.has(id)) openEndpoints.delete(id);
+    else openEndpoints.add(id);
+    if (state) renderEndpointsList(state);
+  }
+
+  function toggleEndpointEnabled(id, enabled) {
+    sendEndpointUpdate(findEndpoint(id), { enabled: !!enabled });
+  }
+
+  function toggleEndpointModel(id, model, checked) {
+    const ep = findEndpoint(id);
+    if (!ep) return;
+    const set = new Set(ep.allowed_models || []);
+    if (checked) set.add(model);
+    else set.delete(model);
+    const allowed = Array.from(set);
+    let defModel = ep.default_model || null;
+    if (defModel && allowed.length && !set.has(defModel)) {
+      defModel = allowed[0];
+    }
+    sendEndpointUpdate(ep, { allowed_models: allowed, default_model: defModel });
+  }
+
+  function setEndpointModelsAll(id, selectAll) {
+    const ep = findEndpoint(id);
+    if (!ep) return;
+    const all = unionModels(ep.discovered_models, ep.allowed_models);
+    const allowed = selectAll ? all : [];
+    const defModel = selectAll ? (ep.default_model || all[0] || null) : null;
+    sendEndpointUpdate(ep, { allowed_models: allowed, default_model: defModel });
+  }
+
+  function setEndpointDefaultModel(id, model) {
+    sendEndpointUpdate(findEndpoint(id), { default_model: model || null });
+  }
+
+  function setEndpointRole(id, role) {
+    sendEndpointUpdate(findEndpoint(id), { role });
+  }
+
+  function fetchSavedEndpointModels(id) {
+    send({ cmd: 'fetch_endpoint_models', id, base_url: '', api_key: null });
+  }
+
+  function testSavedEndpoint(id) {
+    send({ cmd: 'test_api_endpoint', id });
+  }
+
+  function deleteSavedEndpoint(id) {
+    if (document.getElementById('apiEditId').value === id) resetApiForm();
+    send({ cmd: 'delete_api_endpoint', id });
+  }
+
+  // --- Subagent Monitor actions ---
+
+  function toggleRunOpen(runId) {
+    if (openRuns.has(runId)) openRuns.delete(runId);
+    else openRuns.add(runId);
+    if (state) renderRunsList(state.orchestrator_runs || []);
+  }
+
+  function cancelSubagent(runId) {
+    send({ cmd: 'cancel_subagent', run_id: runId });
+  }
+
+  // --- Orchestrator renderers ---
+
+  function renderHarnessesList(orch) {
+    const listEl = document.getElementById('orchHarnessesList');
+    const harnesses = (orch && orch.cli_harnesses) ? orch.cli_harnesses : [];
+    document.getElementById('orchCliCountBadge').textContent = String(harnesses.length);
+
+    if (!harnesses.length) {
+      listEl.innerHTML = `<div class="empty-state">${escapeHtml(t('orchNoHarnesses'))}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = harnesses.map(h => {
+      const isOpen = openHarnesses.has(h.id);
+      const idJson = escapeAttr(JSON.stringify(h.id));
+      const models = unionModels(h.discovered_models, h.allowed_models);
+      const allowedSet = new Set(h.allowed_models || []);
+      const filterVal = harnessFilters[h.id] || '';
+      const filterQ = filterVal.trim().toLowerCase();
+      const providers = h.providers || [];
+      const badgeClass = h.detected ? 'brand-tag online' : 'brand-tag';
+      const badgeText = h.is_custom
+        ? t('orchCustomBadge')
+        : (h.detected ? (h.version ? h.version : t('orchDetected')) : t('orchNotFound'));
+      const modelCountTag = models.length
+        ? `${allowedSet.size}/${models.length}`
+        : '';
+
+      const defOpts = `<option value="">${escapeHtml(t('orchAutoModel'))}</option>` +
+        models.map(m =>
+          `<option value="${escapeAttr(m)}" ${h.default_model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`
+        ).join('');
+
+      const providersHtml = providers.length
+        ? `<div class="field-group" style="margin-top:0; margin-bottom:10px;">
+            <span class="field-label">${escapeHtml(t('orchProvidersLabel'))}</span>
+            <div class="chip-row">${providers.map(p => `<span class="provider-chip">${escapeHtml(p)}</span>`).join('')}</div>
+          </div>`
+        : '';
+
+      const modelsHtml = models.length
+        ? `<div class="model-toolbar">
+            <span class="field-label">${escapeHtml(t('orchAllowedModelsLabel'))} (${allowedSet.size}/${models.length})</span>
+            <div class="input-row">
+              <input class="input model-filter" type="text" value="${escapeAttr(filterVal)}"
+                placeholder="${escapeAttr(t('orchFilterModelsPlaceholder'))}"
+                oninput="onHarnessFilterInput(${idJson}, this.value)" />
+              <button type="button" class="btn btn-outlined btn-sm" onclick="setHarnessModelsAll(${idJson}, true)">${escapeHtml(t('orchSelectAll'))}</button>
+              <button type="button" class="btn btn-outlined btn-sm" onclick="setHarnessModelsAll(${idJson}, false)">${escapeHtml(t('orchClearSel'))}</button>
+            </div>
+          </div>
+          <div id="h-models-${encodeURIComponent(h.id)}" class="model-chips-box">
+            ${models.map(m => {
+              const checked = allowedSet.has(m);
+              const hiddenCls = (filterQ && !m.toLowerCase().includes(filterQ)) ? ' hidden' : '';
+              return `<label class="model-chip ${checked ? 'checked' : ''}${hiddenCls}" data-model="${escapeAttr(m)}">` +
+                `<input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleHarnessModel(${idJson}, ${escapeAttr(JSON.stringify(m))}, this.checked)" />` +
+                `<span>${escapeHtml(m)}</span></label>`;
+            }).join('')}
+          </div>`
+        : `<div class="toggle-sub">${escapeHtml(t('orchNoModels'))}</div>`;
+
+      return `<div class="acc-item ${isOpen ? 'open' : ''} ${h.enabled ? 'enabled' : ''} ${h.detected ? '' : 'undetected'}">
+        <div class="acc-head" onclick="toggleHarnessOpen(${idJson})">
+          <div class="acc-head-left">
+            <span class="acc-chevron">&#9656;</span>
+            <div class="acc-title-wrap">
+              <div class="acc-title-line">
+                <span class="acc-name">${escapeHtml(h.name || h.id)}</span>
+                <span class="${badgeClass}">${escapeHtml(badgeText)}</span>
+                <span class="role-badge">${escapeHtml(t('role_' + (h.role || 'coding')))}</span>
+                ${modelCountTag ? `<span class="provider-chip">${escapeHtml(modelCountTag)}</span>` : ''}
+              </div>
+              <div class="acc-sub">${escapeHtml(h.command || h.id)}</div>
+            </div>
+          </div>
+          <div class="acc-head-right" onclick="event.stopPropagation()">
+            ${h.is_custom ? `<button type="button" class="btn btn-danger btn-sm" onclick="deleteCustomHarness(${idJson})">${escapeHtml(t('orchDelete'))}</button>` : ''}
+            <label class="switch">
+              <input type="checkbox" ${h.enabled ? 'checked' : ''} onchange="toggleHarnessEnabled(${idJson}, this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+        <div class="acc-body">
+          ${providersHtml}
+          ${modelsHtml}
+          <div class="controls-grid">
+            <div class="field-group" style="margin-top:0;">
+              <span class="field-label">${escapeHtml(t('orchDefaultModelLabel'))}</span>
+              <select class="select-input" onchange="setHarnessDefaultModel(${idJson}, this.value)">${defOpts}</select>
+            </div>
+            <div class="field-group" style="margin-top:0;">
+              <span class="field-label">${escapeHtml(t('orchRoleLabel'))}</span>
+              <select class="select-input" onchange="setHarnessRole(${idJson}, this.value)">${roleOptionsHtml(h.role || 'coding')}</select>
+            </div>
+          </div>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function renderEndpointsList(next) {
+    const listEl = document.getElementById('orchEndpointsList');
+    const endpoints = (next.orchestrator && next.orchestrator.api_endpoints) ? next.orchestrator.api_endpoints : [];
+    document.getElementById('orchApiCountBadge').textContent = String(endpoints.length);
+
+    if (!endpoints.length) {
+      listEl.innerHTML = `<div class="empty-state">${escapeHtml(t('orchNoEndpoints'))}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = endpoints.map(ep => {
+      const isOpen = openEndpoints.has(ep.id);
+      const idJson = escapeAttr(JSON.stringify(ep.id));
+      const models = unionModels(ep.discovered_models, ep.allowed_models);
+      const allowedSet = new Set(ep.allowed_models || []);
+      const isTesting = next.orchestrator_testing_endpoint === ep.id;
+
+      let statusPill = `<span class="brand-tag">${escapeHtml(t('orchUntested'))}</span>`;
+      if (ep.last_test_ok === true) {
+        const ms = ep.last_test_latency_ms != null ? ` · ${ep.last_test_latency_ms}ms` : '';
+        statusPill = `<span class="brand-tag online">OK${escapeHtml(ms)}</span>`;
+      } else if (ep.last_test_ok === false) {
+        statusPill = `<span class="status-pill error" title="${escapeAttr(ep.last_error || '')}">${escapeHtml(t('orchTestFail'))}</span>`;
+      }
+
+      const defOpts = `<option value="">${escapeHtml(t('orchAutoModel'))}</option>` +
+        models.map(m =>
+          `<option value="${escapeAttr(m)}" ${ep.default_model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`
+        ).join('');
+
+      const modelsHtml = models.length
+        ? `<div class="model-toolbar">
+            <span class="field-label">${escapeHtml(t('orchAllowedModelsLabel'))} (${allowedSet.size}/${models.length})</span>
+            <div class="input-row">
+              <button type="button" class="btn btn-outlined btn-sm" onclick="setEndpointModelsAll(${idJson}, true)">${escapeHtml(t('orchSelectAll'))}</button>
+              <button type="button" class="btn btn-outlined btn-sm" onclick="setEndpointModelsAll(${idJson}, false)">${escapeHtml(t('orchClearSel'))}</button>
+            </div>
+          </div>
+          <div class="model-chips-box">
+            ${models.map(m => {
+              const checked = allowedSet.has(m);
+              return `<label class="model-chip ${checked ? 'checked' : ''}">` +
+                `<input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleEndpointModel(${idJson}, ${escapeAttr(JSON.stringify(m))}, this.checked)" />` +
+                `<span>${escapeHtml(m)}</span></label>`;
+            }).join('')}
+          </div>`
+        : `<div class="toggle-sub">${escapeHtml(t('orchNoModels'))}</div>`;
+
+      const errHtml = ep.last_error
+        ? `<div class="run-error" style="margin-bottom:8px;">${escapeHtml(ep.last_error)}</div>`
+        : '';
+
+      return `<div class="acc-item ${isOpen ? 'open' : ''} ${ep.enabled ? 'enabled' : ''}">
+        <div class="acc-head" onclick="toggleEndpointOpen(${idJson})">
+          <div class="acc-head-left">
+            <span class="acc-chevron">&#9656;</span>
+            <div class="acc-title-wrap">
+              <div class="acc-title-line">
+                <span class="acc-name">${escapeHtml(ep.name || ep.id)}</span>
+                ${statusPill}
+                <span class="role-badge">${escapeHtml(t('role_' + (ep.role || 'coding')))}</span>
+                ${ep.api_key_hint ? `<span class="provider-chip">${escapeHtml(ep.api_key_hint)}</span>` : ''}
+              </div>
+              <div class="acc-sub">${escapeHtml(ep.base_url)}</div>
+            </div>
+          </div>
+          <div class="acc-head-right" onclick="event.stopPropagation()">
+            <button type="button" class="btn btn-outlined btn-sm" ${isTesting ? 'disabled' : ''} onclick="testSavedEndpoint(${idJson})">${escapeHtml(isTesting ? t('orchTesting') : t('orchTestEndpoint'))}</button>
+            <button type="button" class="btn btn-outlined btn-sm" onclick="editApiEndpoint(${idJson})">${escapeHtml(t('orchEdit'))}</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="deleteSavedEndpoint(${idJson})">${escapeHtml(t('orchDelete'))}</button>
+            <label class="switch">
+              <input type="checkbox" ${ep.enabled ? 'checked' : ''} onchange="toggleEndpointEnabled(${idJson}, this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+        <div class="acc-body">
+          ${errHtml}
+          <div class="input-row" style="margin-bottom:10px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-outlined btn-sm" ${next.orchestrator_fetching_models ? 'disabled' : ''} onclick="fetchSavedEndpointModels(${idJson})">${escapeHtml(next.orchestrator_fetching_models ? t('orchFetching') : t('orchFetchModels'))}</button>
+          </div>
+          ${modelsHtml}
+          <div class="controls-grid">
+            <div class="field-group" style="margin-top:0;">
+              <span class="field-label">${escapeHtml(t('orchDefaultModelLabel'))}</span>
+              <select class="select-input" onchange="setEndpointDefaultModel(${idJson}, this.value)">${defOpts}</select>
+            </div>
+            <div class="field-group" style="margin-top:0;">
+              <span class="field-label">${escapeHtml(t('orchRoleLabel'))}</span>
+              <select class="select-input" onchange="setEndpointRole(${idJson}, this.value)">${roleOptionsHtml(ep.role || 'coding')}</select>
+            </div>
+          </div>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function renderRunsList(runs) {
+    const listEl = document.getElementById('orchRunsList');
+    document.getElementById('orchRunsCountBadge').textContent = String(runs.length);
+
+    const hasFinished = runs.some(r => r.status !== 'running' && r.status !== 'queued');
+    document.getElementById('btnClearFinishedRuns').disabled = !hasFinished;
+
+    if (!runs.length) {
+      listEl.innerHTML = `<div class="empty-state">${escapeHtml(t('orchNoRuns'))}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = runs.map(r => {
+      const idJson = escapeAttr(JSON.stringify(r.run_id));
+      const isActive = r.status === 'running' || r.status === 'queued';
+      const isExpanded = openRuns.has(r.run_id);
+      const targetModel = r.model ? `${r.target_id} / ${r.model}` : r.target_id;
+      const statusLabel = t('run_' + r.status) || String(r.status || '').toUpperCase();
+      return `<div class="run-card">
+        <div class="run-top">
+          <div class="run-meta">
+            <span class="status-pill ${escapeAttr(r.status)}">${escapeHtml(statusLabel)}</span>
+            <span class="brand-tag">${escapeHtml(targetModel)}</span>
+            <span class="role-badge">${escapeHtml(t('role_' + (r.role || 'coding')))}</span>
+            <span class="provider-chip">${escapeHtml(formatElapsedMs(r.elapsed_ms))}</span>
+          </div>
+          <div class="input-row">
+            <button type="button" class="btn btn-outlined btn-sm" onclick="toggleRunOpen(${idJson})">${escapeHtml(isExpanded ? t('orchOutputHide') : t('orchOutputShow'))}</button>
+            ${isActive ? `<button type="button" class="btn btn-danger btn-sm" onclick="cancelSubagent(${idJson})">${escapeHtml(t('orchCancelRun'))}</button>` : ''}
+          </div>
+        </div>
+        <div class="run-prompt">${escapeHtml(r.prompt_summary || r.run_id)}</div>
+        ${r.error ? `<div class="run-error">${escapeHtml(r.error)}</div>` : ''}
+        ${isExpanded ? `<div class="run-output">${escapeHtml(r.output_preview || t('orchNoOutputYet'))}</div>` : ''}
+      </div>`;
+    }).join('');
+  }
+
+  function renderOrchestrator(next) {
+    const orch = next.orchestrator || { enabled: false, cli_harnesses: [], api_endpoints: [] };
+    const runs = next.orchestrator_runs || [];
+    const harnesses = orch.cli_harnesses || [];
+    const endpoints = orch.api_endpoints || [];
+
+    const enabledHarnesses = harnesses.filter(h => h.enabled && (h.detected || h.is_custom));
+    const enabledEndpoints = endpoints.filter(e => e.enabled);
+    const totalModels =
+      enabledHarnesses.reduce((acc, h) => acc + effectiveModelCount(h), 0) +
+      enabledEndpoints.reduce((acc, e) => acc + effectiveModelCount(e), 0);
+    const runningCount = runs.filter(r => r.status === 'running' || r.status === 'queued').length;
+
+    // Nav tab badge
+    const tabBadge = document.getElementById('orchTabBadge');
+    if (!orch.enabled) {
+      tabBadge.textContent = t('orchOff');
+    } else if (runningCount > 0) {
+      tabBadge.textContent = `⚡${runningCount}`;
+    } else {
+      tabBadge.textContent = String(totalModels);
+    }
+
+    // Master Hero Card
+    const statusPill = document.getElementById('orchStatusPill');
+    statusPill.className = 'status-pill ' + (orch.enabled ? 'online' : 'stopped');
+    statusPill.textContent = orch.enabled ? t('orchOn') : t('orchOff');
+
+    const masterLabel = document.getElementById('orchMasterLabel');
+    masterLabel.textContent = orch.enabled ? t('orchOn') : t('orchOff');
+    masterLabel.classList.toggle('on', !!orch.enabled);
+
+    document.getElementById('chkOrchEnabled').checked = !!orch.enabled;
+    document.getElementById('orchHeroSummary').textContent =
+      formatOrchSummary(enabledHarnesses.length, enabledEndpoints.length, totalModels);
+
+    const scanBtn = document.getElementById('btnScanMachine');
+    scanBtn.disabled = !!next.orchestrator_scanning;
+    scanBtn.textContent = next.orchestrator_scanning ? t('orchScanning') : t('orchScanMachine');
+
+    document.getElementById('orchZeroModelsBanner')
+      .classList.toggle('hidden', !(orch.enabled && totalModels === 0));
+
+    // Fetch button state on Add Endpoint form
+    const fetchFormBtn = document.getElementById('btnFetchFormModels');
+    fetchFormBtn.disabled = !!next.orchestrator_fetching_models;
+    fetchFormBtn.textContent = next.orchestrator_fetching_models ? t('orchFetching') : t('orchFetchModels');
+
+    // Sync newly fetched preview models into the Add Endpoint form
+    const fetched = next.orchestrator_fetched_models || [];
+    const fetchedJson = JSON.stringify(fetched);
+    if (fetchedJson !== lastFetchedModelsJson) {
+      lastFetchedModelsJson = fetchedJson;
+      if (fetched.length > 0 && !document.getElementById('apiEditId').value) {
+        formAvailableModels = fetched.slice();
+        formSelectedModels = new Set(fetched);
+        renderFormModelsBox();
+      }
+    }
+
+    // Avoid destroying focused filter input inside harnesses list
+    const activeEl = document.activeElement;
+    const isFilterFocused = activeEl && activeEl.classList && activeEl.classList.contains('model-filter');
+    if (!isFilterFocused) {
+      renderHarnessesList(orch);
+    }
+    renderEndpointsList(next);
+    renderRunsList(runs);
+
+    // Surface controller-emitted orchestrator toasts
+    if (next.orchestrator_toast && next.orchestrator_toast_seq && next.orchestrator_toast_seq !== lastOrchToastSeq) {
+      lastOrchToastSeq = next.orchestrator_toast_seq;
+      showToast(next.orchestrator_toast);
+    }
   }
 
   function renderDynamicState(next) {
@@ -1641,6 +3052,9 @@
       `<span class="log-msg">${escapeHtml(l.message)}</span></div>`
     ).join('');
     if (atBottom) logsList.scrollTop = logsList.scrollHeight;
+
+    // Orchestrator
+    renderOrchestrator(next);
   }
 
   window.__rhmUpdateState = function(next) {
@@ -1654,7 +3068,10 @@
   };
 
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeQrModal();
+    if (e.key === 'Escape') {
+      closeQrModal();
+      closeCustomCliModal();
+    }
   });
 
   window.addEventListener('DOMContentLoaded', () => {

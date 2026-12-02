@@ -42,7 +42,7 @@ const READ_ONLY_ERROR: &str = "server is in read-only mode";
 const SHELL_DISABLED_ERROR: &str = "shell access is disabled on this node";
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -655,7 +655,7 @@ fn reap(job: Arc<Job>) {
     }
 }
 
-fn ensure_shell_allowed(policy: &NodePolicy) -> Result<(), String> {
+pub(crate) fn ensure_shell_allowed(policy: &NodePolicy) -> Result<(), String> {
     if policy.read_only {
         return Err(READ_ONLY_ERROR.to_string());
     }
@@ -679,7 +679,7 @@ fn required_job_id(args: &Value) -> Result<String, String> {
     }
 }
 
-fn resolve_cwd(policy: &NodePolicy, args: &Value) -> Result<PathBuf, String> {
+pub(crate) fn resolve_cwd(policy: &NodePolicy, args: &Value) -> Result<PathBuf, String> {
     let cwd = match args.get("cwd") {
         None | Some(Value::Null) => policy.workspace.clone(),
         Some(Value::String(raw)) if !raw.trim().is_empty() => policy.resolve_path(raw.trim()),
@@ -913,7 +913,7 @@ fn buffer_text(buffer: &Mutex<Vec<u8>>) -> String {
     sanitize_output(&String::from_utf8_lossy(bytes.as_slice()))
 }
 
-fn sanitize_output(text: &str) -> String {
+pub(crate) fn sanitize_output(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut output = String::with_capacity(text.len());
     let mut index = 0;

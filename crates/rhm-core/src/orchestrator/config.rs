@@ -1,0 +1,608 @@
+//! Configuration schema, atomic private persistence, secret masking, and URL
+//! validation for Orchestrator Mode.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::policy::default_config_dir;
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_MAX_PARALLEL_RUNS: usize = 4;
+pub const MAX_PARALLEL_RUNS_CAP: usize = 8;
+pub const DEFAULT_TIMEOUT_SEC: u64 = 180;
+pub const MIN_TIMEOUT_SEC: u64 = 5;
+pub const MAX_TIMEOUT_SEC_CAP: u64 = 900;
+
+fn default_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+
+fn default_max_parallel_runs() -> usize {
+    DEFAULT_MAX_PARALLEL_RUNS
+}
+
+fn default_timeout_sec() -> u64 {
+    DEFAULT_TIMEOUT_SEC
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Functional role assigned to a CLI harness or HTTP API endpoint for routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Fast,
+    #[default]
+    Coding,
+    Review,
+    Reasoning,
+}
+
+impl AgentRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Coding => "coding",
+            Self::Review => "review",
+            Self::Reasoning => "reasoning",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fast" => Some(Self::Fast),
+            "coding" => Some(Self::Coding),
+            "review" => Some(Self::Review),
+            "reasoning" => Some(Self::Reasoning),
+            _ => None,
+        }
+    }
+}
+
+/// Built-in or custom CLI coding harness kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliHarnessKind {
+    Agy,
+    Codex,
+    ClaudeCode,
+    Dsh,
+    OpenCode,
+    Omp,
+    Kimi,
+    Copilot,
+    Custom,
+}
+
+impl CliHarnessKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude_code",
+            Self::Dsh => "dsh",
+            Self::OpenCode => "open_code",
+            Self::Omp => "omp",
+            Self::Kimi => "kimi",
+            Self::Copilot => "copilot",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn default_id(&self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude",
+            Self::Dsh => "dsh",
+            Self::OpenCode => "opencode",
+            Self::Omp => "omp",
+            Self::Kimi => "kimi",
+            Self::Copilot => "copilot",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Agy => "Antigravity (agy)",
+            Self::Codex => "OpenAI Codex CLI",
+            Self::ClaudeCode => "Claude Code",
+            Self::Dsh => "DeepSeek Harness (dsh)",
+            Self::OpenCode => "OpenCode",
+            Self::Omp => "Oh My Pi (omp)",
+            Self::Kimi => "Kimi Code",
+            Self::Copilot => "GitHub Copilot CLI",
+            Self::Custom => "Custom CLI",
+        }
+    }
+}
+
+/// Configuration for a local CLI subagent harness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliHarnessConfig {
+    pub id: String,
+    pub name: String,
+    pub kind: CliHarnessKind,
+    #[serde(default)]
+    pub enabled: bool,
+    pub command: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub detected: bool,
+    #[serde(default)]
+    pub is_custom: bool,
+    #[serde(default)]
+    pub args_template: Vec<String>,
+    #[serde(default)]
+    pub prompt_via_stdin: bool,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub discovered_models: Vec<String>,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub role: AgentRole,
+    #[serde(default = "default_true")]
+    pub mutates_workspace: bool,
+}
+
+impl CliHarnessConfig {
+    /// Enforce `allowed_models` when configured (non-empty).
+    pub fn check_model_allowed(&self, requested: Option<&str>) -> Result<Option<String>, String> {
+        let candidate = requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.default_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| self.allowed_models.first().cloned());
+
+        if !self.allowed_models.is_empty() {
+            match &candidate {
+                Some(model) if self.allowed_models.iter().any(|m| m == model) => Ok(candidate),
+                Some(model) => Err(format!(
+                    "model '{model}' is not in allowed_models for harness '{}' (allowed: {})",
+                    self.id,
+                    self.allowed_models.join(", ")
+                )),
+                None => Err(format!(
+                    "harness '{}' requires a model from allowed_models ({})",
+                    self.id,
+                    self.allowed_models.join(", ")
+                )),
+            }
+        } else {
+            Ok(candidate)
+        }
+    }
+}
+
+/// Configuration for an OpenAI-compatible HTTP API endpoint.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiEndpointConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub discovered_models: Vec<String>,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub role: AgentRole,
+    #[serde(default)]
+    pub last_test_ok: Option<bool>,
+    #[serde(default)]
+    pub last_test_latency_ms: Option<u64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+impl fmt::Debug for ApiEndpointConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiEndpointConfig")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("enabled", &self.enabled)
+            .field("discovered_models", &self.discovered_models)
+            .field("allowed_models", &self.allowed_models)
+            .field("default_model", &self.default_model)
+            .field("role", &self.role)
+            .field("last_test_ok", &self.last_test_ok)
+            .field("last_test_latency_ms", &self.last_test_latency_ms)
+            .field("last_error", &self.last_error)
+            .finish()
+    }
+}
+
+impl ApiEndpointConfig {
+    pub fn has_api_key(&self) -> bool {
+        self.api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+    }
+
+    /// Masked hint for UI display (never returns the full key).
+    pub fn api_key_hint(&self) -> Option<String> {
+        let key = self.api_key.as_deref()?.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let chars: Vec<char> = key.chars().collect();
+        if chars.len() <= 8 {
+            return Some("****".to_string());
+        }
+        let prefix: String = chars.iter().take(3).collect();
+        let suffix: String = chars.iter().skip(chars.len() - 4).collect();
+        Some(format!("{prefix}...{suffix}"))
+    }
+
+    pub fn to_snapshot(&self) -> ApiEndpointSnapshot {
+        ApiEndpointSnapshot {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            base_url: self.base_url.clone(),
+            has_api_key: self.has_api_key(),
+            api_key_hint: self.api_key_hint(),
+            enabled: self.enabled,
+            discovered_models: self.discovered_models.clone(),
+            allowed_models: self.allowed_models.clone(),
+            default_model: self.default_model.clone(),
+            role: self.role,
+            last_test_ok: self.last_test_ok,
+            last_test_latency_ms: self.last_test_latency_ms,
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    /// Resolve and validate the model for an HTTP endpoint call.
+    pub fn resolve_model(&self, requested: Option<&str>) -> Result<String, String> {
+        let candidate = requested
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.default_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| self.allowed_models.first().cloned())
+            .or_else(|| self.discovered_models.first().cloned());
+
+        let Some(model) = candidate else {
+            return Err(format!(
+                "no model specified and no default/discovered model configured for endpoint '{}'",
+                self.id
+            ));
+        };
+
+        if !self.allowed_models.is_empty() && !self.allowed_models.iter().any(|m| m == &model) {
+            return Err(format!(
+                "model '{model}' is not in allowed_models for endpoint '{}' (allowed: {})",
+                self.id,
+                self.allowed_models.join(", ")
+            ));
+        }
+        Ok(model)
+    }
+}
+
+/// Sanitized API endpoint view safe to expose over MCP or IPC (never includes raw `api_key`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiEndpointSnapshot {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    pub enabled: bool,
+    pub discovered_models: Vec<String>,
+    pub allowed_models: Vec<String>,
+    pub default_model: Option<String>,
+    pub role: AgentRole,
+    pub last_test_ok: Option<bool>,
+    pub last_test_latency_ms: Option<u64>,
+    pub last_error: Option<String>,
+}
+
+/// Persisted Orchestrator Mode configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrchestratorConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_max_parallel_runs")]
+    pub max_parallel_runs: usize,
+    #[serde(default = "default_timeout_sec")]
+    pub default_timeout_sec: u64,
+    #[serde(default)]
+    pub custom_instructions: Option<String>,
+    #[serde(default)]
+    pub cli_harnesses: Vec<CliHarnessConfig>,
+    #[serde(default)]
+    pub api_endpoints: Vec<ApiEndpointConfig>,
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            enabled: false,
+            max_parallel_runs: DEFAULT_MAX_PARALLEL_RUNS,
+            default_timeout_sec: DEFAULT_TIMEOUT_SEC,
+            custom_instructions: None,
+            cli_harnesses: Vec::new(),
+            api_endpoints: Vec::new(),
+        }
+    }
+}
+
+impl OrchestratorConfig {
+    pub fn normalize(&mut self) {
+        if self.schema_version == 0 {
+            self.schema_version = CONFIG_SCHEMA_VERSION;
+        }
+        self.max_parallel_runs = self.max_parallel_runs.clamp(1, MAX_PARALLEL_RUNS_CAP);
+        self.default_timeout_sec = self
+            .default_timeout_sec
+            .clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
+        if let Some(instructions) = &self.custom_instructions {
+            if instructions.trim().is_empty() {
+                self.custom_instructions = None;
+            }
+        }
+    }
+
+    pub fn to_sanitized_snapshot(&self, state_revision: u64) -> SanitizedOrchestratorSnapshot {
+        SanitizedOrchestratorSnapshot {
+            schema_version: self.schema_version,
+            enabled: self.enabled,
+            max_parallel_runs: self.max_parallel_runs,
+            default_timeout_sec: self.default_timeout_sec,
+            custom_instructions: self.custom_instructions.clone(),
+            cli_harnesses: self.cli_harnesses.clone(),
+            api_endpoints: self
+                .api_endpoints
+                .iter()
+                .map(ApiEndpointConfig::to_snapshot)
+                .collect(),
+            state_revision,
+        }
+    }
+}
+
+/// Sanitized full snapshot safe for UI, MCP, and logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SanitizedOrchestratorSnapshot {
+    pub schema_version: u32,
+    pub enabled: bool,
+    pub max_parallel_runs: usize,
+    pub default_timeout_sec: u64,
+    pub custom_instructions: Option<String>,
+    pub cli_harnesses: Vec<CliHarnessConfig>,
+    pub api_endpoints: Vec<ApiEndpointSnapshot>,
+    pub state_revision: u64,
+}
+
+/// Default path for `orchestrator.json`.
+pub fn default_orchestrator_config_path() -> PathBuf {
+    default_config_dir().join("orchestrator.json")
+}
+
+/// Load configuration from `path`. Missing file yields default config.
+pub fn load_config_from(path: &Path) -> Result<OrchestratorConfig, String> {
+    if !path.exists() {
+        return Ok(OrchestratorConfig::default());
+    }
+    let raw = fs::read_to_string(path).map_err(|err| {
+        format!(
+            "failed to read orchestrator config {}: {err}",
+            path.display()
+        )
+    })?;
+    let mut cfg: OrchestratorConfig = serde_json::from_str(&raw).map_err(|err| {
+        format!(
+            "failed to parse orchestrator config {}: {err}",
+            path.display()
+        )
+    })?;
+    cfg.normalize();
+    Ok(cfg)
+}
+
+/// Atomically persist configuration to `path` with `0600` permissions on Unix.
+pub fn save_config_to(path: &Path, cfg: &OrchestratorConfig) -> Result<(), String> {
+    let mut normalized = cfg.clone();
+    normalized.normalize();
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "failed to create orchestrator config directory {}: {err}",
+                    parent.display()
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    let payload = serde_json::to_string_pretty(&normalized)
+        .map_err(|err| format!("failed to serialize orchestrator config: {err}"))?;
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("orchestrator.json");
+    let temp_path =
+        path.with_file_name(format!(".{file_name}.tmp.{}.{unique}", std::process::id()));
+
+    write_private_file(&temp_path, payload.as_bytes())?;
+
+    if let Err(err) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "failed to atomically replace {}: {err}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|err| format!("failed to open temp config {}: {err}", path.display()))?;
+        file.write_all(bytes)
+            .map_err(|err| format!("failed to write temp config {}: {err}", path.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("failed to sync temp config {}: {err}", path.display()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("failed to chmod temp config {}: {err}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)
+            .map_err(|err| format!("failed to open temp config {}: {err}", path.display()))?;
+        file.write_all(bytes)
+            .map_err(|err| format!("failed to write temp config {}: {err}", path.display()))?;
+        file.sync_all()
+            .map_err(|err| format!("failed to sync temp config {}: {err}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// Validate an API endpoint base URL.
+///
+/// Allows `https://` for any valid host, or `http://` ONLY for loopback hosts
+/// (`127.0.0.1`, `localhost`, `[::1]`). Strips trailing slashes.
+pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("endpoint base_url cannot be empty".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "endpoint base_url must not contain whitespace or control characters".to_string(),
+        );
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err("endpoint base_url must not contain query parameters or fragments".to_string());
+    }
+
+    let (is_https, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(
+            "endpoint base_url must use https:// or loopback http:// (127.0.0.1, localhost, [::1])"
+                .to_string(),
+        );
+    };
+
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("endpoint base_url is missing a host".to_string());
+    }
+    if authority.contains('@') {
+        return Err("endpoint base_url must not embed userinfo credentials".to_string());
+    }
+
+    let (host, port_opt) = split_host_port(authority)?;
+    if host.is_empty() {
+        return Err("endpoint base_url is missing a host".to_string());
+    }
+    if let Some(port) = port_opt {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return Err(format!("endpoint base_url has invalid port: '{port}'"));
+        }
+    }
+
+    if !is_https {
+        let lower = host.to_ascii_lowercase();
+        let is_loopback = lower == "127.0.0.1" || lower == "localhost" || lower == "[::1]";
+        if !is_loopback {
+            return Err(format!(
+                "plain http:// is only allowed for loopback hosts (127.0.0.1, localhost, [::1]); got '{host}'"
+            ));
+        }
+    }
+
+    let normalized = trimmed.trim_end_matches('/').to_string();
+    Ok(normalized)
+}
+
+fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), String> {
+    if authority.starts_with('[') {
+        let Some(end_bracket) = authority.find(']') else {
+            return Err("endpoint base_url has unterminated IPv6 bracket".to_string());
+        };
+        let host = &authority[..=end_bracket];
+        let after = &authority[end_bracket + 1..];
+        if after.is_empty() {
+            Ok((host, None))
+        } else if let Some(port) = after.strip_prefix(':') {
+            Ok((host, Some(port)))
+        } else {
+            Err("endpoint base_url has invalid characters after IPv6 host".to_string())
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return Err("IPv6 hosts must be enclosed in brackets".to_string());
+        }
+        Ok((host, Some(port)))
+    } else {
+        Ok((authority, None))
+    }
+}

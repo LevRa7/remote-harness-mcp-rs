@@ -1,0 +1,1790 @@
+//! Orchestrator Mode runtime, public facade for `rhm-node` & `rhm-desktop`,
+//! and MCP tool definitions/handlers (`orchestrator_status`,
+//! `orchestrator_dispatch`, `orchestrator_jobs`).
+
+pub mod config;
+pub mod discovery;
+pub mod runner_cli;
+pub mod runner_http;
+pub mod runs;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::orchestrator::config::{
+    default_orchestrator_config_path, load_config_from, save_config_to, validate_endpoint_url,
+    AgentRole, ApiEndpointConfig, CliHarnessConfig, CliHarnessKind, OrchestratorConfig,
+    SanitizedOrchestratorSnapshot, MAX_PARALLEL_RUNS_CAP, MAX_TIMEOUT_SEC_CAP, MIN_TIMEOUT_SEC,
+};
+use crate::orchestrator::discovery::merge_discovered_harnesses;
+use crate::orchestrator::runner_cli::{run_cli, CliRunRequest};
+use crate::orchestrator::runner_http::{
+    run_http, HttpExecutionMode, HttpRunRequest, DEFAULT_TOOL_USE_MAX_TURNS, MAX_TOOL_USE_TURNS,
+};
+use crate::orchestrator::runs::{
+    OutputCallback, RunEntry, RunEventHook, RunManager, SubagentRunSnapshot,
+};
+use crate::policy::NodePolicy;
+use crate::protocol::ToolDefinition;
+use crate::shell_tools::{ensure_shell_allowed, resolve_cwd};
+
+const DEFAULT_OUTPUT_MAX_CHARS: usize = 16_000;
+const MAX_OUTPUT_MAX_CHARS: usize = 512 * 1024;
+const MAX_WAIT_MS: u64 = 120_000;
+const MAX_DISPATCH_TASKS: usize = 16;
+
+/// Partial update payload for an existing CLI harness.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HarnessUpdate {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub command: Option<String>,
+    pub args_template: Option<Vec<String>>,
+    pub prompt_via_stdin: Option<bool>,
+    pub allowed_models: Option<Vec<String>>,
+    pub default_model: Option<Option<String>>,
+    pub role: Option<AgentRole>,
+    pub mutates_workspace: Option<bool>,
+}
+
+/// Upsert payload for an OpenAI-compatible HTTP API endpoint.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ApiEndpointUpsert {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    /// `None` preserves an existing key on update; `Some("")` clears it.
+    pub api_key: Option<String>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub discovered_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub role: AgentRole,
+}
+
+/// Process-wide Orchestrator Mode runtime state.
+pub struct OrchestratorRuntime {
+    config: RwLock<OrchestratorConfig>,
+    config_path: PathBuf,
+    state_revision: AtomicU64,
+    run_manager: Arc<RunManager>,
+}
+
+impl OrchestratorRuntime {
+    fn from_default_path() -> Self {
+        let path = default_orchestrator_config_path();
+        Self::with_config_path(path)
+    }
+
+    pub fn with_config_path(config_path: PathBuf) -> Self {
+        let cfg = load_config_from(&config_path).unwrap_or_default();
+        let max_parallel = cfg.max_parallel_runs;
+        Self {
+            config: RwLock::new(cfg),
+            config_path,
+            state_revision: AtomicU64::new(1),
+            run_manager: Arc::new(RunManager::new(max_parallel)),
+        }
+    }
+
+    fn read_cfg(&self) -> RwLockReadGuard<'_, OrchestratorConfig> {
+        self.config
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_cfg(&self) -> RwLockWriteGuard<'_, OrchestratorConfig> {
+        self.config
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn bump_revision(&self) -> u64 {
+        self.state_revision.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn persist_and_snapshot(
+        &self,
+        cfg: &mut OrchestratorConfig,
+    ) -> Result<SanitizedOrchestratorSnapshot, String> {
+        cfg.normalize();
+        self.run_manager
+            .set_max_parallel_runs(cfg.max_parallel_runs);
+        save_config_to(&self.config_path, cfg)?;
+        let rev = self.bump_revision();
+        Ok(cfg.to_sanitized_snapshot(rev))
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.read_cfg().enabled
+    }
+
+    pub fn state_revision(&self) -> u64 {
+        self.state_revision.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot(&self) -> SanitizedOrchestratorSnapshot {
+        let cfg = self.read_cfg();
+        cfg.to_sanitized_snapshot(self.state_revision())
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> Result<SanitizedOrchestratorSnapshot, String> {
+        let mut cfg = self.write_cfg();
+        cfg.enabled = enabled;
+        self.persist_and_snapshot(&mut cfg)
+    }
+
+    pub fn update_settings(
+        &self,
+        max_parallel_runs: Option<usize>,
+        default_timeout_sec: Option<u64>,
+        custom_instructions: Option<Option<String>>,
+    ) -> Result<SanitizedOrchestratorSnapshot, String> {
+        let mut cfg = self.write_cfg();
+        if let Some(p) = max_parallel_runs {
+            cfg.max_parallel_runs = p.clamp(1, MAX_PARALLEL_RUNS_CAP);
+        }
+        if let Some(t) = default_timeout_sec {
+            cfg.default_timeout_sec = t.clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
+        }
+        if let Some(instr) = custom_instructions {
+            cfg.custom_instructions = instr.filter(|s| !s.trim().is_empty());
+        }
+        self.persist_and_snapshot(&mut cfg)
+    }
+
+    pub fn scan_harnesses(&self) -> Result<SanitizedOrchestratorSnapshot, String> {
+        let discovered = discovery::discover_builtin_harnesses();
+        let mut cfg = self.write_cfg();
+        merge_discovered_harnesses(&mut cfg.cli_harnesses, discovered);
+        self.persist_and_snapshot(&mut cfg)
+    }
+
+    pub fn update_harness(
+        &self,
+        id: &str,
+        patch: HarnessUpdate,
+    ) -> Result<SanitizedOrchestratorSnapshot, String> {
+        let mut cfg = self.write_cfg();
+        let Some(harness) = cfg.cli_harnesses.iter_mut().find(|h| h.id == id) else {
+            return Err(format!("CLI harness not found: {id}"));
+        };
+        if let Some(name) = patch.name.filter(|s| !s.trim().is_empty()) {
+            harness.name = name.trim().to_string();
+        }
+        if let Some(enabled) = patch.enabled {
+            harness.enabled = enabled;
+        }
+        if let Some(command) = patch.command.filter(|s| !s.trim().is_empty()) {
+            harness.command = command.trim().to_string();
+        }
+        if let Some(args) = patch.args_template {
+            harness.args_template = args;
+        }
+        if let Some(stdin) = patch.prompt_via_stdin {
+            harness.prompt_via_stdin = stdin;
+        }
+        if let Some(allowed) = patch.allowed_models {
+            harness.allowed_models = allowed
+                .into_iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+        }
+        if let Some(default_model) = patch.default_model {
+            harness.default_model = default_model
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty());
+        }
+        if let Some(role) = patch.role {
+            harness.role = role;
+        }
+        if let Some(mutates) = patch.mutates_workspace {
+            harness.mutates_workspace = mutates;
+        }
+        self.persist_and_snapshot(&mut cfg)
+    }
+
+    pub fn add_custom_harness(
+        &self,
+        mut harness: CliHarnessConfig,
+    ) -> Result<SanitizedOrchestratorSnapshot, String> {
+        harness.id = harness.id.trim().to_string();
+        harness.name = harness.name.trim().to_string();
+        harness.command = harness.command.trim().to_string();
+        if harness.id.is_empty() {
+            return Err("custom harness id is required".to_string());
+        }
+        if harness.command.is_empty() {
+            return Err("custom harness command is required".to_string());
+        }
+        if harness.name.is_empty() {
+            harness.name = harness.id.clone();
+        }
+        harness.kind = CliHarnessKind::Custom;
+        harness.is_custom = true;
+        harness.detected = true;
+
+        let mut cfg = self.write_cfg();
+        if cfg.cli_harnesses.iter().any(|h| h.id == harness.id) {
+            return Err(format!("harness with id '{}' already exists", harness.id));
+        }
+        cfg.cli_harnesses.push(harness);
+        self.persist_and_snapshot(&mut cfg)
+    }
+
+    pub fn delete_custom_harness(&self, id: &str) -> Result<SanitizedOrchestratorSnapshot, String> {
+        let mut cfg = self.write_cfg();
+        let Some(pos) = cfg.cli_harnesses.iter().position(|h| h.id == id) else {
+            return Err(format!("CLI harness not found: {id}"));
+        };
+        if !cfg.cli_harnesses[pos].is_custom {
+            return Err(format!("cannot delete built-in CLI harness '{id}'"));
+        }
+        cfg.cli_harnesses.remove(pos);
+        self.persist_and_snapshot(&mut cfg)
+    }
+
+    pub fn upsert_api_endpoint(
+        &self,
+        upsert: ApiEndpointUpsert,
+    ) -> Result<SanitizedOrchestratorSnapshot, String> {
+        let id = upsert.id.trim().to_string();
+        if id.is_empty() {
+            return Err("endpoint id is required".to_string());
+        }
+        let name = if upsert.name.trim().is_empty() {
+            id.clone()
+        } else {
+            upsert.name.trim().to_string()
+        };
+        let base_url = validate_endpoint_url(&upsert.base_url)?;
+        let allowed_models: Vec<String> = upsert
+            .allowed_models
+            .into_iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+        let default_model = upsert
+            .default_model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+
+        let mut cfg = self.write_cfg();
+        if let Some(existing) = cfg.api_endpoints.iter_mut().find(|e| e.id == id) {
+            existing.name = name;
+            existing.base_url = base_url;
+            if let Some(key) = upsert.api_key {
+                let trimmed = key.trim().to_string();
+                existing.api_key = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                };
+            }
+            existing.enabled = upsert.enabled;
+            if let Some(models) = upsert.discovered_models {
+                existing.discovered_models = models;
+            }
+            existing.allowed_models = allowed_models;
+            existing.default_model = default_model;
+            existing.role = upsert.role;
+        } else {
+            let api_key = upsert
+                .api_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty());
+            cfg.api_endpoints.push(ApiEndpointConfig {
+                id,
+                name,
+                base_url,
+                api_key,
+                enabled: upsert.enabled,
+                discovered_models: upsert.discovered_models.unwrap_or_default(),
+                allowed_models,
+                default_model,
+                role: upsert.role,
+                last_test_ok: None,
+                last_test_latency_ms: None,
+                last_error: None,
+            });
+        }
+        self.persist_and_snapshot(&mut cfg)
+    }
+
+    pub fn delete_api_endpoint(&self, id: &str) -> Result<SanitizedOrchestratorSnapshot, String> {
+        let mut cfg = self.write_cfg();
+        let before = cfg.api_endpoints.len();
+        cfg.api_endpoints.retain(|e| e.id != id);
+        if cfg.api_endpoints.len() == before {
+            return Err(format!("API endpoint not found: {id}"));
+        }
+        self.persist_and_snapshot(&mut cfg)
+    }
+
+    pub fn fetch_endpoint_models(&self, endpoint_id: &str) -> Result<Vec<String>, String> {
+        let (base_url, api_key) = {
+            let cfg = self.read_cfg();
+            let ep = cfg
+                .api_endpoints
+                .iter()
+                .find(|e| e.id == endpoint_id)
+                .ok_or_else(|| format!("API endpoint not found: {endpoint_id}"))?;
+            (ep.base_url.clone(), ep.api_key.clone())
+        };
+        let models = discovery::fetch_endpoint_models(&base_url, api_key.as_deref())?;
+        let mut cfg = self.write_cfg();
+        if let Some(ep) = cfg.api_endpoints.iter_mut().find(|e| e.id == endpoint_id) {
+            ep.discovered_models = models.clone();
+            if ep.default_model.is_none() {
+                ep.default_model = models.first().cloned();
+            }
+            ep.last_error = None;
+            let _ = self.persist_and_snapshot(&mut cfg);
+        }
+        Ok(models)
+    }
+
+    pub fn test_api_endpoint(&self, endpoint_id: &str) -> Result<(u64, usize), String> {
+        let (base_url, api_key) = {
+            let cfg = self.read_cfg();
+            let ep = cfg
+                .api_endpoints
+                .iter()
+                .find(|e| e.id == endpoint_id)
+                .ok_or_else(|| format!("API endpoint not found: {endpoint_id}"))?;
+            (ep.base_url.clone(), ep.api_key.clone())
+        };
+        let res = discovery::test_api_endpoint(&base_url, api_key.as_deref());
+        let mut cfg = self.write_cfg();
+        if let Some(ep) = cfg.api_endpoints.iter_mut().find(|e| e.id == endpoint_id) {
+            match &res {
+                Ok((latency_ms, _count)) => {
+                    ep.last_test_ok = Some(true);
+                    ep.last_test_latency_ms = Some(*latency_ms);
+                    ep.last_error = None;
+                }
+                Err(err) => {
+                    ep.last_test_ok = Some(false);
+                    ep.last_test_latency_ms = None;
+                    ep.last_error = Some(err.clone());
+                }
+            }
+            let _ = self.persist_and_snapshot(&mut cfg);
+        }
+        res
+    }
+
+    pub fn cancel_run(&self, run_id: &str) -> Result<SubagentRunSnapshot, String> {
+        self.run_manager.cancel_run(run_id)
+    }
+
+    pub fn clear_finished_runs(&self) -> usize {
+        self.run_manager.clear_finished_runs()
+    }
+
+    pub fn set_event_hook(&self, hook: Option<RunEventHook>) {
+        self.run_manager.set_event_hook(hook);
+    }
+
+    pub fn list_runs(&self, limit: usize, batch_id: Option<&str>) -> Vec<SubagentRunSnapshot> {
+        self.run_manager.list_runs(limit, batch_id)
+    }
+
+    pub fn build_initialize_instructions(&self, policy: &NodePolicy) -> Option<String> {
+        let cfg = self.read_cfg();
+        if !cfg.enabled {
+            return None;
+        }
+        let mut lines = Vec::new();
+        lines.push("Orchestrator Mode is ENABLED on this node.".to_string());
+        lines.push(
+            "You can delegate sub-tasks in parallel via `orchestrator_dispatch`, inspect available agents via `orchestrator_status`, and track or cancel runs via `orchestrator_jobs`."
+                .to_string(),
+        );
+
+        let enabled_cli: Vec<String> = cfg
+            .cli_harnesses
+            .iter()
+            .filter(|h| h.enabled && h.detected)
+            .map(|h| {
+                let models = if !h.allowed_models.is_empty() {
+                    format!("allowed_models=[{}]", h.allowed_models.join(", "))
+                } else if let Some(def) = &h.default_model {
+                    format!("default_model={def}")
+                } else {
+                    "default".to_string()
+                };
+                format!(
+                    "- cli:{} ({}, role={}, mutates_workspace={}, {})",
+                    h.id,
+                    h.name,
+                    h.role.as_str(),
+                    h.mutates_workspace,
+                    models
+                )
+            })
+            .collect();
+
+        let enabled_api: Vec<String> = cfg
+            .api_endpoints
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| {
+                let models = if !e.allowed_models.is_empty() {
+                    format!("allowed_models=[{}]", e.allowed_models.join(", "))
+                } else if let Some(def) = &e.default_model {
+                    format!("default_model={def}")
+                } else {
+                    format!("{} discovered", e.discovered_models.len())
+                };
+                format!(
+                    "- api:{} ({}, role={}, {})",
+                    e.id,
+                    e.name,
+                    e.role.as_str(),
+                    models
+                )
+            })
+            .collect();
+
+        if !enabled_cli.is_empty() || !enabled_api.is_empty() {
+            lines.push("Enabled targets:".to_string());
+            lines.extend(enabled_cli);
+            lines.extend(enabled_api);
+        } else {
+            lines.push("No CLI harnesses or API endpoints are currently enabled.".to_string());
+        }
+
+        if policy.read_only {
+            lines.push(
+                "Policy constraint: node is in READ-ONLY mode (mutating CLI harnesses are blocked; HTTP tool_use subagents only have read-only tools)."
+                    .to_string(),
+            );
+        }
+        if !policy.allow_shell {
+            lines.push(
+                "Policy constraint: shell execution is DISABLED (all CLI harnesses are blocked; only HTTP API endpoints may be dispatched)."
+                    .to_string(),
+            );
+        }
+        if let Some(custom) = cfg.custom_instructions.as_deref().map(str::trim) {
+            if !custom.is_empty() {
+                lines.push(format!("Custom orchestrator instructions:\n{custom}"));
+            }
+        }
+        Some(lines.join("\n"))
+    }
+
+    pub fn health_summary(&self) -> Value {
+        let cfg = self.read_cfg();
+        let (active_runs, total_runs) = self.run_manager.counts();
+        let cli_detected = cfg.cli_harnesses.iter().filter(|h| h.detected).count();
+        let cli_enabled = cfg
+            .cli_harnesses
+            .iter()
+            .filter(|h| h.enabled && h.detected)
+            .count();
+        let api_enabled = cfg.api_endpoints.iter().filter(|e| e.enabled).count();
+        json!({
+            "enabled": cfg.enabled,
+            "state_revision": self.state_revision(),
+            "max_parallel_runs": cfg.max_parallel_runs,
+            "default_timeout_sec": cfg.default_timeout_sec,
+            "cli_harnesses_detected": cli_detected,
+            "cli_harnesses_enabled": cli_enabled,
+            "api_endpoints_enabled": api_enabled,
+            "active_runs": active_runs,
+            "total_runs": total_runs,
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // MCP tool handlers (bound to `self` so unit tests can run isolated)
+    // -----------------------------------------------------------------------
+
+    pub fn handle_status(&self, policy: &NodePolicy, _args: &Value) -> Result<Value, String> {
+        let snap = self.snapshot();
+        let (active_runs, total_runs) = self.run_manager.counts();
+        Ok(json!({
+            "enabled": snap.enabled,
+            "state_revision": snap.state_revision,
+            "max_parallel_runs": snap.max_parallel_runs,
+            "default_timeout_sec": snap.default_timeout_sec,
+            "custom_instructions": snap.custom_instructions,
+            "policy": {
+                "workspace": policy.workspace.to_string_lossy(),
+                "read_only": policy.read_only,
+                "allow_shell": policy.allow_shell,
+            },
+            "cli_harnesses": snap.cli_harnesses,
+            "api_endpoints": snap.api_endpoints,
+            "runs": {
+                "active": active_runs,
+                "total": total_runs,
+            }
+        }))
+    }
+
+    pub fn handle_dispatch(&self, policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+        if current_subagent_depth() >= 1 {
+            return Err(
+                "nested orchestrator_dispatch is blocked (RHM_SUBAGENT_DEPTH >= 1)".to_string(),
+            );
+        }
+
+        let cfg = self.read_cfg().clone();
+        if !cfg.enabled {
+            return Err("Orchestrator Mode is disabled on this node".to_string());
+        }
+
+        let default_cwd = resolve_cwd(policy, args)?;
+        let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
+        let wait_timeout_sec = args
+            .get("timeout_sec")
+            .and_then(Value::as_u64)
+            .unwrap_or(cfg.default_timeout_sec)
+            .clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
+
+        let task_specs = parse_dispatch_tasks(args, policy, &default_cwd, &cfg)?;
+        let batch_id = if task_specs.len() > 1 {
+            Some(RunManager::new_batch_id())
+        } else {
+            None
+        };
+
+        // Pre-validate every task against config & policy before launching any.
+        let mut resolved_tasks = Vec::with_capacity(task_specs.len());
+        for spec in task_specs {
+            let target = resolve_dispatch_target(&cfg, policy, &spec)?;
+            resolved_tasks.push((spec, target));
+        }
+
+        let mut handles: Vec<Arc<RunEntry>> = Vec::with_capacity(resolved_tasks.len());
+        for (spec, target) in resolved_tasks {
+            let (target_id, target_kind, model, role) = match &target {
+                ResolvedTarget::Cli { harness, model } => (
+                    harness.id.clone(),
+                    "cli".to_string(),
+                    model.clone(),
+                    harness.role,
+                ),
+                ResolvedTarget::Api { endpoint, model } => (
+                    endpoint.id.clone(),
+                    "api".to_string(),
+                    Some(model.clone()),
+                    endpoint.role,
+                ),
+            };
+
+            let entry = self.run_manager.register_run(
+                batch_id.clone(),
+                target_id,
+                target_kind,
+                model,
+                role,
+                &spec.prompt,
+            )?;
+            handles.push(Arc::clone(&entry));
+
+            let run_policy = NodePolicy {
+                workspace: spec.cwd.clone(),
+                read_only: policy.read_only || spec.read_only,
+                write_roots: policy.write_roots.clone(),
+                allow_shell: policy.allow_shell,
+                allow_desktop_input: false,
+                server_name: policy.server_name.clone(),
+            };
+
+            self.spawn_run_worker(entry, target, spec, run_policy);
+        }
+
+        if !wait {
+            let snapshots: Vec<SubagentRunSnapshot> =
+                handles.iter().map(|h| h.snapshot()).collect();
+            return Ok(json!({
+                "batch_id": batch_id,
+                "waited": false,
+                "runs": snapshots,
+            }));
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(wait_timeout_sec);
+        let mut results = Vec::with_capacity(handles.len());
+        for entry in handles {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = entry.wait_for_finish(remaining);
+            let page = entry.read_output_page(0, DEFAULT_OUTPUT_MAX_CHARS);
+            results.push(json!({
+                "run": page.run,
+                "output": page.output,
+                "next_cursor": page.next_cursor,
+                "truncated": page.truncated,
+            }));
+        }
+
+        Ok(json!({
+            "batch_id": batch_id,
+            "waited": true,
+            "results": results,
+        }))
+    }
+
+    fn spawn_run_worker(
+        &self,
+        entry: Arc<RunEntry>,
+        target: ResolvedTarget,
+        spec: DispatchTaskSpec,
+        run_policy: NodePolicy,
+    ) {
+        let manager = Arc::clone(&self.run_manager);
+        thread::spawn(move || {
+            let Some(_slot) = manager.acquire_slot(&entry) else {
+                return;
+            };
+            let cancel = entry.cancel_flag();
+            let cb_manager = Arc::clone(&manager);
+            let cb_entry = Arc::clone(&entry);
+            let on_output: OutputCallback = Arc::new(move |chunk: &str| {
+                cb_manager.append_output(&cb_entry, chunk);
+            });
+
+            match target {
+                ResolvedTarget::Cli { harness, model } => {
+                    let outcome = run_cli(CliRunRequest {
+                        harness,
+                        prompt: spec.prompt,
+                        model,
+                        cwd: spec.cwd,
+                        read_only: run_policy.read_only,
+                        timeout_sec: spec.timeout_sec,
+                        cancel,
+                        on_output: Some(on_output),
+                    });
+                    manager.finish_run(
+                        &entry,
+                        outcome.status,
+                        outcome.exit_code,
+                        1,
+                        Some(outcome.output),
+                        outcome.truncated,
+                        outcome.error,
+                    );
+                }
+                ResolvedTarget::Api { endpoint, model } => {
+                    let outcome = run_http(HttpRunRequest {
+                        endpoint,
+                        model,
+                        prompt: spec.prompt,
+                        system_prompt: spec.system_prompt,
+                        execution_mode: spec.execution_mode,
+                        max_turns: spec.max_turns,
+                        timeout_sec: spec.timeout_sec,
+                        policy: run_policy,
+                        cancel,
+                        on_output: Some(on_output),
+                    });
+                    manager.finish_run(
+                        &entry,
+                        outcome.status,
+                        None,
+                        outcome.turns_used,
+                        Some(outcome.output),
+                        outcome.truncated,
+                        outcome.error,
+                    );
+                }
+            }
+        });
+    }
+
+    pub fn handle_jobs(&self, _policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list")
+            .trim()
+            .to_ascii_lowercase();
+
+        match action.as_str() {
+            "list" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .clamp(1, 64) as usize;
+                let batch_id = args
+                    .get("batch_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let runs = self.run_manager.list_runs(limit, batch_id);
+                Ok(json!({
+                    "count": runs.len(),
+                    "runs": runs,
+                }))
+            }
+            "output" => {
+                let run_id = required_str(args, "run_id")?;
+                let cursor = args
+                    .get("cursor")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
+                let max_chars = args
+                    .get("max_chars")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_OUTPUT_MAX_CHARS as u64)
+                    .clamp(1, MAX_OUTPUT_MAX_CHARS as u64) as usize;
+                let page = self
+                    .run_manager
+                    .read_run_output(&run_id, cursor, max_chars)?;
+                Ok(json!({
+                    "run": page.run,
+                    "output": page.output,
+                    "next_cursor": page.next_cursor,
+                    "truncated": page.truncated,
+                }))
+            }
+            "wait" => {
+                let wait_ms = args
+                    .get("wait_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30_000)
+                    .clamp(0, MAX_WAIT_MS);
+                let timeout = Duration::from_millis(wait_ms);
+                if let Some(batch_id) = args
+                    .get("batch_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let runs = self.run_manager.wait_for_batch(batch_id, timeout)?;
+                    Ok(json!({ "batch_id": batch_id, "runs": runs }))
+                } else {
+                    let run_id = required_str(args, "run_id")?;
+                    let run = self.run_manager.wait_for_run(&run_id, timeout)?;
+                    Ok(json!({ "run": run }))
+                }
+            }
+            "cancel" => {
+                let run_id = required_str(args, "run_id")?;
+                let run = self.run_manager.cancel_run(&run_id)?;
+                Ok(json!({ "ok": true, "run": run }))
+            }
+            "clear" => {
+                let cleared = self.run_manager.clear_finished_runs();
+                Ok(json!({ "ok": true, "cleared": cleared }))
+            }
+            other => Err(format!(
+                "unknown orchestrator_jobs action '{other}'; expected list, output, wait, cancel, or clear"
+            )),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal dispatch parsing & policy enforcement
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct DispatchTaskSpec {
+    prompt: String,
+    target_id: Option<String>,
+    role: Option<AgentRole>,
+    model: Option<String>,
+    cwd: PathBuf,
+    timeout_sec: u64,
+    read_only: bool,
+    execution_mode: HttpExecutionMode,
+    max_turns: usize,
+    system_prompt: Option<String>,
+}
+
+enum ResolvedTarget {
+    Cli {
+        harness: CliHarnessConfig,
+        model: Option<String>,
+    },
+    Api {
+        endpoint: ApiEndpointConfig,
+        model: String,
+    },
+}
+
+fn parse_dispatch_tasks(
+    args: &Value,
+    policy: &NodePolicy,
+    default_cwd: &Path,
+    cfg: &OrchestratorConfig,
+) -> Result<Vec<DispatchTaskSpec>, String> {
+    if let Some(tasks_val) = args.get("tasks").and_then(Value::as_array) {
+        if tasks_val.is_empty() {
+            return Err("tasks array must not be empty".to_string());
+        }
+        if tasks_val.len() > MAX_DISPATCH_TASKS {
+            return Err(format!(
+                "too many tasks in single dispatch (max {MAX_DISPATCH_TASKS})"
+            ));
+        }
+        let mut specs = Vec::with_capacity(tasks_val.len());
+        for item in tasks_val {
+            specs.push(parse_single_task(item, policy, default_cwd, cfg)?);
+        }
+        Ok(specs)
+    } else {
+        Ok(vec![parse_single_task(args, policy, default_cwd, cfg)?])
+    }
+}
+
+fn parse_single_task(
+    obj: &Value,
+    policy: &NodePolicy,
+    default_cwd: &Path,
+    cfg: &OrchestratorConfig,
+) -> Result<DispatchTaskSpec, String> {
+    let prompt = required_str(obj, "prompt")?;
+    let target_id = obj
+        .get("target")
+        .or_else(|| obj.get("target_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let role = match obj
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(AgentRole::parse(raw).ok_or_else(|| {
+            format!("invalid role '{raw}'; expected fast, coding, review, or reasoning")
+        })?),
+        None => None,
+    };
+    let model = obj
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let cwd = if obj.get("cwd").is_some() {
+        resolve_cwd(policy, obj)?
+    } else {
+        default_cwd.to_path_buf()
+    };
+    let timeout_sec = obj
+        .get("timeout_sec")
+        .and_then(Value::as_u64)
+        .unwrap_or(cfg.default_timeout_sec)
+        .clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
+    let read_only = obj
+        .get("read_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let execution_mode = match obj
+        .get("execution_mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => HttpExecutionMode::parse(raw)?,
+        None => HttpExecutionMode::PromptResponse,
+    };
+    let max_turns = obj
+        .get("max_turns")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_TOOL_USE_MAX_TURNS as u64)
+        .clamp(1, MAX_TOOL_USE_TURNS as u64) as usize;
+    let system_prompt = obj
+        .get("system_prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    Ok(DispatchTaskSpec {
+        prompt,
+        target_id,
+        role,
+        model,
+        cwd,
+        timeout_sec,
+        read_only,
+        execution_mode,
+        max_turns,
+        system_prompt,
+    })
+}
+
+fn resolve_dispatch_target(
+    cfg: &OrchestratorConfig,
+    policy: &NodePolicy,
+    spec: &DispatchTaskSpec,
+) -> Result<ResolvedTarget, String> {
+    let effective_read_only = policy.read_only || spec.read_only;
+
+    if let Some(raw_target) = &spec.target_id {
+        let (kind_hint, id) = if let Some(rest) = raw_target.strip_prefix("cli:") {
+            (Some("cli"), rest)
+        } else if let Some(rest) = raw_target.strip_prefix("api:") {
+            (Some("api"), rest)
+        } else {
+            (None, raw_target.as_str())
+        };
+
+        if kind_hint != Some("api") {
+            if let Some(h) = cfg.cli_harnesses.iter().find(|h| h.id == id) {
+                return validate_cli_target(h, policy, effective_read_only, spec.model.as_deref());
+            }
+        }
+        if kind_hint != Some("cli") {
+            if let Some(ep) = cfg.api_endpoints.iter().find(|e| e.id == id) {
+                return validate_api_target(ep, spec.model.as_deref());
+            }
+        }
+        return Err(format!("orchestrator target not found: '{raw_target}'"));
+    }
+
+    // Role-based routing: prefer enabled CLI harnesses (when shell & policy allow),
+    // then enabled API endpoints matching the requested role (or any enabled target).
+    let wanted_role = spec.role.unwrap_or(AgentRole::Coding);
+
+    if policy.allow_shell {
+        for h in cfg
+            .cli_harnesses
+            .iter()
+            .filter(|h| h.enabled && h.detected && h.role == wanted_role)
+        {
+            if let Ok(resolved) =
+                validate_cli_target(h, policy, effective_read_only, spec.model.as_deref())
+            {
+                return Ok(resolved);
+            }
+        }
+    }
+
+    for ep in cfg
+        .api_endpoints
+        .iter()
+        .filter(|e| e.enabled && e.role == wanted_role)
+    {
+        if let Ok(resolved) = validate_api_target(ep, spec.model.as_deref()) {
+            return Ok(resolved);
+        }
+    }
+
+    // Fallback to any enabled target if no exact role match succeeded.
+    if policy.allow_shell {
+        for h in cfg.cli_harnesses.iter().filter(|h| h.enabled && h.detected) {
+            if let Ok(resolved) =
+                validate_cli_target(h, policy, effective_read_only, spec.model.as_deref())
+            {
+                return Ok(resolved);
+            }
+        }
+    }
+    for ep in cfg.api_endpoints.iter().filter(|e| e.enabled) {
+        if let Ok(resolved) = validate_api_target(ep, spec.model.as_deref()) {
+            return Ok(resolved);
+        }
+    }
+
+    Err(format!(
+        "no enabled, policy-compliant CLI harness or API endpoint available for role '{}'",
+        wanted_role.as_str()
+    ))
+}
+
+fn validate_cli_target(
+    harness: &CliHarnessConfig,
+    policy: &NodePolicy,
+    effective_read_only: bool,
+    requested_model: Option<&str>,
+) -> Result<ResolvedTarget, String> {
+    if !harness.enabled {
+        return Err(format!("CLI harness '{}' is disabled", harness.id));
+    }
+    if !harness.detected && !harness.is_custom {
+        return Err(format!(
+            "CLI harness '{}' is not detected on this host",
+            harness.id
+        ));
+    }
+    if !policy.allow_shell {
+        return Err(format!(
+            "shell access is disabled on this node; cannot run CLI harness '{}'",
+            harness.id
+        ));
+    }
+    if effective_read_only && harness.mutates_workspace {
+        return Err(format!(
+            "server is in read-only mode; mutating CLI harness '{}' is blocked",
+            harness.id
+        ));
+    }
+    if !effective_read_only {
+        ensure_shell_allowed(policy)?;
+    }
+    let model = harness.check_model_allowed(requested_model)?;
+    Ok(ResolvedTarget::Cli {
+        harness: harness.clone(),
+        model,
+    })
+}
+
+fn validate_api_target(
+    endpoint: &ApiEndpointConfig,
+    requested_model: Option<&str>,
+) -> Result<ResolvedTarget, String> {
+    if !endpoint.enabled {
+        return Err(format!("API endpoint '{}' is disabled", endpoint.id));
+    }
+    let _ = validate_endpoint_url(&endpoint.base_url)?;
+    let model = endpoint.resolve_model(requested_model)?;
+    Ok(ResolvedTarget::Api {
+        endpoint: endpoint.clone(),
+        model,
+    })
+}
+
+fn current_subagent_depth() -> u32 {
+    std::env::var("RHM_SUBAGENT_DEPTH")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn required_str(args: &Value, key: &str) -> Result<String, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("{key} is required and must be a non-empty string"))
+}
+
+// ---------------------------------------------------------------------------
+// Global singleton & public facade for rhm-node / rhm-desktop / tools.rs
+// ---------------------------------------------------------------------------
+
+static ORCHESTRATOR_RUNTIME: OnceLock<OrchestratorRuntime> = OnceLock::new();
+
+pub fn global_runtime() -> &'static OrchestratorRuntime {
+    ORCHESTRATOR_RUNTIME.get_or_init(OrchestratorRuntime::from_default_path)
+}
+
+pub fn is_enabled() -> bool {
+    global_runtime().is_enabled()
+}
+
+pub fn state_revision() -> u64 {
+    global_runtime().state_revision()
+}
+
+pub fn snapshot() -> SanitizedOrchestratorSnapshot {
+    global_runtime().snapshot()
+}
+
+pub fn set_enabled(enabled: bool) -> Result<SanitizedOrchestratorSnapshot, String> {
+    global_runtime().set_enabled(enabled)
+}
+
+pub fn update_settings(
+    max_parallel_runs: Option<usize>,
+    default_timeout_sec: Option<u64>,
+    custom_instructions: Option<Option<String>>,
+) -> Result<SanitizedOrchestratorSnapshot, String> {
+    global_runtime().update_settings(max_parallel_runs, default_timeout_sec, custom_instructions)
+}
+
+pub fn scan_harnesses() -> Result<SanitizedOrchestratorSnapshot, String> {
+    global_runtime().scan_harnesses()
+}
+
+pub fn update_harness(
+    id: &str,
+    patch: HarnessUpdate,
+) -> Result<SanitizedOrchestratorSnapshot, String> {
+    global_runtime().update_harness(id, patch)
+}
+
+pub fn add_custom_harness(cfg: CliHarnessConfig) -> Result<SanitizedOrchestratorSnapshot, String> {
+    global_runtime().add_custom_harness(cfg)
+}
+
+pub fn delete_custom_harness(id: &str) -> Result<SanitizedOrchestratorSnapshot, String> {
+    global_runtime().delete_custom_harness(id)
+}
+
+pub fn upsert_api_endpoint(
+    upsert: ApiEndpointUpsert,
+) -> Result<SanitizedOrchestratorSnapshot, String> {
+    global_runtime().upsert_api_endpoint(upsert)
+}
+
+pub fn delete_api_endpoint(id: &str) -> Result<SanitizedOrchestratorSnapshot, String> {
+    global_runtime().delete_api_endpoint(id)
+}
+
+pub fn fetch_endpoint_models(endpoint_id: &str) -> Result<Vec<String>, String> {
+    global_runtime().fetch_endpoint_models(endpoint_id)
+}
+
+pub fn test_api_endpoint(endpoint_id: &str) -> Result<(u64, usize), String> {
+    global_runtime().test_api_endpoint(endpoint_id)
+}
+
+pub fn cancel_run(run_id: &str) -> Result<SubagentRunSnapshot, String> {
+    global_runtime().cancel_run(run_id)
+}
+
+pub fn clear_finished_runs() -> usize {
+    global_runtime().clear_finished_runs()
+}
+
+pub fn set_event_hook(hook: Option<RunEventHook>) {
+    global_runtime().set_event_hook(hook);
+}
+
+pub fn list_runs(limit: usize, batch_id: Option<&str>) -> Vec<SubagentRunSnapshot> {
+    global_runtime().list_runs(limit, batch_id)
+}
+
+pub fn build_initialize_instructions(policy: &NodePolicy) -> Option<String> {
+    global_runtime().build_initialize_instructions(policy)
+}
+
+pub fn health_summary() -> Value {
+    global_runtime().health_summary()
+}
+
+// ---------------------------------------------------------------------------
+// MCP tool schemas & dispatchers
+// ---------------------------------------------------------------------------
+
+pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: "orchestrator_status",
+            description: "Inspect Orchestrator Mode status, enabled CLI harnesses, sanitized API endpoints, policy constraints, and active run counts.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "orchestrator_dispatch",
+            description: "Dispatch one or more subagent tasks to enabled CLI harnesses or OpenAI-compatible HTTP API endpoints with policy and model allowlist enforcement.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "target": { "type": "string", "description": "Optional target id (e.g. 'codex', 'cli:claude', 'api:local')." },
+                    "role": { "type": "string", "enum": ["fast", "coding", "review", "reasoning"] },
+                    "model": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 900 },
+                    "read_only": { "type": "boolean" },
+                    "execution_mode": { "type": "string", "enum": ["prompt_response", "tool_use"] },
+                    "max_turns": { "type": "integer", "minimum": 1, "maximum": 16 },
+                    "system_prompt": { "type": "string" },
+                    "wait": { "type": "boolean" },
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "prompt": { "type": "string" },
+                                "target": { "type": "string" },
+                                "role": { "type": "string", "enum": ["fast", "coding", "review", "reasoning"] },
+                                "model": { "type": "string" },
+                                "cwd": { "type": "string" },
+                                "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 900 },
+                                "read_only": { "type": "boolean" },
+                                "execution_mode": { "type": "string", "enum": ["prompt_response", "tool_use"] },
+                                "max_turns": { "type": "integer", "minimum": 1, "maximum": 16 },
+                                "system_prompt": { "type": "string" }
+                            },
+                            "required": ["prompt"]
+                        }
+                    }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "orchestrator_jobs",
+            description: "List, wait on, read paginated output from, cancel, or clear Orchestrator Mode subagent runs.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "output", "wait", "cancel", "clear"] },
+                    "run_id": { "type": "string" },
+                    "batch_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 64 },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000 },
+                    "cursor": { "type": "integer", "minimum": 0 },
+                    "max_chars": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+pub fn tool_orchestrator_status(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    global_runtime().handle_status(policy, args)
+}
+
+pub fn tool_orchestrator_dispatch(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    global_runtime().handle_dispatch(policy, args)
+}
+
+pub fn tool_orchestrator_jobs(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    global_runtime().handle_jobs(policy, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::orchestrator::config::{load_config_from, save_config_to, validate_endpoint_url};
+    use crate::orchestrator::discovery::{
+        parse_agy_models_tsv, parse_claude_settings_json, parse_codex_config_toml,
+        parse_copilot_help_models, parse_endpoint_models_json, parse_kimi_config_toml,
+        parse_omp_models_json, parse_opencode_auth_providers, parse_opencode_config_json,
+        redact_secret,
+    };
+    use crate::orchestrator::runner_cli::build_cli_invocation;
+    use crate::orchestrator::runner_http::is_subagent_tool_allowed;
+    use crate::orchestrator::runs::{RunEvent, RunStatus, MAX_RUNS};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("rhm-orch-{label}-{}-{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn sample_cli_harness(id: &str, kind: CliHarnessKind) -> CliHarnessConfig {
+        CliHarnessConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            kind,
+            enabled: true,
+            command: id.to_string(),
+            version: Some("1.0.0".to_string()),
+            detected: true,
+            is_custom: kind == CliHarnessKind::Custom,
+            args_template: Vec::new(),
+            prompt_via_stdin: kind == CliHarnessKind::Codex,
+            providers: Vec::new(),
+            discovered_models: vec!["model-a".to_string(), "model-b".to_string()],
+            allowed_models: Vec::new(),
+            default_model: Some("model-a".to_string()),
+            role: AgentRole::Coding,
+            mutates_workspace: true,
+        }
+    }
+
+    #[test]
+    fn config_persistence_and_secret_masking() {
+        let dir = TempDir::new("config");
+        let cfg_path = dir.path.join("orchestrator.json");
+
+        let mut cfg = OrchestratorConfig {
+            enabled: true,
+            max_parallel_runs: 99,     // should clamp to 8
+            default_timeout_sec: 9999, // should clamp to 900
+            custom_instructions: Some("Prefer fast models for triage.".to_string()),
+            cli_harnesses: vec![sample_cli_harness("codex", CliHarnessKind::Codex)],
+            api_endpoints: vec![ApiEndpointConfig {
+                id: "local-vllm".to_string(),
+                name: "Local vLLM".to_string(),
+                base_url: "http://127.0.0.1:8000/v1".to_string(),
+                api_key: Some("sk-super-secret-token-9876".to_string()),
+                enabled: true,
+                discovered_models: vec!["qwen-2.5".to_string()],
+                allowed_models: vec!["qwen-2.5".to_string()],
+                default_model: Some("qwen-2.5".to_string()),
+                role: AgentRole::Fast,
+                last_test_ok: Some(true),
+                last_test_latency_ms: Some(42),
+                last_error: None,
+            }],
+            ..OrchestratorConfig::default()
+        };
+
+        // Manual Debug must redact api_key.
+        let debug_str = format!("{:?}", cfg.api_endpoints[0]);
+        assert!(!debug_str.contains("sk-super-secret-token-9876"));
+        assert!(debug_str.contains("<redacted>"));
+
+        save_config_to(&cfg_path, &cfg).expect("save config");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = load_config_from(&cfg_path).expect("load config");
+        assert!(loaded.enabled);
+        assert_eq!(loaded.max_parallel_runs, MAX_PARALLEL_RUNS_CAP);
+        assert_eq!(loaded.default_timeout_sec, MAX_TIMEOUT_SEC_CAP);
+        assert_eq!(
+            loaded.api_endpoints[0].api_key.as_deref(),
+            Some("sk-super-secret-token-9876")
+        );
+
+        let snap = loaded.to_sanitized_snapshot(7);
+        let snap_json = serde_json::to_string(&snap).expect("serialize snapshot");
+        assert!(!snap_json.contains("sk-super-secret-token-9876"));
+        assert!(snap.api_endpoints[0].has_api_key);
+        assert_eq!(
+            snap.api_endpoints[0].api_key_hint.as_deref(),
+            Some("sk-...9876")
+        );
+
+        // Short key hint masks completely.
+        cfg.api_endpoints[0].api_key = Some("short".to_string());
+        assert_eq!(cfg.api_endpoints[0].api_key_hint().as_deref(), Some("****"));
+
+        // Redact helper strips secrets from error text.
+        let redacted = redact_secret(
+            "auth failed with sk-super-secret-token-9876 on host",
+            Some("sk-super-secret-token-9876"),
+        );
+        assert!(!redacted.contains("sk-super-secret-token-9876"));
+        assert!(redacted.contains("<redacted>"));
+    }
+
+    #[test]
+    fn url_validation_allows_https_and_loopback_http_only() {
+        assert_eq!(
+            validate_endpoint_url("https://api.openai.com/v1/").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            validate_endpoint_url("http://127.0.0.1:11434/v1/").unwrap(),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert_eq!(
+            validate_endpoint_url("http://localhost:8080/v1").unwrap(),
+            "http://localhost:8080/v1"
+        );
+        assert_eq!(
+            validate_endpoint_url("http://[::1]:11434/v1").unwrap(),
+            "http://[::1]:11434/v1"
+        );
+
+        // Reject plain HTTP on non-loopback hosts.
+        assert!(validate_endpoint_url("http://192.168.1.10:8000/v1").is_err());
+        assert!(validate_endpoint_url("http://example.com/v1").is_err());
+        assert!(validate_endpoint_url("ftp://127.0.0.1/v1").is_err());
+        assert!(validate_endpoint_url("https://user:pass@api.example.com/v1").is_err());
+        assert!(validate_endpoint_url("https://api.example.com/v1?key=1").is_err());
+        assert!(validate_endpoint_url("https://api.example.com/v1#frag").is_err());
+        assert!(validate_endpoint_url("https://api.example.com/v1 bad").is_err());
+        assert!(validate_endpoint_url("").is_err());
+    }
+
+    #[test]
+    fn cli_invocation_builds_builtin_and_custom_templates() {
+        let cwd = Path::new("/repo");
+
+        let codex = sample_cli_harness("codex", CliHarnessKind::Codex);
+        let inv_ro = build_cli_invocation(&codex, "inspect", Some("o3"), cwd, true).unwrap();
+        assert_eq!(inv_ro.program, "codex");
+        assert!(inv_ro.args.contains(&"read-only".to_string()));
+        assert_eq!(inv_ro.stdin_payload.as_deref(), Some("inspect"));
+        assert!(inv_ro
+            .env
+            .contains(&("RHM_SUBAGENT_DEPTH".to_string(), "1".to_string())));
+
+        let inv_rw = build_cli_invocation(&codex, "edit", Some("o3"), cwd, false).unwrap();
+        assert!(inv_rw.args.contains(&"workspace-write".to_string()));
+
+        let agy = sample_cli_harness("agy", CliHarnessKind::Agy);
+        let inv_agy = build_cli_invocation(&agy, "hello", Some("gemini-2.5"), cwd, false).unwrap();
+        assert_eq!(
+            inv_agy.args,
+            vec![
+                "-p",
+                "hello",
+                "--model",
+                "gemini-2.5",
+                "--mode",
+                "auto",
+                "--output-format",
+                "json"
+            ]
+        );
+
+        let mut dsh = sample_cli_harness("dsh", CliHarnessKind::Dsh);
+        dsh.args_template = vec!["C:\\dsh\\bin.js".to_string()];
+        let inv_dsh = build_cli_invocation(&dsh, "solve", Some("deepseek-r1"), cwd, false).unwrap();
+        assert!(inv_dsh
+            .env
+            .contains(&("ELECTRON_RUN_AS_NODE".to_string(), "1".to_string())));
+        assert_eq!(inv_dsh.args[0], "C:\\dsh\\bin.js");
+
+        let mut custom = sample_cli_harness("my-cli", CliHarnessKind::Custom);
+        custom.command = "my-agent".to_string();
+        custom.args_template = vec![
+            "--model".to_string(),
+            "{{model}}".to_string(),
+            "--dir".to_string(),
+            "{{workspace}}".to_string(),
+            "--prompt".to_string(),
+            "{{prompt}}".to_string(),
+        ];
+        custom.prompt_via_stdin = false;
+        let inv_custom = build_cli_invocation(&custom, "do work", Some("m1"), cwd, false).unwrap();
+        assert_eq!(
+            inv_custom.args,
+            vec!["--model", "m1", "--dir", "/repo", "--prompt", "do work"]
+        );
+        assert!(inv_custom.stdin_payload.is_none());
+    }
+
+    #[test]
+    fn discovery_parsers_extract_models_and_ignore_secrets() {
+        let agy_tsv = "MODEL\tPROVIDER\n---\ngemini-2.5-pro\tgoogle\nclaude-sonnet-4\tanthropic\n";
+        assert_eq!(
+            parse_agy_models_tsv(agy_tsv),
+            vec!["claude-sonnet-4", "gemini-2.5-pro"]
+        );
+
+        let opencode_cfg = r#"{
+            "model": "anthropic/claude-sonnet-4",
+            "small_model": "openai/gpt-4o-mini",
+            "provider": {
+                "openrouter": {
+                    "apiKey": "secret-should-not-appear",
+                    "models": { "deepseek-r1": {} }
+                }
+            }
+        }"#;
+        let (oc_models, oc_providers, oc_def) = parse_opencode_config_json(opencode_cfg);
+        assert_eq!(oc_def.as_deref(), Some("anthropic/claude-sonnet-4"));
+        assert!(oc_models.contains(&"openrouter/deepseek-r1".to_string()));
+        assert!(oc_providers.contains(&"openrouter".to_string()));
+        assert!(!oc_models.iter().any(|m| m.contains("secret")));
+
+        let oc_auth = r#"{"openai":{"token":"sk-secret"},"anthropic":{"key":"ant-secret"}}"#;
+        let auth_provs = parse_opencode_auth_providers(oc_auth);
+        assert_eq!(auth_provs, vec!["anthropic", "openai"]);
+
+        let codex_toml = r#"
+            model = "o4-mini"
+            model_provider = "openai"
+            api_key = "sk-must-ignore"
+            [model_providers.azure]
+            api_key = "az-secret"
+        "#;
+        let (cx_models, cx_provs, cx_def) = parse_codex_config_toml(codex_toml);
+        assert_eq!(cx_def.as_deref(), Some("o4-mini"));
+        assert_eq!(cx_models, vec!["o4-mini"]);
+        assert_eq!(cx_provs, vec!["azure", "openai"]);
+
+        let claude_settings = r#"{
+            "model": "claude-sonnet-4-5",
+            "env": {
+                "ANTHROPIC_API_KEY": "sk-ant-secret",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
+                "ANTHROPIC_BASE_URL": "https://proxy.internal:8443/v1/messages?token=abc"
+            }
+        }"#;
+        let (cl_models, cl_provs, cl_def) = parse_claude_settings_json(claude_settings);
+        assert_eq!(cl_def.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(cl_models.contains(&"claude-haiku-4-5".to_string()));
+        assert_eq!(cl_provs, vec!["proxy.internal"]);
+
+        let omp_json = r#"{"models":[{"id":"gpt-5"},{"id":"claude-opus-4"}]}"#;
+        assert_eq!(
+            parse_omp_models_json(omp_json),
+            vec!["claude-opus-4", "gpt-5"]
+        );
+
+        let kimi_toml = r#"
+            default_model = "kimi-k2"
+            api_key = "kimi-secret"
+            [models.kimi-k2-thinking]
+            provider = "moonshot"
+        "#;
+        let (km_models, km_provs, km_def) = parse_kimi_config_toml(kimi_toml);
+        assert_eq!(km_def.as_deref(), Some("kimi-k2"));
+        assert!(km_models.contains(&"kimi-k2-thinking".to_string()));
+        assert_eq!(km_provs, vec!["moonshot"]);
+
+        let copilot_help = "Options:\n  --model <model>  Model to use (choices: \"gpt-5\", \"claude-sonnet-4\", \"o3\")\n  --stream <mode>";
+        assert_eq!(
+            parse_copilot_help_models(copilot_help),
+            vec!["claude-sonnet-4", "gpt-5", "o3"]
+        );
+
+        let openai_models = json!({ "data": [{ "id": "gpt-4o" }, { "id": "o3-mini" }] });
+        assert_eq!(
+            parse_endpoint_models_json(&openai_models).unwrap(),
+            vec!["gpt-4o", "o3-mini"]
+        );
+        let ollama_models = json!({ "models": [{ "name": "qwen2.5-coder:7b" }] });
+        assert_eq!(
+            parse_endpoint_models_json(&ollama_models).unwrap(),
+            vec!["qwen2.5-coder:7b"]
+        );
+    }
+
+    #[test]
+    fn allowed_models_and_policy_guardrails_are_enforced() {
+        let dir = TempDir::new("guardrails");
+        let rt = OrchestratorRuntime::with_config_path(dir.path.join("orchestrator.json"));
+        rt.set_enabled(true).unwrap();
+
+        let mut h = sample_cli_harness("my-cli", CliHarnessKind::Custom);
+        h.allowed_models = vec!["allowed-1".to_string()];
+        h.default_model = Some("allowed-1".to_string());
+        h.mutates_workspace = true;
+        rt.add_custom_harness(h).unwrap();
+
+        rt.upsert_api_endpoint(ApiEndpointUpsert {
+            id: "ep1".to_string(),
+            name: "Local".to_string(),
+            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            api_key: None,
+            enabled: true,
+            discovered_models: Some(vec!["m1".to_string(), "m2".to_string()]),
+            allowed_models: vec!["m1".to_string()],
+            default_model: Some("m1".to_string()),
+            role: AgentRole::Fast,
+        })
+        .unwrap();
+
+        let rw_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+
+        // Model outside allowed_models is rejected for CLI and API.
+        let err_cli = rt
+            .handle_dispatch(
+                &rw_policy,
+                &json!({ "target": "my-cli", "model": "forbidden-model", "prompt": "hi" }),
+            )
+            .unwrap_err();
+        assert!(err_cli.contains("allowed_models"));
+
+        let err_api = rt
+            .handle_dispatch(
+                &rw_policy,
+                &json!({ "target": "api:ep1", "model": "m2", "prompt": "hi" }),
+            )
+            .unwrap_err();
+        assert!(err_api.contains("allowed_models"));
+
+        // read_only blocks mutating CLI harness.
+        let ro_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: true,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+        let err_ro = rt
+            .handle_dispatch(&ro_policy, &json!({ "target": "my-cli", "prompt": "hi" }))
+            .unwrap_err();
+        assert!(err_ro.contains("read-only"));
+
+        // !allow_shell blocks ALL CLI harnesses (even non-mutating).
+        rt.update_harness(
+            "my-cli",
+            HarnessUpdate {
+                mutates_workspace: Some(false),
+                ..HarnessUpdate::default()
+            },
+        )
+        .unwrap();
+        let no_shell_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: false,
+            ..NodePolicy::default()
+        };
+        let err_shell = rt
+            .handle_dispatch(
+                &no_shell_policy,
+                &json!({ "target": "my-cli", "prompt": "hi" }),
+            )
+            .unwrap_err();
+        assert!(err_shell.contains("shell access is disabled"));
+
+        // HTTP tool_use curated allowlist guardrails.
+        assert!(is_subagent_tool_allowed("read_file", &ro_policy));
+        assert!(!is_subagent_tool_allowed("write_file", &ro_policy));
+        assert!(!is_subagent_tool_allowed("bash_exec", &ro_policy));
+        assert!(is_subagent_tool_allowed("write_file", &rw_policy));
+        assert!(is_subagent_tool_allowed("bash_exec", &rw_policy));
+        assert!(!is_subagent_tool_allowed("bash_exec", &no_shell_policy));
+        for forbidden in [
+            "orchestrator_dispatch",
+            "orchestrator_status",
+            "orchestrator_jobs",
+            "node_control",
+            "mesh_update",
+            "share_file",
+            "share_gdrive",
+            "desktop_input",
+            "schedule",
+        ] {
+            assert!(
+                !is_subagent_tool_allowed(forbidden, &rw_policy),
+                "tool {forbidden} must never be exposed to subagents"
+            );
+        }
+    }
+
+    #[test]
+    fn run_manager_lifecycle_pagination_cancellation_and_ring_buffer() {
+        let mgr = Arc::new(RunManager::new(1));
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_clone = Arc::clone(&events);
+        mgr.set_event_hook(Some(Arc::new(move |ev| {
+            let label = match ev {
+                RunEvent::Started(_) => "started",
+                RunEvent::Output { .. } => "output",
+                RunEvent::Finished(_) => "finished",
+            };
+            ev_clone.lock().unwrap().push(label.to_string());
+        })));
+
+        let r1 = mgr
+            .register_run(
+                Some("b1".to_string()),
+                "codex".to_string(),
+                "cli".to_string(),
+                Some("o3".to_string()),
+                AgentRole::Coding,
+                "first task",
+            )
+            .unwrap();
+        let r2 = mgr
+            .register_run(
+                Some("b1".to_string()),
+                "codex".to_string(),
+                "cli".to_string(),
+                Some("o3".to_string()),
+                AgentRole::Coding,
+                "second task",
+            )
+            .unwrap();
+        assert_eq!(r1.snapshot().status, RunStatus::Queued);
+
+        let slot1 = mgr.acquire_slot(&r1).expect("slot 1 acquired");
+        assert_eq!(r1.snapshot().status, RunStatus::Running);
+
+        // Spawn r2 waiting for slot 1, then cancel r2 while queued.
+        let mgr2 = Arc::clone(&mgr);
+        let r2_clone = Arc::clone(&r2);
+        let t2 = thread::spawn(move || mgr2.acquire_slot(&r2_clone).is_some());
+        thread::sleep(Duration::from_millis(20));
+        mgr.cancel_run(&r2.run_id).unwrap();
+        assert!(!t2.join().unwrap());
+        assert_eq!(r2.snapshot().status, RunStatus::Cancelled);
+
+        // Stream output & finish r1.
+        mgr.append_output(&r1, "abcdefghij");
+        mgr.finish_run(&r1, RunStatus::Succeeded, Some(0), 1, None, false, None);
+        drop(slot1);
+
+        let page1 = mgr.read_run_output(&r1.run_id, 0, 4).unwrap();
+        assert_eq!(page1.output, "abcd");
+        assert_eq!(page1.next_cursor, Some(4));
+        let page2 = mgr.read_run_output(&r1.run_id, 4, 10).unwrap();
+        assert_eq!(page2.output, "efghij");
+        assert_eq!(page2.next_cursor, None);
+
+        let recorded = events.lock().unwrap().clone();
+        assert!(recorded.contains(&"started".to_string()));
+        assert!(recorded.contains(&"output".to_string()));
+        assert!(recorded.contains(&"finished".to_string()));
+
+        // Clear finished runs.
+        let cleared = mgr.clear_finished_runs();
+        assert_eq!(cleared, 2);
+        assert_eq!(mgr.counts(), (0, 0));
+
+        // Ring buffer caps at MAX_RUNS (64) when evicting finished runs.
+        for i in 0..(MAX_RUNS + 5) {
+            let entry = mgr
+                .register_run(
+                    None,
+                    "ep".to_string(),
+                    "api".to_string(),
+                    None,
+                    AgentRole::Fast,
+                    &format!("task {i}"),
+                )
+                .unwrap();
+            mgr.finish_run(&entry, RunStatus::Succeeded, None, 1, None, false, None);
+        }
+        assert_eq!(mgr.counts().1, MAX_RUNS);
+    }
+
+    #[test]
+    fn runtime_revision_and_instructions_track_mutations() {
+        let dir = TempDir::new("runtime");
+        let rt = OrchestratorRuntime::with_config_path(dir.path.join("orchestrator.json"));
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            ..NodePolicy::default()
+        };
+
+        assert!(!rt.is_enabled());
+        assert!(rt.build_initialize_instructions(&policy).is_none());
+        let rev0 = rt.state_revision();
+
+        let snap = rt.set_enabled(true).unwrap();
+        assert!(snap.enabled);
+        assert!(rt.state_revision() > rev0);
+
+        let instr = rt.build_initialize_instructions(&policy).unwrap();
+        assert!(instr.contains("Orchestrator Mode is ENABLED"));
+
+        let health = rt.health_summary();
+        assert_eq!(health["enabled"], true);
+    }
+}

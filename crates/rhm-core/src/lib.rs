@@ -8,6 +8,7 @@ pub mod fs_tools;
 pub mod git_tools;
 pub mod media;
 pub mod node_tools;
+pub mod orchestrator;
 pub mod policy;
 pub mod protocol;
 pub mod shares;

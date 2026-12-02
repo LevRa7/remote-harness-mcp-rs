@@ -92,6 +92,11 @@ pub struct NodeSnapshot {
     pub active_sse_sessions: u64,
     pub public_url: Option<String>,
     pub language: Option<String>,
+    pub orchestrator_enabled: bool,
+    pub orchestrator_harnesses: u64,
+    pub orchestrator_endpoints: u64,
+    pub orchestrator_models: u64,
+    pub orchestrator_running: u64,
     pub error: Option<String>,
 }
 
@@ -111,6 +116,11 @@ impl NodeSnapshot {
             active_sse_sessions: 0,
             public_url: None,
             language: None,
+            orchestrator_enabled: false,
+            orchestrator_harnesses: 0,
+            orchestrator_endpoints: 0,
+            orchestrator_models: 0,
+            orchestrator_running: 0,
             error,
         }
     }
@@ -170,6 +180,26 @@ impl NodeSnapshot {
             .get("language")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        let orchestrator_enabled = payload
+            .get("orchestrator_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let orchestrator_harnesses = payload
+            .get("orchestrator_harnesses")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let orchestrator_endpoints = payload
+            .get("orchestrator_endpoints")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let orchestrator_models = payload
+            .get("orchestrator_models")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let orchestrator_running = payload
+            .get("orchestrator_running")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
 
         Self {
             online: true,
@@ -185,6 +215,11 @@ impl NodeSnapshot {
             active_sse_sessions,
             public_url,
             language,
+            orchestrator_enabled,
+            orchestrator_harnesses,
+            orchestrator_endpoints,
+            orchestrator_models,
+            orchestrator_running,
             error: None,
         }
     }
@@ -273,6 +308,8 @@ pub fn normalize_hotkey(c: char) -> char {
         'К' => 'R',
         'д' => 'l',
         'Д' => 'L',
+        'щ' => 'o',
+        'Щ' => 'O',
         other => other,
     }
 }
@@ -528,6 +565,49 @@ fn build_left_column(state: &TuiState, max_width: usize) -> Vec<StyledLine> {
     );
     lines.push(StyledLine::styled(rc_plain.chars().count(), rc_rendered));
 
+    // Orchestrator
+    let orch_lbl = if ru {
+        "Оркестратор:"
+    } else {
+        "Orchestrator:"
+    };
+    let (orch_val, orch_color) = if snap.orchestrator_enabled {
+        ("ON", ANSI_GREEN)
+    } else {
+        ("OFF", ANSI_DIM)
+    };
+    let orch_details = if snap.orchestrator_enabled {
+        if ru {
+            format!(
+                "({} CLI · {} API · {} мод. · {} акт. · o — перекл.)",
+                snap.orchestrator_harnesses,
+                snap.orchestrator_endpoints,
+                snap.orchestrator_models,
+                snap.orchestrator_running
+            )
+        } else {
+            format!(
+                "({} CLI · {} API · {} models · {} running · o — toggle)",
+                snap.orchestrator_harnesses,
+                snap.orchestrator_endpoints,
+                snap.orchestrator_models,
+                snap.orchestrator_running
+            )
+        }
+    } else if ru {
+        "(o — переключить)".to_string()
+    } else {
+        "(o — toggle)".to_string()
+    };
+    let orch_plain = format!("{orch_lbl} {orch_val}  {orch_details}");
+    let orch_rendered = format!(
+        "{ANSI_DIM}{orch_lbl}{ANSI_RESET} {orch_color}{ANSI_BOLD}{orch_val}{ANSI_RESET}  {ANSI_DIM}{orch_details}{ANSI_RESET}"
+    );
+    lines.push(StyledLine::styled(
+        orch_plain.chars().count(),
+        orch_rendered,
+    ));
+
     if !snap.online {
         lines.push(StyledLine::plain(""));
         let hint = if ru {
@@ -663,18 +743,18 @@ pub fn render_frame(state: &TuiState, cols: u16, _rows: u16) -> String {
 
     if state.show_help {
         let help_text = if ru {
-            "Горячие клавиши: Tab/←/→ режим · d папка · i/I изоляция · c удалённый контроль · p пауза · r обновить · l EN/RU · q выход"
+            "Горячие клавиши: Tab/←/→ режим · d папка · i/I изоляция · c удалённый контроль · o оркестратор · p пауза · r обновить · l EN/RU · q выход"
         } else {
-            "Keys: Tab/Left/Right mode · d edit home · i strict / I net isolation · c remote control · p pause · r refresh · l EN/RU · q quit"
+            "Keys: Tab/Left/Right mode · d edit home · i strict / I net isolation · c remote control · o orchestrator · p pause · r refresh · l EN/RU · q quit"
         };
         out.push_str(&format!("{ANSI_DIM}{help_text}{ANSI_RESET}\r\n"));
     }
 
     // Hotkey bar
     let bar = if ru {
-        "q выход   ? помощь   p пауза   d папка   i/I изоляция   c контроль   r обновить   l EN/RU"
+        "q выход   ? помощь   p пауза   d папка   i/I изоляция   c контроль   o оркестратор   r обновить   l EN/RU"
     } else {
-        "q quit   ? help   p pause   d home   i/I isolation   c remote   r refresh   l EN/RU"
+        "q quit   ? help   p pause   d home   i/I isolation   c remote   o orchestrator   r refresh   l EN/RU"
     };
     out.push_str(&format!("{ANSI_BOLD}{bar}{ANSI_RESET}\r\n"));
 
@@ -899,6 +979,19 @@ async fn handle_key(client: &Client, state: &mut TuiState, key: KeyEvent) -> Res
                 )
                 .await;
             }
+            'o' | 'O' if state.snapshot.online => {
+                let next = !state.snapshot.orchestrator_enabled;
+                apply_control(
+                    client,
+                    state,
+                    json!({
+                        "action": "orchestrator",
+                        "op": "set_enabled",
+                        "enabled": next
+                    }),
+                )
+                .await;
+            }
             _ => {}
         },
         _ => {}
@@ -955,6 +1048,11 @@ mod tests {
             active_sse_sessions: 1,
             public_url: Some("https://matebook.tail123.ts.net".to_string()),
             language: Some("en".to_string()),
+            orchestrator_enabled: false,
+            orchestrator_harnesses: 0,
+            orchestrator_endpoints: 0,
+            orchestrator_models: 0,
+            orchestrator_running: 0,
             error: None,
         };
         state
@@ -994,8 +1092,39 @@ mod tests {
         assert_eq!(normalize_hotkey('з'), 'p');
         assert_eq!(normalize_hotkey('к'), 'r');
         assert_eq!(normalize_hotkey('д'), 'l');
+        assert_eq!(normalize_hotkey('щ'), 'o');
+        assert_eq!(normalize_hotkey('Щ'), 'O');
         assert_eq!(normalize_hotkey('q'), 'q');
         assert_eq!(normalize_hotkey('?'), '?');
+    }
+
+    #[test]
+    fn health_json_parses_orchestrator_fields_and_renders_en_ru() {
+        let snap = NodeSnapshot::from_health_json(&json!({
+            "server_name": "Matebook-Win",
+            "orchestrator_enabled": true,
+            "orchestrator_harnesses": 2,
+            "orchestrator_endpoints": 1,
+            "orchestrator_models": 5,
+            "orchestrator_running": 1
+        }));
+        assert!(snap.orchestrator_enabled);
+        assert_eq!(snap.orchestrator_harnesses, 2);
+        assert_eq!(snap.orchestrator_endpoints, 1);
+        assert_eq!(snap.orchestrator_models, 5);
+        assert_eq!(snap.orchestrator_running, 1);
+
+        let mut state = sample_online_state(UiLang::En);
+        state.snapshot = snap;
+        let frame_en = render_frame(&state, 110, 32);
+        assert!(frame_en.contains("Orchestrator:"));
+        assert!(frame_en.contains("2 CLI"));
+        assert!(frame_en.contains("5 models"));
+
+        state.lang = UiLang::Ru;
+        let frame_ru = render_frame(&state, 110, 32);
+        assert!(frame_ru.contains("Оркестратор:"));
+        assert!(frame_ru.contains("5 мод."));
     }
 
     #[test]
