@@ -16,6 +16,16 @@ pub const MAX_PARALLEL_RUNS_CAP: usize = 8;
 pub const DEFAULT_TIMEOUT_SEC: u64 = 180;
 pub const MIN_TIMEOUT_SEC: u64 = 5;
 pub const MAX_TIMEOUT_SEC_CAP: u64 = 900;
+/// Default TTL for cached CLI harness model lists (6 hours).
+pub const DEFAULT_MODEL_CACHE_TTL_MS: u64 = 6 * 60 * 60 * 1000;
+
+/// Current wall-clock timestamp in Unix milliseconds.
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn default_schema_version() -> u32 {
     CONFIG_SCHEMA_VERSION
@@ -148,6 +158,8 @@ pub struct CliHarnessConfig {
     #[serde(default)]
     pub discovered_models: Vec<String>,
     #[serde(default)]
+    pub models_updated_at_unix_ms: Option<u64>,
+    #[serde(default)]
     pub allowed_models: Vec<String>,
     #[serde(default)]
     pub default_model: Option<String>,
@@ -158,6 +170,18 @@ pub struct CliHarnessConfig {
 }
 
 impl CliHarnessConfig {
+    /// Returns `true` when the harness is detected and its cached model list is
+    /// missing or older than `ttl_ms`.
+    pub fn is_models_cache_stale(&self, now_ms: u64, ttl_ms: u64) -> bool {
+        if !self.detected || self.is_custom {
+            return false;
+        }
+        match self.models_updated_at_unix_ms {
+            None => true,
+            Some(ts) => self.discovered_models.is_empty() || now_ms.saturating_sub(ts) >= ttl_ms,
+        }
+    }
+
     /// Enforce `allowed_models` when configured (non-empty).
     pub fn check_model_allowed(&self, requested: Option<&str>) -> Result<Option<String>, String> {
         let candidate = requested

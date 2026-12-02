@@ -940,6 +940,30 @@
     color: var(--secondary);
   }
 
+  .provider-chip.provider-toggle {
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+  }
+
+  .provider-chip.provider-toggle.active {
+    background: rgba(0, 150, 136, 0.24);
+    border-color: var(--primary);
+    color: var(--on-primary-container);
+  }
+
+  .provider-chip.provider-toggle.inactive {
+    background: transparent;
+    border-color: var(--border);
+    color: var(--text-muted);
+    opacity: 0.48;
+  }
+
+  .provider-chip.provider-toggle:hover {
+    border-color: var(--primary);
+    opacity: 0.92;
+  }
+
   .role-badge {
     font-family: var(--font-mono);
     font-size: 10.5px;
@@ -1491,6 +1515,8 @@
           </div>
         </div>
 
+        <!-- 2-4. Orchestrator Body (hidden while Orchestrator Mode is OFF) -->
+        <div id="orchEnabledBody" class="orch-stack hidden">
         <!-- 2. Installed CLI Harnesses Accordion Card -->
         <div class="card">
           <div class="card-title-row">
@@ -1566,6 +1592,7 @@
             </div>
           </div>
           <div id="orchRunsList" class="run-list"></div>
+        </div>
         </div>
       </div>
     </section>
@@ -1962,6 +1989,7 @@
   const openEndpoints = new Set();
   const openRuns = new Set();
   const harnessFilters = {};
+  const harnessDisabledProviders = {};
   let formSelectedModels = new Set();
   let formAvailableModels = [];
   let lastFetchedModelsJson = '[]';
@@ -2272,6 +2300,34 @@
     sendHarnessUpdate(h, { enabled: !!enabled });
   }
 
+  function getModelProvider(h, model) {
+    const slash = model.indexOf('/');
+    if (slash > 0) return model.slice(0, slash);
+    const provs = (h && h.providers) ? h.providers : [];
+    if (provs.includes('deepseek')) return 'deepseek';
+    if (provs.includes('github-copilot')) return 'github-copilot';
+    return provs[0] || '';
+  }
+
+  function isModelVisibleForHarness(h, model) {
+    const q = (harnessFilters[h.id] || '').trim().toLowerCase();
+    if (q && !model.toLowerCase().includes(q)) return false;
+    const disabled = harnessDisabledProviders[h.id];
+    if (disabled && disabled.size > 0) {
+      const prov = getModelProvider(h, model);
+      if (prov && disabled.has(prov)) return false;
+    }
+    return true;
+  }
+
+  function toggleHarnessProvider(id, provider) {
+    if (!harnessDisabledProviders[id]) harnessDisabledProviders[id] = new Set();
+    const disabled = harnessDisabledProviders[id];
+    if (disabled.has(provider)) disabled.delete(provider);
+    else disabled.add(provider);
+    if (state) renderHarnessesList(state.orchestrator);
+  }
+
   function toggleHarnessModel(id, model, checked) {
     const h = findHarness(id);
     if (!h) return;
@@ -2283,26 +2339,41 @@
     if (defModel && allowed.length && !set.has(defModel)) {
       defModel = allowed[0];
     }
-    sendHarnessUpdate(h, { allowed_models: allowed, default_model: defModel });
+    const patch = { allowed_models: allowed, default_model: defModel };
+    if (checked && allowed.length > 0 && !h.enabled) {
+      patch.enabled = true;
+    }
+    sendHarnessUpdate(h, patch);
   }
 
   function setHarnessModelsAll(id, selectAll) {
     const h = findHarness(id);
     if (!h) return;
     const all = unionModels(h.discovered_models, h.allowed_models);
-    const allowed = selectAll ? all : [];
-    const defModel = selectAll ? (h.default_model || all[0] || null) : null;
-    sendHarnessUpdate(h, { allowed_models: allowed, default_model: defModel });
+    const visible = all.filter(m => isModelVisibleForHarness(h, m));
+    const set = new Set(h.allowed_models || []);
+    if (selectAll) {
+      visible.forEach(m => set.add(m));
+    } else {
+      visible.forEach(m => set.delete(m));
+    }
+    const allowed = Array.from(set);
+    const defModel = allowed.length ? (h.default_model && set.has(h.default_model) ? h.default_model : allowed[0]) : null;
+    const patch = { allowed_models: allowed, default_model: defModel };
+    if (selectAll && allowed.length > 0 && !h.enabled) {
+      patch.enabled = true;
+    }
+    sendHarnessUpdate(h, patch);
   }
 
   function onHarnessFilterInput(id, value) {
     harnessFilters[id] = value || '';
+    const h = findHarness(id);
     const box = document.getElementById('h-models-' + encodeURIComponent(id));
-    if (!box) return;
-    const q = harnessFilters[id].trim().toLowerCase();
+    if (!box || !h) return;
     box.querySelectorAll('.model-chip').forEach(chip => {
-      const m = (chip.dataset.model || '').toLowerCase();
-      chip.classList.toggle('hidden', !!q && !m.includes(q));
+      const m = chip.dataset.model || '';
+      chip.classList.toggle('hidden', !isModelVisibleForHarness(h, m));
     });
   }
 
@@ -2562,9 +2633,22 @@
 
   // --- Orchestrator renderers ---
 
+  function formatCacheAge(tsMs) {
+    if (!tsMs) return '';
+    const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+    if (diffSec < 60) return currentLang === 'ru' ? 'обновлено только что' : 'updated just now';
+    const mins = Math.floor(diffSec / 60);
+    if (mins < 60) return currentLang === 'ru' ? `обновлено ${mins}м назад` : `updated ${mins}m ago`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 48) return currentLang === 'ru' ? `обновлено ${hrs}ч назад` : `updated ${hrs}h ago`;
+    const days = Math.floor(hrs / 24);
+    return currentLang === 'ru' ? `обновлено ${days}д назад` : `updated ${days}d ago`;
+  }
+
   function renderHarnessesList(orch) {
     const listEl = document.getElementById('orchHarnessesList');
-    const harnesses = (orch && orch.cli_harnesses) ? orch.cli_harnesses : [];
+    const allHarnesses = (orch && orch.cli_harnesses) ? orch.cli_harnesses : [];
+    const harnesses = allHarnesses.filter(h => h.detected || h.is_custom);
     document.getElementById('orchCliCountBadge').textContent = String(harnesses.length);
 
     if (!harnesses.length) {
@@ -2587,11 +2671,16 @@
       const modelCountTag = models.length
         ? `${allowedSet.size}/${models.length}`
         : '';
+      const cacheAge = formatCacheAge(h.models_updated_at_unix_ms);
 
+      const disabledProvs = harnessDisabledProviders[h.id] || new Set();
       const providersHtml = providers.length
         ? `<div class="field-group" style="margin-top:0; margin-bottom:10px;">
             <span class="field-label">${escapeHtml(t('orchProvidersLabel'))}</span>
-            <div class="chip-row">${providers.map(p => `<span class="provider-chip">${escapeHtml(p)}</span>`).join('')}</div>
+            <div class="chip-row">${providers.map(p => {
+              const isActive = !disabledProvs.has(p);
+              return `<button type="button" class="provider-chip provider-toggle ${isActive ? 'active' : 'inactive'}" onclick="toggleHarnessProvider(${idJson}, ${escapeAttr(JSON.stringify(p))})">${escapeHtml(p)}</button>`;
+            }).join('')}</div>
           </div>`
         : '';
 
@@ -2609,7 +2698,7 @@
           <div id="h-models-${encodeURIComponent(h.id)}" class="model-chips-box">
             ${models.map(m => {
               const checked = allowedSet.has(m);
-              const hiddenCls = (filterQ && !m.toLowerCase().includes(filterQ)) ? ' hidden' : '';
+              const hiddenCls = !isModelVisibleForHarness(h, m) ? ' hidden' : '';
               return `<label class="model-chip ${checked ? 'checked' : ''}${hiddenCls}" data-model="${escapeAttr(m)}">` +
                 `<input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleHarnessModel(${idJson}, ${escapeAttr(JSON.stringify(m))}, this.checked)" />` +
                 `<span>${escapeHtml(m)}</span></label>`;
@@ -2626,6 +2715,7 @@
                 <span class="acc-name">${escapeHtml(h.name || h.id)}</span>
                 <span class="${badgeClass}">${escapeHtml(badgeText)}</span>
                 ${modelCountTag ? `<span class="provider-chip">${escapeHtml(modelCountTag)}</span>` : ''}
+                ${cacheAge ? `<span class="provider-chip" style="opacity:0.75">${escapeHtml(cacheAge)}</span>` : ''}
               </div>
               <div class="acc-sub">${escapeHtml(h.command || h.id)}</div>
             </div>
@@ -2798,12 +2888,18 @@
     masterLabel.classList.toggle('on', !!orch.enabled);
 
     document.getElementById('chkOrchEnabled').checked = !!orch.enabled;
-    document.getElementById('orchHeroSummary').textContent =
+    const heroSummaryEl = document.getElementById('orchHeroSummary');
+    heroSummaryEl.textContent =
       formatOrchSummary(enabledHarnesses.length, enabledEndpoints.length, totalModels);
+    heroSummaryEl.classList.toggle('hidden', !orch.enabled);
 
     const scanBtn = document.getElementById('btnScanMachine');
     scanBtn.disabled = !!next.orchestrator_scanning;
     scanBtn.textContent = next.orchestrator_scanning ? t('orchScanning') : t('orchScanMachine');
+    scanBtn.classList.toggle('hidden', !orch.enabled);
+
+    document.getElementById('orchEnabledBody')
+      .classList.toggle('hidden', !orch.enabled);
 
     document.getElementById('orchZeroModelsBanner')
       .classList.toggle('hidden', !(orch.enabled && totalModels === 0));

@@ -110,6 +110,20 @@ impl NodeController {
         })));
 
         controller.push_log("INFO", "Remote Harness MCP desktop initialized");
+
+        // Only auto-scan / refresh models in the background when Orchestrator Mode is enabled.
+        if orchestrator::is_enabled() {
+            if orchestrator::snapshot().cli_harnesses.is_empty() {
+                let ctrl = Arc::clone(&controller);
+                std::thread::spawn(move || {
+                    let _ = orchestrator::scan_harnesses();
+                    ctrl.notify_changed();
+                });
+            } else {
+                orchestrator::maybe_refresh_stale_models_async();
+            }
+        }
+
         Ok(controller)
     }
 
@@ -847,7 +861,7 @@ impl NodeController {
             }
             UiCommand::SetOrchestratorEnabled { enabled } => {
                 match orchestrator::set_enabled(enabled) {
-                    Ok(_) => {
+                    Ok(snap) => {
                         self.push_log(
                             "ORCH",
                             if enabled {
@@ -856,6 +870,17 @@ impl NodeController {
                                 "Orchestrator Mode disabled"
                             },
                         );
+                        if enabled {
+                            if snap.cli_harnesses.is_empty() {
+                                let ctrl = Arc::clone(self);
+                                std::thread::spawn(move || {
+                                    let _ = orchestrator::scan_harnesses();
+                                    ctrl.notify_changed();
+                                });
+                            } else {
+                                orchestrator::maybe_refresh_stale_models_async();
+                            }
+                        }
                     }
                     Err(err) => {
                         self.push_log("WARN", format!("[ORCH] Failed to toggle mode: {err}"));
@@ -979,6 +1004,7 @@ impl NodeController {
                     prompt_via_stdin,
                     providers: Vec::new(),
                     discovered_models: cleaned_models.clone(),
+                    models_updated_at_unix_ms: None,
                     allowed_models: cleaned_models,
                     default_model,
                     role,

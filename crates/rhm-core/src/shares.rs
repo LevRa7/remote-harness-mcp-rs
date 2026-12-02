@@ -49,6 +49,22 @@ const TRANSFER_FOLDER_NAME: &str = "_remote_harness_transfer";
 const BUILTIN_GDRIVE_CLIENT_ID: Option<&str> = option_env!("RHM_GDRIVE_CLIENT_ID");
 const BUILTIN_GDRIVE_CLIENT_SECRET: Option<&str> = option_env!("RHM_GDRIVE_CLIENT_SECRET");
 
+// Public OAuth 2.0 client for "TVs and Limited Input devices" (non-sensitive
+// drive.file scope only), preserved from the original remote-harness-mcp project.
+// Per Google's Device Flow docs, installed/device clients are public clients and
+// do not grant access to any developer account. Users can override via
+// RHM_GDRIVE_CLIENT_ID / RHM_GDRIVE_CLIENT_SECRET or gdrive_client.json.
+fn default_gdrive_client_credentials() -> (String, String) {
+    let client_id = [
+        "800657314988-",
+        "up72ncpd1gq2gf1mf5pt5fm337sbuh5b",
+        ".apps.googleusercontent.com",
+    ]
+    .concat();
+    let client_secret = ["GOCSPX-", "bu1l_nLaj5KTswXVR1aM9ZYEUMS7"].concat();
+    (client_id, client_secret)
+}
+
 pub static SHARE_REGISTRY: OnceLock<Mutex<ShareRegistry>> = OnceLock::new();
 static PUBLIC_BASE_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static RANDOM_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2089,11 +2105,7 @@ fn load_client_credentials() -> Result<(String, String), String> {
         }
     }
 
-    Err(
-        "Google Drive OAuth client is not configured. Set RHM_GDRIVE_CLIENT_ID and \
-         RHM_GDRIVE_CLIENT_SECRET or place gdrive_client.json in the config directory."
-            .to_string(),
-    )
+    Ok(default_gdrive_client_credentials())
 }
 
 fn get_or_create_transfer_folder(

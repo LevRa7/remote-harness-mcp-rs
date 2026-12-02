@@ -15,7 +15,7 @@ use reqwest::redirect::Policy;
 use serde_json::Value;
 
 use crate::orchestrator::config::{
-    validate_endpoint_url, AgentRole, CliHarnessConfig, CliHarnessKind,
+    now_unix_ms, validate_endpoint_url, AgentRole, CliHarnessConfig, CliHarnessKind,
 };
 use crate::shell_tools::{kill_process_tree, sanitize_output};
 
@@ -43,6 +43,7 @@ pub struct DiscoveredHarness {
     pub args_template: Vec<String>,
     pub providers: Vec<String>,
     pub discovered_models: Vec<String>,
+    pub models_updated_at_unix_ms: Option<u64>,
     pub default_model: Option<String>,
 }
 
@@ -62,6 +63,22 @@ pub fn discover_builtin_harnesses() -> Vec<DiscoveredHarness> {
     thread::scope(|scope| {
         let handles: Vec<_> = kinds
             .into_iter()
+            .map(|kind| scope.spawn(move || probe_kind(kind)))
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    })
+}
+
+/// Probe only the specified built-in CLI harness kinds concurrently (used for
+/// periodic background model-cache refreshes of stale detected harnesses).
+pub fn discover_harness_kinds(kinds: &[CliHarnessKind]) -> Vec<DiscoveredHarness> {
+    thread::scope(|scope| {
+        let handles: Vec<_> = kinds
+            .iter()
+            .copied()
             .map(|kind| scope.spawn(move || probe_kind(kind)))
             .collect();
         handles
@@ -93,8 +110,18 @@ pub fn merge_discovered_harnesses(
             if !probe.args_template.is_empty() {
                 entry.args_template = probe.args_template;
             }
-            entry.providers = probe.providers;
-            entry.discovered_models = probe.discovered_models;
+            if !probe.providers.is_empty() || !probe.detected {
+                entry.providers = probe.providers;
+            }
+            // Preserve previously cached models if a probe transiently returned none.
+            if !probe.discovered_models.is_empty() || !probe.detected {
+                entry.discovered_models = probe.discovered_models;
+                entry.models_updated_at_unix_ms = probe.models_updated_at_unix_ms;
+            } else if probe.models_updated_at_unix_ms.is_some()
+                && entry.models_updated_at_unix_ms.is_none()
+            {
+                entry.models_updated_at_unix_ms = probe.models_updated_at_unix_ms;
+            }
             if entry.default_model.is_none() {
                 entry.default_model = probe.default_model;
             }
@@ -112,6 +139,7 @@ pub fn merge_discovered_harnesses(
                 prompt_via_stdin: matches!(probe.kind, CliHarnessKind::Codex),
                 providers: probe.providers,
                 discovered_models: probe.discovered_models,
+                models_updated_at_unix_ms: probe.models_updated_at_unix_ms,
                 allowed_models: Vec::new(),
                 default_model: probe.default_model,
                 role: default_role_for_kind(probe.kind),
@@ -155,6 +183,7 @@ fn empty_discovered(kind: CliHarnessKind) -> DiscoveredHarness {
         args_template: Vec::new(),
         providers: Vec::new(),
         discovered_models: Vec::new(),
+        models_updated_at_unix_ms: None,
         default_model: None,
     }
 }
@@ -178,6 +207,7 @@ fn probe_agy() -> DiscoveredHarness {
         .map(|out| parse_agy_models_tsv(&out))
         .unwrap_or_default();
     let default_model = models.first().cloned();
+    let updated_at = (!models.is_empty()).then(now_unix_ms);
 
     DiscoveredHarness {
         kind: CliHarnessKind::Agy,
@@ -187,6 +217,7 @@ fn probe_agy() -> DiscoveredHarness {
         args_template: Vec::new(),
         providers: Vec::new(),
         discovered_models: models,
+        models_updated_at_unix_ms: updated_at,
         default_model,
     }
 }
@@ -215,6 +246,17 @@ fn probe_opencode() -> DiscoveredHarness {
     let mut models = BTreeSet::new();
     let mut default_model = None;
 
+    // 1. Query OpenCode CLI directly (`opencode models`) for all active providers/models.
+    if let Some(out) = run_probe_command(&bin, &["models"], &[], CLI_MODELS_TIMEOUT) {
+        let (cli_models, cli_providers) = parse_opencode_models_output(&out);
+        models.extend(cli_models);
+        providers.extend(cli_providers);
+    }
+
+    // 2. Read user config + auth provider keys (never secrets) and merge OpenCode's
+    //    local models.dev cache (~/.cache/opencode/models.json) for all configured
+    //    or authenticated providers (ensures providers like `opencode-go` list all
+    //    their models even when a plugin slows down or blocks `opencode models`).
     if let Some(home) = home_dir() {
         let cfg_path = home.join(".config").join("opencode").join("opencode.json");
         if let Ok(raw) = fs::read_to_string(&cfg_path) {
@@ -234,12 +276,21 @@ fn probe_opencode() -> DiscoveredHarness {
         if let Ok(raw) = fs::read_to_string(&auth_path) {
             providers.extend(parse_opencode_auth_providers(&raw));
         }
+
+        if !providers.is_empty() {
+            let cache_path = home.join(".cache").join("opencode").join("models.json");
+            if let Ok(raw) = fs::read_to_string(&cache_path) {
+                let prov_vec: Vec<String> = providers.iter().cloned().collect();
+                models.extend(parse_opencode_models_cache_for_providers(&raw, &prov_vec));
+            }
+        }
     }
 
     let discovered_models: Vec<String> = models.into_iter().collect();
     if default_model.is_none() {
         default_model = discovered_models.first().cloned();
     }
+    let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
 
     DiscoveredHarness {
         kind: CliHarnessKind::OpenCode,
@@ -249,6 +300,7 @@ fn probe_opencode() -> DiscoveredHarness {
         args_template: Vec::new(),
         providers: providers.into_iter().collect(),
         discovered_models,
+        models_updated_at_unix_ms: updated_at,
         default_model,
     }
 }
@@ -256,14 +308,18 @@ fn probe_opencode() -> DiscoveredHarness {
 fn probe_dsh() -> DiscoveredHarness {
     if let Some(bin) = find_executable("dsh", &[]) {
         let version = probe_version(&bin, &["--version"], &[]);
+        let (providers, discovered_models) =
+            discover_dsh_providers_and_models(Some(&bin), None, &[]);
+        let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
         return DiscoveredHarness {
             kind: CliHarnessKind::Dsh,
             detected: true,
             command: bin.to_string_lossy().into_owned(),
             version,
             args_template: Vec::new(),
-            providers: vec!["deepseek".to_string()],
-            discovered_models: Vec::new(),
+            providers,
+            discovered_models,
+            models_updated_at_unix_ms: updated_at,
             default_model: None,
         };
     }
@@ -278,7 +334,12 @@ fn probe_dsh() -> DiscoveredHarness {
                 &[DSH_ELECTRON_BIN_JS, "--version"],
                 &[("ELECTRON_RUN_AS_NODE", "1")],
             );
-            let (providers, discovered_models) = discover_dsh_providers_and_models();
+            let (providers, discovered_models) = discover_dsh_providers_and_models(
+                Some(electron),
+                Some(DSH_ELECTRON_BIN_JS),
+                &[("ELECTRON_RUN_AS_NODE", "1")],
+            );
+            let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
             return DiscoveredHarness {
                 kind: CliHarnessKind::Dsh,
                 detected: true,
@@ -287,6 +348,7 @@ fn probe_dsh() -> DiscoveredHarness {
                 args_template: vec![DSH_ELECTRON_BIN_JS.to_string()],
                 providers,
                 discovered_models,
+                models_updated_at_unix_ms: updated_at,
                 default_model: None,
             };
         }
@@ -295,12 +357,40 @@ fn probe_dsh() -> DiscoveredHarness {
     empty_discovered(CliHarnessKind::Dsh)
 }
 
-fn discover_dsh_providers_and_models() -> (Vec<String>, Vec<String>) {
+fn discover_dsh_providers_and_models(
+    bin: Option<&Path>,
+    bin_js: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> (Vec<String>, Vec<String>) {
     let mut providers = BTreeSet::new();
     let mut models = BTreeSet::new();
     providers.insert("deepseek".to_string());
     models.insert("deepseek-chat".to_string());
     models.insert("deepseek-reasoner".to_string());
+
+    // 1. Query `dsh --profile headless --dump-config` directly for active providers/models.
+    if let Some(exe) = bin {
+        let mut dump_args: Vec<&str> = Vec::new();
+        if let Some(js) = bin_js {
+            dump_args.push(js);
+        }
+        dump_args.extend(["--profile", "headless", "--dump-config"]);
+        if let Some(out) = run_probe_command(exe, &dump_args, extra_env, CLI_PROBE_TIMEOUT) {
+            let (p_list, m_list) = parse_dsh_yaml_providers_models(&out);
+            for p in p_list {
+                // Map internal `deepseek-official` to `deepseek` alongside the raw name
+                if p == "deepseek-official" {
+                    providers.insert("deepseek".to_string());
+                } else {
+                    providers.insert(p);
+                }
+            }
+            for m in m_list {
+                let normalized = m.strip_prefix("deepseek-official/").unwrap_or(&m);
+                models.insert(normalized.to_string());
+            }
+        }
+    }
 
     let dsh_home = std::env::var_os("DSH_HOME")
         .filter(|v| !v.is_empty())
@@ -308,8 +398,8 @@ fn discover_dsh_providers_and_models() -> (Vec<String>, Vec<String>) {
         .or_else(|| home_dir().map(|h| h.join(".dsh")));
 
     if let Some(dsh_dir) = dsh_home {
-        // 1. Inspect profile cordis*.yml / cordis.patch.yml (non-secret provider/model keys only).
-        for profile in ["headless", "web", "tui"] {
+        // 2. Inspect profile cordis*.yml / cordis.patch.yml (non-secret provider/model keys only).
+        for profile in ["headless", "web", "tui", "desktop"] {
             for fname in ["cordis.patch.yml", "cordis.yml"] {
                 let p = dsh_dir.join("profiles").join(profile).join(fname);
                 if let Ok(raw) = fs::read_to_string(&p) {
@@ -320,7 +410,7 @@ fn discover_dsh_providers_and_models() -> (Vec<String>, Vec<String>) {
             }
         }
 
-        // 2. Inspect recent dsh session cache for custom providers/models actually used (e.g. opencode-go/deepseek-v4.1-flash).
+        // 3. Inspect recent dsh session cache for custom providers/models actually used.
         let sess_dir = dsh_dir
             .join("storages")
             .join("session_projcache")
@@ -366,7 +456,7 @@ fn discover_dsh_providers_and_models() -> (Vec<String>, Vec<String>) {
         }
     }
 
-    // 3. Also check opencode auth.json provider names (without reading secrets).
+    // 4. Also check opencode auth.json provider names (without reading secrets).
     if let Some(home) = home_dir() {
         let auth_path = home
             .join(".local")
@@ -380,10 +470,52 @@ fn discover_dsh_providers_and_models() -> (Vec<String>, Vec<String>) {
         }
     }
 
+    // 5. Query DSH's own bundled `@earendil-works/pi-ai` provider catalog via its
+    //    Node/Electron runtime for every discovered provider.
+    if let (Some(exe), Some(js)) = (bin, bin_js) {
+        let prov_list: Vec<String> = providers.iter().cloned().collect();
+        if let Some(catalog_models) = query_dsh_piai_catalog(exe, js, extra_env, &prov_list) {
+            models.extend(catalog_models);
+        }
+    }
+
     (
         providers.into_iter().collect(),
         models.into_iter().collect(),
     )
+}
+
+/// Query DSH's bundled `@earendil-works/pi-ai/dist/providers/data/<provider>.json`
+/// catalog directly via DSH's own Electron-as-Node runtime (reads `.asar` natively).
+fn query_dsh_piai_catalog(
+    exe: &Path,
+    bin_js: &str,
+    extra_env: &[(&str, &str)],
+    providers: &[String],
+) -> Option<Vec<String>> {
+    if providers.is_empty() {
+        return None;
+    }
+    let idx = bin_js.find("node_modules")?;
+    let node_modules = &bin_js[..idx + "node_modules".len()];
+    let data_dir = format!("{node_modules}\\@earendil-works\\pi-ai\\dist\\providers\\data");
+    let prov_json = serde_json::to_string(providers).ok()?;
+    let script = format!(
+        "const fs=require('fs'),path=require('path');\
+         const dir={dir_json};\
+         const provs={prov_json};\
+         const out=[];\
+         const walk=(x,p)=>{{if(!x)return;if(Array.isArray(x)){{x.forEach(v=>walk(v,p));return;}}\
+         if(typeof x==='object'){{if(typeof x.id==='string'){{out.push(p==='deepseek'?x.id:p+'/'+x.id);}}\
+         else{{Object.values(x).forEach(v=>walk(v,p));}}}}}};\
+         for(const p of provs){{try{{const f=path.join(dir,p+'.json');\
+         if(fs.existsSync(f))walk(JSON.parse(fs.readFileSync(f,'utf8')),p);}}catch{{}}}}\
+         process.stdout.write(JSON.stringify(out));",
+        dir_json = serde_json::to_string(&data_dir).ok()?,
+        prov_json = prov_json,
+    );
+    let raw = run_probe_command(exe, &["-e", &script], extra_env, CLI_PROBE_TIMEOUT)?;
+    serde_json::from_str::<Vec<String>>(raw.trim()).ok()
 }
 
 fn split_yaml_kv(line: &str) -> Option<(&str, &str)> {
@@ -401,6 +533,8 @@ pub(crate) fn parse_dsh_yaml_providers_models(raw: &str) -> (Vec<String>, Vec<St
     let mut providers = BTreeSet::new();
     let mut models = BTreeSet::new();
     let mut in_providers = false;
+    let mut providers_indent: usize = 0;
+    let mut provider_entry_indent: Option<usize> = None;
     let mut current_provider: Option<String> = None;
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -408,23 +542,37 @@ pub(crate) fn parse_dsh_yaml_providers_models(raw: &str) -> (Vec<String>, Vec<St
             continue;
         }
         let indent = line.len() - line.trim_start().len();
+        if in_providers && (indent <= providers_indent || trimmed.starts_with("- id:")) {
+            in_providers = false;
+            provider_entry_indent = None;
+        }
         if trimmed.starts_with("providers:") {
             in_providers = true;
+            providers_indent = indent;
+            provider_entry_indent = None;
             current_provider = None;
             continue;
         }
-        if indent == 0 || trimmed.starts_with("- id:") {
-            in_providers = false;
-        }
         if in_providers {
-            if let Some((k, _)) = split_yaml_kv(trimmed) {
-                if !is_secret_key(k) && k != "config" && k != "models" {
-                    providers.insert(k.to_string());
-                }
-            } else if trimmed.ends_with(':') {
-                let name = trimmed.trim_end_matches(':').trim();
-                if !name.is_empty() && !is_secret_key(name) && name != "config" {
-                    providers.insert(name.to_string());
+            let entry_indent = *provider_entry_indent.get_or_insert(indent);
+            if indent == entry_indent {
+                let candidate = if let Some((k, _)) = split_yaml_kv(trimmed) {
+                    Some(k)
+                } else if trimmed.ends_with(':') {
+                    Some(trimmed.trim_end_matches(':').trim())
+                } else {
+                    None
+                };
+                if let Some(name) = candidate {
+                    if !name.is_empty()
+                        && !is_secret_key(name)
+                        && !matches!(
+                            name,
+                            "config" | "models" | "fork" | "spawn" | "disabled" | "name"
+                        )
+                    {
+                        providers.insert(name.to_string());
+                    }
                 }
             }
         }
@@ -453,19 +601,42 @@ fn probe_codex() -> DiscoveredHarness {
     };
     let version = probe_version(&bin, &["--version"], &[]);
 
-    let mut providers = Vec::new();
-    let mut discovered_models = Vec::new();
+    let mut providers = BTreeSet::new();
+    let mut models = BTreeSet::new();
     let mut default_model = None;
 
+    // 1. Query Codex CLI directly (`codex debug models`, fallback `--bundled`).
+    if let Some(out) = run_probe_command(&bin, &["debug", "models"], &[], CLI_MODELS_TIMEOUT)
+        .or_else(|| {
+            run_probe_command(
+                &bin,
+                &["debug", "models", "--bundled"],
+                &[],
+                CLI_PROBE_TIMEOUT,
+            )
+        })
+    {
+        models.extend(parse_codex_debug_models_json(&out));
+    }
+
+    // 2. Supplement with ~/.codex/config.toml (default model + custom providers).
     if let Some(home) = home_dir() {
         let cfg_path = home.join(".codex").join("config.toml");
         if let Ok(raw) = fs::read_to_string(&cfg_path) {
             let (m, p, def) = parse_codex_config_toml(&raw);
-            discovered_models = m;
-            providers = p;
-            default_model = def;
+            models.extend(m);
+            providers.extend(p);
+            if default_model.is_none() {
+                default_model = def;
+            }
         }
     }
+
+    let discovered_models: Vec<String> = models.into_iter().collect();
+    if default_model.is_none() {
+        default_model = discovered_models.first().cloned();
+    }
+    let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
 
     DiscoveredHarness {
         kind: CliHarnessKind::Codex,
@@ -473,8 +644,9 @@ fn probe_codex() -> DiscoveredHarness {
         command: bin.to_string_lossy().into_owned(),
         version,
         args_template: Vec::new(),
-        providers,
+        providers: providers.into_iter().collect(),
         discovered_models,
+        models_updated_at_unix_ms: updated_at,
         default_model,
     }
 }
@@ -498,19 +670,33 @@ fn probe_claude() -> DiscoveredHarness {
     };
     let version = probe_version(&bin, &["--version"], &[]);
 
-    let mut providers = Vec::new();
-    let mut discovered_models = Vec::new();
+    let mut providers = BTreeSet::new();
+    let mut models = BTreeSet::new();
     let mut default_model = None;
 
     if let Some(home) = home_dir() {
         let settings_path = home.join(".claude").join("settings.json");
         if let Ok(raw) = fs::read_to_string(&settings_path) {
             let (m, p, def) = parse_claude_settings_json(&raw);
-            discovered_models = m;
-            providers = p;
+            models.extend(m);
+            providers.extend(p);
             default_model = def;
         }
     }
+
+    // Claude Code has no `claude models` CLI subcommand; include official stable aliases
+    // when settings.json did not populate an explicit model list.
+    if models.is_empty() {
+        for alias in ["sonnet", "opus", "haiku", "opusplan"] {
+            models.insert(alias.to_string());
+        }
+    }
+
+    let discovered_models: Vec<String> = models.into_iter().collect();
+    if default_model.is_none() {
+        default_model = Some("sonnet".to_string());
+    }
+    let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
 
     DiscoveredHarness {
         kind: CliHarnessKind::ClaudeCode,
@@ -518,8 +704,9 @@ fn probe_claude() -> DiscoveredHarness {
         command: bin.to_string_lossy().into_owned(),
         version,
         args_template: Vec::new(),
-        providers,
+        providers: providers.into_iter().collect(),
         discovered_models,
+        models_updated_at_unix_ms: updated_at,
         default_model,
     }
 }
@@ -529,10 +716,12 @@ fn probe_omp() -> DiscoveredHarness {
         return empty_discovered(CliHarnessKind::Omp);
     };
     let version = probe_version(&bin, &["--version"], &[]);
-    let discovered_models = run_probe_command(&bin, &["models", "--json"], &[], CLI_PROBE_TIMEOUT)
-        .map(|out| parse_omp_models_json(&out))
-        .unwrap_or_default();
+    let (discovered_models, providers) =
+        run_probe_command(&bin, &["models", "--json"], &[], CLI_MODELS_TIMEOUT)
+            .map(|out| parse_omp_models_and_providers_json(&out))
+            .unwrap_or_default();
     let default_model = discovered_models.first().cloned();
+    let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
 
     DiscoveredHarness {
         kind: CliHarnessKind::Omp,
@@ -540,8 +729,9 @@ fn probe_omp() -> DiscoveredHarness {
         command: bin.to_string_lossy().into_owned(),
         version,
         args_template: Vec::new(),
-        providers: Vec::new(),
+        providers,
         discovered_models,
+        models_updated_at_unix_ms: updated_at,
         default_model,
     }
 }
@@ -552,10 +742,23 @@ fn probe_kimi() -> DiscoveredHarness {
     };
     let version = probe_version(&bin, &["--version"], &[]);
 
-    let mut discovered_models = Vec::new();
-    let mut providers = Vec::new();
+    let mut models = BTreeSet::new();
+    let mut providers = BTreeSet::new();
     let mut default_model = None;
 
+    // 1. Query Kimi Code CLI directly (`kimi provider list --json`).
+    if let Some(out) = run_probe_command(
+        &bin,
+        &["provider", "list", "--json"],
+        &[],
+        CLI_PROBE_TIMEOUT,
+    ) {
+        let (cli_models, cli_providers) = parse_kimi_provider_list_json(&out);
+        models.extend(cli_models);
+        providers.extend(cli_providers);
+    }
+
+    // 2. Supplement with ~/.kimi-code/config.toml (managed OAuth models live here).
     if let Some(home) = home_dir() {
         let candidates = [
             home.join(".kimi-code").join("config.toml"),
@@ -564,13 +767,21 @@ fn probe_kimi() -> DiscoveredHarness {
         for path in candidates {
             if let Ok(raw) = fs::read_to_string(&path) {
                 let (m, p, def) = parse_kimi_config_toml(&raw);
-                discovered_models = m;
-                providers = p;
-                default_model = def;
+                models.extend(m);
+                providers.extend(p);
+                if default_model.is_none() {
+                    default_model = def;
+                }
                 break;
             }
         }
     }
+
+    let discovered_models: Vec<String> = models.into_iter().collect();
+    if default_model.is_none() {
+        default_model = discovered_models.first().cloned();
+    }
+    let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
 
     DiscoveredHarness {
         kind: CliHarnessKind::Kimi,
@@ -578,8 +789,9 @@ fn probe_kimi() -> DiscoveredHarness {
         command: bin.to_string_lossy().into_owned(),
         version,
         args_template: Vec::new(),
-        providers,
+        providers: providers.into_iter().collect(),
         discovered_models,
+        models_updated_at_unix_ms: updated_at,
         default_model,
     }
 }
@@ -589,10 +801,37 @@ fn probe_copilot() -> DiscoveredHarness {
         return empty_discovered(CliHarnessKind::Copilot);
     };
     let version = probe_version(&bin, &["--version"], &[]);
-    let discovered_models = run_probe_command(&bin, &["--help"], &[], CLI_PROBE_TIMEOUT)
-        .map(|out| parse_copilot_help_models(&out))
-        .unwrap_or_default();
+
+    let mut providers = BTreeSet::new();
+    providers.insert("github-copilot".to_string());
+    let mut models = BTreeSet::new();
+
+    // 1. Parse multi-line `--model ... (choices: ...)` from `copilot --help`.
+    if let Some(out) = run_probe_command(&bin, &["--help"], &[], CLI_PROBE_TIMEOUT) {
+        models.extend(parse_copilot_help_models(&out));
+    }
+
+    // 2. Supplement with BYOK providers/models in ~/.copilot/providers.json.
+    let providers_path = std::env::var_os("COPILOT_PROVIDERS_CONFIG")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("COPILOT_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join("providers.json"))
+        })
+        .or_else(|| home_dir().map(|h| h.join(".copilot").join("providers.json")));
+    if let Some(path) = providers_path {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            let (byok_models, byok_providers) = parse_copilot_providers_json(&raw);
+            models.extend(byok_models);
+            providers.extend(byok_providers);
+        }
+    }
+
+    let discovered_models: Vec<String> = models.into_iter().collect();
     let default_model = discovered_models.first().cloned();
+    let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
 
     DiscoveredHarness {
         kind: CliHarnessKind::Copilot,
@@ -600,8 +839,9 @@ fn probe_copilot() -> DiscoveredHarness {
         command: bin.to_string_lossy().into_owned(),
         version,
         args_template: Vec::new(),
-        providers: vec!["github-copilot".to_string()],
+        providers: providers.into_iter().collect(),
         discovered_models,
+        models_updated_at_unix_ms: updated_at,
         default_model,
     }
 }
@@ -783,6 +1023,7 @@ pub(crate) fn parse_claude_settings_json(raw: &str) -> (Vec<String>, Vec<String>
     )
 }
 
+#[cfg(test)]
 pub(crate) fn parse_omp_models_json(raw: &str) -> Vec<String> {
     let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
         return Vec::new();
@@ -861,33 +1102,291 @@ pub(crate) fn parse_kimi_config_toml(raw: &str) -> (Vec<String>, Vec<String>, Op
     )
 }
 
+/// Parse `opencode models` stdout lines (`provider/model` per line).
+pub(crate) fn parse_opencode_models_output(output: &str) -> (Vec<String>, Vec<String>) {
+    let mut models = BTreeSet::new();
+    let mut providers = BTreeSet::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("INFO ")
+            || trimmed.starts_with("WARN ")
+            || trimmed.starts_with("ERROR ")
+            || trimmed.starts_with("DEBUG ")
+            || trimmed.starts_with('{')
+            || trimmed.starts_with('}')
+        {
+            continue;
+        }
+        let token = trimmed.split_whitespace().next().unwrap_or("");
+        if let Some((prov, model)) = token.split_once('/') {
+            let p = prov.trim();
+            let m = model.trim();
+            if !p.is_empty()
+                && !m.is_empty()
+                && !p.contains(':')
+                && !p.contains('\\')
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                providers.insert(p.to_string());
+                models.insert(format!("{p}/{m}"));
+            }
+        }
+    }
+    (
+        models.into_iter().collect(),
+        providers.into_iter().collect(),
+    )
+}
+
+/// Extract `<provider>/<model_id>` entries from `~/.cache/opencode/models.json`
+/// for the specified configured/authenticated providers only.
+pub(crate) fn parse_opencode_models_cache_for_providers(
+    raw: &str,
+    providers: &[String],
+) -> Vec<String> {
+    if providers.is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(root) = val.as_object() else {
+        return Vec::new();
+    };
+    let mut models = BTreeSet::new();
+    for prov in providers {
+        if let Some(prov_obj) = root.get(prov.as_str()).and_then(Value::as_object) {
+            if let Some(model_map) = prov_obj.get("models").and_then(Value::as_object) {
+                for model_id in model_map.keys() {
+                    let mid = model_id.trim();
+                    if !mid.is_empty() {
+                        models.insert(format!("{prov}/{mid}"));
+                    }
+                }
+            }
+        }
+    }
+    models.into_iter().collect()
+}
+
+/// Parse `codex debug models [--bundled]` JSON output.
+pub(crate) fn parse_codex_debug_models_json(raw: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let mut models = BTreeSet::new();
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("models").and_then(Value::as_array))
+        .or_else(|| val.get("data").and_then(Value::as_array));
+    if let Some(items) = arr {
+        for item in items {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                models.insert(s.to_string());
+            } else if let Some(id) = item
+                .get("slug")
+                .or_else(|| item.get("id"))
+                .or_else(|| item.get("model"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                models.insert(id.to_string());
+            }
+        }
+    }
+    models.into_iter().collect()
+}
+
+/// Parse `omp models --json` into `(models, providers)`.
+pub(crate) fn parse_omp_models_and_providers_json(raw: &str) -> (Vec<String>, Vec<String>) {
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut models = BTreeSet::new();
+    let mut providers = BTreeSet::new();
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("models").and_then(Value::as_array))
+        .or_else(|| val.get("data").and_then(Value::as_array));
+    if let Some(items) = arr {
+        for item in items {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                models.insert(s.to_string());
+                continue;
+            }
+            let prov = item
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(p) = prov {
+                providers.insert(p.to_string());
+            }
+            if let Some(sel) = item
+                .get("selector")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                models.insert(sel.to_string());
+            } else if let Some(id) = item
+                .get("id")
+                .or_else(|| item.get("model"))
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(p) = prov {
+                    if !id.contains('/') {
+                        models.insert(format!("{p}/{id}"));
+                    } else {
+                        models.insert(id.to_string());
+                    }
+                } else {
+                    models.insert(id.to_string());
+                }
+            }
+        }
+    }
+    (
+        models.into_iter().collect(),
+        providers.into_iter().collect(),
+    )
+}
+
+/// Parse `kimi provider list --json` output into `(models, providers)`.
+pub(crate) fn parse_kimi_provider_list_json(raw: &str) -> (Vec<String>, Vec<String>) {
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut models = BTreeSet::new();
+    let mut providers = BTreeSet::new();
+    if let Some(prov_obj) = val.get("providers").and_then(Value::as_object) {
+        for k in prov_obj.keys() {
+            if !k.trim().is_empty() {
+                providers.insert(k.trim().to_string());
+            }
+        }
+    } else if let Some(prov_arr) = val.get("providers").and_then(Value::as_array) {
+        for item in prov_arr {
+            if let Some(name) = item
+                .get("name")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                providers.insert(name.to_string());
+            }
+        }
+    }
+    if let Some(mod_obj) = val.get("models").and_then(Value::as_object) {
+        for k in mod_obj.keys() {
+            if !k.trim().is_empty() {
+                models.insert(k.trim().to_string());
+            }
+        }
+    }
+    (
+        models.into_iter().collect(),
+        providers.into_iter().collect(),
+    )
+}
+
+/// Parse `~/.copilot/providers.json` BYOK providers and models (never reads secrets).
+pub(crate) fn parse_copilot_providers_json(raw: &str) -> (Vec<String>, Vec<String>) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut models = BTreeSet::new();
+    let mut providers = BTreeSet::new();
+    if let Some(arr) = val.get("providers").and_then(Value::as_array) {
+        for p in arr {
+            let pname = p
+                .get("name")
+                .or_else(|| p.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(name) = pname {
+                providers.insert(name.to_string());
+            }
+            if let Some(ms) = p.get("models").and_then(Value::as_array) {
+                for m in ms {
+                    let mid = m
+                        .as_str()
+                        .or_else(|| m.get("id").and_then(Value::as_str))
+                        .or_else(|| m.get("name").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(id) = mid {
+                        if let Some(name) = pname {
+                            models.insert(format!("{name}/{id}"));
+                        } else {
+                            models.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (
+        models.into_iter().collect(),
+        providers.into_iter().collect(),
+    )
+}
+
 pub(crate) fn parse_copilot_help_models(help: &str) -> Vec<String> {
     let mut models = BTreeSet::new();
     let mut in_model_flag = false;
+    let mut in_choices = false;
+    let mut choices_buf = String::new();
 
     for line in help.lines() {
         let trimmed = line.trim();
         if trimmed.contains("--model") {
             in_model_flag = true;
-        } else if in_model_flag && trimmed.starts_with('-') {
+            in_choices = false;
+        } else if in_model_flag && trimmed.starts_with('-') && !in_choices {
             in_model_flag = false;
         }
         if !in_model_flag {
             continue;
         }
-        if let Some(idx) = trimmed.find("choices:") {
-            let tail = &trimmed[idx + "choices:".len()..];
-            let segment = tail.split(')').next().unwrap_or(tail);
-            for raw_item in segment.split(',') {
-                let cleaned = raw_item
-                    .trim()
-                    .trim_matches('"')
-                    .trim_matches('\'')
-                    .trim_matches('`');
-                if !cleaned.is_empty() && !cleaned.contains(' ') {
-                    models.insert(cleaned.to_string());
+        if !in_choices {
+            if let Some(idx) = trimmed.find("choices:") {
+                let tail = &trimmed[idx + "choices:".len()..];
+                if let Some(end) = tail.find(')') {
+                    choices_buf.push_str(&tail[..end]);
+                    in_model_flag = false;
+                } else {
+                    choices_buf.push_str(tail);
+                    choices_buf.push(' ');
+                    in_choices = true;
                 }
             }
+        } else if let Some(end) = trimmed.find(')') {
+            choices_buf.push_str(&trimmed[..end]);
+            in_choices = false;
+            in_model_flag = false;
+        } else {
+            choices_buf.push_str(trimmed);
+            choices_buf.push(' ');
+        }
+    }
+
+    for raw_item in choices_buf.split(',') {
+        let cleaned = raw_item
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim_matches('`');
+        if !cleaned.is_empty() && !cleaned.contains(' ') {
+            models.insert(cleaned.to_string());
         }
     }
     models.into_iter().collect()

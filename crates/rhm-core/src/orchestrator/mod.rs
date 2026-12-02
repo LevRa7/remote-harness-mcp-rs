@@ -4,12 +4,13 @@
 
 pub mod config;
 pub mod discovery;
+pub mod harness_docs;
 pub mod runner_cli;
 pub mod runner_http;
 pub mod runs;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
 use std::time::Duration;
@@ -18,9 +19,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::orchestrator::config::{
-    default_orchestrator_config_path, load_config_from, save_config_to, validate_endpoint_url,
-    AgentRole, ApiEndpointConfig, CliHarnessConfig, CliHarnessKind, OrchestratorConfig,
-    SanitizedOrchestratorSnapshot, MAX_PARALLEL_RUNS_CAP, MAX_TIMEOUT_SEC_CAP, MIN_TIMEOUT_SEC,
+    default_orchestrator_config_path, load_config_from, now_unix_ms, save_config_to,
+    validate_endpoint_url, AgentRole, ApiEndpointConfig, CliHarnessConfig, CliHarnessKind,
+    OrchestratorConfig, SanitizedOrchestratorSnapshot, DEFAULT_MODEL_CACHE_TTL_MS,
+    MAX_PARALLEL_RUNS_CAP, MAX_TIMEOUT_SEC_CAP, MIN_TIMEOUT_SEC,
 };
 use crate::orchestrator::discovery::merge_discovered_harnesses;
 use crate::orchestrator::runner_cli::{run_cli, CliRunRequest};
@@ -77,6 +79,7 @@ pub struct OrchestratorRuntime {
     config: RwLock<OrchestratorConfig>,
     config_path: PathBuf,
     state_revision: AtomicU64,
+    refresh_in_flight: AtomicBool,
     run_manager: Arc<RunManager>,
 }
 
@@ -93,6 +96,7 @@ impl OrchestratorRuntime {
             config: RwLock::new(cfg),
             config_path,
             state_revision: AtomicU64::new(1),
+            refresh_in_flight: AtomicBool::new(false),
             run_manager: Arc::new(RunManager::new(max_parallel)),
         }
     }
@@ -165,6 +169,32 @@ impl OrchestratorRuntime {
 
     pub fn scan_harnesses(&self) -> Result<SanitizedOrchestratorSnapshot, String> {
         let discovered = discovery::discover_builtin_harnesses();
+        let mut cfg = self.write_cfg();
+        merge_discovered_harnesses(&mut cfg.cli_harnesses, discovered);
+        self.persist_and_snapshot(&mut cfg)
+    }
+
+    /// Return the built-in harness kinds whose cached model list is stale or
+    /// missing (older than `ttl_ms`).
+    pub fn stale_harness_kinds(&self, ttl_ms: u64) -> Vec<CliHarnessKind> {
+        let now = now_unix_ms();
+        let cfg = self.read_cfg();
+        cfg.cli_harnesses
+            .iter()
+            .filter(|h| h.is_models_cache_stale(now, ttl_ms))
+            .map(|h| h.kind)
+            .collect()
+    }
+
+    /// Refresh only the specified harness kinds and persist the updated cache.
+    pub fn refresh_harness_kinds(
+        &self,
+        kinds: &[CliHarnessKind],
+    ) -> Result<SanitizedOrchestratorSnapshot, String> {
+        if kinds.is_empty() {
+            return Ok(self.snapshot());
+        }
+        let discovered = discovery::discover_harness_kinds(kinds);
         let mut cfg = self.write_cfg();
         merge_discovered_harnesses(&mut cfg.cli_harnesses, discovered);
         self.persist_and_snapshot(&mut cfg)
@@ -465,6 +495,18 @@ impl OrchestratorRuntime {
             lines.extend(enabled_api);
         } else {
             lines.push("No CLI harnesses or API endpoints are currently enabled.".to_string());
+        }
+
+        // Embed concise verified harness usage notes for enabled CLI harnesses.
+        let harness_notes: Vec<String> = cfg
+            .cli_harnesses
+            .iter()
+            .filter(|h| h.enabled && h.detected)
+            .map(|h| format!("- {}", harness_docs::harness_usage_note(h.kind)))
+            .collect();
+        if !harness_notes.is_empty() {
+            lines.push("Harness usage reference:".to_string());
+            lines.extend(harness_notes);
         }
 
         if policy.read_only {
@@ -1245,11 +1287,40 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
+/// Trigger a non-blocking background refresh for any detected built-in CLI
+/// harnesses whose cached model list is missing or older than
+/// `DEFAULT_MODEL_CACHE_TTL_MS` (6 hours). Safe to call frequently.
+pub fn maybe_refresh_stale_models_async() {
+    let rt = global_runtime();
+    if !rt.is_enabled() {
+        return;
+    }
+    let stale = rt.stale_harness_kinds(DEFAULT_MODEL_CACHE_TTL_MS);
+    if stale.is_empty() {
+        return;
+    }
+    if rt
+        .refresh_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("rhm-model-refresh".to_string())
+        .spawn(move || {
+            let _ = rt.refresh_harness_kinds(&stale);
+            rt.refresh_in_flight.store(false, Ordering::Release);
+        });
+}
+
 pub fn tool_orchestrator_status(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    maybe_refresh_stale_models_async();
     global_runtime().handle_status(policy, args)
 }
 
 pub fn tool_orchestrator_dispatch(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    maybe_refresh_stale_models_async();
     global_runtime().handle_dispatch(policy, args)
 }
 
@@ -1313,6 +1384,7 @@ mod tests {
             prompt_via_stdin: kind == CliHarnessKind::Codex,
             providers: Vec::new(),
             discovered_models: vec!["model-a".to_string(), "model-b".to_string()],
+            models_updated_at_unix_ms: Some(now_unix_ms()),
             allowed_models: Vec::new(),
             default_model: Some("model-a".to_string()),
             role: AgentRole::Coding,
@@ -1787,5 +1859,86 @@ mod tests {
 
         let health = rt.health_summary();
         assert_eq!(health["enabled"], true);
+    }
+
+    #[test]
+    fn harness_model_parsers_and_cache_ttl() {
+        use crate::orchestrator::discovery::{
+            parse_codex_debug_models_json, parse_copilot_providers_json,
+            parse_kimi_provider_list_json, parse_omp_models_and_providers_json,
+            parse_opencode_models_cache_for_providers, parse_opencode_models_output,
+        };
+
+        // OpenCode CLI stdout
+        let (oc_m, oc_p) = parse_opencode_models_output(
+            "INFO loading\ngoogle/gemini-3.1-pro\nopencode-go/kimi-k3\nopencode-go/deepseek-v4.1-flash\n",
+        );
+        assert_eq!(oc_p, vec!["google", "opencode-go"]);
+        assert!(oc_m.contains(&"opencode-go/kimi-k3".to_string()));
+
+        // OpenCode models.json cache filtered by configured providers
+        let cache_raw = r#"{
+            "google": { "models": { "gemini-3.1-pro": {} } },
+            "opencode-go": { "models": { "kimi-k3": {}, "minimax-m3": {} } },
+            "unconfigured": { "models": { "should-skip": {} } }
+        }"#;
+        let cached = parse_opencode_models_cache_for_providers(
+            cache_raw,
+            &["google".to_string(), "opencode-go".to_string()],
+        );
+        assert!(cached.contains(&"google/gemini-3.1-pro".to_string()));
+        assert!(cached.contains(&"opencode-go/kimi-k3".to_string()));
+        assert!(!cached.iter().any(|m| m.starts_with("unconfigured/")));
+
+        // Multi-line Copilot --help choices
+        let copilot_help = r#"
+  --model <model>                     Set the AI model to use (choices:
+                                      "claude-sonnet-4.5", "claude-sonnet-4",
+                                      "gpt-5.1-codex")
+  --no-color                          Disable color
+"#;
+        let cop_m = parse_copilot_help_models(copilot_help);
+        assert_eq!(
+            cop_m,
+            vec!["claude-sonnet-4", "claude-sonnet-4.5", "gpt-5.1-codex"]
+        );
+
+        // Copilot BYOK providers.json
+        let (byok_m, byok_p) = parse_copilot_providers_json(
+            r#"{"providers":[{"name":"local","models":["qwen-32b",{"id":"llama-4"}]}]}"#,
+        );
+        assert_eq!(byok_p, vec!["local"]);
+        assert_eq!(byok_m, vec!["local/llama-4", "local/qwen-32b"]);
+
+        // Codex debug models JSON
+        let codex_m = parse_codex_debug_models_json(
+            r#"{"models":[{"slug":"gpt-6.2-sol"},{"id":"gpt-6.2-astra"}]}"#,
+        );
+        assert_eq!(codex_m, vec!["gpt-6.2-astra", "gpt-6.2-sol"]);
+
+        // OMP models --json
+        let (omp_m, omp_p) = parse_omp_models_and_providers_json(
+            r#"[{"provider":"anthropic","id":"claude-opus-5-5","selector":"anthropic/claude-opus-5-5"}]"#,
+        );
+        assert_eq!(omp_p, vec!["anthropic"]);
+        assert_eq!(omp_m, vec!["anthropic/claude-opus-5-5"]);
+
+        // Kimi provider list --json
+        let (kimi_m, kimi_p) = parse_kimi_provider_list_json(
+            r#"{"providers":{"kimi-code":{}},"models":{"kimi-code/k3":{}}}"#,
+        );
+        assert_eq!(kimi_p, vec!["kimi-code"]);
+        assert_eq!(kimi_m, vec!["kimi-code/k3"]);
+
+        // Cache TTL staleness check
+        let mut h = sample_cli_harness("opencode", CliHarnessKind::OpenCode);
+        h.models_updated_at_unix_ms = None;
+        assert!(h.is_models_cache_stale(1_000_000, DEFAULT_MODEL_CACHE_TTL_MS));
+        h.models_updated_at_unix_ms = Some(1_000_000);
+        assert!(!h.is_models_cache_stale(1_000_000 + 60_000, DEFAULT_MODEL_CACHE_TTL_MS));
+        assert!(h.is_models_cache_stale(
+            1_000_000 + DEFAULT_MODEL_CACHE_TTL_MS,
+            DEFAULT_MODEL_CACHE_TTL_MS
+        ));
     }
 }

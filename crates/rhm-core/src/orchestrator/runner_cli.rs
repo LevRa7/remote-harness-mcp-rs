@@ -126,6 +126,9 @@ pub fn build_cli_invocation(
             args.push("json".to_string());
         }
         CliHarnessKind::OpenCode => {
+            // OpenCode v2 resolves workspace via `$PWD ?? process.cwd()`; set PWD explicitly
+            // so edits never fail with `Permission denied: edit` in a different cwd.
+            env.push(("PWD".to_string(), cwd_str));
             args.push("run".to_string());
             if let Some(m) = model_opt {
                 args.push("-m".to_string());
