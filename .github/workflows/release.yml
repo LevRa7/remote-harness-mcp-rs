@@ -9,9 +9,10 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build ${{ matrix.asset_name }}
+  build-windows:
+    name: Build Windows ${{ matrix.arch }} (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     env:
       RHM_GDRIVE_CLIENT_ID: ${{ secrets.RHM_GDRIVE_CLIENT_ID }}
       RHM_GDRIVE_CLIENT_SECRET: ${{ secrets.RHM_GDRIVE_CLIENT_SECRET }}
@@ -20,33 +21,51 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            asset_name: rhm-node-linux-x86_64
-            deb_arch: amd64
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            asset_name: rhm-node-linux-aarch64
-            deb_arch: arm64
-          - os: windows-latest
+          - arch: x64
             target: x86_64-pc-windows-msvc
-            asset_name: rhm-node-windows-x86_64.exe
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset_name: rhm-node-macos-aarch64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset_name: rhm-node-macos-x86_64
+            os: windows-latest
+            tsnet: true
+            msys2_system: ""
+            msys2_subdir: ""
+            msys2_pkg: ""
+            cc: ""
+          - arch: x86
+            target: i686-pc-windows-msvc
+            os: windows-latest
+            tsnet: true
+            msys2_system: MINGW32
+            msys2_subdir: mingw32
+            msys2_pkg: mingw-w64-i686-gcc
+            cc: gcc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            tsnet: true
+            msys2_system: CLANGARM64
+            msys2_subdir: clangarm64
+            msys2_pkg: mingw-w64-clang-aarch64-clang
+            cc: clang
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Go
+        if: matrix.tsnet
         uses: actions/setup-go@v5
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
+
+      - name: Set up MSYS2 CGO toolchain (${{ matrix.msys2_system }})
+        id: msys2
+        if: matrix.tsnet && matrix.msys2_system != ''
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msys2_system }}
+          update: false
+          install: ${{ matrix.msys2_pkg }}
+          suppress-deprecation-warnings: msystem-mingw32
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -55,57 +74,53 @@ jobs:
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-installer-${{ matrix.arch }}
 
-      - name: Configure macOS x86_64 cross-compilation
-        if: matrix.target == 'x86_64-apple-darwin'
-        shell: bash
-        run: |
-          echo "GOOS=darwin" >> "$GITHUB_ENV"
-          echo "GOARCH=amd64" >> "$GITHUB_ENV"
-          echo "CGO_ENABLED=1" >> "$GITHUB_ENV"
-          echo "CC=clang -arch x86_64" >> "$GITHUB_ENV"
-          echo "CGO_CFLAGS=-arch x86_64" >> "$GITHUB_ENV"
-          echo "CGO_LDFLAGS=-arch x86_64" >> "$GITHUB_ENV"
-
-      - name: Build rhm-node
-        run: cargo build --release --package rhm-node --target ${{ matrix.target }}
-
-      - name: Stage Unix binary
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/rhm-node" "dist/${{ matrix.asset_name }}"
-          chmod +x "dist/${{ matrix.asset_name }}"
-
-      - name: Package Linux .deb
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          chmod +x scripts/build-deb.sh
-          ./scripts/build-deb.sh \
-            --binary "target/${{ matrix.target }}/release/rhm-node" \
-            --arch "${{ matrix.deb_arch }}" \
-            --out-dir dist
-
-      - name: Stage Windows binary and bundle
-        if: runner.os == 'Windows'
+      - name: Build Windows installer bundle (${{ matrix.arch }})
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist, package | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/rhm-node.exe" "dist/${{ matrix.asset_name }}"
-          Copy-Item "target/${{ matrix.target }}/release/rhm-node.exe" "package/rhm-node.exe"
-          $dll = Get-ChildItem -Path "target" -Filter "tsfunnel.dll" -Recurse | Select-Object -First 1
-          if (-not $dll) { throw "tsfunnel.dll not found under target/" }
-          Copy-Item $dll.FullName "package/tsfunnel.dll"
-          Compress-Archive -Path "package/rhm-node.exe", "package/tsfunnel.dll" -DestinationPath "dist/rhm-node-windows-x86_64.zip" -Force
+          $msysRoot = "${{ steps.msys2.outputs.msys2-location }}"
+          $msysSubdir = "${{ matrix.msys2_subdir }}"
+          if ($msysRoot -ne "" -and $msysSubdir -ne "") {
+            $msysBin = Join-Path $msysRoot "$msysSubdir\bin"
+            $env:RHM_MSYS_BIN = $msysBin
+            if ("${{ matrix.cc }}" -ne "") {
+              $env:RHM_GO_CC = Join-Path $msysBin "${{ matrix.cc }}.exe"
+            }
+          } elseif ("${{ matrix.cc }}" -ne "") {
+            $env:RHM_GO_CC = "${{ matrix.cc }}"
+          }
+          $buildParams = @{
+            Target    = "${{ matrix.target }}"
+            ArchLabel = "${{ matrix.arch }}"
+          }
+          if ("${{ matrix.tsnet }}" -ne "true") {
+            $buildParams.NoTsnet = $true
+          }
+          & .\scripts\build-win-installer.ps1 @buildParams
 
-      - name: Upload build artifact
+      - name: Verify staged artifacts
+        shell: pwsh
+        run: |
+          $dir = "dist/windows/${{ matrix.arch }}"
+          $required = @(
+            "$dir/rhm-installer-windows-${{ matrix.arch }}.exe",
+            "$dir/RemoteHarnessMCP-Windows-${{ matrix.arch }}.zip",
+            "$dir/SHA256SUMS-windows-${{ matrix.arch }}.txt"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) {
+              throw "Missing required artifact: $f"
+            }
+          }
+          Get-Content "$dir/SHA256SUMS-windows-${{ matrix.arch }}.txt"
+
+      - name: Upload Windows ${{ matrix.arch }} release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.asset_name }}
-          path: dist/*
+          name: windows-${{ matrix.arch }}
+          path: dist/windows/${{ matrix.arch }}/*
           if-no-files-found: error
 
   build-android:
@@ -242,7 +257,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [build, build-android]
+    needs: [build-windows, build-android]
     runs-on: ubuntu-latest
     steps:
       - name: Download all build artifacts
@@ -253,14 +268,16 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: dist
-        run: sha256sum rhm-* > SHA256SUMS
+        shell: bash
+        run: |
+          shopt -s nullglob
+          sha256sum *.exe *.zip *.apk > SHA256SUMS
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          generate_release_notes: true
 
       - name: Upload release bundle on workflow_dispatch
         if: github.event_name == 'workflow_dispatch'
