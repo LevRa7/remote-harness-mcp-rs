@@ -60,7 +60,9 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Explicitly start the standalone MCP node server (same as running without a subcommand).
+    /// Open the interactive console TUI attached to the running local node.
+    Tui,
+    /// Explicitly start the standalone MCP node server.
     Start,
 }
 
@@ -382,6 +384,7 @@ pub async fn run_control_command(cmd: &Commands, target: &ControlTarget) -> Resu
             print_endpoint(target, *json)?;
             Ok(())
         }
+        Commands::Tui => crate::tui::run_tui(target).await,
         Commands::Start => {
             bail!("`rhm start` must be handled by the server entrypoint")
         }

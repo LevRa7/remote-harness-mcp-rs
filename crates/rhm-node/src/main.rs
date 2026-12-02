@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -80,12 +81,23 @@ struct Cli {
     state_dir: Option<PathBuf>,
 }
 
+fn has_server_start_flags(cli: &Cli) -> bool {
+    cli.funnel
+        || cli.cloudflare
+        || cli.workspace.is_some()
+        || cli.read_only
+        || !cli.write_roots.is_empty()
+        || cli.no_shell
+        || cli.server_name.is_some()
+        || cli.state_dir.is_some()
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    if let Some(ref cmd) = cli.command {
-        if !matches!(cmd, Commands::Start) {
+    match cli.command {
+        Some(ref cmd) if !matches!(cmd, Commands::Start) => {
             let target = resolve_target(
                 &cli.host,
                 cli.port,
@@ -95,6 +107,20 @@ async fn main() -> anyhow::Result<()> {
             );
             return run_control_command(cmd, &target).await;
         }
+        None if !has_server_start_flags(&cli) => {
+            let target = resolve_target(
+                &cli.host,
+                cli.port,
+                cli.token.as_deref(),
+                cli.no_auth,
+                &cli.token_file,
+            );
+            if std::io::stdout().is_terminal() {
+                return rhm_node::tui::run_tui(&target).await;
+            }
+            return run_control_command(&Commands::Status { json: false }, &target).await;
+        }
+        _ => {}
     }
 
     tracing_subscriber::fmt()
@@ -314,10 +340,34 @@ mod tests {
         let endpoint = Cli::try_parse_from(["rhm", "endpoint"]).expect("parse endpoint");
         assert_eq!(endpoint.command, Some(Commands::Endpoint { json: false }));
 
+        let tui = Cli::try_parse_from(["rhm", "tui"]).expect("parse tui");
+        assert_eq!(tui.command, Some(Commands::Tui));
+
         let start = Cli::try_parse_from(["rhm", "start", "--port", "18100", "--cloudflare"])
             .expect("start");
         assert_eq!(start.command, Some(Commands::Start));
         assert_eq!(start.port, 18100);
         assert!(start.cloudflare);
+    }
+
+    #[test]
+    fn bare_rhm_has_no_server_start_flags_while_explicit_flags_start_server() {
+        let bare = Cli::try_parse_from(["rhm"]).expect("parse bare rhm");
+        assert!(bare.command.is_none());
+        assert!(!has_server_start_flags(&bare));
+
+        let bare_port = Cli::try_parse_from(["rhm", "--port", "18096"]).expect("parse bare port");
+        assert!(bare_port.command.is_none());
+        assert!(!has_server_start_flags(&bare_port));
+
+        let funnel =
+            Cli::try_parse_from(["rhm-node", "--port", "18096", "--funnel"]).expect("parse funnel");
+        assert!(has_server_start_flags(&funnel));
+
+        let cf = Cli::try_parse_from(["rhm-node", "--cloudflare"]).expect("parse cloudflare");
+        assert!(has_server_start_flags(&cf));
+
+        let ws = Cli::try_parse_from(["rhm-node", "--workspace", "."]).expect("parse workspace");
+        assert!(has_server_start_flags(&ws));
     }
 }

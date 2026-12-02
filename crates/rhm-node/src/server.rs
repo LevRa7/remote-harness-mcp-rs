@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -353,6 +353,7 @@ pub async fn start_node(
     let tool_calls = Arc::clone(&state.tool_calls);
     let landing_lang = Arc::clone(&state.landing_lang);
     let bound_port = Arc::clone(&state.bound_port);
+    let public_url = Arc::clone(&state.public_url);
     let app = build_router(state);
 
     let addr: SocketAddr = format!("{host}:{port}").parse()?;
@@ -397,30 +398,31 @@ pub async fn start_node(
             },
         );
 
+        let public_url_ts = Arc::clone(&public_url);
+        let on_node_event = on_event.clone();
         let tailscale_callback: Option<crate::tailscale_ffi::TailscaleEventCallback> =
-            on_event.as_ref().map(|on_node_event| {
-                let on_node_event = Arc::clone(on_node_event);
-                let on_tailscale_event: crate::tailscale_ffi::TailscaleEventCallback =
-                    Arc::new(move |event| {
-                        let node_event = match event {
-                            crate::tailscale_ffi::TailscaleEvent::State(state) => {
-                                NodeEvent::TailscaleState { state }
-                            }
-                            crate::tailscale_ffi::TailscaleEvent::AuthUrl(url) => {
-                                NodeEvent::TailscaleAuthUrl { url }
-                            }
-                            crate::tailscale_ffi::TailscaleEvent::FunnelReady(url) => {
-                                let mcp_url = format!("{url}/mcp");
-                                NodeEvent::TailscaleReady { url, mcp_url }
-                            }
-                            crate::tailscale_ffi::TailscaleEvent::Error(message) => {
-                                NodeEvent::TailscaleError { message }
-                            }
-                        };
-                        on_node_event(node_event);
-                    });
-                on_tailscale_event
-            });
+            Some(Arc::new(move |event| {
+                let node_event = match event {
+                    crate::tailscale_ffi::TailscaleEvent::State(state) => {
+                        NodeEvent::TailscaleState { state }
+                    }
+                    crate::tailscale_ffi::TailscaleEvent::AuthUrl(url) => {
+                        NodeEvent::TailscaleAuthUrl { url }
+                    }
+                    crate::tailscale_ffi::TailscaleEvent::FunnelReady(url) => {
+                        *lock_public_url(&public_url_ts) = Some(url.clone());
+                        rhm_core::shares::set_public_base_url(Some(url.clone()));
+                        let mcp_url = format!("{url}/mcp");
+                        NodeEvent::TailscaleReady { url, mcp_url }
+                    }
+                    crate::tailscale_ffi::TailscaleEvent::Error(message) => {
+                        NodeEvent::TailscaleError { message }
+                    }
+                };
+                if let Some(ref cb) = on_node_event {
+                    cb(node_event);
+                }
+            }));
 
         crate::tailscale_ffi::spawn_funnel_ex(
             &funnel_hostname,
@@ -442,6 +444,8 @@ pub async fn start_node(
             .await?;
         let url = handle.url.clone();
         let edge = handle.location.clone();
+        *lock_public_url(&public_url) = Some(url.clone());
+        rhm_core::shares::set_public_base_url(Some(url.clone()));
         tracing::info!(
             url = %url,
             edge = %edge,
@@ -479,6 +483,7 @@ pub async fn start_node(
             }
         }
 
+        rhm_core::shares::set_public_base_url(None);
         emit_event(task_events.as_ref(), NodeEvent::Stopped);
         serve_result?;
         Ok::<(), anyhow::Error>(())
@@ -558,6 +563,7 @@ struct AppState {
     tool_calls: Arc<AtomicU64>,
     landing_lang: Arc<Mutex<String>>,
     bound_port: Arc<AtomicU16>,
+    public_url: Arc<Mutex<Option<String>>>,
 }
 
 fn initial_landing_lang() -> String {
@@ -579,6 +585,7 @@ impl AppState {
             tool_calls: Arc::new(AtomicU64::new(0)),
             landing_lang: Arc::new(Mutex::new(initial_landing_lang())),
             bound_port: Arc::new(AtomicU16::new(0)),
+            public_url: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -599,6 +606,10 @@ fn lock_sessions(
 
 fn lock_lang(lang: &Mutex<String>) -> MutexGuard<'_, String> {
     lang.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_public_url(url: &Mutex<Option<String>>) -> MutexGuard<'_, Option<String>> {
+    url.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn first_header_token(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -684,10 +695,28 @@ fn health_payload(state: &AppState) -> Value {
             policy.workspace.to_string_lossy().into_owned(),
         )
     };
+    let (paused, remote_control, sandbox_enabled, sandbox_network) = {
+        let rt = node_tools::node_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (sandbox_enabled, sandbox_network) = match &rt.sandbox {
+            Some(sb) => (sb.enabled, sb.network),
+            None => (false, false),
+        };
+        (
+            rt.paused,
+            rt.remote_control,
+            sandbox_enabled,
+            sandbox_network,
+        )
+    };
     let active_sse_sessions = lock_sessions(&state.sessions)
         .values()
         .filter(|session| session.streaming)
         .count();
+    let usage_today = state.tool_calls.load(Ordering::Relaxed);
+    let public_url = lock_public_url(&state.public_url).clone();
+    let language = lock_lang(&state.landing_lang).clone();
 
     json!({
         "status": "ok",
@@ -699,6 +728,13 @@ fn health_payload(state: &AppState) -> Value {
         "read_only": read_only,
         "workspace": workspace,
         "active_sse_sessions": active_sse_sessions,
+        "paused": paused,
+        "remote_control": remote_control,
+        "sandbox_enabled": sandbox_enabled,
+        "sandbox_network": sandbox_network,
+        "usage_today": usage_today,
+        "public_url": public_url,
+        "language": language,
     })
 }
 
@@ -707,7 +743,10 @@ fn health_payload(state: &AppState) -> Value {
 // ---------------------------------------------------------------------------
 
 fn is_public_request(method: &Method, path: &str) -> bool {
-    method == Method::GET && matches!(path, "/" | "/health")
+    if method == Method::GET && matches!(path, "/" | "/health") {
+        return true;
+    }
+    matches!(*method, Method::GET | Method::HEAD) && path.starts_with("/share/")
 }
 
 fn bearer_credential(value: &str) -> Option<&str> {
@@ -1335,10 +1374,89 @@ async fn local_control(
     }
 }
 
+async fn share_root_handler(AxumPath(slug): AxumPath<String>, uri: Uri) -> Response {
+    serve_public_share(&slug, uri.path()).await
+}
+
+async fn share_subpath_handler(
+    AxumPath((slug, _rest)): AxumPath<(String, String)>,
+    uri: Uri,
+) -> Response {
+    serve_public_share(&slug, uri.path()).await
+}
+
+async fn serve_public_share(slug: &str, raw_request_path: &str) -> Response {
+    let prefix = format!("/share/{slug}");
+    let sub_path = match raw_request_path.strip_prefix(&prefix) {
+        Some("") | Some("/") | None => "/",
+        Some(rest) if rest.starts_with('/') => rest,
+        Some(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CACHE_CONTROL, "no-store")],
+                "not found\n",
+            )
+                .into_response();
+        }
+    };
+
+    match rhm_core::shares::resolve_share_http(slug, sub_path, raw_request_path) {
+        rhm_core::shares::ShareHttpResponse::File { path, content_type } => {
+            match tokio::fs::read(&path).await {
+                Ok(bytes) => (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, content_type),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    bytes,
+                )
+                    .into_response(),
+                Err(_) => (
+                    StatusCode::NOT_FOUND,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    "not found\n",
+                )
+                    .into_response(),
+            }
+        }
+        rhm_core::shares::ShareHttpResponse::Html(html) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            html,
+        )
+            .into_response(),
+        rhm_core::shares::ShareHttpResponse::Redirect(location) => {
+            let mut response = StatusCode::MOVED_PERMANENTLY.into_response();
+            if let Ok(value) = HeaderValue::from_str(&location) {
+                response.headers_mut().insert(header::LOCATION, value);
+            }
+            response
+        }
+        rhm_core::shares::ShareHttpResponse::PayloadTooLarge => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            [(header::CACHE_CONTROL, "no-store")],
+            "file exceeds the share response limit\n",
+        )
+            .into_response(),
+        rhm_core::shares::ShareHttpResponse::NotFound => (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            "not found\n",
+        )
+            .into_response(),
+    }
+}
+
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(root_handler))
         .route("/health", get(health))
+        .route("/share/{slug}", get(share_root_handler))
+        .route("/share/{slug}/{*rest}", get(share_subpath_handler))
         .route("/sse", get(sse_messages))
         .route("/messages", post(mcp_rpc))
         .route("/mcp", get(sse_mcp).post(mcp_rpc).delete(delete_session))
@@ -1836,6 +1954,13 @@ mod tests {
     fn health_and_root_are_public_get_routes() {
         assert!(is_public_request(&Method::GET, "/"));
         assert!(is_public_request(&Method::GET, "/health"));
+        assert!(is_public_request(&Method::GET, "/share/demo-1234"));
+        assert!(is_public_request(&Method::GET, "/share/demo-1234/file.txt"));
+        assert!(is_public_request(
+            &Method::HEAD,
+            "/share/demo-1234/file.txt"
+        ));
+        assert!(!is_public_request(&Method::POST, "/share/demo-1234"));
         assert!(!is_public_request(&Method::POST, "/health"));
         assert!(!is_public_request(&Method::GET, "/mcp"));
     }
@@ -1851,6 +1976,22 @@ mod tests {
             json!(directory.path().to_string_lossy())
         );
         assert_eq!(payload["active_sse_sessions"], json!(0));
+        assert!(payload["paused"].is_boolean());
+        assert!(payload["remote_control"].is_boolean());
+        assert!(payload["sandbox_enabled"].is_boolean());
+        assert!(payload["sandbox_network"].is_boolean());
+        assert_eq!(payload["usage_today"], json!(0));
+        assert!(payload["public_url"].is_null());
+        assert!(matches!(payload["language"].as_str(), Some("en" | "ru")));
+
+        *lock_public_url(&state.public_url) = Some("https://demo.trycloudflare.com".to_string());
+        state.tool_calls.fetch_add(3, Ordering::Relaxed);
+        let enriched = health_payload(&state);
+        assert_eq!(
+            enriched["public_url"],
+            json!("https://demo.trycloudflare.com")
+        );
+        assert_eq!(enriched["usage_today"], json!(3));
 
         let (_id, _tx, _rx, guard) = attach_sse(&state, None).expect("open session");
         assert_eq!(health_payload(&state)["active_sse_sessions"], json!(1));
