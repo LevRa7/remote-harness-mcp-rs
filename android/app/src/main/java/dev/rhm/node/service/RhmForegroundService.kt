@@ -7,17 +7,20 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.rhm.node.MainActivity
 import dev.rhm.node.bridge.NodeStatus
 import dev.rhm.node.bridge.RhmEngineBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
@@ -26,22 +29,27 @@ import kotlinx.coroutines.launch
 class RhmForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var observerJob: Job? = null
+    private var isInForeground = false
+    private var hasStartedEngine = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        observeNodeState()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Always promote to foreground immediately when launched via startForegroundService()
+        // so Android never throws ForegroundServiceDidNotStartInTimeException.
+        ensureForeground()
+
         when (intent?.action) {
             ACTION_STOP -> {
+                hasStartedEngine = false
                 RhmEngineBridge.stop()
-                releaseLocks()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                stopSelfCleanly()
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_READ_ONLY -> {
@@ -58,30 +66,58 @@ class RhmForegroundService : Service() {
             }
             else -> {
                 acquireLocks()
-                startForeground(NOTIFICATION_ID, buildNotification())
+                hasStartedEngine = true
                 RhmEngineBridge.start(applicationContext)
+                observeNodeState()
+                updateNotification()
                 return START_STICKY
             }
         }
     }
 
     override fun onDestroy() {
+        observerJob?.cancel()
         RhmEngineBridge.stop()
         releaseLocks()
+        isInForeground = false
         serviceScope.cancel()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun ensureForeground() {
+        if (isInForeground) return
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), fgsType)
+        isInForeground = true
+    }
+
+    private fun stopSelfCleanly() {
+        observerJob?.cancel()
+        observerJob = null
+        releaseLocks()
+        if (isInForeground) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            isInForeground = false
+        }
+        stopSelf()
+    }
+
     private fun observeNodeState() {
-        serviceScope.launch {
+        if (observerJob != null) return
+        observerJob = serviceScope.launch {
             RhmEngineBridge.state.collectLatest { state ->
-                updateNotification()
-                if (state.status == NodeStatus.STOPPED) {
-                    releaseLocks()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                if (isInForeground) {
+                    updateNotification()
+                }
+                if (hasStartedEngine && state.status == NodeStatus.STOPPED) {
+                    hasStartedEngine = false
+                    stopSelfCleanly()
                 }
             }
         }
