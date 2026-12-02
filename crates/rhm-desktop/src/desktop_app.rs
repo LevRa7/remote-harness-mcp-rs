@@ -1,5 +1,6 @@
-//! Native Windows GUI & System Tray event loop (`tao` + `wry` WebView2 + `tray-icon`).
+//! Native Windows & Linux GUI & System Tray event loop (`tao` + `wry` WebView + `tray-icon`).
 
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Icon as WindowIcon, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{
-    Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
+    Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
 use wry::WebViewBuilder;
 
@@ -22,6 +23,7 @@ use crate::ipc::{parse_command, UiCommand};
 use crate::state::NodeStatus;
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug)]
@@ -34,6 +36,14 @@ enum UserEvent {
 }
 
 pub fn run() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+        && (std::env::var_os("WSL_DISTRO_NAME").is_some()
+            || std::env::var_os("RHM_SOFTWARE_RENDER").is_some())
+    {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+
     let config = DesktopConfig::load();
     let auto_start = config.auto_start;
     let initial_lang = config.language.clone();
@@ -80,17 +90,27 @@ pub fn run() -> anyhow::Result<()> {
         .with_window_icon(win_icon)
         .build(&event_loop)?;
 
-    // WebView2
+    // WebView (WebView2 on Windows, WebKitGTK on Linux)
     let ipc_proxy = proxy.clone();
-    let webview = WebViewBuilder::new()
+    let webview_builder = WebViewBuilder::new()
         .with_background_color((0x0E, 0x14, 0x14, 0xFF))
         .with_html(INDEX_HTML)
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::IpcMessage(req.into_body()));
-        })
-        .build(&window)?;
+        });
+    #[cfg(windows)]
+    let webview = webview_builder.build(&window)?;
+    #[cfg(target_os = "linux")]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = window
+            .default_vbox()
+            .ok_or_else(|| anyhow::anyhow!("missing GTK default vbox"))?;
+        webview_builder.build_gtk(vbox)?
+    };
 
-    // Windows System Tray Menu
+    // System Tray Menu
     let tray_menu = Menu::new();
     let item_show_hide = MenuItem::new(
         if init_ru {
@@ -152,21 +172,26 @@ pub fn run() -> anyhow::Result<()> {
 
     let tray_rgba = generate_rgba_icon(NodeStatus::Stopped);
     let tray_icon_img = TrayIconImage::from_rgba(tray_rgba, ICON_SIZE, ICON_SIZE)?;
-    let tray_icon = TrayIconBuilder::new()
+    let tray_icon: Option<TrayIcon> = match TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
         .with_tooltip("Remote Harness MCP")
         .with_icon(tray_icon_img)
-        .build()?;
+        .build()
+    {
+        Ok(tray) => Some(tray),
+        Err(err) => {
+            tracing::warn!("System tray unavailable; continuing without tray icon: {err}");
+            None
+        }
+    };
 
     // Forward tray menu & icon click events into the tao event loop.
-    {
-        let proxy = proxy.clone();
+    if tray_icon.is_some() {
+        let proxy_menu = proxy.clone();
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-            let _ = proxy.send_event(UserEvent::TrayMenu(event.id));
+            let _ = proxy_menu.send_event(UserEvent::TrayMenu(event.id));
         }));
-    }
-    {
-        let proxy = proxy.clone();
+        let proxy_tray = proxy.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -174,7 +199,7 @@ pub fn run() -> anyhow::Result<()> {
                 ..
             } = event
             {
-                let _ = proxy.send_event(UserEvent::TrayLeftClick);
+                let _ = proxy_tray.send_event(UserEvent::TrayLeftClick);
             }
         }));
     }
@@ -186,6 +211,7 @@ pub fn run() -> anyhow::Result<()> {
     let mut last_tray_status = NodeStatus::Stopped;
     let mut last_tray_lang = initial_lang;
     let mut last_opened_auth_url: Option<String> = None;
+    let mut clipboard: Option<arboard::Clipboard> = None;
     let id_show_hide = item_show_hide.id().clone();
     let id_pause = item_pause.id().clone();
     let id_mode = item_mode.id().clone();
@@ -201,8 +227,13 @@ pub fn run() -> anyhow::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // Closing the window minimizes to system tray instead of exiting.
-                window.set_visible(false);
+                if tray_icon.is_some() {
+                    // Closing the window minimizes to system tray instead of exiting.
+                    window.set_visible(false);
+                } else {
+                    controller.shutdown_blocking();
+                    *control_flow = ControlFlow::Exit;
+                }
             }
 
             Event::UserEvent(UserEvent::TrayLeftClick) => {
@@ -258,17 +289,23 @@ pub fn run() -> anyhow::Result<()> {
                 if snap.status != last_tray_status {
                     last_tray_status = snap.status;
                     let rgba = generate_rgba_icon(snap.status);
-                    if let Ok(icon) = TrayIconImage::from_rgba(rgba.clone(), ICON_SIZE, ICON_SIZE) {
-                        let _ = tray_icon.set_icon(Some(icon));
+                    if let Some(ref tray) = tray_icon {
+                        if let Ok(icon) =
+                            TrayIconImage::from_rgba(rgba.clone(), ICON_SIZE, ICON_SIZE)
+                        {
+                            let _ = tray.set_icon(Some(icon));
+                        }
+                        let _ =
+                            tray.set_tooltip(Some(format!("Remote Harness MCP — {status_text}")));
                     }
                     if let Ok(win_ic) = WindowIcon::from_rgba(rgba, ICON_SIZE, ICON_SIZE) {
                         window.set_window_icon(Some(win_ic));
                     }
-                    let _ =
-                        tray_icon.set_tooltip(Some(format!("Remote Harness MCP — {status_text}")));
                 } else if snap.language != last_tray_lang {
-                    let _ =
-                        tray_icon.set_tooltip(Some(format!("Remote Harness MCP — {status_text}")));
+                    if let Some(ref tray) = tray_icon {
+                        let _ =
+                            tray.set_tooltip(Some(format!("Remote Harness MCP — {status_text}")));
+                    }
                 }
                 last_tray_lang = snap.language.clone();
 
@@ -331,7 +368,7 @@ pub fn run() -> anyhow::Result<()> {
                         });
                     }
                     CommandOutcome::CopyText { label, text } => {
-                        if let Err(err) = copy_to_clipboard(&text) {
+                        if let Err(err) = copy_to_clipboard(&mut clipboard, &text) {
                             controller.push_log("WARN", format!("Clipboard error: {err}"));
                             let is_ru = controller.snapshot().language == "ru";
                             let msg = if is_ru {
@@ -370,7 +407,7 @@ pub fn run() -> anyhow::Result<()> {
                     let _ = controller.handle_command(UiCommand::SetReadOnly { read_only: !ro });
                 } else if id == id_copy_mcp {
                     let snap = controller.snapshot();
-                    if copy_to_clipboard(&snap.mcp_endpoint).is_ok() {
+                    if copy_to_clipboard(&mut clipboard, &snap.mcp_endpoint).is_ok() {
                         let msg = if snap.language == "ru" {
                             "MCP-эндпоинт скопирован"
                         } else {
@@ -393,7 +430,7 @@ pub fn run() -> anyhow::Result<()> {
 
 /// Compute initial and minimum logical window sizes adapted to the monitor's logical area.
 /// Targets 980x740 (min 720x560) while never exceeding ~92% of monitor width or ~88% of
-/// monitor height so the titlebar and Windows taskbar always fit comfortably.
+/// monitor height so the titlebar and taskbar/panel always fit comfortably.
 fn compute_window_sizes(
     monitor_logical: Option<LogicalSize<f64>>,
 ) -> (LogicalSize<f64>, LogicalSize<f64>) {
@@ -437,9 +474,17 @@ fn localized_status(status: NodeStatus, is_ru: bool) -> &'static str {
     }
 }
 
-fn copy_to_clipboard(text: &str) -> anyhow::Result<()> {
-    let mut clipboard = arboard::Clipboard::new()?;
-    clipboard.set_text(text.to_string())?;
+fn copy_to_clipboard(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> anyhow::Result<()> {
+    if clipboard.is_none() {
+        *clipboard = Some(arboard::Clipboard::new()?);
+    }
+    if let Some(cb) = clipboard.as_mut() {
+        if let Err(err) = cb.set_text(text.to_string()) {
+            let mut fresh = arboard::Clipboard::new()?;
+            fresh.set_text(text.to_string()).map_err(|_| err)?;
+            *clipboard = Some(fresh);
+        }
+    }
     Ok(())
 }
 
@@ -454,8 +499,15 @@ fn open_url_in_browser(url: &str) {
     {
         return;
     }
-    let _ = Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", trimmed])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    #[cfg(windows)]
+    {
+        let _ = Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open").arg(trimmed).spawn();
+    }
 }

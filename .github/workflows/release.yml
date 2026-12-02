@@ -123,6 +123,76 @@ jobs:
           path: dist/windows/${{ matrix.arch }}/*
           if-no-files-found: error
 
+  build-linux:
+    name: Build Linux ${{ matrix.arch_label }} (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      RHM_GDRIVE_CLIENT_ID: ${{ secrets.RHM_GDRIVE_CLIENT_ID }}
+      RHM_GDRIVE_CLIENT_SECRET: ${{ secrets.RHM_GDRIVE_CLIENT_SECRET }}
+      RHM_REQUIRE_GDRIVE_OAUTH: ${{ github.repository_owner == 'LevRa7' && '1' || '0' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            arch_label: x86_64
+            deb_arch: amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch_label: aarch64
+            deb_arch: arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GTK and WebKitGTK dev dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev pkg-config
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch_label }}
+
+      - name: Build rhm-node and rhm-desktop (release)
+        run: cargo build --release --package rhm-node --package rhm-desktop --target ${{ matrix.target }}
+
+      - name: Stage Linux binaries and .deb package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/rhm-node" "dist/rhm-node-linux-${{ matrix.arch_label }}"
+          cp "target/${{ matrix.target }}/release/rhm-desktop" "dist/rhm-desktop-linux-${{ matrix.arch_label }}"
+          chmod +x "dist/rhm-node-linux-${{ matrix.arch_label }}" "dist/rhm-desktop-linux-${{ matrix.arch_label }}"
+          ./scripts/build-deb.sh \
+            --binary "target/${{ matrix.target }}/release/rhm-node" \
+            --arch "${{ matrix.deb_arch }}" \
+            --out-dir dist
+          ls -la dist
+
+      - name: Upload Linux ${{ matrix.arch_label }} release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch_label }}
+          path: dist/*
+          if-no-files-found: error
+
   build-android:
     name: Build Android APK (arm64-v8a)
     runs-on: ubuntu-latest
@@ -257,7 +327,7 @@ jobs:
 
   release:
     name: Publish release
-    needs: [build-windows, build-android]
+    needs: [build-windows, build-linux, build-android]
     runs-on: ubuntu-latest
     steps:
       - name: Download all build artifacts
@@ -271,7 +341,7 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
-          sha256sum *.exe *.zip *.apk > SHA256SUMS
+          sha256sum *.exe *.zip *.apk *.deb rhm-*-linux-* > SHA256SUMS
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
