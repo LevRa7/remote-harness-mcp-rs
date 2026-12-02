@@ -1,4 +1,6 @@
 pub mod desktop_input;
+pub mod device_actions;
+pub mod device_info;
 pub mod fs_index;
 pub mod fs_search;
 pub mod fs_tools;
@@ -9,5 +11,6 @@ pub mod policy;
 pub mod protocol;
 pub mod shares;
 pub mod shell_tools;
+pub mod termux_api;
 pub mod tools;
 pub mod win_places;

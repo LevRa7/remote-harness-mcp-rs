@@ -3,6 +3,8 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 use crate::desktop_input;
+use crate::device_actions;
+use crate::device_info;
 use crate::fs_index;
 use crate::fs_search;
 use crate::fs_tools;
@@ -13,6 +15,7 @@ use crate::policy::NodePolicy;
 use crate::protocol::ToolDefinition;
 use crate::shares;
 use crate::shell_tools;
+use crate::termux_api;
 use crate::win_places;
 
 pub fn list_tools() -> Vec<ToolDefinition> {
@@ -138,6 +141,10 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     tools.extend(node_tools::node_tool_definitions());
     tools.extend(win_places::win_places_tool_definitions());
     tools.extend(shares::share_tool_definitions());
+    tools.extend(device_info::device_info_tool_definitions());
+    if termux_api::is_termux_env() {
+        tools.extend(device_actions::device_action_tool_definitions());
+    }
     if desktop_input::is_desktop_input_available() {
         tools.extend(desktop_input::desktop_input_tool_definitions());
     }
@@ -212,6 +219,10 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         "share_list" => tool_response(shares::share_list()),
         "unshare" => tool_response(shares::unshare(&policy, args)),
         "share_gdrive" => tool_response(shares::share_gdrive(&policy, args)),
+        "device_info" => tool_response(device_info::device_info(&policy, args)),
+        "device_control" => tool_response(device_actions::device_control(&policy, args)),
+        "device_capture" => tool_response(device_actions::device_capture(&policy, args)),
+        "device_messages" => tool_response(device_actions::device_messages(&policy, args)),
         _ => Err(format!("unknown tool: {name}")),
     }
 }
