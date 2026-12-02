@@ -190,19 +190,22 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.FlushInterval = -1
 
-	// Middleware to check Authorization header.
+	// Middleware to check Authorization header or ?token= query param.
+	// Public health endpoints (/ and /health) remain accessible for liveness checks.
 	authMiddleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if goExpectedToken != "" {
+		if goExpectedToken != "" && r.URL.Path != "/health" && r.URL.Path != "/" {
 			authHeader := r.Header.Get("Authorization")
 			expectedHeader := "Bearer " + goExpectedToken
+			queryToken := r.URL.Query().Get("token")
 
-			// Use constant-time comparison to prevent timing attacks.
-			if subtle.ConstantTimeCompare([]byte(authHeader), []byte(expectedHeader)) != 1 {
+			headerMatch := subtle.ConstantTimeCompare([]byte(authHeader), []byte(expectedHeader)) == 1
+			queryMatch := subtle.ConstantTimeCompare([]byte(queryToken), []byte(goExpectedToken)) == 1
+			if !headerMatch && !queryMatch {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
 		}
-		// If token matches (or is empty), pass to proxy.
+		// If token matches (or is empty / public health route), pass to proxy.
 		proxy.ServeHTTP(w, r)
 	})
 

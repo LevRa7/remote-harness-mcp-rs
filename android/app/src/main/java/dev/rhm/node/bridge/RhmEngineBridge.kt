@@ -63,6 +63,17 @@ data class NodeUiState(
     val isNoAuth: Boolean
         get() = tunnelMode == TunnelMode.CLOUDFLARE
 
+    /** Full shareable MCP URL, including `?token=...` when auth is enabled. */
+    val fullEndpointUrl: String?
+        get() {
+            val endpoint = mcpEndpoint ?: return null
+            return if (!isNoAuth && !bearerToken.isNullOrBlank()) {
+                "$endpoint?token=$bearerToken"
+            } else {
+                endpoint
+            }
+        }
+
     fun buildClientConfigJson(): String {
         val url = mcpEndpoint ?: localUrl?.let { "$it/mcp" } ?: "http://127.0.0.1:$port/mcp"
         val headersBlock = if (!isNoAuth && !bearerToken.isNullOrBlank()) {
@@ -372,17 +383,16 @@ object RhmEngineBridge {
     private fun handleNativeEvent(event: AndroidNodeEvent) {
         when (event) {
             is AndroidNodeEvent.Listening -> {
-                val isTailscale = _state.value.tunnelMode == TunnelMode.TAILSCALE
                 _state.update {
                     it.copy(
-                        // Stay in STARTING until Tailscale Funnel finishes auth/ready;
-                        // CloudflareReady fires right after start_node binds.
-                        status = if (isTailscale && it.publicUrl == null) NodeStatus.STARTING else NodeStatus.RUNNING,
+                        // Stay in STARTING until the public tunnel (Cloudflare or Tailscale)
+                        // is ready so 127.0.0.1 is not flashed as the endpoint.
+                        status = if (it.publicUrl == null) NodeStatus.STARTING else NodeStatus.RUNNING,
                         localUrl = "http://${event.addr}",
                         bearerToken = event.bearerToken,
                     )
                 }
-                appendLog("INFO", "Listening on http://${event.addr} (${event.authMode})")
+                appendLog("INFO", "Local server bound on http://${event.addr} (${event.authMode})")
             }
             is AndroidNodeEvent.CloudflareReady -> {
                 _state.update {

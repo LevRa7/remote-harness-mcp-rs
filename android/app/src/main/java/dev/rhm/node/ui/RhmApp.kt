@@ -1,6 +1,7 @@
 package dev.rhm.node.ui
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -8,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -33,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Bolt
@@ -70,6 +73,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -90,6 +94,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.rhm.node.bridge.LogEntry
 import dev.rhm.node.bridge.NodeStatus
@@ -230,7 +237,7 @@ private fun DashboardScreen(
     var showQrDialog by rememberSaveable { mutableStateOf(false) }
 
     if (showQrDialog) {
-        val displayUrl = state.mcpEndpoint ?: state.localUrl?.let { "$it/mcp" } ?: "http://127.0.0.1:${state.port}/mcp"
+        val displayUrl = state.fullEndpointUrl ?: state.mcpEndpoint ?: "http://127.0.0.1:${state.port}/mcp"
         QrShareDialog(
             mcpUrl = displayUrl,
             clientConfigJson = state.buildClientConfigJson(),
@@ -321,17 +328,17 @@ private fun DashboardScreen(
                     }
                 }
 
-                AnimatedVisibility(visible = state.mcpEndpoint != null || state.localUrl != null) {
+                AnimatedVisibility(visible = state.fullEndpointUrl != null) {
+                    val displayUrl = state.fullEndpointUrl.orEmpty()
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         HorizontalDivider()
-                        val displayUrl = state.mcpEndpoint ?: "${state.localUrl}/mcp"
-                        Text(
-                            text = displayUrl,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = displayUrl,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -342,15 +349,15 @@ private fun DashboardScreen(
                             ) {
                                 Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("URL")
+                                Text("Copy")
                             }
                             OutlinedButton(
-                                onClick = { onCopy("MCP Config JSON", state.buildClientConfigJson()) },
+                                onClick = { onOpenAuthUrl(displayUrl) },
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Outlined.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("JSON")
+                                Text("Open")
                             }
                             OutlinedButton(
                                 onClick = { showQrDialog = true },
@@ -359,16 +366,6 @@ private fun DashboardScreen(
                                 Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("QR")
-                            }
-                            if (!state.bearerToken.isNullOrBlank()) {
-                                OutlinedButton(
-                                    onClick = { onCopy("Bearer Token", state.bearerToken) },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Token")
-                                }
                             }
                         }
                     }
@@ -458,9 +455,23 @@ private fun DashboardScreen(
     }
 }
 
+private data class SpecialPermissionItem(
+    val title: String,
+    val description: String,
+    val granted: Boolean,
+    val onGrant: () -> Unit,
+)
+
+private data class RuntimePermissionItem(
+    val title: String,
+    val description: String,
+    val permissions: List<String>,
+)
+
 @Composable
 private fun AccessScreen(state: NodeUiState) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var permissionTick by remember { mutableIntStateOf(0) }
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -468,13 +479,205 @@ private fun AccessScreen(state: NodeUiState) {
         permissionTick++
     }
 
+    // Re-check special system permissions whenever the user returns from Android Settings.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                permissionTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
     val batteryUnrestricted = remember(permissionTick) {
         pm.isIgnoringBatteryOptimizations(context.packageName)
+    }
+    val allFilesGranted = remember(permissionTick) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+    val writeSettingsGranted = remember(permissionTick) {
+        Settings.System.canWrite(context)
+    }
+    val dndGranted = remember(permissionTick) {
+        nm.isNotificationPolicyAccessGranted
+    }
+    val installPackagesGranted = remember(permissionTick) {
+        context.packageManager.canRequestPackageInstalls()
     }
 
     fun isGranted(perm: String): Boolean =
         ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+
+    fun openSettingsSafely(intent: Intent, fallback: Intent? = null) {
+        try {
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            fallback?.let {
+                try {
+                    context.startActivity(it)
+                } catch (_: Exception) {}
+            }
+        }
+    }
+
+    val specialPermissions = listOf(
+        SpecialPermissionItem(
+            title = "All Files Access",
+            description = "Required for filesystem MCP tools (read_file, write_file, edit_file, glob_find, grep_search, fs_index) across device storage.",
+            granted = allFilesGranted,
+            onGrant = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    openSettingsSafely(
+                        Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                            data = Uri.parse("package:${context.packageName}")
+                        },
+                        Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                    )
+                } else {
+                    permLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.READ_EXTERNAL_STORAGE,
+                            Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                        )
+                    )
+                }
+            },
+        ),
+        SpecialPermissionItem(
+            title = "Background Battery",
+            description = "Unrestricted background run so Android / ColorOS does not kill the MCP server or tunnel.",
+            granted = batteryUnrestricted,
+            onGrant = {
+                openSettingsSafely(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                    },
+                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                )
+            },
+        ),
+        SpecialPermissionItem(
+            title = "Modify System Settings",
+            description = "Allows adjusting screen brightness via device_control.",
+            granted = writeSettingsGranted,
+            onGrant = {
+                openSettingsSafely(
+                    Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                    }
+                )
+            },
+        ),
+        SpecialPermissionItem(
+            title = "Do Not Disturb Access",
+            description = "Allows changing ringer and notification volume even when Do Not Disturb is active.",
+            granted = dndGranted,
+            onGrant = {
+                openSettingsSafely(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+            },
+        ),
+        SpecialPermissionItem(
+            title = "Install Unknown Apps",
+            description = "Allows installing future in-app APK updates directly.",
+            granted = installPackagesGranted,
+            onGrant = {
+                openSettingsSafely(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                    }
+                )
+            },
+        ),
+    )
+
+    val foregroundLocationGranted = remember(permissionTick) {
+        isGranted(Manifest.permission.ACCESS_FINE_LOCATION) ||
+            isGranted(Manifest.permission.ACCESS_COARSE_LOCATION)
+    }
+
+    val runtimePermissions = buildList {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(
+                RuntimePermissionItem(
+                    title = "Notifications",
+                    description = "Required for the persistent foreground service status bar and device_control(notify).",
+                    permissions = listOf(Manifest.permission.POST_NOTIFICATIONS),
+                )
+            )
+        }
+        add(
+            RuntimePermissionItem(
+                title = "Camera",
+                description = "Required for flashlight (torch), camera listing, and photo capture.",
+                permissions = listOf(Manifest.permission.CAMERA),
+            )
+        )
+        add(
+            RuntimePermissionItem(
+                title = "Microphone",
+                description = "Required for audio recording via device_capture.",
+                permissions = listOf(Manifest.permission.RECORD_AUDIO),
+            )
+        )
+        add(
+            RuntimePermissionItem(
+                title = "Location",
+                description = "Required for GPS / network coordinates via device_capture(location).",
+                permissions = listOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION,
+                ),
+            )
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && foregroundLocationGranted) {
+            add(
+                RuntimePermissionItem(
+                    title = "Background Location",
+                    description = "Allows location queries while the app is minimized in the background.",
+                    permissions = listOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
+                )
+            )
+        }
+        add(
+            RuntimePermissionItem(
+                title = "Phone State",
+                description = "Allows reading cellular network type and carrier telemetry in device_info.",
+                permissions = listOf(Manifest.permission.READ_PHONE_STATE),
+            )
+        )
+        add(
+            RuntimePermissionItem(
+                title = "SMS (Read & Send)",
+                description = "Required for sms_list and sms_send when PIM Access is enabled.",
+                permissions = listOf(Manifest.permission.READ_SMS, Manifest.permission.SEND_SMS),
+            )
+        )
+        add(
+            RuntimePermissionItem(
+                title = "Call Log & Phone Calls",
+                description = "Required for call_log and placing calls when PIM Access is enabled.",
+                permissions = listOf(Manifest.permission.READ_CALL_LOG, Manifest.permission.CALL_PHONE),
+            )
+        )
+        add(
+            RuntimePermissionItem(
+                title = "Contacts",
+                description = "Required for searching device contacts when PIM Access is enabled.",
+                permissions = listOf(Manifest.permission.READ_CONTACTS),
+            )
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -483,49 +686,6 @@ private fun AccessScreen(state: NodeUiState) {
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Background Survival Card
-        Card(
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Background Battery", fontWeight = FontWeight.SemiBold)
-                    }
-                    Text(
-                        text = if (batteryUnrestricted) "Unrestricted (recommended)"
-                        else "Allow unrestricted background run so Android doesn't kill the tunnel",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.width(10.dp))
-                if (batteryUnrestricted) {
-                    Icon(Icons.Outlined.CheckCircle, contentDescription = "Granted", tint = Color(0xFF22C55E))
-                } else {
-                    FilledTonalButton(
-                        onClick = {
-                            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                                data = Uri.parse("package:${context.packageName}")
-                            }
-                            context.startActivity(intent)
-                        }
-                    ) {
-                        Text("Allow")
-                    }
-                }
-            }
-        }
-
         // DeviceBridge Policy Toggles
         Card(
             shape = RoundedCornerShape(16.dp),
@@ -548,40 +708,71 @@ private fun AccessScreen(state: NodeUiState) {
             }
         }
 
-        // Runtime Permissions
-        val permissions = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add("Notifications" to listOf(Manifest.permission.POST_NOTIFICATIONS))
-            }
-            add("Camera" to listOf(Manifest.permission.CAMERA))
-            add("Microphone" to listOf(Manifest.permission.RECORD_AUDIO))
-            add("Location" to listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-            add("SMS / Calls / Contacts" to listOf(
-                Manifest.permission.READ_SMS,
-                Manifest.permission.READ_CALL_LOG,
-                Manifest.permission.READ_CONTACTS,
-            ))
-        }
-
+        // System & Special Access
         Card(
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Android Permissions", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                permissions.forEachIndexed { idx, (label, perms) ->
-                    val granted = remember(permissionTick) { perms.all(::isGranted) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("System & Storage Access", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                }
+                specialPermissions.forEachIndexed { idx, item ->
                     if (idx > 0) HorizontalDivider()
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Text(label, style = MaterialTheme.typography.bodyMedium)
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(item.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = item.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (item.granted) {
+                            Icon(Icons.Outlined.CheckCircle, contentDescription = "Granted", tint = Color(0xFF22C55E))
+                        } else {
+                            FilledTonalButton(onClick = item.onGrant) {
+                                Text("Allow")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Runtime Permissions
+        Card(
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Android Permissions", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                runtimePermissions.forEachIndexed { idx, item ->
+                    val granted = remember(permissionTick) { item.permissions.all(::isGranted) }
+                    if (idx > 0) HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(item.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = item.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         if (granted) {
                             Icon(Icons.Outlined.CheckCircle, contentDescription = "Granted", tint = Color(0xFF22C55E))
                         } else {
-                            OutlinedButton(onClick = { permLauncher.launch(perms.toTypedArray()) }) {
+                            OutlinedButton(onClick = { permLauncher.launch(item.permissions.toTypedArray()) }) {
                                 Text("Grant")
                             }
                         }
