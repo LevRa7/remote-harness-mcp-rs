@@ -14,6 +14,7 @@ use crate::policy::NodePolicy;
 use crate::protocol::ToolDefinition;
 use crate::shares;
 use crate::shell_tools;
+use crate::updater;
 use crate::win_places;
 
 pub fn list_tools() -> Vec<ToolDefinition> {
@@ -139,6 +140,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     tools.extend(node_tools::node_tool_definitions());
     tools.extend(win_places::win_places_tool_definitions());
     tools.extend(shares::share_tool_definitions());
+    tools.extend(updater::updater_tool_definitions());
     if desktop_input::is_desktop_input_available() {
         tools.extend(desktop_input::desktop_input_tool_definitions());
     }
@@ -204,6 +206,7 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         "grep_search" => tool_response(fs_search::grep_search(&policy, args)),
         "fs_index" => tool_response(fs_index::fs_index(&policy, args)),
         "mesh_status" => tool_response(node_tools::mesh_status_for_policy(&policy, args)),
+        "mesh_update" => tool_response(updater::mesh_update(&policy, args)),
         "system_info" => tool_response(node_tools::system_info(&policy, args)),
         "system_vitals" => tool_response(node_tools::system_vitals(&policy, args)),
         "schedule" => tool_response(node_tools::schedule(&policy, args)),
@@ -378,6 +381,7 @@ mod tests {
             "edit_file",
             "batch_read",
             "batch_edit",
+            "mesh_update",
         ] {
             assert!(names.contains(&expected), "missing tool: {expected}");
         }
