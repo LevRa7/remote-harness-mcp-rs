@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, RefreshKind, System};
@@ -704,16 +704,19 @@ pub fn mesh_status_for_policy(policy: &NodePolicy, args: &Value) -> Result<Value
 /// A one-call summary of the host: OS, CPU, RAM, disks, uptime and workspace.
 pub fn system_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     ensure_object_args(args)?;
-    let system = sampled_system();
-    let usage = cpu_usage(&system);
-    let cores = match system.cpus().len() {
-        0 => std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(0),
-        n => n,
-    };
-    let physical_cores = system.physical_core_count().unwrap_or(cores);
-    let memory = memory_block(&system);
+    let (usage, cores, physical_cores, memory, cpu_brand) = with_sampled_system(|system| {
+        let usage = cpu_usage(system);
+        let cores = match system.cpus().len() {
+            0 => std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(0),
+            n => n,
+        };
+        let physical_cores = system.physical_core_count().unwrap_or(cores);
+        let memory = memory_block(system);
+        let cpu_brand = resolved_cpu_brand(system);
+        (usage, cores, physical_cores, memory, cpu_brand)
+    });
     let disks = disk_entries();
     let primary = primary_disk(&disks, &policy.workspace);
     let uptime = resolved_uptime();
@@ -723,7 +726,6 @@ pub fn system_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let long_os_version = System::long_os_version().unwrap_or_default();
     let arch = System::cpu_arch();
     let hostname = resolved_hostname(&policy.server_name);
-    let cpu_brand = resolved_cpu_brand(&system);
     let workspace = display_path(&policy.workspace);
     let load = load_block();
     let shell = preferred_shell();
@@ -780,16 +782,18 @@ pub fn system_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
 /// CPU, RAM and disk vitals in the v0.7.6 shape.
 pub fn system_vitals(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     ensure_object_args(args)?;
-    let system = sampled_system();
-    let usage = cpu_usage(&system);
-    let cores = match system.cpus().len() {
-        0 => std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(0),
-        n => n,
-    };
-    let physical_cores = system.physical_core_count().unwrap_or(cores);
-    let memory = memory_block(&system);
+    let (usage, cores, physical_cores, memory) = with_sampled_system(|system| {
+        let usage = cpu_usage(system);
+        let cores = match system.cpus().len() {
+            0 => std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(0),
+            n => n,
+        };
+        let physical_cores = system.physical_core_count().unwrap_or(cores);
+        let memory = memory_block(system);
+        (usage, cores, physical_cores, memory)
+    });
     let disks = disk_entries();
     // Use the active policy lock, not the possibly stale global node state.
     let primary = primary_disk(&disks, &policy.workspace);
@@ -913,15 +917,40 @@ fn process_uptime_seconds() -> u64 {
 ///
 /// Only CPU usage and RAM are needed, so avoid the process/disk enumeration of
 /// `System::new_all()`.
-fn sampled_system() -> System {
-    let mut system = System::new_with_specifics(
-        RefreshKind::nothing()
-            .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
-            .with_memory(MemoryRefreshKind::nothing().with_ram()),
-    );
-    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-    system.refresh_cpu_usage();
-    system
+const CPU_SAMPLE_WINDOW: Duration = Duration::from_millis(100);
+
+struct CachedSystem {
+    system: System,
+    last_refresh: Instant,
+}
+
+static CACHED_SYSTEM: OnceLock<Mutex<CachedSystem>> = OnceLock::new();
+
+/// Reuse a process-wide `sysinfo::System` so CPU deltas do not require recreating
+/// handles or sleeping a full 200ms+ window on every call. If at least
+/// `CPU_SAMPLE_WINDOW` (100ms) has elapsed since the previous reading, CPU and RAM
+/// refresh immediately without sleeping; otherwise sleep only the remaining delta.
+fn with_sampled_system<R>(f: impl FnOnce(&System) -> R) -> R {
+    let lock = CACHED_SYSTEM.get_or_init(|| {
+        let system = System::new_with_specifics(
+            RefreshKind::nothing()
+                .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
+                .with_memory(MemoryRefreshKind::nothing().with_ram()),
+        );
+        Mutex::new(CachedSystem {
+            system,
+            last_refresh: Instant::now(),
+        })
+    });
+    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let elapsed = guard.last_refresh.elapsed();
+    if let Some(remaining) = CPU_SAMPLE_WINDOW.checked_sub(elapsed) {
+        std::thread::sleep(remaining);
+    }
+    guard.system.refresh_cpu_usage();
+    guard.system.refresh_memory();
+    guard.last_refresh = Instant::now();
+    f(&guard.system)
 }
 
 fn cpu_usage(system: &System) -> f64 {
