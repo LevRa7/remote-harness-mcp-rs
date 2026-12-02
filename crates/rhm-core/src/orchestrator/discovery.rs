@@ -19,13 +19,16 @@ use crate::orchestrator::config::{
 };
 use crate::shell_tools::{kill_process_tree, sanitize_output};
 
-pub const CLI_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
+pub const CLI_PROBE_TIMEOUT: Duration = Duration::from_millis(3_500);
+pub const CLI_MODELS_TIMEOUT: Duration = Duration::from_millis(8_000);
 pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_CAPTURE_CAP: usize = 256 * 1024;
 
 #[cfg(windows)]
 const DSH_ELECTRON_EXE: &str = r"D:\Programs\DeepSeek Harness\DeepSeek Harness.exe";
+#[cfg(windows)]
+const DSH_ELECTRON_ASAR: &str = r"D:\Programs\DeepSeek Harness\resources\app.asar";
 #[cfg(windows)]
 const DSH_ELECTRON_BIN_JS: &str =
     r"D:\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js";
@@ -171,7 +174,7 @@ fn probe_agy() -> DiscoveredHarness {
         return empty_discovered(CliHarnessKind::Agy);
     };
     let version = probe_version(&bin, &["--version"], &[]);
-    let models = run_probe_command(&bin, &["models"], &[], CLI_PROBE_TIMEOUT)
+    let models = run_probe_command(&bin, &["models"], &[], CLI_MODELS_TIMEOUT)
         .map(|out| parse_agy_models_tsv(&out))
         .unwrap_or_default();
     let default_model = models.first().cloned();
@@ -268,8 +271,8 @@ fn probe_dsh() -> DiscoveredHarness {
     #[cfg(windows)]
     {
         let electron = Path::new(DSH_ELECTRON_EXE);
-        let bin_js = Path::new(DSH_ELECTRON_BIN_JS);
-        if electron.is_file() && bin_js.is_file() {
+        let asar = Path::new(DSH_ELECTRON_ASAR);
+        if electron.is_file() && asar.is_file() {
             let version = probe_version(
                 electron,
                 &[DSH_ELECTRON_BIN_JS, "--version"],
@@ -282,8 +285,11 @@ fn probe_dsh() -> DiscoveredHarness {
                 version,
                 args_template: vec![DSH_ELECTRON_BIN_JS.to_string()],
                 providers: vec!["deepseek".to_string()],
-                discovered_models: Vec::new(),
-                default_model: None,
+                discovered_models: vec![
+                    "deepseek-chat".to_string(),
+                    "deepseek-reasoner".to_string(),
+                ],
+                default_model: Some("deepseek-chat".to_string()),
             };
         }
     }
@@ -932,15 +938,28 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn find_executable(name: &str, extra_paths: &[PathBuf]) -> Option<PathBuf> {
-    if let Some(found) = find_in_path(name) {
-        return Some(found);
-    }
-    for candidate in extra_paths {
-        if is_executable_file(candidate) {
-            return Some(candidate.clone());
+    #[cfg(windows)]
+    {
+        // Prefer explicit native .exe paths over npm shims in PATH.
+        for candidate in extra_paths {
+            if is_executable_file(candidate) {
+                return Some(candidate.clone());
+            }
         }
+        find_in_path(name)
     }
-    None
+    #[cfg(not(windows))]
+    {
+        if let Some(found) = find_in_path(name) {
+            return Some(found);
+        }
+        for candidate in extra_paths {
+            if is_executable_file(candidate) {
+                return Some(candidate.clone());
+            }
+        }
+        None
+    }
 }
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
@@ -948,29 +967,50 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let exts: Vec<String> = {
         let pathext =
-            std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-        pathext
+            std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.COM;.CMD;.BAT".to_string());
+        let mut list: Vec<String> = pathext
             .split(';')
             .map(|e| e.trim().to_ascii_lowercase())
-            .filter(|e| !e.is_empty())
-            .collect()
+            .filter(|e| !e.is_empty() && e != ".ps1")
+            .collect();
+        // Ensure .exe comes first so native binaries win over .cmd/.bat shims.
+        list.sort_by_key(|e| match e.as_str() {
+            ".exe" => 0,
+            ".com" => 1,
+            ".cmd" => 2,
+            ".bat" => 3,
+            _ => 4,
+        });
+        list
     };
 
     for dir in std::env::split_paths(&path_var) {
         if dir.as_os_str().is_empty() {
             continue;
         }
-        let exact = dir.join(name);
-        if is_executable_file(&exact) {
-            return Some(exact);
-        }
         #[cfg(windows)]
         {
+            // On Windows, NEVER pick extensionless POSIX shell shims (e.g. npm's `opencode`)
+            // before `.exe`/`.cmd`/`.bat` executables.
             for ext in &exts {
                 let with_ext = dir.join(format!("{name}{ext}"));
                 if is_executable_file(&with_ext) {
                     return Some(with_ext);
                 }
+            }
+            let has_ext = Path::new(name).extension().is_some();
+            if has_ext {
+                let exact = dir.join(name);
+                if is_executable_file(&exact) {
+                    return Some(exact);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let exact = dir.join(name);
+            if is_executable_file(&exact) {
+                return Some(exact);
             }
         }
     }
