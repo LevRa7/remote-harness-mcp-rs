@@ -1,0 +1,17 @@
+[package]
+name = "rhm-android"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "rhm_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rhm-core = { path = "../rhm-core" }
+rhm-node = { path = "../rhm-node", default-features = false }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tracing = "0.1"
+uniffi = "0.28"

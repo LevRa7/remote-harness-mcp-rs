@@ -1,4 +1,5 @@
 pub mod desktop_input;
+pub mod device_bridge;
 pub mod fs_index;
 pub mod fs_search;
 pub mod fs_tools;

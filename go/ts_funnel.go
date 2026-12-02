@@ -1,11 +1,20 @@
 package main
 
+/*
+#include <stdlib.h>
+typedef void (*rhm_ts_event_cb)(const char* kind, const char* value);
+static void invoke_ts_event_cb(rhm_ts_event_cb cb, const char* kind, const char* value) {
+    if (cb != NULL) {
+        cb(kind, value);
+    }
+}
+*/
 import "C"
+
 import (
 	"context"
 	"crypto/subtle"
 	"fmt"
-	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -13,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unsafe"
 
 	"tailscale.com/tsnet"
 )
@@ -46,30 +56,53 @@ func sanitizeHostname(raw string) string {
 	return res
 }
 
-//export StartTailscaleFunnel
-func StartTailscaleFunnel(hostname *C.char, authKey *C.char, targetPort C.int, expectedToken *C.char) {
+// emitEvent safely delivers an event to the optional C callback. A nil
+// callback (the backwards-compatible path) is a no-op.
+func emitEvent(cb C.rhm_ts_event_cb, kind, value string) {
+	if cb == nil {
+		return
+	}
+	cKind := C.CString(kind)
+	cVal := C.CString(value)
+	defer C.free(unsafe.Pointer(cKind))
+	defer C.free(unsafe.Pointer(cVal))
+	C.invoke_ts_event_cb(cb, cKind, cVal)
+}
+
+//export StartTailscaleFunnelEx
+func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char, targetPort C.int, expectedToken *C.char, eventCb C.rhm_ts_event_cb) {
 	goHostname := sanitizeHostname(C.GoString(hostname))
 	goAuthKey := C.GoString(authKey)
 	goExpectedToken := C.GoString(expectedToken)
 	port := int(targetPort)
 
-	fmt.Fprintf(os.Stderr, "[tsnet] StartTailscaleFunnel entered (hostname=%s, target_port=%d, has_auth_key=%v)\n", goHostname, port, goAuthKey != "")
+	fmt.Fprintf(os.Stderr, "[tsnet] StartTailscaleFunnelEx entered (hostname=%s, target_port=%d, has_auth_key=%v)\n", goHostname, port, goAuthKey != "")
 
-	stateDir, err := filepath.Abs("./.tsnet-state")
-	if err != nil {
-		stateDir = "./.tsnet-state"
+	// Resolve the state directory: an explicit value wins, otherwise fall back
+	// to the historical ./.tsnet-state location made absolute.
+	rawStateDir := ""
+	if stateDir != nil {
+		rawStateDir = strings.TrimSpace(C.GoString(stateDir))
 	}
-	if err := os.MkdirAll(stateDir, 0700); err != nil {
-		fmt.Fprintf(os.Stderr, "[tsnet] failed to create state dir %s: %v\n", stateDir, err)
+	if rawStateDir == "" {
+		rawStateDir = "./.tsnet-state"
+	}
+	absStateDir, err := filepath.Abs(rawStateDir)
+	if err != nil {
+		absStateDir = rawStateDir
+	}
+	if err := os.MkdirAll(absStateDir, 0700); err != nil {
+		fmt.Fprintf(os.Stderr, "[tsnet] failed to create state dir %s: %v\n", absStateDir, err)
+		emitEvent(eventCb, "error", err.Error())
 		return
 	}
-	fmt.Fprintf(os.Stderr, "[tsnet] state dir: %s\n", stateDir)
+	fmt.Fprintf(os.Stderr, "[tsnet] state dir: %s\n", absStateDir)
 
 	s := &tsnet.Server{
 		Hostname:  goHostname,
 		AuthKey:   goAuthKey,
 		Ephemeral: false,
-		Dir:       stateDir,
+		Dir:       absStateDir,
 		UserLogf: func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, "[tsnet] "+format+"\n", args...)
 		},
@@ -89,15 +122,17 @@ func StartTailscaleFunnel(hostname *C.char, authKey *C.char, targetPort C.int, e
 
 	if err := s.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "[tsnet] s.Start() failed: %v\n", err)
+		emitEvent(eventCb, "error", err.Error())
 		return
 	}
 	fmt.Fprintf(os.Stderr, "[tsnet] server started, waiting for Tailscale auth/state...\n")
 
-	// Poll LocalClient status to print AuthURL or active DNSName promptly
+	// Poll LocalClient status to report AuthURL or active DNSName promptly.
 	go func() {
 		lc, err := s.LocalClient()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[tsnet] LocalClient error: %v\n", err)
+			emitEvent(eventCb, "error", err.Error())
 			return
 		}
 		lastAuthURL := ""
@@ -114,6 +149,7 @@ func StartTailscaleFunnel(hostname *C.char, authKey *C.char, targetPort C.int, e
 			if st.BackendState != lastState {
 				lastState = st.BackendState
 				fmt.Fprintf(os.Stderr, "[tsnet] state: %s\n", st.BackendState)
+				emitEvent(eventCb, "state", st.BackendState)
 			}
 			if st.AuthURL != "" && st.AuthURL != lastAuthURL {
 				lastAuthURL = st.AuthURL
@@ -121,28 +157,32 @@ func StartTailscaleFunnel(hostname *C.char, authKey *C.char, targetPort C.int, e
 				fmt.Printf("Tailscale Authorization URL:\n%s\n", st.AuthURL)
 				fmt.Printf("==================================================\n\n")
 				os.Stdout.Sync()
+				emitEvent(eventCb, "auth_url", st.AuthURL)
 			}
 			if st.BackendState == "Running" {
 				if st.Self != nil && st.Self.DNSName != "" {
 					dns := strings.TrimSuffix(st.Self.DNSName, ".")
 					fmt.Printf("[tsnet] Connected! Funnel URL: https://%s\n", dns)
 					os.Stdout.Sync()
+					emitEvent(eventCb, "funnel_ready", "https://"+dns)
+					return
 				}
-				return
 			}
 			time.Sleep(2 * time.Second)
 		}
 	}()
 
-	// Funnel always uses port 443 externally
+	// Funnel always uses port 443 externally.
 	ln, err := s.ListenFunnel("tcp", ":443")
 	if err != nil {
-		log.Fatalf("[tsnet] Error starting ListenFunnel: %v", err)
+		fmt.Fprintf(os.Stderr, "[tsnet] Error starting ListenFunnel: %v\n", err)
+		emitEvent(eventCb, "error", err.Error())
+		return
 	}
 	fmt.Printf("[Tailscale] Funnel Ingress active. Proxying to 127.0.0.1:%d\n", port)
 	os.Stdout.Sync()
 
-	// Proxy to local Rust MCP server (FlushInterval=-1 keeps SSE streams unbuffered)
+	// Proxy to local Rust MCP server (FlushInterval=-1 keeps SSE streams unbuffered).
 	target := &url.URL{
 		Scheme: "http",
 		Host:   fmt.Sprintf("127.0.0.1:%d", port),
@@ -150,25 +190,33 @@ func StartTailscaleFunnel(hostname *C.char, authKey *C.char, targetPort C.int, e
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.FlushInterval = -1
 
-	// Middleware to check Authorization header
+	// Middleware to check Authorization header.
 	authMiddleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if goExpectedToken != "" {
 			authHeader := r.Header.Get("Authorization")
 			expectedHeader := "Bearer " + goExpectedToken
 
-			// Use constant-time comparison to prevent timing attacks
+			// Use constant-time comparison to prevent timing attacks.
 			if subtle.ConstantTimeCompare([]byte(authHeader), []byte(expectedHeader)) != 1 {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
 		}
-		// If token matches (or is empty), pass to proxy
+		// If token matches (or is empty), pass to proxy.
 		proxy.ServeHTTP(w, r)
 	})
 
 	if err := http.Serve(ln, authMiddleware); err != nil {
-		log.Fatalf("[tsnet] Error serving HTTP via Funnel: %v", err)
+		fmt.Fprintf(os.Stderr, "[tsnet] Error serving HTTP via Funnel: %v\n", err)
+		emitEvent(eventCb, "error", err.Error())
+		return
 	}
+}
+
+//export StartTailscaleFunnel
+func StartTailscaleFunnel(hostname *C.char, authKey *C.char, targetPort C.int, expectedToken *C.char) {
+	// Backwards-compatible entry point: default state dir, no event callback.
+	StartTailscaleFunnelEx(hostname, authKey, nil, targetPort, expectedToken, nil)
 }
 
 func main() {}

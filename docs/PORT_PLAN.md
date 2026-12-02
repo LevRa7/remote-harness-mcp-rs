@@ -13,9 +13,11 @@ Target repository: `D:\MyProjects\remote-harness-mcp-rs` (`LevRa7/remote-harness
 ## Orchestration Model
 
 - **Orchestrator**: plans phases, dispatches granular parallel subagents on non-overlapping files, maintains `./TASKS.md` and `./CHANGELOG.md`, merges/commits verified milestones.
-- **Implementation Subagents**: run `scripts/run-dsh.ps1` invoking DeepSeek Harness (`dsh --profile headless`) with provider `opencode-go` and model `deepseek-v4.1-flash`.
+- **Implementation Subagents (Backend / Core / FFI / Go / Service)**: run `scripts/run-dsh.ps1` invoking DeepSeek Harness (`dsh --profile headless`) with provider `opencode-go` and model `deepseek-v4.1-flash`.
   - Valid `thinkingLevelMap` values: `low`, `high`, `max` (`medium` is unsupported/null).
   - Reasoning selection: `high` for core logic, security/policy, concurrency, and Win32 COM/DXGI; `low` for git wrappers, CLI flags, docs, and simple schemas; `max` reserved for complex debugging.
+  - **Fast-cycle rule**: pass exact file paths/line ranges into DSH and explicitly instruct DSH **not** to run `cargo` / build commands inside its sandbox; run `cargo fmt`, `cargo clippy`, and `cargo test` externally immediately after DSH finishes.
+- **GUI / Frontend Authoring (Native Model — Gemini Neon)**: all graphical user interface code (Jetpack Compose screens, Material 3 theming, navigation, interactive controls, layouts) is authored directly by the native model (Gemini Neon), NOT delegated to DeepSeek.
 - **Verification Subagents**: native Gemini subagents performing independent code review, parity checks against `D:\MyProjects\Antigravity-mash`, `cargo fmt --check`, `cargo clippy -- -D warnings`, and `cargo test --workspace`.
 
 ## Phases
@@ -57,5 +59,15 @@ Target repository: `D:\MyProjects\remote-harness-mcp-rs` (`LevRa7/remote-harness
 - **5.2 Single-Binary Self-Updater & Cross-Platform Release CI** (`dsh`, `low`): GitHub release download + SHA-256 verify + atomic swap (`windows-msvc`, `linux-musl` x86_64/aarch64, `apple-darwin`, `aarch64-linux-android`).
 - **5.3 Final End-to-End Native Verification**.
 
-> **Status:** Phase 5.1 (in-process Tailscale Funnel and Cloudflare Quick Tunnel) is implemented and verified (`cargo test -p rhm-node` passes 33/33 tests; live Funnel and Quick Tunnel endpoints tested). Next up: Phase 5.2 (Self-Updater & Release CI).
+### Phase 6 — Native Android APK (Kotlin/Compose + Rust UniFFI, Replacing Termux)
+Goal: standalone sideloadable Android APK (`arm64-v8a`) with Material 3 GUI, Foreground Service, in-process Cloudflare Quick Tunnel & Tailscale Funnel, and native Android SDK `DeviceBridge` (eliminating Termux + `termux-api` dependency).
+- **6.1a Reusable `rhm-node` Library API** (`dsh`, `high`, no `cargo` in DSH): Extract `NodeConfig`, `NodeHandle` (async start + graceful shutdown), and `NodeEvent` callbacks (`Listening`, `TailscaleAuthUrl`, `TunnelReady`, `Log`, `Error`) into `crates/rhm-node/src/server.rs` so `main.rs` is a thin CLI wrapper and mobile bindings call the same engine.
+- **6.1b-core UniFFI Bridge Crate (`crates/rhm-android`)** (`dsh`, `high`, no `cargo` in DSH): Add `rhm-android` (`cdylib` → `librhm_node.so` via `cargo-ndk` + UniFFI) exposing `start_node`, `stop_node`, `set_read_only`, and event callbacks to Kotlin.
+- **6.1b-ui Android APK GUI & Foreground Service (`android/`)** (**Native Gemini Neon**): Author Gradle/Kotlin/Jetpack Compose Material 3 GUI (Dashboard, Start/Stop, Cloudflare/Tailscale mode switch, URL/Token copy, Permissions/Policy screen, Live Logs tab, dark/light responsive theme) + `RhmForegroundService` (WakeLock + WifiLock + persistent notification).
+- **6.2 Embedded Tailscale Funnel on Android (`libtsfunnel.so`)** (`dsh`, `high` for Go/CGO + **Native Gemini Neon** for Custom Tabs UI): Build `go/ts_funnel.go` as `c-shared` `libtsfunnel.so` for `android/arm64` via NDK, support configurable `stateDir` and `AuthURL`/`FunnelReady` C-callbacks, load lazily via `dlopen`, and auto-open Tailscale login in Chrome Custom Tabs.
+- **6.3 Native `DeviceBridge` (Replacing `termux-api`)** (`dsh`, `high` for `rhm-core` trait + Kotlin SDK bridges; **Native Gemini Neon** for Permissions & Policy UI): Introduce `DeviceBridge` trait in `rhm-core` wired to `device_info`, `device_control`, `device_capture`, and `device_messages`; implement Kotlin Android SDK bridges (Battery/Network/Sensors/Storage, Torch/Vibrate/Volume/Brightness/TTS/Clipboard/Notifications, CameraX/Audio/Location/Biometrics, SMS/CallLog/Contacts gated by UI toggle).
+- **6.4 UI Polish, Quick Tiles & Release APK CI** (**Native Gemini Neon** for UI/QR/Notification tiles; `dsh`, `low` for GitHub Actions Release APK CI).
+- **6.5 Phase 6 Native Verification**: Code review, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and live APK/ADB verification.
+
+> **Status:** Orchestrator running Phase 6 in parallel: 6.1a (`server.rs` external verification), 6.1b-ui (`android/` Compose GUI on Native Gemini Neon), 6.2a (`go/ts_funnel.go` stateDir + C-callbacks via DSH), and 6.3a (`rhm-core` `DeviceBridge` trait via DSH). All DSH jobs run without internal `cargo`/`go` execution; verification runs externally.
 

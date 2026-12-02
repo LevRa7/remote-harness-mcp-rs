@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/rhm-core",
     "crates/rhm-node",
+    "crates/rhm-android",
 ]
 
 [workspace.package]

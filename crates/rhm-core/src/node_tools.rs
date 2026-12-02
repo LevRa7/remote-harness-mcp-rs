@@ -1601,15 +1601,22 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+pub(crate) fn test_state_guard() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::MutexGuard;
 
     use super::*;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-    static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
 
     struct TestDir {
         path: PathBuf,
@@ -1635,9 +1642,7 @@ mod tests {
     }
 
     fn state_guard() -> MutexGuard<'static, ()> {
-        TEST_STATE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        test_state_guard()
     }
 
     fn reset_runtime_state() {

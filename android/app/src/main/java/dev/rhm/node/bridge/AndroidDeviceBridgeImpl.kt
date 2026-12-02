@@ -1,0 +1,1007 @@
+package dev.rhm.node.bridge
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.location.Location
+import android.location.LocationManager
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.StatFs
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.CallLog
+import android.provider.ContactsContract
+import android.provider.ContactsContract.CommonDataKinds.Phone
+import android.provider.Telephony
+import android.speech.tts.TextToSpeech
+import android.widget.Toast
+import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToLong
+
+/**
+ * Native Android implementation of the UniFFI `AndroidDeviceBridge` contract.
+ *
+ * Every entry point accepts the JSON object produced by the Rust host and returns
+ * JSON. Android failures (missing hardware, denied permission, vendor bugs) are
+ * translated into structured JSON instead of escaping into the foreground service.
+ */
+class AndroidDeviceBridgeImpl(private val context: Context) {
+
+    private val appContext: Context = context.applicationContext ?: context
+
+    @Volatile
+    private var tts: TextToSpeech? = null
+
+    @Volatile
+    private var ttsReady: Boolean = false
+
+    private val ttsLock = Any()
+
+    // ------------------------------------------------------------------
+    // device_info
+    // ------------------------------------------------------------------
+
+    fun deviceInfo(argsJson: String): String {
+        return try {
+            val args = parseArgs(argsJson)
+            val section = args.optString("section", "summary")
+                .trim()
+                .lowercase(Locale.US)
+                .ifBlank { "summary" }
+
+            val result = when (section) {
+                "summary" -> summarySection()
+                "all" -> allSections()
+                "device" -> deviceSection()
+                "battery" -> batterySection()
+                "network" -> networkSection()
+                "locale" -> localeSection()
+                "time" -> timeSection()
+                "storage" -> storageSection()
+                "cameras" -> camerasSection()
+                "sensors" -> sensorsSection()
+                else -> unavailable("unsupported section: $section")
+            }
+            result.toString()
+        } catch (error: Exception) {
+            errorResult(error)
+        }
+    }
+
+    private fun deviceSection(): JSONObject {
+        return try {
+            JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("manufacturer", Build.MANUFACTURER ?: "unknown")
+                .put("model", Build.MODEL ?: "unknown")
+                .put("brand", Build.BRAND ?: "unknown")
+                .put("device", Build.DEVICE ?: "unknown")
+                .put("product", Build.PRODUCT ?: "unknown")
+                .put("hardware", Build.HARDWARE ?: "unknown")
+                .put("sdk_int", Build.VERSION.SDK_INT)
+                .put("release", Build.VERSION.RELEASE ?: "unknown")
+        } catch (error: Exception) {
+            unavailable(error.describe())
+        }
+    }
+
+    private fun batterySection(): JSONObject {
+        return try {
+            val batteryManager =
+                appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            val batteryIntent = try {
+                appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            } catch (_: Exception) {
+                null
+            }
+
+            var level = batteryManager
+                ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+            if (level !in 0..100 && batteryIntent != null) {
+                val rawLevel = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (rawLevel >= 0 && scale > 0) {
+                    level = ((rawLevel.toDouble() / scale.toDouble()) * 100.0)
+                        .roundToLong()
+                        .toInt()
+                }
+            }
+
+            val statusCode = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val status = when (statusCode) {
+                BatteryManager.BATTERY_STATUS_CHARGING -> "charging"
+                BatteryManager.BATTERY_STATUS_FULL -> "full"
+                BatteryManager.BATTERY_STATUS_DISCHARGING -> "discharging"
+                BatteryManager.BATTERY_STATUS_NOT_CHARGING -> "not_charging"
+                else -> "unknown"
+            }
+            val charging = batteryManager?.isCharging
+                ?: (statusCode == BatteryManager.BATTERY_STATUS_CHARGING ||
+                    statusCode == BatteryManager.BATTERY_STATUS_FULL)
+
+            val temperatureTenths = batteryIntent
+                ?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+                ?: Int.MIN_VALUE
+            val temperature = if (temperatureTenths == Int.MIN_VALUE) {
+                -1.0
+            } else {
+                temperatureTenths / 10.0
+            }
+
+            if (batteryManager == null && batteryIntent == null) {
+                return unavailable("battery information unavailable")
+            }
+
+            JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("level", if (level in 0..100) level else -1)
+                .put("isCharging", charging)
+                .put("status", status)
+                .put("temperature", temperature)
+        } catch (error: Exception) {
+            unavailable(error.describe())
+        }
+    }
+
+    private fun networkSection(): JSONObject {
+        return try {
+            val connectivityManager =
+                appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    ?: return unavailable("connectivity service unavailable")
+
+            val activeNetwork = connectivityManager.activeNetwork
+            val capabilities = activeNetwork?.let {
+                connectivityManager.getNetworkCapabilities(it)
+            }
+
+            val transports = JSONArray()
+            var transport = "none"
+            if (capabilities != null) {
+                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    transports.put("wifi")
+                    if (transport == "none") transport = "wifi"
+                }
+                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    transports.put("cellular")
+                    if (transport == "none") transport = "cellular"
+                }
+                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    transports.put("ethernet")
+                    if (transport == "none") transport = "ethernet"
+                }
+                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    transports.put("vpn")
+                    if (transport == "none") transport = "vpn"
+                }
+            }
+
+            JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("connected", capabilities != null)
+                .put("transport", transport)
+                .put("type", transport)
+                .put("transports", transports)
+                .put(
+                    "validated",
+                    capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                        ?: false
+                )
+                .put(
+                    "metered",
+                    capabilities != null &&
+                        !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                )
+        } catch (error: Exception) {
+            unavailable(error.describe())
+        }
+    }
+
+    private fun localeSection(): JSONObject {
+        return try {
+            val locale = Locale.getDefault()
+            JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("language", locale.language)
+                .put("country", locale.country)
+                .put("variant", locale.variant)
+                .put("tag", locale.toLanguageTag())
+                .put("display_name", locale.displayName)
+                .put("display_language", locale.getDisplayLanguage(locale))
+                .put("display_country", locale.getDisplayCountry(locale))
+        } catch (error: Exception) {
+            unavailable(error.describe())
+        }
+    }
+
+    private fun timeSection(): JSONObject {
+        return try {
+            val zone = TimeZone.getDefault()
+            val now = System.currentTimeMillis()
+            JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("timezone", zone.id)
+                .put(
+                    "timezone_display_name",
+                    zone.getDisplayName(false, TimeZone.LONG, Locale.getDefault())
+                )
+                .put("offset_minutes", zone.getOffset(now) / 60_000)
+                .put(
+                    "current_time",
+                    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).apply {
+                        timeZone = zone
+                    }.format(Date(now))
+                )
+                .put("epoch_millis", now)
+        } catch (error: Exception) {
+            unavailable(error.describe())
+        }
+    }
+
+    private fun storageSection(): JSONObject {
+        return try {
+            val statFs = StatFs(Environment.getDataDirectory().path)
+            val totalBytes = statFs.blockCountLong * statFs.blockSizeLong
+            val freeBytes = statFs.availableBlocksLong * statFs.blockSizeLong
+            JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("total_gb", bytesToGigabytes(totalBytes))
+                .put("free_gb", bytesToGigabytes(freeBytes))
+                .put("total_bytes", totalBytes)
+                .put("free_bytes", freeBytes)
+        } catch (error: Exception) {
+            unavailable(error.describe())
+        }
+    }
+
+    private fun camerasSection(): JSONObject {
+        return try {
+            val cameraManager =
+                appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                    ?: return unavailable("camera service unavailable")
+
+            val cameras = JSONArray()
+            for (cameraId in cameraManager.cameraIdList) {
+                val characteristics = cameraManager.getCameraCharacteristics(cameraId)
+                val facing = when (characteristics.get(CameraCharacteristics.LENS_FACING)) {
+                    CameraCharacteristics.LENS_FACING_FRONT -> "front"
+                    CameraCharacteristics.LENS_FACING_BACK -> "back"
+                    CameraCharacteristics.LENS_FACING_EXTERNAL -> "external"
+                    else -> "unknown"
+                }
+                val hasFlash =
+                    characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                cameras.put(
+                    JSONObject()
+                        .put("id", cameraId)
+                        .put("facing", facing)
+                        .put("has_flash", hasFlash)
+                )
+            }
+
+            JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("count", cameras.length())
+                .put("cameras", cameras)
+        } catch (error: Exception) {
+            unavailable(error.describe())
+        }
+    }
+
+    private fun sensorsSection(): JSONObject {
+        return try {
+            val sensorManager =
+                appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+                    ?: return unavailable("sensor service unavailable")
+
+            val sensors = JSONArray()
+            for (sensor in sensorManager.getSensorList(Sensor.TYPE_ALL)) {
+                sensors.put(
+                    JSONObject()
+                        .put("name", sensor.name ?: "unknown")
+                        .put("vendor", sensor.vendor ?: "unknown")
+                        .put("type", sensor.type)
+                        .put("type_name", sensor.stringType ?: "unknown")
+                        .put("version", sensor.version)
+                        .put("power_ma", sensor.power.toDouble())
+                        .put("max_range", sensor.maximumRange.toDouble())
+                        .put("resolution", sensor.resolution.toDouble())
+                )
+            }
+
+            JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("count", sensors.length())
+                .put("sensors", sensors)
+        } catch (error: Exception) {
+            unavailable(error.describe())
+        }
+    }
+
+    private fun summarySection(): JSONObject {
+        return try {
+            val device = deviceSection()
+            val battery = batterySection()
+            val network = networkSection()
+            val locale = localeSection()
+            val time = timeSection()
+            val storage = storageSection()
+            val cameras = camerasSection()
+            val sensors = sensorsSection()
+
+            JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("manufacturer", device.optString("manufacturer", "unknown"))
+                .put("model", device.optString("model", "unknown"))
+                .put("brand", device.optString("brand", "unknown"))
+                .put("sdk_int", device.optInt("sdk_int", Build.VERSION.SDK_INT))
+                .put("release", device.optString("release", Build.VERSION.RELEASE ?: "unknown"))
+                .put("battery_level", battery.optInt("level", -1))
+                .put("is_charging", battery.optBoolean("isCharging", false))
+                .put("battery_status", battery.optString("status", "unknown"))
+                .put("network_type", network.optString("transport", "none"))
+                .put("locale", locale.optString("tag", Locale.getDefault().toLanguageTag()))
+                .put("timezone", time.optString("timezone", TimeZone.getDefault().id))
+                .put("total_gb", storage.optDouble("total_gb", 0.0))
+                .put("free_gb", storage.optDouble("free_gb", 0.0))
+                .put("camera_count", cameras.optInt("count", 0))
+                .put("sensor_count", sensors.optInt("count", 0))
+        } catch (error: Exception) {
+            unavailable(error.describe())
+        }
+    }
+
+    private fun allSections(): JSONObject {
+        return try {
+            JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("device", deviceSection())
+                .put("battery", batterySection())
+                .put("network", networkSection())
+                .put("locale", localeSection())
+                .put("time", timeSection())
+                .put("storage", storageSection())
+                .put("cameras", camerasSection())
+                .put("sensors", sensorsSection())
+        } catch (error: Exception) {
+            unavailable(error.describe())
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // device_control
+    // ------------------------------------------------------------------
+
+    fun deviceControl(argsJson: String): String {
+        return try {
+            val args = parseArgs(argsJson)
+            val action = args.optString("action", "")
+                .trim()
+                .lowercase(Locale.US)
+
+            val result = when (action) {
+                "torch" -> torchAction(args)
+                "vibrate" -> vibrateAction(args)
+                "volume_get" -> volumeAction(args, setVolume = false)
+                "volume" -> volumeAction(args, setVolume = true)
+                "clipboard_get" -> clipboardGetAction()
+                "clipboard_set" -> clipboardSetAction(args)
+                "toast" -> toastAction(args)
+                "notify" -> notifyAction(args)
+                "tts_speak" -> ttsSpeakAction(args)
+                else -> errorObject("unsupported action: $action")
+            }
+            result.toString()
+        } catch (error: Exception) {
+            errorResult(error)
+        }
+    }
+
+    private fun torchAction(args: JSONObject): JSONObject {
+        return try {
+            if (!hasPermission(Manifest.permission.CAMERA)) {
+                return errorObject("camera permission not granted")
+            }
+            val cameraManager =
+                appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                    ?: return errorObject("camera service unavailable")
+
+            val cameraId = cameraManager.cameraIdList.firstOrNull { id ->
+                try {
+                    cameraManager.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                } catch (_: Exception) {
+                    false
+                }
+            } ?: return errorObject("no camera with flash available")
+
+            val on = args.optBoolean("on", false)
+            cameraManager.setTorchMode(cameraId, on)
+            okObject()
+                .put("action", "torch")
+                .put("on", on)
+                .put("camera_id", cameraId)
+        } catch (error: Exception) {
+            errorObject(error.describe())
+        }
+    }
+
+    private fun vibrateAction(args: JSONObject): JSONObject {
+        return try {
+            val duration = args.optLong("value", 200L).coerceIn(1L, 10_000L)
+            val vibrator = obtainVibrator()
+                ?: return errorObject("vibrator unavailable")
+            if (!vibrator.hasVibrator()) {
+                return errorObject("device has no vibrator")
+            }
+            vibrator.vibrate(
+                VibrationEffect.createOneShot(duration, VibrationEffect.DEFAULT_AMPLITUDE)
+            )
+            okObject().put("action", "vibrate").put("value", duration)
+        } catch (error: Exception) {
+            errorObject(error.describe())
+        }
+    }
+
+    private fun obtainVibrator(): Vibrator? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (appContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)
+                ?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            appContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+    }
+
+    private fun volumeAction(args: JSONObject, setVolume: Boolean): JSONObject {
+        return try {
+            val streamName = args.optString("stream", "music")
+                .trim()
+                .lowercase(Locale.US)
+                .ifBlank { "music" }
+            val stream = audioStream(streamName)
+                ?: return errorObject("unsupported stream: $streamName")
+            val audioManager =
+                appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    ?: return errorObject("audio service unavailable")
+
+            val max = audioManager.getStreamMaxVolume(stream)
+            if (!setVolume) {
+                return okObject()
+                    .put("action", "volume_get")
+                    .put("stream", streamName)
+                    .put("value", audioManager.getStreamVolume(stream))
+                    .put("max", max)
+            }
+
+            val requested = args.optInt("value", audioManager.getStreamVolume(stream))
+            val value = requested.coerceIn(0, max)
+            audioManager.setStreamVolume(stream, value, 0)
+            okObject()
+                .put("action", "volume")
+                .put("stream", streamName)
+                .put("value", value)
+                .put("max", max)
+        } catch (error: Exception) {
+            errorObject(error.describe())
+        }
+    }
+
+    private fun clipboardGetAction(): JSONObject {
+        return try {
+            val clipboardManager =
+                appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    ?: return errorObject("clipboard service unavailable")
+            val clip = clipboardManager.primaryClip
+            if (clip == null || clip.itemCount == 0) {
+                return errorObject("clipboard is empty or unavailable")
+            }
+            val item = clip.getItemAt(0)
+            val text = item.coerceToText(appContext)?.toString()
+                ?: item.text?.toString()
+                ?: ""
+            okObject().put("action", "clipboard_get").put("text", text)
+        } catch (error: Exception) {
+            errorObject(error.describe())
+        }
+    }
+
+    private fun clipboardSetAction(args: JSONObject): JSONObject {
+        return try {
+            val clipboardManager =
+                appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    ?: return errorObject("clipboard service unavailable")
+            val text = args.optString("text", "")
+            clipboardManager.setPrimaryClip(
+                ClipData.newPlainText("rhm_device_clipboard", text)
+            )
+            okObject().put("action", "clipboard_set").put("length", text.length)
+        } catch (error: Exception) {
+            errorObject(error.describe())
+        }
+    }
+
+    private fun toastAction(args: JSONObject): JSONObject {
+        return try {
+            val text = args.optString("text", "")
+            if (text.isBlank()) {
+                return errorObject("text is required")
+            }
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show()
+            }
+            okObject().put("action", "toast")
+        } catch (error: Exception) {
+            errorObject(error.describe())
+        }
+    }
+
+    private fun notifyAction(args: JSONObject): JSONObject {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+            ) {
+                return errorObject("notification permission not granted")
+            }
+            val notificationManager =
+                appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return errorObject("notification service unavailable")
+
+            ensureAlertChannel(notificationManager)
+            val title = args.optString("title", "Remote Harness")
+            val text = args.optString("text", "")
+            val requestedId = args.optInt("id", DEFAULT_NOTIFICATION_ID)
+            val notificationId = if (requestedId < 0) DEFAULT_NOTIFICATION_ID else requestedId
+
+            val notification = Notification.Builder(appContext, ALERT_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setAutoCancel(true)
+                .build()
+            notificationManager.notify(notificationId, notification)
+            okObject().put("action", "notify").put("id", notificationId)
+        } catch (error: Exception) {
+            errorObject(error.describe())
+        }
+    }
+
+    private fun ensureAlertChannel(notificationManager: NotificationManager) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (notificationManager.getNotificationChannel(ALERT_CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            ALERT_CHANNEL_ID,
+            "Device alerts",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "Notifications posted through the Remote Harness device bridge"
+        }
+        notificationManager.createNotificationChannel(channel)
+    }
+
+    private fun ttsSpeakAction(args: JSONObject): JSONObject {
+        return try {
+            val text = args.optString("text", "")
+            if (text.isBlank()) {
+                return errorObject("text is required")
+            }
+            val engine = ensureTts()
+                ?: return errorObject("text-to-speech engine unavailable")
+            if (!ttsReady) {
+                return errorObject("text-to-speech engine is not ready")
+            }
+            val result = engine.speak(
+                text,
+                TextToSpeech.QUEUE_FLUSH,
+                null,
+                "rhm-tts-${System.currentTimeMillis()}"
+            )
+            if (result == TextToSpeech.SUCCESS) {
+                okObject().put("action", "tts_speak")
+            } else {
+                errorObject("text-to-speech engine failed with status $result")
+            }
+        } catch (error: Exception) {
+            errorObject(error.describe())
+        }
+    }
+
+    private fun ensureTts(): TextToSpeech? {
+        synchronized(ttsLock) {
+            tts?.let { return it }
+
+            val latch = CountDownLatch(1)
+            val engine = TextToSpeech(appContext) { status ->
+                ttsReady = status == TextToSpeech.SUCCESS
+                latch.countDown()
+            }
+            // Native bridge calls normally arrive on a Rust worker thread. Waiting
+            // briefly for onInit makes the first speak deterministic; on the main
+            // thread a wait would deadlock, so the status is reported instead.
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                latch.await(TTS_INIT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            }
+            tts = engine
+            return engine
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // device_capture
+    // ------------------------------------------------------------------
+
+    fun deviceCapture(argsJson: String): String {
+        return try {
+            val args = parseArgs(argsJson)
+            val action = args.optString("action", "")
+                .trim()
+                .lowercase(Locale.US)
+
+            val result = when (action) {
+                "camera_list" -> camerasSection()
+                "location" -> locationSection()
+                else -> unavailable("capture action not available in this build: $action")
+            }
+            result.toString()
+        } catch (error: Exception) {
+            errorResult(error)
+        }
+    }
+
+    private fun locationSection(): JSONObject {
+        return try {
+            val hasFine = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+            val hasCoarse = hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+            if (!hasFine && !hasCoarse) {
+                return JSONObject()
+                    .put("available", false)
+                    .put("error", "location permission not granted")
+            }
+
+            val locationManager =
+                appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+                    ?: return unavailable("location service unavailable")
+
+            val providers = try {
+                locationManager.getProviders(true)
+            } catch (_: Exception) {
+                emptyList()
+            }
+
+            var best: Location? = null
+            for (provider in providers) {
+                val location = try {
+                    locationManager.getLastKnownLocation(provider)
+                } catch (_: Exception) {
+                    null
+                }
+                if (location != null && isBetterLocation(location, best)) {
+                    best = location
+                }
+            }
+
+            val location = best
+                ?: return unavailable("no last known location available")
+            JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("latitude", location.latitude)
+                .put("longitude", location.longitude)
+                .put("accuracy_m", location.accuracy.toDouble())
+                .put("provider", location.provider ?: "unknown")
+                .put("timestamp", location.time)
+        } catch (_: SecurityException) {
+            JSONObject()
+                .put("available", false)
+                .put("error", "location permission not granted")
+        } catch (error: Exception) {
+            unavailable(error.describe())
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // device_messages (PIM, gated by the in-app toggle)
+    // ------------------------------------------------------------------
+
+    fun deviceMessages(argsJson: String): String {
+        return try {
+            val args = parseArgs(argsJson)
+            if (!RhmEngineBridge.state.value.allowPim) {
+                return errorObject(
+                    "PIM access disabled in app settings (Access -> PIM Access)"
+                ).toString()
+            }
+
+            val action = args.optString("action", "sms_list")
+                .trim()
+                .lowercase(Locale.US)
+                .ifBlank { "sms_list" }
+
+            val permission = when (action) {
+                "sms_list" -> Manifest.permission.READ_SMS
+                "call_log" -> Manifest.permission.READ_CALL_LOG
+                "contacts" -> Manifest.permission.READ_CONTACTS
+                else -> return errorObject("unsupported action: $action").toString()
+            }
+
+            if (!hasPermission(permission)) {
+                return errorObject(
+                    "permission not granted: ${permission.removePrefix("android.permission.")}"
+                ).toString()
+            }
+
+            val limit = args.optInt("limit", 10).coerceIn(1, 50)
+            val query = args.optString("query", "").trim().takeIf { it.isNotEmpty() }
+
+            val items = when (action) {
+                "sms_list" -> querySms(limit, query)
+                "call_log" -> queryCallLog(limit, query)
+                else -> queryContacts(limit, query)
+            }
+            items.toString()
+        } catch (error: Exception) {
+            errorResult(error)
+        }
+    }
+
+    private fun querySms(limit: Int, query: String?): JSONArray {
+        val projection = arrayOf(
+            Telephony.Sms._ID,
+            Telephony.Sms.ADDRESS,
+            Telephony.Sms.BODY,
+            Telephony.Sms.DATE,
+            Telephony.Sms.TYPE,
+            Telephony.Sms.READ,
+        )
+        val selection = if (query == null) {
+            null
+        } else {
+            "${Telephony.Sms.ADDRESS} LIKE ? OR ${Telephony.Sms.BODY} LIKE ?"
+        }
+        val selectionArgs = if (query == null) {
+            null
+        } else {
+            arrayOf("%$query%", "%$query%")
+        }
+
+        val results = JSONArray()
+        val cursor = appContext.contentResolver.query(
+            Telephony.Sms.CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            "${Telephony.Sms.DATE} DESC"
+        ) ?: return results
+
+        cursor.use { rows ->
+            val idIndex = rows.getColumnIndexOrThrow(Telephony.Sms._ID)
+            val addressIndex = rows.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
+            val bodyIndex = rows.getColumnIndexOrThrow(Telephony.Sms.BODY)
+            val dateIndex = rows.getColumnIndexOrThrow(Telephony.Sms.DATE)
+            val typeIndex = rows.getColumnIndexOrThrow(Telephony.Sms.TYPE)
+            val readIndex = rows.getColumnIndexOrThrow(Telephony.Sms.READ)
+
+            while (rows.moveToNext() && results.length() < limit) {
+                results.put(
+                    JSONObject()
+                        .put("id", rows.getLong(idIndex))
+                        .put("address", rows.getString(addressIndex) ?: "")
+                        .put("body", rows.getString(bodyIndex) ?: "")
+                        .put("date", rows.getLong(dateIndex))
+                        .put("type", rows.getInt(typeIndex))
+                        .put("read", rows.getInt(readIndex) != 0)
+                )
+            }
+        }
+        return results
+    }
+
+    private fun queryCallLog(limit: Int, query: String?): JSONArray {
+        val projection = arrayOf(
+            CallLog.Calls._ID,
+            CallLog.Calls.NUMBER,
+            CallLog.Calls.CACHED_NAME,
+            CallLog.Calls.DATE,
+            CallLog.Calls.DURATION,
+            CallLog.Calls.TYPE,
+        )
+        val selection = if (query == null) {
+            null
+        } else {
+            "${CallLog.Calls.NUMBER} LIKE ? OR ${CallLog.Calls.CACHED_NAME} LIKE ?"
+        }
+        val selectionArgs = if (query == null) {
+            null
+        } else {
+            arrayOf("%$query%", "%$query%")
+        }
+
+        val results = JSONArray()
+        val cursor = appContext.contentResolver.query(
+            CallLog.Calls.CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            "${CallLog.Calls.DATE} DESC"
+        ) ?: return results
+
+        cursor.use { rows ->
+            val idIndex = rows.getColumnIndexOrThrow(CallLog.Calls._ID)
+            val numberIndex = rows.getColumnIndexOrThrow(CallLog.Calls.NUMBER)
+            val nameIndex = rows.getColumnIndexOrThrow(CallLog.Calls.CACHED_NAME)
+            val dateIndex = rows.getColumnIndexOrThrow(CallLog.Calls.DATE)
+            val durationIndex = rows.getColumnIndexOrThrow(CallLog.Calls.DURATION)
+            val typeIndex = rows.getColumnIndexOrThrow(CallLog.Calls.TYPE)
+
+            while (rows.moveToNext() && results.length() < limit) {
+                val type = rows.getInt(typeIndex)
+                results.put(
+                    JSONObject()
+                        .put("id", rows.getLong(idIndex))
+                        .put("number", rows.getString(numberIndex) ?: "")
+                        .put("name", rows.getString(nameIndex) ?: "")
+                        .put("date", rows.getLong(dateIndex))
+                        .put("duration_seconds", rows.getLong(durationIndex))
+                        .put("type", type)
+                        .put("type_name", callTypeName(type))
+                )
+            }
+        }
+        return results
+    }
+
+    private fun queryContacts(limit: Int, query: String?): JSONArray {
+        val projection = arrayOf(
+            Phone._ID,
+            Phone.CONTACT_ID,
+            Phone.DISPLAY_NAME,
+            Phone.NUMBER,
+            Phone.TYPE,
+        )
+        val selection = if (query == null) {
+            null
+        } else {
+            "(${Phone.DISPLAY_NAME} LIKE ? OR ${Phone.NUMBER} LIKE ?)"
+        }
+        val selectionArgs = if (query == null) {
+            null
+        } else {
+            arrayOf("%$query%", "%$query%")
+        }
+
+        val results = JSONArray()
+        val cursor = appContext.contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            "${Phone.DISPLAY_NAME} ASC"
+        ) ?: return results
+
+        cursor.use { rows ->
+            val idIndex = rows.getColumnIndexOrThrow(Phone._ID)
+            val contactIdIndex = rows.getColumnIndexOrThrow(Phone.CONTACT_ID)
+            val nameIndex = rows.getColumnIndexOrThrow(Phone.DISPLAY_NAME)
+            val numberIndex = rows.getColumnIndexOrThrow(Phone.NUMBER)
+            val typeIndex = rows.getColumnIndexOrThrow(Phone.TYPE)
+
+            while (rows.moveToNext() && results.length() < limit) {
+                results.put(
+                    JSONObject()
+                        .put("id", rows.getLong(idIndex))
+                        .put("contact_id", rows.getLong(contactIdIndex))
+                        .put("name", rows.getString(nameIndex) ?: "")
+                        .put("number", rows.getString(numberIndex) ?: "")
+                        .put("type", rows.getInt(typeIndex))
+                )
+            }
+        }
+        return results
+    }
+
+    // ------------------------------------------------------------------
+    // Shared helpers
+    // ------------------------------------------------------------------
+
+    private fun parseArgs(argsJson: String): JSONObject {
+        if (argsJson.isBlank()) return JSONObject()
+        return try {
+            JSONObject(argsJson)
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun hasPermission(permission: String): Boolean {
+        return ContextCompat.checkSelfPermission(appContext, permission) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun audioStream(name: String): Int? = when (name) {
+        "music" -> AudioManager.STREAM_MUSIC
+        "call" -> AudioManager.STREAM_VOICE_CALL
+        "alarm" -> AudioManager.STREAM_ALARM
+        "notification" -> AudioManager.STREAM_NOTIFICATION
+        "ring" -> AudioManager.STREAM_RING
+        "system" -> AudioManager.STREAM_SYSTEM
+        else -> null
+    }
+
+    private fun bytesToGigabytes(bytes: Long): Double {
+        val gigabytes = bytes / (1024.0 * 1024.0 * 1024.0)
+        return (gigabytes * 100.0).roundToLong() / 100.0
+    }
+
+    private fun isBetterLocation(candidate: Location, current: Location?): Boolean {
+        if (current == null) return true
+        if (candidate.time != current.time) return candidate.time > current.time
+        return candidate.accuracy < current.accuracy
+    }
+
+    private fun callTypeName(type: Int): String = when (type) {
+        CallLog.Calls.INCOMING_TYPE -> "incoming"
+        CallLog.Calls.OUTGOING_TYPE -> "outgoing"
+        CallLog.Calls.MISSED_TYPE -> "missed"
+        CallLog.Calls.VOICEMAIL_TYPE -> "voicemail"
+        CallLog.Calls.REJECTED_TYPE -> "rejected"
+        CallLog.Calls.BLOCKED_TYPE -> "blocked"
+        else -> "unknown"
+    }
+
+    private fun okObject(): JSONObject = JSONObject().put("ok", true)
+
+    private fun errorObject(message: String): JSONObject =
+        JSONObject().put("ok", false).put("error", message)
+
+    private fun unavailable(reason: String): JSONObject =
+        JSONObject().put("available", false).put("reason", reason)
+
+    private fun errorResult(error: Throwable): String =
+        errorObject(error.describe()).toString()
+
+    private fun Throwable.describe(): String =
+        message?.takeIf { it.isNotBlank() } ?: javaClass.simpleName
+
+    private companion object {
+        const val SOURCE_ANDROID_SDK = "android_sdk"
+        const val ALERT_CHANNEL_ID = "rhm_device_alerts"
+        const val DEFAULT_NOTIFICATION_ID = 4202
+        const val TTS_INIT_TIMEOUT_MS = 4_000L
+    }
+}

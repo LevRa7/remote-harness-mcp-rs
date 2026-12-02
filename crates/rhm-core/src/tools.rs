@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 use crate::desktop_input;
+use crate::device_bridge;
 use crate::fs_index;
 use crate::fs_search;
 use crate::fs_tools;
@@ -141,6 +142,9 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     if desktop_input::is_desktop_input_available() {
         tools.extend(desktop_input::desktop_input_tool_definitions());
     }
+    if device_bridge::active_device_bridge().is_some() {
+        tools.extend(device_bridge::device_bridge_tool_definitions());
+    }
     let has_display = media::has_graphical_display();
     for def in media::media_tool_definitions() {
         if def.name == "screen_capture" && !has_display {
@@ -212,6 +216,10 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         "share_list" => tool_response(shares::share_list()),
         "unshare" => tool_response(shares::unshare(&policy, args)),
         "share_gdrive" => tool_response(shares::share_gdrive(&policy, args)),
+        "device_info" | "device_control" | "device_capture" | "device_messages" => tool_response(
+            device_bridge::dispatch_device_tool(policy.read_only, name, args)
+                .unwrap_or_else(|| Err(format!("unknown tool: {name}"))),
+        ),
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -232,6 +240,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+    use crate::device_bridge::{DeviceBridge, DeviceBridgePolicy};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -260,6 +269,103 @@ mod tests {
 
     fn registered_names() -> Vec<&'static str> {
         list_tools().into_iter().map(|tool| tool.name).collect()
+    }
+
+    struct TestDeviceBridge;
+
+    impl DeviceBridge for TestDeviceBridge {
+        fn device_info(&self, args: &Value) -> Result<Value, String> {
+            Ok(json!({ "method": "device_info", "args": args }))
+        }
+
+        fn device_control(&self, args: &Value) -> Result<Value, String> {
+            Ok(json!({ "method": "device_control", "args": args }))
+        }
+
+        fn device_capture(&self, args: &Value) -> Result<Value, String> {
+            Ok(json!({ "method": "device_capture", "args": args }))
+        }
+
+        fn device_messages(&self, args: &Value) -> Result<Value, String> {
+            Ok(json!({ "method": "device_messages", "args": args }))
+        }
+    }
+
+    /// Serialize device bridge tests and restore the process-wide state on exit.
+    struct DeviceBridgeTestGuard {
+        _node_state_lock: std::sync::MutexGuard<'static, ()>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl DeviceBridgeTestGuard {
+        fn new() -> Self {
+            let node_state_lock = node_tools::test_state_guard();
+            let lock = device_bridge::bridge_test_guard();
+            device_bridge::clear_device_bridge();
+            device_bridge::set_device_bridge_policy(DeviceBridgePolicy::default());
+            Self {
+                _node_state_lock: node_state_lock,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for DeviceBridgeTestGuard {
+        fn drop(&mut self) {
+            device_bridge::clear_device_bridge();
+            device_bridge::set_device_bridge_policy(DeviceBridgePolicy::default());
+        }
+    }
+
+    #[test]
+    fn device_tools_are_advertised_and_dispatched_when_bridge_registered() {
+        let _guard = DeviceBridgeTestGuard::new();
+        device_bridge::register_device_bridge(std::sync::Arc::new(TestDeviceBridge));
+
+        let names = registered_names();
+        for expected in [
+            "device_info",
+            "device_control",
+            "device_capture",
+            "device_messages",
+        ] {
+            assert!(names.contains(&expected), "missing device tool: {expected}");
+        }
+
+        let policy = NodePolicy::default();
+        let info = call_tool(&policy, "device_info", &json!({ "section": "battery" })).unwrap();
+        assert_eq!(info["method"], "device_info");
+        assert_eq!(info["args"]["section"], "battery");
+
+        let blocked =
+            call_tool(&policy, "device_messages", &json!({ "action": "sms_list" })).unwrap();
+        assert!(blocked["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("PIM")));
+    }
+
+    #[test]
+    fn device_tools_are_hidden_without_a_registered_bridge() {
+        let _guard = DeviceBridgeTestGuard::new();
+
+        let names = registered_names();
+        for hidden in [
+            "device_info",
+            "device_control",
+            "device_capture",
+            "device_messages",
+        ] {
+            assert!(
+                !names.contains(&hidden),
+                "device tool should be hidden without a bridge: {hidden}"
+            );
+        }
+
+        // Direct dispatch still resolves a known device tool to the explicit
+        // "unavailable" fallback rather than an unknown-tool error.
+        let fallback = call_tool(&NodePolicy::default(), "device_info", &json!({})).unwrap();
+        assert_eq!(fallback["available"], false);
+        assert_eq!(fallback["tool"], "device_info");
     }
 
     #[test]
@@ -309,6 +415,7 @@ mod tests {
 
     #[test]
     fn unknown_tool_returns_error() {
+        let _state_guard = node_tools::test_state_guard();
         let policy = NodePolicy::default();
         let err = call_tool(&policy, "nonexistent", &json!({})).unwrap_err();
         assert!(err.contains("unknown tool"));
@@ -316,6 +423,7 @@ mod tests {
 
     #[test]
     fn tool_level_errors_are_returned_as_data() {
+        let _state_guard = node_tools::test_state_guard();
         let policy = NodePolicy::default();
         let result = call_tool(&policy, "write_file", &json!({})).unwrap();
         assert!(result["error"]
@@ -325,6 +433,7 @@ mod tests {
 
     #[test]
     fn call_tool_dispatches_all_filesystem_tools() {
+        let _state_guard = node_tools::test_state_guard();
         let dir = TestDir::new();
         let policy = NodePolicy {
             workspace: dir.path.clone(),

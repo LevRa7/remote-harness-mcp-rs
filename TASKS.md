@@ -46,4 +46,15 @@
 - [/] **5.4 Android / Termux Port & Live ADB Testing** (`feat/termux-android` worktree, `adb -s 76a03ee2`): Port & verify `rhm-core`/`rhm-node` (and Termux API device tools) live on connected Android 14 `aarch64` (`PHY110`)
 - [ ] **5.3 Final End-to-End Native Verification**
 
-> **Status:** The primary agent is currently actively working on implementing Phase 5.1 (tsnet + CGO). Please do not overwrite or modify Tailscale-related build systems (`build.rs`, `go/` directory) while this is in progress.
+## Phase 6 — Native Android APK (Kotlin/Compose + Rust UniFFI, Replacing Termux)
+- [x] **6.1a Reusable `rhm-node` Library API (`server.rs`)** (`dsh:deepseek-v4.1-flash`, `high`): verified externally — `cargo fmt`, `cargo clippy -p rhm-node --all-targets -- -D warnings` (0 warnings), `cargo test -p rhm-node` (45/45 pass, incl. `start_node` live HTTP + `set_read_only` + `shutdown` test)
+- [x] **6.1b-core UniFFI Bridge Crate (`crates/rhm-android`)** (`dsh:deepseek-v4.1-flash`, `high`): `librhm_android.so` (`cdylib`/`rlib`) with `AndroidNodeConfig`, `AndroidNodeEvent`, `AndroidEventListener`, `AndroidDeviceBridge`, `RhmAndroidRuntime`; verified in workspace (`clippy` 0 warnings, doctests pass)
+- [x] **6.1b-ui Android APK GUI & Foreground Service (`android/`)** (`native:Gemini Neon`): Kotlin + Jetpack Compose Material 3 UI (`RhmApp.kt`, `Theme.kt`, `MainActivity.kt`), `RhmForegroundService.kt` (WakeLock + WifiLock + notification quick actions), `RhmEngineBridge.kt`
+- [x] **6.2a Embedded Tailscale Funnel `stateDir` + C-callbacks (`go/ts_funnel.go`)** (`dsh:deepseek-v4.1-flash`, `high`, 58s, no `cargo` in DSH): `StartTailscaleFunnelEx` + `rhm_ts_event_cb` (`state`, `auth_url`, `funnel_ready`, `error`), verified via CGO build
+- [x] **6.2b Wire `StartTailscaleFunnelEx` + Android `dlopen("libtsfunnel.so")` (`tailscale_ffi.rs`, `server.rs`, `main.rs`)** (`dsh:deepseek-v4.1-flash`, `high`): `TailscaleEvent` trampoline, `NodeConfig.state_dir`, `--state-dir` CLI flag, Windows `LoadLibraryW` + Unix `extern "C"` + Android `dlopen`
+- [x] **6.3a `DeviceBridge` trait & registry in `rhm-core`** (`dsh:deepseek-v4.1-flash`, `high`, no `cargo` in DSH): `crates/rhm-core/src/device_bridge.rs` verified — `cargo fmt`, `cargo clippy -p rhm-core --all-targets -- -D warnings` (0 warnings), `cargo test -p rhm-core` (158/158 pass, incl. 9 `device_bridge` tests)
+- [x] **6.3b Kotlin Android SDK `DeviceBridge` impl + wire into `rhm-core/tools.rs`** (`dsh:deepseek-v4.1-flash`, `high`): `device_bridge_tool_definitions` + `dispatch_device_tool` wired in `tools.rs`, `AndroidDeviceBridgeImpl.kt` (1007 lines) written; **205/205 workspace tests PASS, 0 clippy warnings**
+- [ ] **6.4 UI Polish (QR, Client Config, Notification Toggles, Live Logs) & Release APK CI** (`native:Gemini Neon` + `dsh`, `low`)
+- [ ] **6.5 Phase 6 Native Verification** (`native-verifier`)
+
+> **Status:** Phase 6.1–6.3b complete and verified (`cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace` 205/205 + all 3 doc-tests PASS). Ready to commit or proceed to Phase 6.4 (Release APK CI + NDK build scripts).

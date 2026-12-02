@@ -1,0 +1,1689 @@
+//! Reusable MCP server engine shared by the CLI binary and native bindings.
+//!
+//! The public surface is [`NodeConfig`], [`NodeEvent`], [`EventCallback`],
+//! [`NodeHandle`] and [`start_node`]. Everything else in this module is an
+//! implementation detail of the HTTP/SSE transport.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream::{self, Stream};
+use rhm_core::node_tools;
+use rhm_core::policy::NodePolicy;
+use rhm_core::protocol::{JsonRpcRequest, JsonRpcResponse};
+use rhm_core::tools;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tower_http::cors::CorsLayer;
+use uuid::Uuid;
+
+const MCP_SESSION_HEADER: &str = "mcp-session-id";
+const PROTOCOL_VERSION: &str = "2024-11-05";
+const SESSION_CHANNEL_CAPACITY: usize = 64;
+const MAX_SESSIONS: usize = 256;
+const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Configuration for one embedded MCP server instance.
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    pub host: String,
+    pub port: u16,
+    pub workspace: Option<PathBuf>,
+    pub read_only: bool,
+    pub write_roots: Vec<PathBuf>,
+    pub no_shell: bool,
+    pub token: Option<String>,
+    pub no_auth: bool,
+    pub server_name: Option<String>,
+    pub funnel: bool,
+    pub cloudflare: bool,
+    pub token_file: PathBuf,
+    pub state_dir: Option<PathBuf>,
+}
+
+impl Default for NodeConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 18096,
+            workspace: None,
+            read_only: false,
+            write_roots: Vec::new(),
+            no_shell: false,
+            token: None,
+            no_auth: false,
+            server_name: None,
+            funnel: false,
+            cloudflare: false,
+            token_file: PathBuf::from("./.mcp_token"),
+            state_dir: None,
+        }
+    }
+}
+
+/// Lifecycle notifications emitted by [`start_node`].
+#[derive(Debug, Clone)]
+pub enum NodeEvent {
+    Listening {
+        addr: SocketAddr,
+        server_name: String,
+        auth_mode: String,
+        bearer_token: Option<String>,
+    },
+    CloudflareReady {
+        url: String,
+        mcp_url: String,
+        edge: String,
+    },
+    TailscaleStarting {
+        hostname: String,
+        port: u16,
+    },
+    TailscaleState {
+        state: String,
+    },
+    TailscaleAuthUrl {
+        url: String,
+    },
+    TailscaleReady {
+        url: String,
+        mcp_url: String,
+    },
+    TailscaleError {
+        message: String,
+    },
+    Stopped,
+}
+
+/// Callback invoked for every [`NodeEvent`].
+pub type EventCallback = Arc<dyn Fn(NodeEvent) + Send + Sync>;
+
+fn emit_event(callback: Option<&EventCallback>, event: NodeEvent) {
+    if let Some(callback) = callback {
+        callback(event);
+    }
+}
+
+/// A running embedded MCP server.
+pub struct NodeHandle {
+    local_addr: SocketAddr,
+    server_name: String,
+    auth_mode: String,
+    bearer_token: Option<String>,
+    cloudflare_url: Option<String>,
+    policy: Arc<Mutex<NodePolicy>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: JoinHandle<anyhow::Result<()>>,
+}
+
+impl NodeHandle {
+    /// The address the listener is actually bound to.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn server_name(&self) -> &str {
+        &self.server_name
+    }
+
+    pub fn auth_mode(&self) -> &str {
+        &self.auth_mode
+    }
+
+    /// The effective bearer token, if authentication is enabled.
+    pub fn bearer_token(&self) -> Option<&str> {
+        self.bearer_token.as_deref()
+    }
+
+    /// The public Quick Tunnel URL, if Cloudflare was enabled.
+    pub fn cloudflare_url(&self) -> Option<&str> {
+        self.cloudflare_url.as_deref()
+    }
+
+    /// Update the shared policy and mirror it into the process-wide node state
+    /// used by utility tools such as `mesh_status`.
+    pub fn set_read_only(&self, read_only: bool) {
+        let policy = {
+            let mut policy = lock_policy(&self.policy);
+            policy.read_only = read_only;
+            policy.clone()
+        };
+        node_tools::initialize_node_state(policy);
+    }
+
+    /// Stop the HTTP server, shut down the Quick Tunnel (if any), and wait for
+    /// the server task to emit [`NodeEvent::Stopped`].
+    pub async fn shutdown(mut self) -> anyhow::Result<()> {
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            let _ = shutdown_tx.send(());
+        }
+        match self.join_handle.await {
+            Ok(result) => result,
+            Err(error) => Err(anyhow::anyhow!("rhm-node server task failed: {error}")),
+        }
+    }
+
+    /// Wait for the server task to finish without initiating shutdown.
+    pub async fn wait(self) -> anyhow::Result<()> {
+        let NodeHandle {
+            join_handle,
+            shutdown_tx,
+            ..
+        } = self;
+        // Keep the sender alive so waiting does not itself trigger shutdown.
+        let _keep_alive = shutdown_tx;
+        match join_handle.await {
+            Ok(result) => result,
+            Err(error) => Err(anyhow::anyhow!("rhm-node server task failed: {error}")),
+        }
+    }
+}
+
+/// Start the embedded MCP server and return a handle to the running instance.
+///
+/// Binding to port `0` is supported: the actual bound port is reported through
+/// [`NodeEvent::Listening`], [`NodeHandle::local_addr`], and used by the
+/// Tailscale Funnel and Cloudflare Quick Tunnel integrations.
+pub async fn start_node(
+    config: NodeConfig,
+    on_event: Option<EventCallback>,
+) -> anyhow::Result<NodeHandle> {
+    let NodeConfig {
+        host,
+        port,
+        workspace,
+        read_only,
+        write_roots,
+        no_shell,
+        token,
+        no_auth,
+        server_name,
+        funnel,
+        cloudflare,
+        token_file,
+        state_dir,
+    } = config;
+
+    let mut policy = NodePolicy {
+        read_only,
+        allow_shell: !no_shell,
+        ..NodePolicy::default()
+    };
+    if let Some(workspace) = workspace {
+        policy.workspace = workspace;
+    }
+    if !write_roots.is_empty() {
+        policy.write_roots = write_roots;
+    }
+    if let Some(server_name) = server_name {
+        policy.server_name = server_name;
+    } else {
+        policy.server_name = with_mcp_suffix(&policy.server_name);
+    }
+
+    // Utility tools (`mesh_status`, `system_vitals`, ...) keep a process-wide
+    // view too; `node_control` keeps it in sync with the shared request policy.
+    node_tools::initialize_node_state(policy.clone());
+    let server_name = policy.server_name.clone();
+
+    let explicit_token = token
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty());
+    let effective_token = if no_auth {
+        None
+    } else if explicit_token.is_some() {
+        explicit_token
+    } else if funnel {
+        Some(load_or_create_token(&token_file)?)
+    } else {
+        None
+    };
+
+    let state = AppState::new(policy, effective_token.clone(), no_auth);
+    let auth_mode = if state.no_auth {
+        "no-auth"
+    } else if state.token.is_some() {
+        "bearer"
+    } else {
+        "open"
+    }
+    .to_string();
+    let shared_policy = Arc::clone(&state.policy);
+    let app = build_router(state);
+
+    let addr: SocketAddr = format!("{host}:{port}").parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+    tracing::info!(
+        %bound_addr,
+        auth = %auth_mode,
+        server = %server_name,
+        funnel,
+        cloudflare,
+        "rhm-node listening"
+    );
+
+    emit_event(
+        on_event.as_ref(),
+        NodeEvent::Listening {
+            addr: bound_addr,
+            server_name: server_name.clone(),
+            auth_mode: auth_mode.clone(),
+            bearer_token: effective_token.clone(),
+        },
+    );
+
+    if funnel {
+        let funnel_token = effective_token.as_deref().unwrap_or("");
+        let state_dir = state_dir.as_deref().and_then(|path| path.to_str());
+        tracing::info!(
+            hostname = %server_name,
+            port = bound_addr.port(),
+            token_file = %token_file.display(),
+            state_dir = state_dir.unwrap_or("<default>"),
+            "starting Tailscale Funnel via tsnet (watch output for login URL if not yet authorized)"
+        );
+        emit_event(
+            on_event.as_ref(),
+            NodeEvent::TailscaleStarting {
+                hostname: server_name.clone(),
+                port: bound_addr.port(),
+            },
+        );
+
+        let tailscale_callback: Option<crate::tailscale_ffi::TailscaleEventCallback> =
+            on_event.as_ref().map(|on_node_event| {
+                let on_node_event = Arc::clone(on_node_event);
+                let on_tailscale_event: crate::tailscale_ffi::TailscaleEventCallback =
+                    Arc::new(move |event| {
+                        let node_event = match event {
+                            crate::tailscale_ffi::TailscaleEvent::State(state) => {
+                                NodeEvent::TailscaleState { state }
+                            }
+                            crate::tailscale_ffi::TailscaleEvent::AuthUrl(url) => {
+                                NodeEvent::TailscaleAuthUrl { url }
+                            }
+                            crate::tailscale_ffi::TailscaleEvent::FunnelReady(url) => {
+                                let mcp_url = format!("{url}/mcp");
+                                NodeEvent::TailscaleReady { url, mcp_url }
+                            }
+                            crate::tailscale_ffi::TailscaleEvent::Error(message) => {
+                                NodeEvent::TailscaleError { message }
+                            }
+                        };
+                        on_node_event(node_event);
+                    });
+                on_tailscale_event
+            });
+
+        crate::tailscale_ffi::spawn_funnel_ex(
+            &server_name,
+            "",
+            state_dir,
+            bound_addr.port(),
+            funnel_token,
+            tailscale_callback,
+        );
+    }
+
+    let (cloudflare_handle, cloudflare_url) = if cloudflare {
+        tracing::info!(
+            port = bound_addr.port(),
+            "starting in-process Cloudflare Quick Tunnel (QUIC + capnp-RPC, no cloudflared binary)"
+        );
+        let handle = cloudflare_quick_tunnel::QuickTunnelManager::new(bound_addr.port())
+            .start()
+            .await?;
+        let url = handle.url.clone();
+        let edge = handle.location.clone();
+        tracing::info!(
+            url = %url,
+            edge = %edge,
+            "Cloudflare Quick Tunnel active"
+        );
+        emit_event(
+            on_event.as_ref(),
+            NodeEvent::CloudflareReady {
+                url: url.clone(),
+                mcp_url: format!("{url}/mcp"),
+                edge,
+            },
+        );
+        (Some(handle), Some(url))
+    } else {
+        (None, None)
+    };
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let task_events = on_event;
+    let join_handle = tokio::spawn(async move {
+        let serve_result = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+
+        if let Some(handle) = cloudflare_handle {
+            if let Err(error) = handle.shutdown().await {
+                tracing::warn!(%error, "failed to shut down Cloudflare Quick Tunnel");
+            }
+        }
+
+        emit_event(task_events.as_ref(), NodeEvent::Stopped);
+        serve_result?;
+        Ok::<(), anyhow::Error>(())
+    });
+
+    Ok(NodeHandle {
+        local_addr: bound_addr,
+        server_name,
+        auth_mode,
+        bearer_token: effective_token,
+        cloudflare_url,
+        policy: shared_policy,
+        shutdown_tx: Some(shutdown_tx),
+        join_handle,
+    })
+}
+
+struct SsePayload {
+    event: Option<&'static str>,
+    data: String,
+}
+
+struct SessionEntry {
+    tx: mpsc::Sender<SsePayload>,
+    rx: Option<mpsc::Receiver<SsePayload>>,
+    streaming: bool,
+    created_at: Instant,
+    last_seen: Instant,
+    generation: u64,
+}
+
+/// Removes an SSE session from the registry when its response stream is dropped.
+struct SessionGuard {
+    id: String,
+    generation: u64,
+    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+}
+
+impl SessionGuard {
+    fn new(
+        id: String,
+        generation: u64,
+        sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+    ) -> Self {
+        Self {
+            id,
+            generation,
+            sessions,
+        }
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let mut sessions = lock_sessions(&self.sessions);
+        // Only remove the exact session incarnation this guard represents. A
+        // stale guard must not delete a session that was evicted and recreated
+        // under the same id.
+        if sessions
+            .get(&self.id)
+            .is_some_and(|entry| entry.generation == self.generation)
+        {
+            sessions.remove(&self.id);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    /// Shared with every request so `node_control` changes survive the request.
+    policy: Arc<Mutex<NodePolicy>>,
+    token: Option<Arc<str>>,
+    no_auth: bool,
+    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+}
+
+impl AppState {
+    fn new(policy: NodePolicy, token: Option<String>, no_auth: bool) -> Self {
+        let token = token
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty())
+            .map(Arc::<str>::from);
+        Self {
+            policy: Arc::new(Mutex::new(policy)),
+            token,
+            no_auth,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+fn lock_policy(policy: &Mutex<NodePolicy>) -> MutexGuard<'_, NodePolicy> {
+    policy
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_sessions(
+    sessions: &Mutex<HashMap<String, SessionEntry>>,
+) -> MutexGuard<'_, HashMap<String, SessionEntry>> {
+    sessions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// Health
+// ---------------------------------------------------------------------------
+
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    Json(health_payload(&state))
+}
+
+fn health_payload(state: &AppState) -> Value {
+    let (server_name, read_only, workspace) = {
+        let policy = lock_policy(&state.policy);
+        (
+            policy.server_name.clone(),
+            policy.read_only,
+            policy.workspace.to_string_lossy().into_owned(),
+        )
+    };
+    let active_sse_sessions = lock_sessions(&state.sessions)
+        .values()
+        .filter(|session| session.streaming)
+        .count();
+
+    json!({
+        "status": "ok",
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "server": &server_name,
+        "server_name": &server_name,
+        "name": &server_name,
+        "read_only": read_only,
+        "workspace": workspace,
+        "active_sse_sessions": active_sse_sessions,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+
+fn is_public_request(method: &Method, path: &str) -> bool {
+    method == Method::GET && matches!(path, "/" | "/health")
+}
+
+fn bearer_credential(value: &str) -> Option<&str> {
+    let (scheme, credential) = value.trim().split_once(' ')?;
+    let credential = credential.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !credential.is_empty()).then_some(credential)
+}
+
+/// Constant-time byte comparison for bearer/query tokens.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in left.iter().zip(right) {
+        difference |= *left ^ *right;
+    }
+    difference == 0
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                decoded.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                match (hex_value(bytes[index + 1]), hex_value(bytes[index + 2])) {
+                    (Some(high), Some(low)) => {
+                        decoded.push((high << 4) | low);
+                        index += 3;
+                    }
+                    _ => {
+                        decoded.push(bytes[index]);
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    for pair in query?.split('&') {
+        let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(raw_key) == key {
+            return Some(percent_decode(raw_value));
+        }
+    }
+    None
+}
+
+fn request_is_authorized(
+    token: Option<&str>,
+    no_auth: bool,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> bool {
+    if no_auth {
+        return true;
+    }
+    let Some(expected) = token.filter(|token| !token.is_empty()) else {
+        return true;
+    };
+
+    let header_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer_credential);
+    if header_token
+        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+    {
+        return true;
+    }
+
+    if query_param(query, "token")
+        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+    {
+        return true;
+    }
+
+    false
+}
+
+async fn auth_middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    if request.method() == Method::OPTIONS
+        || is_public_request(request.method(), request.uri().path())
+        || request_is_authorized(
+            state.token.as_deref(),
+            state.no_auth,
+            request.headers(),
+            request.uri().query(),
+        )
+    {
+        return next.run(request).await;
+    }
+
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "unauthorized",
+            "message": "missing or invalid bearer token",
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+// ---------------------------------------------------------------------------
+// Sessions / SSE
+// ---------------------------------------------------------------------------
+
+fn new_session_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+fn session_id_from(headers: &HeaderMap, params: &HashMap<String, String>) -> Option<String> {
+    headers
+        .get(MCP_SESSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            params
+                .get("session_id")
+                .or_else(|| params.get("sessionId"))
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+}
+
+fn next_session_generation() -> u64 {
+    static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn prune_stale_sessions(sessions: &mut HashMap<String, SessionEntry>, now: Instant) {
+    // Active streams are never pruned; only idle registry entries expire.
+    sessions.retain(|_, entry| {
+        entry.streaming || now.saturating_duration_since(entry.last_seen) < SESSION_IDLE_TTL
+    });
+}
+
+/// Evict the least-recently-seen non-streaming session. Returns false when
+/// every remaining session is an active stream, which must never be pruned.
+fn evict_oldest_idle_session(sessions: &mut HashMap<String, SessionEntry>) -> bool {
+    let oldest = sessions
+        .iter()
+        .filter(|(_, entry)| !entry.streaming)
+        .min_by_key(|(_, entry)| (entry.last_seen, entry.created_at))
+        .map(|(id, _)| id.clone());
+    match oldest {
+        Some(id) => sessions.remove(&id).is_some(),
+        None => false,
+    }
+}
+
+/// Create a session (or reuse an existing server-issued one) for `initialize`.
+///
+/// A client-supplied `Mcp-Session-Id` is only honored when the server already
+/// knows it. Any other value is discarded and replaced with a fresh UUID v4 so
+/// callers cannot fixate or guess a brand-new session id.
+fn ensure_session(state: &AppState, preferred: Option<String>) -> String {
+    let mut sessions = lock_sessions(&state.sessions);
+    let now = Instant::now();
+
+    prune_stale_sessions(&mut sessions, now);
+
+    if let Some((id, entry)) = preferred
+        .as_deref()
+        .and_then(|id| sessions.get_mut(id).map(|entry| (id.to_string(), entry)))
+    {
+        entry.last_seen = now;
+        return id;
+    }
+
+    while sessions.len() >= MAX_SESSIONS && evict_oldest_idle_session(&mut sessions) {}
+
+    let id = loop {
+        let candidate = new_session_id();
+        if !sessions.contains_key(&candidate) {
+            break candidate;
+        }
+    };
+
+    let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+    sessions.insert(
+        id.clone(),
+        SessionEntry {
+            tx,
+            rx: Some(rx),
+            streaming: false,
+            created_at: now,
+            last_seen: now,
+            generation: next_session_generation(),
+        },
+    );
+    id
+}
+
+#[allow(clippy::type_complexity)]
+fn attach_sse(
+    state: &AppState,
+    preferred: Option<String>,
+) -> Result<
+    (
+        String,
+        mpsc::Sender<SsePayload>,
+        mpsc::Receiver<SsePayload>,
+        SessionGuard,
+    ),
+    StatusCode,
+> {
+    let (id, tx, rx, generation) = if let Some(id) = preferred.filter(|id| !id.is_empty()) {
+        let (tx, rx, generation) = {
+            let mut sessions = lock_sessions(&state.sessions);
+            let Some(entry) = sessions.get_mut(&id) else {
+                return Err(StatusCode::NOT_FOUND);
+            };
+            let Some(rx) = entry.rx.take() else {
+                return Err(StatusCode::CONFLICT);
+            };
+            entry.streaming = true;
+            entry.last_seen = Instant::now();
+            (entry.tx.clone(), rx, entry.generation)
+        };
+        (id, tx, rx, generation)
+    } else {
+        let id = new_session_id();
+        let now = Instant::now();
+        let generation = next_session_generation();
+        let (tx, rx) = {
+            let mut sessions = lock_sessions(&state.sessions);
+            let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+            sessions.insert(
+                id.clone(),
+                SessionEntry {
+                    tx: tx.clone(),
+                    rx: None,
+                    streaming: true,
+                    created_at: now,
+                    last_seen: now,
+                    generation,
+                },
+            );
+            (tx, rx)
+        };
+        (id, tx, rx, generation)
+    };
+
+    let guard = SessionGuard::new(id.clone(), generation, Arc::clone(&state.sessions));
+    Ok((id, tx, rx, guard))
+}
+
+fn payload_to_event(payload: SsePayload) -> Event {
+    let event = Event::default().data(payload.data);
+    match payload.event {
+        Some(name) => event.event(name),
+        None => event,
+    }
+}
+
+fn sse_stream(
+    rx: mpsc::Receiver<SsePayload>,
+    guard: SessionGuard,
+) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
+    stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        match rx.recv().await {
+            Some(payload) => {
+                let event = Ok::<Event, Infallible>(payload_to_event(payload));
+                Some((event, (rx, guard)))
+            }
+            None => None,
+        }
+    })
+}
+
+fn sse_response(state: &AppState, endpoint_path: &str, preferred: Option<String>) -> Response {
+    match attach_sse(state, preferred) {
+        Ok((id, tx, rx, guard)) => {
+            let endpoint = format!("{endpoint_path}?session_id={id}");
+            let _ = tx.try_send(SsePayload {
+                event: Some("endpoint"),
+                data: endpoint,
+            });
+            let stream = sse_stream(rx, guard);
+            Sse::new(stream)
+                .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+                .into_response()
+        }
+        Err(status) => {
+            let message = if status == StatusCode::NOT_FOUND {
+                "unknown MCP session"
+            } else if status == StatusCode::CONFLICT {
+                "MCP session is already streaming"
+            } else {
+                "cannot open event stream"
+            };
+            (status, Json(json!({ "error": message }))).into_response()
+        }
+    }
+}
+
+async fn sse_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    sse_response(&state, "/messages", session_id_from(&headers, &params))
+}
+
+async fn sse_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    sse_response(&state, "/mcp", session_id_from(&headers, &params))
+}
+
+async fn delete_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(id) = session_id_from(&headers, &params) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing Mcp-Session-Id header" })),
+        )
+            .into_response();
+    };
+
+    let removed = lock_sessions(&state.sessions).remove(&id).is_some();
+    if removed {
+        (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "closed": true, "session_id": id })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "unknown session", "session_id": id })),
+        )
+            .into_response()
+    }
+}
+
+fn forward_to_session(state: &AppState, session_id: &str, body: &str) {
+    let sender = lock_sessions(&state.sessions)
+        .get(session_id)
+        .filter(|entry| entry.streaming)
+        .map(|entry| entry.tx.clone());
+    if let Some(sender) = sender {
+        let _ = sender.try_send(SsePayload {
+            event: None,
+            data: body.to_string(),
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC / MCP
+// ---------------------------------------------------------------------------
+
+struct RpcOutcome {
+    response: Option<JsonRpcResponse>,
+    session_id: Option<String>,
+}
+
+/// Build the arguments for a remote MCP `tools/call`.
+///
+/// The transport is the trust boundary: `_origin` is always overwritten with
+/// `"mcp"` so an HTTP caller can never impersonate a local operator and lift
+/// the restrictions enforced by `node_control`.
+fn remote_tool_arguments(params: &Value) -> Value {
+    let mut arguments = match params.get("arguments") {
+        Some(Value::Object(object)) => Value::Object(object.clone()),
+        _ => json!({}),
+    };
+    if let Some(object) = arguments.as_object_mut() {
+        object.insert("_origin".to_string(), json!("mcp"));
+    }
+    arguments
+}
+
+fn dispatch_rpc(
+    state: &AppState,
+    request: JsonRpcRequest,
+    requested_session: Option<String>,
+) -> RpcOutcome {
+    let JsonRpcRequest {
+        id, method, params, ..
+    } = request;
+
+    // JSON-RPC notifications (including MCP `notifications/initialized`) never
+    // carry a response body.
+    if id.is_none() || method.starts_with("notifications/") {
+        return RpcOutcome {
+            response: None,
+            session_id: None,
+        };
+    }
+
+    let mut session_id = None;
+    let response = match method.as_str() {
+        "initialize" => {
+            let session = ensure_session(state, requested_session);
+            let server_name = lock_policy(&state.policy).server_name.clone();
+            session_id = Some(session);
+            JsonRpcResponse::ok(
+                id,
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": server_name,
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            )
+        }
+        "ping" => JsonRpcResponse::ok(id, json!({})),
+        "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tools::list_tools() })),
+        "tools/call" => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let arguments = remote_tool_arguments(&params);
+            let result = tools::call_tool_with_policy_lock(state.policy.as_ref(), name, &arguments);
+            JsonRpcResponse::ok(id, mcp_call_tool_result_for(name, result))
+        }
+        other => JsonRpcResponse::err(id, -32601, format!("method not found: {other}")),
+    };
+
+    RpcOutcome {
+        response: Some(response),
+        session_id,
+    }
+}
+
+async fn mcp_rpc(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    Json(request): Json<JsonRpcRequest>,
+) -> Response {
+    let requested_session = session_id_from(&headers, &params);
+    let outcome = dispatch_rpc(&state, request, requested_session.clone());
+
+    let Some(response) = outcome.response else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+
+    if let Some(session_id) = requested_session.as_deref() {
+        let body = serde_json::to_string(&response).unwrap_or_default();
+        forward_to_session(&state, session_id, &body);
+    }
+
+    let mut http_response = Json(response).into_response();
+    let session_header = outcome
+        .session_id
+        .and_then(|session_id| HeaderValue::from_str(session_id.as_str()).ok());
+    if let Some(value) = session_header {
+        http_response
+            .headers_mut()
+            .insert(HeaderName::from_static(MCP_SESSION_HEADER), value);
+    }
+    http_response
+}
+
+/// Wrap a tool result in the MCP `CallToolResult` envelope.
+///
+/// Tool implementations return raw structured JSON; the transport is the single
+/// place that turns it into the spec-mandated content block. A tool-level
+/// `{"error": ...}` value (or a dispatch error) marks the result as `isError`.
+///
+/// v0.7.6 parity: `job_output` reports killed jobs and non-zero exit codes as
+/// ordinary fields (`status` / `exit_code`) in a successful result, so those
+/// results must never be promoted to `isError: true` by the transport.
+fn mcp_call_tool_result_for(tool_name: &str, result: Result<Value, String>) -> Value {
+    let (value, is_error) = match result {
+        Ok(value) => {
+            let is_job_output = tool_name == "job_output" && value.get("status").is_some();
+            let is_error = value.get("error").is_some() && !is_job_output;
+            (value, is_error)
+        }
+        Err(message) => (json!({ "error": message }), true),
+    };
+
+    // `read_media` (and similar tools) already build spec-shaped MCP content
+    // blocks. Forward them as-is instead of hiding images inside a JSON string.
+    let preformed_content = value
+        .get("content")
+        .and_then(Value::as_array)
+        .filter(|blocks| {
+            !blocks.is_empty()
+                && blocks
+                    .iter()
+                    .all(|block| block.get("type").and_then(Value::as_str).is_some())
+        })
+        .cloned();
+    if let Some(content) = preformed_content {
+        return json!({
+            "content": content,
+            "isError": is_error,
+        });
+    }
+
+    let text = serde_json::to_string(&value).unwrap_or_else(|error| {
+        format!("{{\"error\":\"failed to serialize tool result: {error}\"}}")
+    });
+
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": is_error,
+    })
+}
+
+#[cfg(test)]
+fn mcp_call_tool_result(result: Result<Value, String>) -> Value {
+    mcp_call_tool_result_for("", result)
+}
+
+// ---------------------------------------------------------------------------
+// Router / tunnel helpers
+// ---------------------------------------------------------------------------
+
+fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(health))
+        .route("/health", get(health))
+        .route("/sse", get(sse_messages))
+        .route("/messages", post(mcp_rpc))
+        .route("/mcp", get(sse_mcp).post(mcp_rpc).delete(delete_session))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+fn with_mcp_suffix(base_name: &str) -> String {
+    let trimmed = base_name.trim();
+    if trimmed.to_ascii_lowercase().ends_with("-mcp") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}-mcp")
+    }
+}
+
+fn load_or_create_token(path: &Path) -> anyhow::Result<String> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let token = Uuid::new_v4().to_string();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, format!("{token}\n"))?;
+    Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir {
+        path: PathBuf,
+    }
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "rhm-node-{}-{}",
+                std::process::id(),
+                TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create test directory");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn content_payload(result: &Value) -> Value {
+        assert_eq!(result["content"][0]["type"], "text");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn request(value: Value) -> JsonRpcRequest {
+        serde_json::from_value(value).expect("valid JSON-RPC request")
+    }
+
+    fn rpc_result(state: &AppState, value: Value) -> Value {
+        let outcome = dispatch_rpc(state, request(value), None);
+        outcome
+            .response
+            .expect("JSON-RPC response")
+            .result
+            .expect("JSON-RPC result")
+    }
+
+    fn call_tool_rpc(state: &AppState, name: &str, arguments: Value) -> Value {
+        rpc_result(
+            state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+        )
+    }
+
+    fn test_state(directory: &Path) -> AppState {
+        AppState::new(
+            NodePolicy {
+                workspace: directory.to_path_buf(),
+                ..NodePolicy::default()
+            },
+            None,
+            true,
+        )
+    }
+
+    #[test]
+    fn successful_tool_results_use_the_call_tool_result_envelope() {
+        let result = mcp_call_tool_result(Ok(json!({ "ok": true, "bytes": 7 })));
+        assert_eq!(result["isError"], false);
+        assert_eq!(content_payload(&result)["bytes"], 7);
+    }
+
+    #[test]
+    fn tool_errors_set_is_error() {
+        let result = mcp_call_tool_result(Ok(json!({ "error": "nope" })));
+        assert_eq!(result["isError"], true);
+        assert_eq!(content_payload(&result)["error"], "nope");
+    }
+
+    #[test]
+    fn dispatch_errors_are_returned_as_tool_errors() {
+        let result = mcp_call_tool_result(Err("unknown tool: missing".to_string()));
+        assert_eq!(result["isError"], true);
+        let payload = content_payload(&result);
+        assert!(payload["error"].as_str().unwrap().contains("unknown tool"));
+    }
+
+    #[test]
+    fn job_output_killed_and_nonzero_results_are_not_tool_errors() {
+        for payload in [
+            json!({
+                "status": "killed",
+                "exit_code": null,
+                "stdout": "",
+                "stderr": "",
+                "next_cursor": null,
+                "truncated": false
+            }),
+            json!({
+                "status": "done",
+                "exit_code": 1,
+                "stdout": "failed\n",
+                "stderr": "boom\n",
+                "next_cursor": null,
+                "truncated": false
+            }),
+        ] {
+            let result = mcp_call_tool_result(Ok(payload));
+            assert_eq!(result["isError"], false);
+        }
+    }
+
+    #[test]
+    fn preformed_image_content_blocks_are_forwarded_intact() {
+        let image = json!({
+            "type": "image",
+            "data": "aGVsbG8=",
+            "mimeType": "image/png"
+        });
+        let text = json!({ "type": "text", "text": "a media header" });
+        let result = mcp_call_tool_result_for(
+            "read_media",
+            Ok(json!({
+                "ok": true,
+                "kind": "image",
+                "content": [image.clone(), text.clone()]
+            })),
+        );
+
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["content"], json!([image, text]));
+        assert_eq!(result["content"][0]["type"], "image");
+        assert_eq!(result["content"][0]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn initialize_returns_mcp_server_info_and_a_session_id() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let outcome = dispatch_rpc(
+            &state,
+            request(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "0" }
+                }
+            })),
+            None,
+        );
+
+        let response = outcome.response.expect("initialize response");
+        let result = response.result.expect("initialize result");
+        assert_eq!(result["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(result["capabilities"]["tools"], json!({}));
+        assert_eq!(
+            result["serverInfo"]["name"],
+            json!(NodePolicy::default().server_name)
+        );
+        assert!(!outcome.session_id.unwrap().is_empty());
+    }
+
+    #[test]
+    fn initialize_rejects_client_supplied_session_fixation() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let fixed_id = "client-fixed-session";
+        let outcome = dispatch_rpc(
+            &state,
+            request(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "0" }
+                }
+            })),
+            Some(fixed_id.to_string()),
+        );
+
+        let session_id = outcome.session_id.expect("session id");
+        assert_ne!(session_id, fixed_id);
+        assert!(Uuid::parse_str(&session_id).is_ok());
+        assert!(!lock_sessions(&state.sessions).contains_key(fixed_id));
+    }
+
+    #[test]
+    fn initialize_reuses_an_existing_server_issued_session() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let existing = ensure_session(&state, None);
+        let outcome = dispatch_rpc(
+            &state,
+            request(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "0" }
+                }
+            })),
+            Some(existing.clone()),
+        );
+
+        assert_eq!(outcome.session_id.as_deref(), Some(existing.as_str()));
+    }
+
+    #[test]
+    fn ensure_session_evicts_the_oldest_idle_session_at_the_cap() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let oldest = ensure_session(&state, None);
+        {
+            let mut sessions = lock_sessions(&state.sessions);
+            let entry = sessions.get_mut(&oldest).expect("oldest session");
+            entry.last_seen = Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap_or_else(Instant::now);
+        }
+
+        for _ in 0..MAX_SESSIONS {
+            let _ = ensure_session(&state, None);
+        }
+
+        let sessions = lock_sessions(&state.sessions);
+        assert_eq!(sessions.len(), MAX_SESSIONS);
+        assert!(!sessions.contains_key(&oldest));
+    }
+
+    #[test]
+    fn idle_sessions_past_the_ttl_are_pruned_and_not_reused() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let stale = ensure_session(&state, None);
+        // Advance the clock conceptually instead of backdating `Instant`, which
+        // could underflow on a freshly booted test machine.
+        let later = Instant::now() + SESSION_IDLE_TTL + Duration::from_secs(1);
+        {
+            let mut sessions = lock_sessions(&state.sessions);
+            prune_stale_sessions(&mut sessions, later);
+        }
+
+        let fresh = ensure_session(&state, Some(stale.clone()));
+        let sessions = lock_sessions(&state.sessions);
+        assert_ne!(fresh, stale);
+        assert!(!sessions.contains_key(&stale));
+        assert!(sessions.contains_key(&fresh));
+        assert_eq!(sessions.len(), 1);
+    }
+
+    #[test]
+    fn stale_session_guard_does_not_remove_a_recreated_session() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let (id, _tx, _rx, guard) = attach_sse(&state, None).expect("open session");
+
+        let replacement_generation = {
+            let mut sessions = lock_sessions(&state.sessions);
+            sessions.remove(&id);
+            let (tx, rx) = tokio::sync::mpsc::channel(SESSION_CHANNEL_CAPACITY);
+            let generation = next_session_generation();
+            let now = Instant::now();
+            sessions.insert(
+                id.clone(),
+                SessionEntry {
+                    tx,
+                    rx: Some(rx),
+                    streaming: false,
+                    created_at: now,
+                    last_seen: now,
+                    generation,
+                },
+            );
+            generation
+        };
+
+        drop(guard);
+        let sessions = lock_sessions(&state.sessions);
+        assert_eq!(
+            sessions.get(&id).map(|entry| entry.generation),
+            Some(replacement_generation)
+        );
+    }
+
+    #[test]
+    fn tools_list_exposes_the_node_utility_tools() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let result = rpc_result(
+            &state,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        );
+        let tools = result["tools"].as_array().expect("tools array");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        for expected in ["list_dir", "node_control", "mesh_status", "system_info"] {
+            assert!(names.contains(&expected), "missing tool: {expected}");
+        }
+    }
+
+    #[test]
+    fn tools_call_uses_the_envelope_and_marks_errors() {
+        let directory = TestDir::new();
+        let state = test_state(directory.path());
+
+        let listing = call_tool_rpc(&state, "list_dir", json!({}));
+        assert_eq!(listing["isError"], false);
+        assert!(content_payload(&listing)["entries"].is_array());
+
+        let missing = call_tool_rpc(&state, "write_file", json!({}));
+        assert_eq!(missing["isError"], true);
+        assert!(content_payload(&missing)["error"].is_string());
+    }
+
+    #[test]
+    fn node_control_cd_persists_across_requests() {
+        let directory = TestDir::new();
+        let nested = directory.path().join("nested");
+        fs::create_dir_all(&nested).expect("create nested directory");
+        let state = test_state(directory.path());
+
+        let cd = call_tool_rpc(
+            &state,
+            "node_control",
+            json!({ "action": "cd", "path": nested.to_string_lossy() }),
+        );
+        assert_eq!(cd["isError"], false, "{cd}");
+
+        let persisted = lock_policy(&state.policy).workspace.clone();
+        assert_eq!(
+            persisted.file_name().and_then(|name| name.to_str()),
+            Some("nested")
+        );
+
+        // A later HTTP request must observe the updated workspace.
+        let status = call_tool_rpc(&state, "node_control", json!({ "action": "status" }));
+        assert_eq!(status["isError"], false);
+        let payload = content_payload(&status);
+        assert!(payload["workspace"]
+            .as_str()
+            .expect("workspace string")
+            .ends_with("nested"));
+    }
+
+    #[test]
+    fn remote_node_control_cannot_spoof_a_local_origin() {
+        let directory = TestDir::new();
+        let nested = directory.path().join("nested");
+        fs::create_dir_all(&nested).expect("create nested directory");
+        let state = test_state(directory.path());
+
+        // A remote call may tighten the node to read-only.
+        let read_only = call_tool_rpc(
+            &state,
+            "node_control",
+            json!({ "action": "mode", "mode": "read_only" }),
+        );
+        assert_eq!(read_only["isError"], false, "{read_only}");
+        assert!(lock_policy(&state.policy).read_only);
+
+        // The transport overwrites a forged `_origin`, so a remote caller can
+        // never use it to lift read-only mode.
+        let spoofed = call_tool_rpc(
+            &state,
+            "node_control",
+            json!({ "action": "mode", "mode": "full", "_origin": "local" }),
+        );
+        assert_eq!(spoofed["isError"], true, "{spoofed}");
+        assert!(lock_policy(&state.policy).read_only);
+
+        // Remote-safe control actions still work.
+        let cd = call_tool_rpc(
+            &state,
+            "node_control",
+            json!({ "action": "cd", "path": nested.to_string_lossy() }),
+        );
+        assert_eq!(cd["isError"], false, "{cd}");
+    }
+
+    #[test]
+    fn remote_tool_arguments_always_stamp_mcp_origin() {
+        for params in [
+            json!({}),
+            json!({ "arguments": null }),
+            json!({ "arguments": { "_origin": "local", "action": "status" } }),
+            json!({ "arguments": "not-an-object" }),
+        ] {
+            let arguments = remote_tool_arguments(&params);
+            assert!(arguments.is_object(), "{arguments}");
+            assert_eq!(arguments["_origin"], "mcp", "{arguments}");
+        }
+
+        let stamped = remote_tool_arguments(&json!({
+            "arguments": { "_origin": "local", "action": "status" }
+        }));
+        assert_eq!(stamped["action"], "status");
+    }
+
+    #[test]
+    fn token_auth_accepts_bearer_and_query_but_rejects_wrong_credentials() {
+        let token = "s3cret-token";
+        let empty = HeaderMap::new();
+        assert!(!request_is_authorized(Some(token), false, &empty, None));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer s3cret-token"),
+        );
+        assert!(request_is_authorized(Some(token), false, &headers, None));
+
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong-token"),
+        );
+        assert!(!request_is_authorized(Some(token), false, &headers, None));
+
+        assert!(request_is_authorized(
+            Some(token),
+            false,
+            &empty,
+            Some("foo=1&token=s3cret-token")
+        ));
+        assert!(!request_is_authorized(
+            Some(token),
+            false,
+            &empty,
+            Some("token=wrong")
+        ));
+    }
+
+    #[test]
+    fn no_auth_mode_allows_unauthenticated_requests() {
+        assert!(request_is_authorized(
+            Some("s3cret-token"),
+            true,
+            &HeaderMap::new(),
+            None
+        ));
+        assert!(request_is_authorized(None, false, &HeaderMap::new(), None));
+    }
+
+    #[test]
+    fn health_and_root_are_public_get_routes() {
+        assert!(is_public_request(&Method::GET, "/"));
+        assert!(is_public_request(&Method::GET, "/health"));
+        assert!(!is_public_request(&Method::POST, "/health"));
+        assert!(!is_public_request(&Method::GET, "/mcp"));
+    }
+
+    #[test]
+    fn health_reports_live_policy_and_sse_session_count() {
+        let directory = TestDir::new();
+        let state = test_state(directory.path());
+        let payload = health_payload(&state);
+        assert_eq!(payload["read_only"], false);
+        assert_eq!(
+            payload["workspace"],
+            json!(directory.path().to_string_lossy())
+        );
+        assert_eq!(payload["active_sse_sessions"], json!(0));
+
+        let (_id, _tx, _rx, guard) = attach_sse(&state, None).expect("open session");
+        assert_eq!(health_payload(&state)["active_sse_sessions"], json!(1));
+        drop(guard);
+        assert_eq!(health_payload(&state)["active_sse_sessions"], json!(0));
+    }
+
+    #[test]
+    fn constant_time_comparison_matches_only_equal_bytes() {
+        assert!(constant_time_eq(b"same", b"same"));
+        assert!(!constant_time_eq(b"same", b"diff"));
+        assert!(!constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn load_or_create_token_persists_across_calls() {
+        let dir = TestDir::new();
+        let token_path = dir.path().join("nested").join(".mcp_token");
+        let first = load_or_create_token(&token_path).expect("create token");
+        assert!(!first.is_empty());
+        let second = load_or_create_token(&token_path).expect("reload token");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn with_mcp_suffix_always_appends_once() {
+        assert_eq!(with_mcp_suffix("MateBook16"), "MateBook16-mcp");
+        assert_eq!(with_mcp_suffix("matebook16-mcp"), "matebook16-mcp");
+        assert_eq!(with_mcp_suffix("MateBook16-MCP"), "MateBook16-MCP");
+    }
+
+    #[tokio::test]
+    async fn start_node_serves_health_updates_read_only_and_shuts_down_cleanly() {
+        let events = Arc::new(Mutex::new(Vec::<NodeEvent>::new()));
+        let callback_events = Arc::clone(&events);
+        let callback: EventCallback = Arc::new(move |event| {
+            callback_events.lock().expect("event mutex").push(event);
+        });
+
+        let config = NodeConfig {
+            port: 0,
+            no_auth: true,
+            ..NodeConfig::default()
+        };
+        let handle = start_node(config, Some(callback))
+            .await
+            .expect("start embedded node");
+        let addr = handle.local_addr();
+        assert_ne!(addr.port(), 0);
+
+        {
+            let events = events.lock().expect("event mutex");
+            assert!(events.iter().any(|event| matches!(
+                event,
+                NodeEvent::Listening {
+                    addr: listening_addr,
+                    auth_mode,
+                    ..
+                } if *listening_addr == addr && auth_mode == "no-auth"
+            )));
+        }
+
+        let client = reqwest::Client::new();
+        let health_url = format!("http://{addr}/health");
+        let health: Value = client
+            .get(&health_url)
+            .send()
+            .await
+            .expect("health request")
+            .json()
+            .await
+            .expect("health response");
+        assert_eq!(health["read_only"], json!(false));
+
+        handle.set_read_only(true);
+        let health: Value = client
+            .get(&health_url)
+            .send()
+            .await
+            .expect("health request after read-only update")
+            .json()
+            .await
+            .expect("health response after read-only update");
+        assert_eq!(health["read_only"], json!(true));
+
+        handle.shutdown().await.expect("shutdown embedded node");
+        let events = events.lock().expect("event mutex");
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, NodeEvent::Stopped)));
+    }
+}

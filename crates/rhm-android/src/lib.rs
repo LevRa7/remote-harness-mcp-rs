@@ -1,0 +1,284 @@
+//! UniFFI bridge that exposes the embedded `rhm-node` server to Android.
+//!
+//! Kotlin registers an [`AndroidEventListener`] for lifecycle events and, when
+//! the app holds the required permissions, an [`AndroidDeviceBridge`] that is
+//! installed into the process-wide `rhm-core` device registry.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use rhm_core::device_bridge::{clear_device_bridge, register_device_bridge, DeviceBridge};
+use rhm_node::server::{EventCallback, NodeConfig, NodeEvent, NodeHandle};
+use serde_json::Value;
+use tokio::runtime::Runtime;
+
+uniffi::setup_scaffolding!();
+
+/// Configuration for one Android-hosted `rhm-node` instance.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AndroidNodeConfig {
+    pub host: String,
+    pub port: u16,
+    pub workspace: Option<String>,
+    pub read_only: bool,
+    pub no_shell: bool,
+    pub token: Option<String>,
+    pub no_auth: bool,
+    pub server_name: Option<String>,
+    pub funnel: bool,
+    pub cloudflare: bool,
+    pub token_file: String,
+    pub state_dir: Option<String>,
+}
+
+/// Lifecycle events forwarded to Kotlin.
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum AndroidNodeEvent {
+    Listening {
+        addr: String,
+        server_name: String,
+        auth_mode: String,
+        bearer_token: Option<String>,
+    },
+    CloudflareReady {
+        url: String,
+        mcp_url: String,
+        edge: String,
+    },
+    TailscaleStarting {
+        hostname: String,
+        port: u16,
+    },
+    TailscaleState {
+        state: String,
+    },
+    TailscaleAuthUrl {
+        url: String,
+    },
+    TailscaleReady {
+        url: String,
+        mcp_url: String,
+    },
+    TailscaleError {
+        message: String,
+    },
+    Stopped,
+}
+
+/// Errors returned across the UniFFI boundary.
+#[derive(Debug, uniffi::Error)]
+pub enum AndroidNodeError {
+    Failed { message: String },
+}
+
+impl AndroidNodeError {
+    fn new(message: impl Into<String>) -> Self {
+        Self::Failed {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for AndroidNodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed { message } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for AndroidNodeError {}
+
+impl From<NodeEvent> for AndroidNodeEvent {
+    fn from(event: NodeEvent) -> Self {
+        match event {
+            NodeEvent::Listening {
+                addr,
+                server_name,
+                auth_mode,
+                bearer_token,
+            } => Self::Listening {
+                addr: addr.to_string(),
+                server_name,
+                auth_mode,
+                bearer_token,
+            },
+            NodeEvent::CloudflareReady { url, mcp_url, edge } => {
+                Self::CloudflareReady { url, mcp_url, edge }
+            }
+            NodeEvent::TailscaleStarting { hostname, port } => {
+                Self::TailscaleStarting { hostname, port }
+            }
+            NodeEvent::TailscaleState { state } => Self::TailscaleState { state },
+            NodeEvent::TailscaleAuthUrl { url } => Self::TailscaleAuthUrl { url },
+            NodeEvent::TailscaleReady { url, mcp_url } => Self::TailscaleReady { url, mcp_url },
+            NodeEvent::TailscaleError { message } => Self::TailscaleError { message },
+            NodeEvent::Stopped => Self::Stopped,
+        }
+    }
+}
+
+/// Callback implemented by Kotlin to observe node lifecycle events.
+#[uniffi::export(callback_interface)]
+pub trait AndroidEventListener: Send + Sync {
+    fn on_event(&self, event: AndroidNodeEvent);
+}
+
+/// Callback implemented by Kotlin to service native device tools.
+#[uniffi::export(callback_interface)]
+pub trait AndroidDeviceBridge: Send + Sync {
+    fn device_info(&self, args_json: String) -> Result<String, AndroidNodeError>;
+
+    fn device_control(&self, args_json: String) -> Result<String, AndroidNodeError>;
+
+    fn device_capture(&self, args_json: String) -> Result<String, AndroidNodeError>;
+
+    fn device_messages(&self, args_json: String) -> Result<String, AndroidNodeError>;
+}
+
+/// Adapts the Kotlin [`AndroidDeviceBridge`] to the `rhm-core` bridge trait.
+struct KotlinDeviceBridgeAdapter(Arc<dyn AndroidDeviceBridge>);
+
+impl KotlinDeviceBridgeAdapter {
+    fn dispatch(
+        &self,
+        call: impl FnOnce(&dyn AndroidDeviceBridge, String) -> Result<String, AndroidNodeError>,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let args_json = serde_json::to_string(args)
+            .map_err(|error| format!("failed to encode device bridge arguments: {error}"))?;
+        let response = call(self.0.as_ref(), args_json)
+            .map_err(|error| format!("Android device bridge call failed: {error}"))?;
+        serde_json::from_str(&response)
+            .map_err(|error| format!("Android device bridge returned invalid JSON: {error}"))
+    }
+}
+
+impl DeviceBridge for KotlinDeviceBridgeAdapter {
+    fn device_info(&self, args: &Value) -> Result<Value, String> {
+        self.dispatch(|bridge, args_json| bridge.device_info(args_json), args)
+    }
+
+    fn device_control(&self, args: &Value) -> Result<Value, String> {
+        self.dispatch(|bridge, args_json| bridge.device_control(args_json), args)
+    }
+
+    fn device_capture(&self, args: &Value) -> Result<Value, String> {
+        self.dispatch(|bridge, args_json| bridge.device_capture(args_json), args)
+    }
+
+    fn device_messages(&self, args: &Value) -> Result<Value, String> {
+        self.dispatch(|bridge, args_json| bridge.device_messages(args_json), args)
+    }
+}
+
+fn make_event_callback(listener: Box<dyn AndroidEventListener>) -> EventCallback {
+    let listener: Arc<dyn AndroidEventListener> = Arc::from(listener);
+    Arc::new(move |event: NodeEvent| {
+        listener.on_event(AndroidNodeEvent::from(event));
+    })
+}
+
+fn lock_handle(handle: &Mutex<Option<NodeHandle>>) -> MutexGuard<'_, Option<NodeHandle>> {
+    handle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Owns the tokio runtime and the running node handle for one Android app.
+#[derive(uniffi::Object)]
+pub struct RhmAndroidRuntime {
+    rt: Runtime,
+    handle: Mutex<Option<NodeHandle>>,
+}
+
+#[uniffi::export]
+impl RhmAndroidRuntime {
+    #[uniffi::constructor]
+    pub fn new() -> Result<Arc<Self>, AndroidNodeError> {
+        let rt = Runtime::new()
+            .map_err(|error| AndroidNodeError::new(format!("failed to create runtime: {error}")))?;
+        Ok(Arc::new(Self {
+            rt,
+            handle: Mutex::new(None),
+        }))
+    }
+
+    pub fn start(
+        &self,
+        config: AndroidNodeConfig,
+        listener: Option<Box<dyn AndroidEventListener>>,
+        device_bridge: Option<Box<dyn AndroidDeviceBridge>>,
+    ) -> Result<String, AndroidNodeError> {
+        if lock_handle(&self.handle).is_some() {
+            return Err(AndroidNodeError::new("rhm-node is already running"));
+        }
+
+        let bridge_registered = device_bridge.is_some();
+        if let Some(bridge) = device_bridge {
+            let bridge: Arc<dyn AndroidDeviceBridge> = Arc::from(bridge);
+            register_device_bridge(Arc::new(KotlinDeviceBridgeAdapter(bridge)));
+        }
+
+        let callback = listener.map(make_event_callback);
+        let node_config = NodeConfig {
+            host: config.host,
+            port: config.port,
+            workspace: config.workspace.map(PathBuf::from),
+            read_only: config.read_only,
+            write_roots: Vec::new(),
+            no_shell: config.no_shell,
+            token: config.token,
+            no_auth: config.no_auth,
+            server_name: config.server_name,
+            funnel: config.funnel,
+            cloudflare: config.cloudflare,
+            token_file: PathBuf::from(config.token_file),
+            state_dir: config.state_dir.map(PathBuf::from),
+        };
+
+        match self
+            .rt
+            .block_on(rhm_node::server::start_node(node_config, callback))
+        {
+            Ok(node) => {
+                let addr = node.local_addr().to_string();
+                *lock_handle(&self.handle) = Some(node);
+                tracing::info!(%addr, "rhm-node started from Android");
+                Ok(addr)
+            }
+            Err(error) => {
+                if bridge_registered {
+                    clear_device_bridge();
+                }
+                Err(AndroidNodeError::new(format!(
+                    "failed to start rhm-node: {error:#}"
+                )))
+            }
+        }
+    }
+
+    pub fn stop(&self) -> Result<(), AndroidNodeError> {
+        let handle = lock_handle(&self.handle).take();
+        let mut result: Result<(), AndroidNodeError> = Ok(());
+        if let Some(handle) = handle {
+            result = self.rt.block_on(handle.shutdown()).map_err(|error| {
+                AndroidNodeError::new(format!("failed to stop rhm-node: {error:#}"))
+            });
+        }
+        clear_device_bridge();
+        result
+    }
+
+    pub fn set_read_only(&self, read_only: bool) {
+        if let Some(handle) = lock_handle(&self.handle).as_ref() {
+            handle.set_read_only(read_only);
+        } else {
+            tracing::warn!("set_read_only called while rhm-node is not running");
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        lock_handle(&self.handle).is_some()
+    }
+}
