@@ -104,45 +104,47 @@ impl std::fmt::Display for AndroidNodeError {
 
 impl std::error::Error for AndroidNodeError {}
 
-impl From<NodeEvent> for AndroidNodeEvent {
-    fn from(event: NodeEvent) -> Self {
-        match event {
-            NodeEvent::Listening {
-                addr,
-                server_name,
-                auth_mode,
-                bearer_token,
-            } => Self::Listening {
-                addr: addr.to_string(),
-                server_name,
-                auth_mode,
-                bearer_token,
-            },
-            NodeEvent::CloudflareReady { url, mcp_url, edge } => {
-                Self::CloudflareReady { url, mcp_url, edge }
-            }
-            NodeEvent::TailscaleStarting { hostname, port } => {
-                Self::TailscaleStarting { hostname, port }
-            }
-            NodeEvent::TailscaleState { state } => Self::TailscaleState { state },
-            NodeEvent::TailscaleAuthUrl { url } => Self::TailscaleAuthUrl { url },
-            NodeEvent::TailscaleReady { url, mcp_url } => Self::TailscaleReady { url, mcp_url },
-            NodeEvent::TailscaleError { message } => Self::TailscaleError { message },
-            NodeEvent::ToolCall {
-                tool,
-                args_summary,
-                result_summary,
-                ok,
-                elapsed_ms,
-            } => Self::ToolCall {
-                tool,
-                args_summary,
-                result_summary,
-                ok,
-                elapsed_ms,
-            },
-            NodeEvent::Stopped => Self::Stopped,
+fn try_into_android_event(event: NodeEvent) -> Option<AndroidNodeEvent> {
+    match event {
+        NodeEvent::Listening {
+            addr,
+            server_name,
+            auth_mode,
+            bearer_token,
+        } => Some(AndroidNodeEvent::Listening {
+            addr: addr.to_string(),
+            server_name,
+            auth_mode,
+            bearer_token,
+        }),
+        NodeEvent::CloudflareReady { url, mcp_url, edge } => {
+            Some(AndroidNodeEvent::CloudflareReady { url, mcp_url, edge })
         }
+        NodeEvent::TailscaleStarting { hostname, port } => {
+            Some(AndroidNodeEvent::TailscaleStarting { hostname, port })
+        }
+        NodeEvent::TailscaleState { state } => Some(AndroidNodeEvent::TailscaleState { state }),
+        NodeEvent::TailscaleAuthUrl { url } => Some(AndroidNodeEvent::TailscaleAuthUrl { url }),
+        NodeEvent::TailscaleReady { url, mcp_url } => {
+            Some(AndroidNodeEvent::TailscaleReady { url, mcp_url })
+        }
+        NodeEvent::TailscaleError { message } => Some(AndroidNodeEvent::TailscaleError { message }),
+        NodeEvent::ToolCallStarted { .. } => None,
+        NodeEvent::ToolCall {
+            tool,
+            args_summary,
+            result_summary,
+            ok,
+            elapsed_ms,
+            ..
+        } => Some(AndroidNodeEvent::ToolCall {
+            tool,
+            args_summary,
+            result_summary,
+            ok,
+            elapsed_ms,
+        }),
+        NodeEvent::Stopped => Some(AndroidNodeEvent::Stopped),
     }
 }
 
@@ -203,7 +205,9 @@ impl DeviceBridge for KotlinDeviceBridgeAdapter {
 fn make_event_callback(listener: Box<dyn AndroidEventListener>) -> EventCallback {
     let listener: Arc<dyn AndroidEventListener> = Arc::from(listener);
     Arc::new(move |event: NodeEvent| {
-        listener.on_event(AndroidNodeEvent::from(event));
+        if let Some(android_event) = try_into_android_event(event) {
+            listener.on_event(android_event);
+        }
     })
 }
 

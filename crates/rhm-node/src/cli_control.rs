@@ -480,7 +480,8 @@ async fn run_orchestrator_command(
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
                 println!("Orchestrator: {}", if enabled { "ON" } else { "OFF" });
-                if let Some(max_parallel) = result.get("max_parallel_runs").and_then(Value::as_u64) {
+                if let Some(max_parallel) = result.get("max_parallel_runs").and_then(Value::as_u64)
+                {
                     println!("Max parallel:  {max_parallel}");
                 }
                 println!("CLI harnesses: {cli_count}");

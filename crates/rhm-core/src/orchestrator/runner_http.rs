@@ -34,7 +34,7 @@ pub(crate) fn redact_all_secrets(
         .map(str::trim)
         .filter(|v| v.len() >= 6)
         .collect();
-    secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()));
+    secrets.sort_unstable_by_key(|a| std::cmp::Reverse(a.len()));
     for secret in secrets {
         out = out.replace(secret, "<redacted>");
     }
@@ -691,13 +691,12 @@ fn run_decisions_request(
         }
     };
 
-    let decision_path = if is_opencode_url(base_url)
-        || base_url.to_ascii_lowercase().contains("typesafe.ai")
-    {
-        "/systemone"
-    } else {
-        "/decisions"
-    };
+    let decision_path =
+        if is_opencode_url(base_url) || base_url.to_ascii_lowercase().contains("typesafe.ai") {
+            "/systemone"
+        } else {
+            "/decisions"
+        };
     let url = format!("{base_url}{decision_path}");
     let mut http_req = client.post(&url).json(decision_body);
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
@@ -810,7 +809,10 @@ mod tests {
     #[test]
     fn extra_headers_and_session_id_interpolation() {
         let mut extra = BTreeMap::new();
-        extra.insert("X-Trace-Session".to_string(), "trace-{{session_id}}".to_string());
+        extra.insert(
+            "X-Trace-Session".to_string(),
+            "trace-{{session_id}}".to_string(),
+        );
         extra.insert("X-App-Name".to_string(), "rhm-test".to_string());
         extra.insert("X-Custom-Token".to_string(), "super-secret-val".to_string());
 
@@ -898,11 +900,15 @@ mod tests {
 
         // Named decision model (`*-decision*`) with state + questions routes to /decisions.
         let gemini_route = prepare_decision_request("gemini-decision-1", &prompt);
-        assert!(matches!(gemini_route, DecisionRoute::Decisions(ref v) if v["model"] == "gemini-decision-1"));
+        assert!(
+            matches!(gemini_route, DecisionRoute::Decisions(ref v) if v["model"] == "gemini-decision-1")
+        );
 
         // Any model with state + questions JSON prompt routes to /decisions.
         let generic_route = prepare_decision_request("custom-model", &prompt);
-        assert!(matches!(generic_route, DecisionRoute::Decisions(ref v) if v["model"] == "custom-model"));
+        assert!(
+            matches!(generic_route, DecisionRoute::Decisions(ref v) if v["model"] == "custom-model")
+        );
 
         // Decision model without state + questions JSON yields an explicit error.
         let bad_route = prepare_decision_request("jev-1.14", "plain text prompt");
@@ -916,11 +922,15 @@ mod tests {
     #[test]
     fn redact_all_secrets_redacts_api_key_and_extra_header_values() {
         let mut extra = BTreeMap::new();
-        extra.insert("X-Custom-Token".to_string(), "tok_secret_987654".to_string());
+        extra.insert(
+            "X-Custom-Token".to_string(),
+            "tok_secret_987654".to_string(),
+        );
         extra.insert("X-Short".to_string(), "short".to_string());
         extra.insert("X-Empty".to_string(), "   ".to_string());
 
-        let msg = "HTTP 401 for key sk-live-abcdef123456 with header tok_secret_987654 and tag short";
+        let msg =
+            "HTTP 401 for key sk-live-abcdef123456 with header tok_secret_987654 and tag short";
         let redacted = redact_all_secrets(msg, Some("sk-live-abcdef123456"), &extra);
 
         assert!(!redacted.contains("sk-live-abcdef123456"));

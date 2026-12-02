@@ -1457,9 +1457,9 @@ fn optional_str_vec(args: &Value, key: &str) -> Result<Option<Vec<String>>, Stri
 fn optional_role(args: &Value, key: &str) -> Result<Option<AgentRole>, String> {
     match args.get(key) {
         None => Ok(None),
-        Some(Value::String(s)) => AgentRole::parse(s)
-            .map(Some)
-            .ok_or_else(|| format!("invalid role '{s}'; expected fast, coding, review, or reasoning")),
+        Some(Value::String(s)) => AgentRole::parse(s).map(Some).ok_or_else(|| {
+            format!("invalid role '{s}'; expected fast, coding, review, or reasoning")
+        }),
         Some(_) => Err(format!("{key} must be a string")),
     }
 }
@@ -1480,7 +1480,9 @@ fn optional_string_map(
             }
             Ok(Some(out))
         }
-        Some(_) => Err(format!("{key} must be an object mapping strings to strings")),
+        Some(_) => Err(format!(
+            "{key} must be an object mapping strings to strings"
+        )),
     }
 }
 
@@ -2473,7 +2475,9 @@ mod tests {
             .err()
             .expect("agy should reject per-task read_only=true");
         assert!(
-            err_agy_task.contains("task requested read_only=true, but CLI harness 'agy' has no read-only sandbox"),
+            err_agy_task.contains(
+                "task requested read_only=true, but CLI harness 'agy' has no read-only sandbox"
+            ),
             "unexpected error: {err_agy_task}"
         );
 
@@ -2488,11 +2492,14 @@ mod tests {
             .err()
             .expect("agy should be blocked in server read-only mode");
         assert!(
-            err_agy_srv.contains("server is in read-only mode; mutating CLI harness 'agy' is blocked"),
+            err_agy_srv
+                .contains("server is in read-only mode; mutating CLI harness 'agy' is blocked"),
             "unexpected error: {err_agy_srv}"
         );
         assert!(resolve_dispatch_target(&cfg, &ro_policy, &make_spec(Some("dsh"), false)).is_ok());
-        assert!(resolve_dispatch_target(&cfg, &ro_policy, &make_spec(Some("codex"), false)).is_ok());
+        assert!(
+            resolve_dispatch_target(&cfg, &ro_policy, &make_spec(Some("codex"), false)).is_ok()
+        );
 
         // !allow_shell still blocks dsh and codex even with read_only=true.
         assert!(
@@ -2531,14 +2538,21 @@ mod tests {
         };
 
         // `get` works initially (even when OFF) and in read-only mode.
-        let initial = rt.handle_config(&rw_policy, &json!({ "action": "get" })).unwrap();
+        let initial = rt
+            .handle_config(&rw_policy, &json!({ "action": "get" }))
+            .unwrap();
         assert_eq!(initial["enabled"], false);
         assert_eq!(initial["state_revision"], 1);
-        assert!(rt.handle_config(&ro_policy, &json!({ "action": "get" })).is_ok());
+        assert!(rt
+            .handle_config(&ro_policy, &json!({ "action": "get" }))
+            .is_ok());
 
         // `set_enabled` toggles ON and bumps revision.
         let enabled = rt
-            .handle_config(&rw_policy, &json!({ "action": "set_enabled", "enabled": true }))
+            .handle_config(
+                &rw_policy,
+                &json!({ "action": "set_enabled", "enabled": true }),
+            )
             .unwrap();
         assert_eq!(enabled["enabled"], true);
         assert!(enabled["state_revision"].as_u64().unwrap() > 1);
@@ -2557,7 +2571,10 @@ mod tests {
             .unwrap();
         assert_eq!(updated["max_parallel_runs"], 6);
         assert_eq!(updated["default_timeout_sec"], 240);
-        assert_eq!(updated["custom_instructions"], "Prefer fast models for scans.");
+        assert_eq!(
+            updated["custom_instructions"],
+            "Prefer fast models for scans."
+        );
 
         let cleared = rt
             .handle_config(
@@ -2595,7 +2612,10 @@ mod tests {
         assert_eq!(harnesses[0]["enabled"], false);
         assert_eq!(harnesses[0]["role"], "review");
         assert_eq!(harnesses[0]["mutates_workspace"], false);
-        assert_eq!(harnesses[0]["allowed_models"], json!(["model-a", "model-b"]));
+        assert_eq!(
+            harnesses[0]["allowed_models"],
+            json!(["model-a", "model-b"])
+        );
 
         // `update_harness` enables it and updates default_model.
         let updated_h = rt

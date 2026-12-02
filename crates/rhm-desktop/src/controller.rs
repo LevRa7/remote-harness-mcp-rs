@@ -966,7 +966,10 @@ impl NodeController {
                         lock(&self.runtime).last_orch_revision = snap.state_revision;
                         self.push_log(
                             "ORCH",
-                            format!("Max parallel subagent runs set to {}", snap.max_parallel_runs),
+                            format!(
+                                "Max parallel subagent runs set to {}",
+                                snap.max_parallel_runs
+                            ),
                         );
                     }
                     Err(err) => {

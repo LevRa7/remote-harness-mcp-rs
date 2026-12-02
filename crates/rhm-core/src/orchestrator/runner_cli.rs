@@ -753,7 +753,11 @@ fn extract_cli_output(kind: CliHarnessKind, raw: &str) -> String {
 mod tests {
     use super::*;
 
-    fn test_harness(kind: CliHarnessKind, command: &str, args_template: Vec<String>) -> CliHarnessConfig {
+    fn test_harness(
+        kind: CliHarnessKind,
+        command: &str,
+        args_template: Vec<String>,
+    ) -> CliHarnessConfig {
         CliHarnessConfig {
             id: "test".to_string(),
             name: "Test".to_string(),
@@ -887,7 +891,9 @@ mod tests {
             .any(|(k, v)| k == "ELECTRON_NO_ATTACH_CONSOLE" && v == "1"));
         assert_eq!(
             inv.args.first().map(String::as_str),
-            Some(r"D:\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js")
+            Some(
+                r"D:\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js"
+            )
         );
 
         let h_gui_missing_asar = test_harness(
@@ -902,8 +908,14 @@ mod tests {
         let h_native = test_harness(CliHarnessKind::Dsh, "dsh", Vec::new());
         let inv_native = build_cli_invocation(&h_native, "hi", None, Path::new("."), true)
             .expect("native dsh should build");
-        assert!(!inv_native.env.iter().any(|(k, _)| k == "ELECTRON_RUN_AS_NODE"));
-        assert_eq!(inv_native.args.first().map(String::as_str), Some("--profile"));
+        assert!(!inv_native
+            .env
+            .iter()
+            .any(|(k, _)| k == "ELECTRON_RUN_AS_NODE"));
+        assert_eq!(
+            inv_native.args.first().map(String::as_str),
+            Some("--profile")
+        );
     }
 
     #[test]
@@ -917,14 +929,9 @@ mod tests {
         assert!(!inv_omp.args.contains(&"--no-pty".to_string()));
 
         let copilot = test_harness(CliHarnessKind::Copilot, "copilot", Vec::new());
-        let inv_copilot = build_cli_invocation(
-            &copilot,
-            "hi",
-            Some("gpt-5.1-codex"),
-            Path::new("."),
-            false,
-        )
-        .expect("copilot should build");
+        let inv_copilot =
+            build_cli_invocation(&copilot, "hi", Some("gpt-5.1-codex"), Path::new("."), false)
+                .expect("copilot should build");
         assert!(inv_copilot.args.contains(&"--no-auto-update".to_string()));
     }
 }

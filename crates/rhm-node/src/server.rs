@@ -1198,9 +1198,7 @@ fn sse_stream(
 }
 
 fn sse_response(state: &AppState, endpoint_path: &str, preferred: Option<String>) -> Response {
-    let Some(stream_guard) =
-        SseStreamGuard::acquire(Arc::clone(&state.active_sse_streams))
-    else {
+    let Some(stream_guard) = SseStreamGuard::acquire(Arc::clone(&state.active_sse_streams)) else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "error": "too many active SSE streams" })),
@@ -1351,6 +1349,7 @@ fn cached_tools_list_payload() -> Value {
     payload
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_tool_call(
     state: &AppState,
     id: Option<Value>,
@@ -1627,7 +1626,7 @@ fn redact_secret_patterns(s: &str) -> String {
 
     while idx < s.len() {
         let ch = s[idx..].chars().next().expect("index is a char boundary");
-        let at_boundary = prev.map_or(true, |prev| !prev.is_ascii_alphanumeric());
+        let at_boundary = prev.is_none_or(|prev| !prev.is_ascii_alphanumeric());
         let mut matched = None;
 
         if at_boundary {
@@ -1638,9 +1637,7 @@ fn redact_secret_patterns(s: &str) -> String {
                 let token_start = idx + prefix.len();
                 let token_len: usize = s[token_start..]
                     .chars()
-                    .take_while(|c| {
-                        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
-                    })
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
                     .map(char::len_utf8)
                     .sum();
                 if token_len >= 12 {
@@ -1704,8 +1701,8 @@ fn format_tool_args_full(args: &Value) -> String {
         Value::Object(map) if map.is_empty() => String::new(),
         _ => {
             let redacted = redact_sensitive_json(args);
-            let formatted = serde_json::to_string_pretty(&redacted)
-                .unwrap_or_else(|_| redacted.to_string());
+            let formatted =
+                serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| redacted.to_string());
             cap_full_log_text(formatted)
         }
     }
@@ -1716,8 +1713,8 @@ fn format_tool_result_full(result: &Result<Value, String>) -> String {
         Err(e) => cap_full_log_text(redact_secret_patterns(e)),
         Ok(v) => {
             let redacted = redact_sensitive_json(v);
-            let formatted = serde_json::to_string_pretty(&redacted)
-                .unwrap_or_else(|_| redacted.to_string());
+            let formatted =
+                serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| redacted.to_string());
             cap_full_log_text(formatted)
         }
     }
@@ -3277,7 +3274,10 @@ mod tests {
             assert!(is_sensitive_arg_key(key), "expected sensitive key: {key}");
         }
         for key in ["path", "command", "model", "user"] {
-            assert!(!is_sensitive_arg_key(key), "unexpected sensitive key: {key}");
+            assert!(
+                !is_sensitive_arg_key(key),
+                "unexpected sensitive key: {key}"
+            );
         }
     }
 
@@ -3335,7 +3335,7 @@ mod tests {
         assert_eq!(redacted["path"], json!("crates/rhm-node/src/server.rs"));
 
         let err_full = format_tool_result_full(&Err(
-            "request failed for sk-abcdefghijklmnop1234".to_string(),
+            "request failed for sk-abcdefghijklmnop1234".to_string()
         ));
         assert_eq!(err_full, "request failed for sk-...[REDACTED]");
     }

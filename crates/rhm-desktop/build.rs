@@ -28,6 +28,7 @@ fn main() {
         res.set_icon(icon_path)
             .set("ProductName", "Remote Harness MCP")
             .set("FileDescription", "Remote Harness MCP Desktop Launcher");
-        res.compile().expect("failed to compile Windows icon resource");
+        res.compile()
+            .expect("failed to compile Windows icon resource");
     }
 }

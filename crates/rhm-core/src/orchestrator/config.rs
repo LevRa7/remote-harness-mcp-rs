@@ -253,7 +253,10 @@ impl fmt::Debug for ApiEndpointConfig {
             .field("name", &self.name)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .field("extra_headers", &sanitize_extra_headers(&self.extra_headers))
+            .field(
+                "extra_headers",
+                &sanitize_extra_headers(&self.extra_headers),
+            )
             .field("enabled", &self.enabled)
             .field("discovered_models", &self.discovered_models)
             .field("allowed_models", &self.allowed_models)

@@ -227,7 +227,7 @@ fn compute_logo_cutout_modules(n: usize) -> usize {
     if m < 5 {
         m = 5;
     }
-    if m % 2 == 0 {
+    if m.is_multiple_of(2) {
         if (m + 1) * (m + 1) <= max_area {
             m += 1;
         } else {

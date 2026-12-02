@@ -377,12 +377,7 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         }
         _ => Err(format!("unknown tool: {name}")),
     };
-    inject_orchestrator_hint_if_needed(
-        name,
-        result,
-        orchestrator::is_enabled(),
-        subagent_depth(),
-    )
+    inject_orchestrator_hint_if_needed(name, result, orchestrator::is_enabled(), subagent_depth())
 }
 
 fn is_git_in_path() -> bool {
@@ -913,9 +908,15 @@ mod tests {
         }
 
         for (name, base) in [
-            ("list_dir", "List directory entries (defaults to workspace)."),
+            (
+                "list_dir",
+                "List directory entries (defaults to workspace).",
+            ),
             ("read_file", "Read numbered UTF-8 text lines from a file."),
-            ("batch_read", "Run up to 16 read-only tool calls in one call."),
+            (
+                "batch_read",
+                "Run up to 16 read-only tool calls in one call.",
+            ),
             ("orchestrator_dispatch", "Dispatch subagent tasks."),
         ] {
             assert_eq!(orchestrator_tool_description(name, base, false), base);
@@ -932,53 +933,38 @@ mod tests {
             "bash_exec",
             "run_job",
         ] {
-            let injected = inject_orchestrator_hint_if_needed(
-                name,
-                Ok(json!({ "ok": true })),
-                true,
-                0,
-            )
-            .unwrap();
+            let injected =
+                inject_orchestrator_hint_if_needed(name, Ok(json!({ "ok": true })), true, 0)
+                    .unwrap();
             assert_eq!(injected["ok"], true);
             assert_eq!(injected["_orchestrator_hint"], ORCHESTRATOR_TOOL_HINT);
 
-            let disabled = inject_orchestrator_hint_if_needed(
-                name,
-                Ok(json!({ "ok": true })),
-                false,
-                0,
-            )
-            .unwrap();
+            let disabled =
+                inject_orchestrator_hint_if_needed(name, Ok(json!({ "ok": true })), false, 0)
+                    .unwrap();
             assert!(disabled.get("_orchestrator_hint").is_none());
 
-            let nested = inject_orchestrator_hint_if_needed(
-                name,
-                Ok(json!({ "ok": true })),
-                true,
-                1,
-            )
-            .unwrap();
+            let nested =
+                inject_orchestrator_hint_if_needed(name, Ok(json!({ "ok": true })), true, 1)
+                    .unwrap();
             assert!(nested.get("_orchestrator_hint").is_none());
         }
 
-        for non_direct in ["read_file", "list_dir", "batch_read", "orchestrator_dispatch"] {
-            let untouched = inject_orchestrator_hint_if_needed(
-                non_direct,
-                Ok(json!({ "ok": true })),
-                true,
-                0,
-            )
-            .unwrap();
+        for non_direct in [
+            "read_file",
+            "list_dir",
+            "batch_read",
+            "orchestrator_dispatch",
+        ] {
+            let untouched =
+                inject_orchestrator_hint_if_needed(non_direct, Ok(json!({ "ok": true })), true, 0)
+                    .unwrap();
             assert!(untouched.get("_orchestrator_hint").is_none());
         }
 
-        let non_object = inject_orchestrator_hint_if_needed(
-            "write_file",
-            Ok(json!(["plain"])),
-            true,
-            0,
-        )
-        .unwrap();
+        let non_object =
+            inject_orchestrator_hint_if_needed("write_file", Ok(json!(["plain"])), true, 0)
+                .unwrap();
         assert_eq!(non_object, json!(["plain"]));
 
         let err = inject_orchestrator_hint_if_needed(
