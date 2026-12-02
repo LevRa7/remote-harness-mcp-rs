@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Terminal
@@ -213,6 +214,17 @@ private fun DashboardScreen(
     val isRunning = state.status == NodeStatus.RUNNING || state.status == NodeStatus.STARTING
     var portInput by rememberSaveable(state.port) { mutableStateOf(state.port.toString()) }
     var nameInput by rememberSaveable(state.serverName) { mutableStateOf(state.serverName) }
+    var showQrDialog by rememberSaveable { mutableStateOf(false) }
+
+    if (showQrDialog) {
+        val displayUrl = state.mcpEndpoint ?: state.localUrl?.let { "$it/mcp" } ?: "http://127.0.0.1:${state.port}/mcp"
+        QrShareDialog(
+            mcpUrl = displayUrl,
+            clientConfigJson = state.buildClientConfigJson(),
+            onCopy = onCopy,
+            onDismiss = { showQrDialog = false },
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -327,6 +339,14 @@ private fun DashboardScreen(
                                 Spacer(Modifier.width(6.dp))
                                 Text("JSON")
                             }
+                            OutlinedButton(
+                                onClick = { showQrDialog = true },
+                                modifier = Modifier.weight(0.9f),
+                            ) {
+                                Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("QR")
+                            }
                             if (!state.bearerToken.isNullOrBlank()) {
                                 OutlinedButton(
                                     onClick = { onCopy("Bearer Token", state.bearerToken) },
@@ -403,6 +423,14 @@ private fun DashboardScreen(
                     subtitle = "Block file writes, edits, and mutating commands",
                     checked = state.readOnly,
                     onCheckedChange = { RhmEngineBridge.setReadOnly(it) },
+                )
+                HorizontalDivider()
+                ToggleRow(
+                    title = "Pause Node",
+                    subtitle = "Keep node reachable for status/control only",
+                    checked = state.paused,
+                    enabled = isRunning,
+                    onCheckedChange = { RhmEngineBridge.setPaused(it) },
                 )
                 HorizontalDivider()
                 ToggleRow(

@@ -525,18 +525,19 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
 
     private fun clipboardGetAction(): JSONObject {
         return try {
-            val clipboardManager =
-                appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    ?: return errorObject("clipboard service unavailable")
-            val clip = clipboardManager.primaryClip
-            if (clip == null || clip.itemCount == 0) {
-                return errorObject("clipboard is empty or unavailable")
+            withClipboardOnMainLooper { clipboardManager ->
+                val clip = clipboardManager.primaryClip
+                if (clip == null || clip.itemCount == 0) {
+                    return@withClipboardOnMainLooper errorObject(
+                        "clipboard is empty or unavailable"
+                    )
+                }
+                val item = clip.getItemAt(0)
+                val text = item.coerceToText(appContext)?.toString()
+                    ?: item.text?.toString()
+                    ?: ""
+                okObject().put("action", "clipboard_get").put("text", text)
             }
-            val item = clip.getItemAt(0)
-            val text = item.coerceToText(appContext)?.toString()
-                ?: item.text?.toString()
-                ?: ""
-            okObject().put("action", "clipboard_get").put("text", text)
         } catch (error: Exception) {
             errorObject(error.describe())
         }
@@ -544,17 +545,60 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
 
     private fun clipboardSetAction(args: JSONObject): JSONObject {
         return try {
-            val clipboardManager =
-                appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    ?: return errorObject("clipboard service unavailable")
-            val text = args.optString("text", "")
-            clipboardManager.setPrimaryClip(
-                ClipData.newPlainText("rhm_device_clipboard", text)
-            )
-            okObject().put("action", "clipboard_set").put("length", text.length)
+            withClipboardOnMainLooper { clipboardManager ->
+                val text = args.optString("text", "")
+                clipboardManager.setPrimaryClip(
+                    ClipData.newPlainText("rhm_device_clipboard", text)
+                )
+                okObject().put("action", "clipboard_set").put("length", text.length)
+            }
         } catch (error: Exception) {
             errorObject(error.describe())
         }
+    }
+
+    /**
+     * Runs [block] with a [ClipboardManager] on the Android main looper.
+     *
+     * Native calls normally arrive on Rust Tokio worker threads, which have no
+     * prepared [Looper]. Clipboard operations must run on the main thread, so
+     * marshal them there and wait briefly for the result. Calls that already
+     * run on the main thread execute inline to avoid a deadlock.
+     */
+    private fun withClipboardOnMainLooper(
+        block: (ClipboardManager) -> JSONObject
+    ): JSONObject {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            val latch = CountDownLatch(1)
+            var result: JSONObject? = null
+            val posted = Handler(Looper.getMainLooper()).post {
+                try {
+                    val clipboardManager =
+                        appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    result = if (clipboardManager == null) {
+                        errorObject("clipboard service unavailable")
+                    } else {
+                        block(clipboardManager)
+                    }
+                } catch (error: Throwable) {
+                    result = errorObject(error.describe())
+                } finally {
+                    latch.countDown()
+                }
+            }
+            if (!posted) {
+                return errorObject("unable to schedule clipboard access on main looper")
+            }
+            if (!latch.await(CLIPBOARD_LOOPER_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                return errorObject("clipboard access timed out waiting for main looper")
+            }
+            return result ?: errorObject("clipboard access failed on main looper")
+        }
+
+        val clipboardManager =
+            appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return errorObject("clipboard service unavailable")
+        return block(clipboardManager)
     }
 
     private fun toastAction(args: JSONObject): JSONObject {
@@ -1003,5 +1047,6 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
         const val ALERT_CHANNEL_ID = "rhm_device_alerts"
         const val DEFAULT_NOTIFICATION_ID = 4202
         const val TTS_INIT_TIMEOUT_MS = 4_000L
+        const val CLIPBOARD_LOOPER_TIMEOUT_MS = 3_000L
     }
 }

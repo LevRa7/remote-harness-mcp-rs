@@ -75,8 +75,10 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
-    // Required by UniFFI Kotlin bindings for librhm_node.so
+    // Required by UniFFI Kotlin bindings for librhm_android.so
     implementation("net.java.dev.jna:jna:5.15.0@aar")
+    // Lightweight QR matrix generator for MCP URL / client config sharing
+    implementation("com.google.zxing:core:3.5.3")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

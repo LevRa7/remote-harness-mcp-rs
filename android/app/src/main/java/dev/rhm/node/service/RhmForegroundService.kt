@@ -50,6 +50,12 @@ class RhmForegroundService : Service() {
                 updateNotification()
                 return START_STICKY
             }
+            ACTION_TOGGLE_PAUSE -> {
+                val next = !RhmEngineBridge.state.value.paused
+                RhmEngineBridge.setPaused(next)
+                updateNotification()
+                return START_STICKY
+            }
             else -> {
                 acquireLocks()
                 startForeground(NOTIFICATION_ID, buildNotification())
@@ -154,6 +160,12 @@ class RhmForegroundService : Service() {
             Intent(this, RhmForegroundService::class.java).setAction(ACTION_TOGGLE_READ_ONLY),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val pauseIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, RhmForegroundService::class.java).setAction(ACTION_TOGGLE_PAUSE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
 
         val subtitle = when (state.status) {
             NodeStatus.RUNNING -> state.publicUrl ?: state.localUrl ?: "Listening on :${state.port}"
@@ -161,7 +173,10 @@ class RhmForegroundService : Service() {
             NodeStatus.ERROR -> state.lastError ?: "Error"
             NodeStatus.STOPPED -> "Stopped"
         }
-        val modeTag = if (state.readOnly) "Read-Only" else "Full"
+        val modeTag = buildString {
+            append(if (state.readOnly) "Read-Only" else "Full")
+            if (state.paused) append(" • Paused")
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
@@ -174,6 +189,11 @@ class RhmForegroundService : Service() {
                 if (state.readOnly) "Allow Writes" else "Read-Only",
                 roIntent
             )
+            .addAction(
+                0,
+                if (state.paused) "Resume" else "Pause",
+                pauseIntent
+            )
             .addAction(0, "Stop", stopIntent)
             .build()
     }
@@ -184,6 +204,7 @@ class RhmForegroundService : Service() {
         const val ACTION_START = "dev.rhm.node.action.START"
         const val ACTION_STOP = "dev.rhm.node.action.STOP"
         const val ACTION_TOGGLE_READ_ONLY = "dev.rhm.node.action.TOGGLE_READ_ONLY"
+        const val ACTION_TOGGLE_PAUSE = "dev.rhm.node.action.TOGGLE_PAUSE"
 
         fun startService(context: Context) {
             val intent = Intent(context, RhmForegroundService::class.java).setAction(ACTION_START)

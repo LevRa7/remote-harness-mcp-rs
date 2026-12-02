@@ -8,6 +8,14 @@ license = "MIT"
 name = "rhm_android"
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+bindgen-cli = ["uniffi/cli"]
+
 [dependencies]
 rhm-core = { path = "../rhm-core" }
 rhm-node = { path = "../rhm-node", default-features = false }

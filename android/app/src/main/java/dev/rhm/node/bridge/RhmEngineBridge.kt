@@ -35,6 +35,7 @@ data class NodeUiState(
     val port: Int = 18096,
     val serverName: String = defaultAndroidServerName(),
     val readOnly: Boolean = false,
+    val paused: Boolean = false,
     val noAuth: Boolean = false,
     val allowDeviceActions: Boolean = true,
     val allowPim: Boolean = false,
@@ -123,6 +124,11 @@ object RhmEngineBridge {
         _state.update { it.copy(readOnly = enabled) }
         appendLog("INFO", "Policy updated: read_only=$enabled")
         // Phase 6.1b-core hook: call nativeHandle?.setReadOnly(enabled)
+    }
+
+    fun setPaused(paused: Boolean) {
+        _state.update { it.copy(paused = paused) }
+        appendLog("INFO", if (paused) "Node paused (control/status only)" else "Node resumed")
     }
 
     fun setNoAuth(enabled: Boolean) {
