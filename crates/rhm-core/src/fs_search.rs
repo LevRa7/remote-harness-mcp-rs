@@ -4,13 +4,16 @@
 //! [`SKIP_DIRS_DEFAULT`] are pruned before descent, a hard wall-clock budget is
 //! enforced on every traversal, and grep skips binary/oversized files.
 
+#[cfg(test)]
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use globset::{GlobBuilder, GlobMatcher};
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use ignore::WalkState;
 use serde_json::{json, Value};
 
 use crate::policy::NodePolicy;
@@ -34,9 +37,6 @@ pub const GREP_MAX_LIMIT: usize = 1_000;
 pub const GREP_MAX_CONTEXT: usize = 20;
 /// Files larger than this are skipped by `grep_search` (2 MiB).
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-
-/// Bytes read from the head of a file to decide whether it is binary.
-const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 
 /// Directories pruned before descending unless `include_ignored=true`.
 pub const SKIP_DIRS_DEFAULT: &[&str] = &[
@@ -487,9 +487,11 @@ struct GrepState {
 
 struct GrepSink<'a> {
     path: &'a Path,
-    state: &'a mut GrepState,
-    limit: usize,
+    local_matches: Vec<RawMatch>,
+    remaining_limit: usize,
     last_line: u64,
+    saw_binary: bool,
+    hit_limit: bool,
 }
 
 impl GrepSink<'_> {
@@ -500,8 +502,8 @@ impl GrepSink<'_> {
         if line != 0 && line <= self.last_line {
             return Ok(true);
         }
-        if self.state.matches.len() >= self.limit {
-            self.state.truncated = true;
+        if self.local_matches.len() >= self.remaining_limit {
+            self.hit_limit = true;
             return Ok(false);
         }
         if line != 0 {
@@ -510,7 +512,7 @@ impl GrepSink<'_> {
         let text = String::from_utf8_lossy(bytes)
             .trim_end_matches(['\n', '\r'])
             .to_string();
-        self.state.matches.push(RawMatch {
+        self.local_matches.push(RawMatch {
             path: self.path.to_path_buf(),
             line,
             text,
@@ -539,19 +541,10 @@ impl Sink for GrepSink<'_> {
         _searcher: &Searcher,
         _binary_byte_offset: u64,
     ) -> Result<bool, Self::Error> {
-        // Stop searching this file without failing the whole grep run.
+        // Discard any matches collected before the NUL byte and stop scanning this file.
+        self.saw_binary = true;
+        self.local_matches.clear();
         Ok(false)
-    }
-}
-
-fn looks_binary(path: &Path) -> bool {
-    let Ok(mut file) = fs::File::open(path) else {
-        return true;
-    };
-    let mut head = [0u8; BINARY_SNIFF_BYTES];
-    match file.read(&mut head) {
-        Ok(read) => head[..read].contains(&0),
-        Err(_) => true,
     }
 }
 
@@ -610,56 +603,112 @@ pub fn grep_search(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         .build(&pattern_text)
         .map_err(|error| format!("invalid regular expression: {error}"))?;
 
-    let mut searcher = SearcherBuilder::new()
-        .line_number(true)
-        .before_context(context_lines)
-        .after_context(context_lines)
-        .binary_detection(BinaryDetection::quit(0))
-        .build();
+    let shared_state = Mutex::new(GrepState::default());
+    let match_count = AtomicUsize::new(0);
+    let stop_now = AtomicBool::new(false);
+    let partial_flag = AtomicBool::new(false);
+    let threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(2, 8);
 
-    let mut state = GrepState::default();
-    let mut partial = false;
+    let mut walker_builder = build_walker(&base, include_ignored, max_depth);
+    walker_builder.threads(threads);
+    walker_builder.build_parallel().run(|| {
+        let mut searcher = SearcherBuilder::new()
+            .line_number(true)
+            .before_context(context_lines)
+            .after_context(context_lines)
+            .binary_detection(BinaryDetection::quit(0))
+            .build();
+        let matcher = &matcher;
+        let base_ref = &base;
+        let glob_filter = &glob_filter;
+        let shared_state = &shared_state;
+        let match_count = &match_count;
+        let stop_now = &stop_now;
+        let partial_flag = &partial_flag;
 
-    for entry in build_walker(&base, include_ignored, max_depth).build() {
-        if Instant::now() >= deadline {
-            partial = true;
-            break;
-        }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        if let Some(filter) = &glob_filter {
-            if !filter.is_match(&base, path) {
-                continue;
+        Box::new(move |entry| {
+            if stop_now.load(Ordering::Relaxed) {
+                return WalkState::Quit;
             }
-        }
-        let skip = fs::metadata(path)
-            .map(|metadata| metadata.len() > DEFAULT_MAX_FILE_BYTES)
-            .unwrap_or(true);
-        if skip || looks_binary(path) {
-            continue;
-        }
-
-        let search_result = {
-            let sink = GrepSink {
-                path,
-                state: &mut state,
-                limit,
-                last_line: 0,
+            if Instant::now() >= deadline {
+                partial_flag.store(true, Ordering::Relaxed);
+                stop_now.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
             };
-            searcher.search_path(&matcher, path, sink)
-        };
-        if search_result.is_err() {
-            continue;
-        }
-        if state.truncated {
-            break;
-        }
-    }
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                return WalkState::Continue;
+            }
+            let path = entry.path();
+            if let Some(filter) = glob_filter {
+                if !filter.is_match(base_ref, path) {
+                    return WalkState::Continue;
+                }
+            }
+            let skip = entry
+                .metadata()
+                .map(|metadata| metadata.len() > DEFAULT_MAX_FILE_BYTES)
+                .unwrap_or(true);
+            if skip {
+                return WalkState::Continue;
+            }
+
+            let already = match_count.load(Ordering::Relaxed);
+            if already >= limit {
+                if let Ok(mut guard) = shared_state.lock() {
+                    guard.truncated = true;
+                }
+                stop_now.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let remaining = limit.saturating_sub(already);
+
+            let mut sink = GrepSink {
+                path,
+                local_matches: Vec::new(),
+                remaining_limit: remaining,
+                last_line: 0,
+                saw_binary: false,
+                hit_limit: false,
+            };
+            if searcher.search_path(matcher, path, &mut sink).is_err() || sink.saw_binary {
+                return WalkState::Continue;
+            }
+            if !sink.local_matches.is_empty() || sink.hit_limit {
+                if let Ok(mut guard) = shared_state.lock() {
+                    let space = limit.saturating_sub(guard.matches.len());
+                    if sink.local_matches.len() > space {
+                        guard
+                            .matches
+                            .extend(sink.local_matches.into_iter().take(space));
+                        guard.truncated = true;
+                    } else {
+                        guard.matches.extend(sink.local_matches);
+                        if sink.hit_limit {
+                            guard.truncated = true;
+                        }
+                    }
+                    let new_len = guard.matches.len();
+                    match_count.store(new_len, Ordering::Relaxed);
+                    if guard.truncated {
+                        stop_now.store(true, Ordering::Relaxed);
+                        return WalkState::Quit;
+                    }
+                }
+            }
+            WalkState::Continue
+        })
+    });
+
+    let mut state = shared_state
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let partial = partial_flag.load(Ordering::Relaxed);
 
     // Display compact paths relative to the workspace when the search root
     // lives inside it (matching the Python reference), otherwise relative to

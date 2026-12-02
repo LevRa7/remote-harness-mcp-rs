@@ -1221,7 +1221,11 @@ fn dispatch_rpc(
             )
         }
         "ping" => JsonRpcResponse::ok(id, json!({})),
-        "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tools::list_tools() })),
+        "tools/list" => {
+            static CACHED_TOOLS_LIST: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+            let payload = CACHED_TOOLS_LIST.get_or_init(|| json!({ "tools": tools::list_tools() }));
+            JsonRpcResponse::ok(id, payload.clone())
+        }
         "tools/call" => {
             state.tool_calls.fetch_add(1, Ordering::Relaxed);
             let name = params
