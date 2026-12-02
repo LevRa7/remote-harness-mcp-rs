@@ -10,19 +10,30 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.ImageFormat
 import android.hardware.Sensor
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureFailure
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.location.Location
 import android.location.LocationManager
 import android.media.AudioManager
+import android.media.ImageReader
+import android.media.MediaRecorder
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.StatFs
 import android.os.VibrationEffect
@@ -31,18 +42,25 @@ import android.os.VibratorManager
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.ContactsContract.CommonDataKinds.Phone
+import android.provider.Settings
 import android.provider.Telephony
 import android.speech.tts.TextToSpeech
+import android.telephony.SmsManager
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToLong
 
 /**
@@ -63,6 +81,20 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
     private var ttsReady: Boolean = false
 
     private val ttsLock = Any()
+    private val cameraLock = Any()
+    private val micLock = Any()
+
+    private val micScheduler: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "rhm-mic-timer").apply { isDaemon = true }
+        }
+
+    private var mediaRecorder: MediaRecorder? = null
+    private var micRecordingActive: Boolean = false
+    private var micRecordingPath: String? = null
+    private var micRecordingStartedAt: Long = 0L
+    private var micRecordingMaxSeconds: Int = 0
+    private var micAutoStopFuture: ScheduledFuture<*>? = null
 
     // ------------------------------------------------------------------
     // device_info
@@ -420,10 +452,12 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
                 "vibrate" -> vibrateAction(args)
                 "volume_get" -> volumeAction(args, setVolume = false)
                 "volume" -> volumeAction(args, setVolume = true)
+                "brightness" -> brightnessAction(args)
                 "clipboard_get" -> clipboardGetAction()
                 "clipboard_set" -> clipboardSetAction(args)
                 "toast" -> toastAction(args)
                 "notify" -> notifyAction(args)
+                "notify_list" -> notifyListAction()
                 "tts_speak" -> ttsSpeakAction(args)
                 else -> errorObject("unsupported action: $action")
             }
@@ -523,13 +557,86 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
         }
     }
 
+    private fun brightnessAction(args: JSONObject): JSONObject {
+        return try {
+            val rawValue = if (args.has("value") && !args.isNull("value")) {
+                args.opt("value")
+            } else {
+                null
+            }
+            val rawText = rawValue?.toString()?.trim().orEmpty()
+            if (rawValue == null || rawText.isEmpty()) {
+                val current = Settings.System.getInt(
+                    appContext.contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS,
+                    -1
+                )
+                val percent = if (current in 0..255) {
+                    ((current / 255.0) * 100.0).roundToLong().toInt()
+                } else {
+                    -1
+                }
+                return okObject()
+                    .put("action", "brightness")
+                    .put("value", current)
+                    .put("percent", percent)
+                    .put("max", 255)
+            }
+
+            if (!Settings.System.canWrite(appContext)) {
+                return errorObject(
+                    "permission denied: WRITE_SETTINGS not granted (enable Modify system settings for this app)"
+                )
+            }
+
+            val brightness = if (rawText.endsWith("%")) {
+                val pct = rawText.removeSuffix("%").trim().toDoubleOrNull()
+                    ?: return errorObject("invalid brightness percentage: $rawText")
+                ((pct.coerceIn(0.0, 100.0) / 100.0) * 255.0).roundToLong().toInt().coerceIn(0, 255)
+            } else {
+                val num = when (rawValue) {
+                    is Number -> rawValue.toDouble()
+                    else -> rawText.toDoubleOrNull()
+                } ?: return errorObject("invalid brightness value: $rawText")
+                num.roundToLong().toInt().coerceIn(0, 255)
+            }
+
+            Settings.System.putInt(
+                appContext.contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+            )
+            Settings.System.putInt(
+                appContext.contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS,
+                brightness
+            )
+            val percent = ((brightness / 255.0) * 100.0).roundToLong().toInt()
+            okObject()
+                .put("action", "brightness")
+                .put("value", brightness)
+                .put("percent", percent)
+                .put("max", 255)
+        } catch (error: Exception) {
+            errorObject(error.describe())
+        }
+    }
+
     private fun clipboardGetAction(): JSONObject {
         return try {
             withClipboardOnMainLooper { clipboardManager ->
                 val clip = clipboardManager.primaryClip
-                if (clip == null || clip.itemCount == 0) {
-                    return@withClipboardOnMainLooper errorObject(
+                if (clip == null) {
+                    val reason = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        "clipboard unavailable: primaryClip is null (Android 10+ blocks background clipboard reads when the app is not in the foreground, or the clipboard is empty)"
+                    } else {
                         "clipboard is empty or unavailable"
+                    }
+                    return@withClipboardOnMainLooper errorObject(reason)
+                }
+                if (clip.itemCount == 0) {
+                    return@withClipboardOnMainLooper errorObject(
+                        "clipboard is empty"
                     )
                 }
                 val item = clip.getItemAt(0)
@@ -646,6 +753,38 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
         }
     }
 
+    private fun notifyListAction(): JSONObject {
+        return try {
+            val notificationManager =
+                appContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return errorObject("notification service unavailable")
+
+            val notifications = JSONArray()
+            for (sbn in notificationManager.activeNotifications) {
+                val extras = sbn.notification?.extras
+                val title = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: ""
+                val text = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+                    ?: extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+                    ?: ""
+                notifications.put(
+                    JSONObject()
+                        .put("id", sbn.id)
+                        .put("tag", sbn.tag ?: JSONObject.NULL)
+                        .put("title", title)
+                        .put("text", text)
+                        .put("post_time", sbn.postTime)
+                )
+            }
+            okObject()
+                .put("action", "notify_list")
+                .put("scope", "app_notifications")
+                .put("count", notifications.length())
+                .put("notifications", notifications)
+        } catch (error: Exception) {
+            errorObject(error.describe())
+        }
+    }
+
     private fun ensureAlertChannel(notificationManager: NotificationManager) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         if (notificationManager.getNotificationChannel(ALERT_CHANNEL_ID) != null) return
@@ -719,12 +858,416 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
 
             val result = when (action) {
                 "camera_list" -> camerasSection()
+                "camera_photo" -> cameraPhotoAction(args)
+                "mic_record_start" -> micRecordStartAction(args)
+                "mic_record_stop" -> micRecordStopAction()
+                "mic_record_status" -> micRecordStatusAction()
                 "location" -> locationSection()
                 else -> unavailable("capture action not available in this build: $action")
             }
             result.toString()
         } catch (error: Exception) {
             errorResult(error)
+        }
+    }
+
+    private fun cameraPhotoAction(args: JSONObject): JSONObject {
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            return JSONObject()
+                .put("available", false)
+                .put("error", "permission denied: CAMERA permission not granted")
+        }
+
+        synchronized(cameraLock) {
+            val cameraManager =
+                appContext.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+                    ?: return unavailable("camera service unavailable")
+
+            val cameraIds = try {
+                cameraManager.cameraIdList
+            } catch (error: Exception) {
+                return unavailable(error.describe())
+            }
+            if (cameraIds.isEmpty()) {
+                return unavailable("no cameras available")
+            }
+
+            val requestedId = args.optString("camera_id", "").trim()
+            val cameraId = if (requestedId.isNotEmpty()) {
+                if (requestedId !in cameraIds) {
+                    return unavailable("camera_id not found: $requestedId")
+                }
+                requestedId
+            } else {
+                cameraIds.firstOrNull { id ->
+                    try {
+                        cameraManager.getCameraCharacteristics(id)
+                            .get(CameraCharacteristics.LENS_FACING) ==
+                            CameraCharacteristics.LENS_FACING_BACK
+                    } catch (_: Exception) {
+                        false
+                    }
+                } ?: if ("0" in cameraIds) "0" else cameraIds.first()
+            }
+
+            val characteristics = try {
+                cameraManager.getCameraCharacteristics(cameraId)
+            } catch (error: Exception) {
+                return unavailable(error.describe())
+            }
+            val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?: return unavailable("camera stream configuration map unavailable")
+            val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)
+            if (jpegSizes.isNullOrEmpty()) {
+                return unavailable("camera does not support JPEG output")
+            }
+            val chosenSize = jpegSizes
+                .filter { it.width.toLong() * it.height.toLong() <= MAX_PHOTO_PIXELS }
+                .maxByOrNull { it.width.toLong() * it.height.toLong() }
+                ?: jpegSizes.minByOrNull { it.width.toLong() * it.height.toLong() }
+                ?: return unavailable("no valid JPEG output size found")
+
+            val handlerThread = HandlerThread("rhm-camera2-capture").apply { start() }
+            val handler = Handler(handlerThread.looper)
+            val imageReader = ImageReader.newInstance(
+                chosenSize.width,
+                chosenSize.height,
+                ImageFormat.JPEG,
+                2
+            )
+
+            val latch = CountDownLatch(1)
+            val completed = AtomicBoolean(false)
+            var capturedBytes: ByteArray? = null
+            var capturedWidth = chosenSize.width
+            var capturedHeight = chosenSize.height
+            var captureError: String? = null
+            var openedCamera: CameraDevice? = null
+            var activeSession: CameraCaptureSession? = null
+
+            fun finishWithError(message: String) {
+                if (completed.compareAndSet(false, true)) {
+                    captureError = message
+                    latch.countDown()
+                }
+            }
+
+            imageReader.setOnImageAvailableListener({ reader ->
+                try {
+                    val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    image.use { img ->
+                        val buffer = img.planes[0].buffer
+                        val bytes = ByteArray(buffer.remaining())
+                        buffer.get(bytes)
+                        if (completed.compareAndSet(false, true)) {
+                            capturedBytes = bytes
+                            capturedWidth = img.width
+                            capturedHeight = img.height
+                            latch.countDown()
+                        }
+                    }
+                } catch (error: Exception) {
+                    finishWithError("failed to read captured image: ${error.describe()}")
+                }
+            }, handler)
+
+            val stateCallback = object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    openedCamera = camera
+                    try {
+                        val sessionCallback = object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(session: CameraCaptureSession) {
+                                activeSession = session
+                                try {
+                                    val builder = camera.createCaptureRequest(
+                                        CameraDevice.TEMPLATE_STILL_CAPTURE
+                                    ).apply {
+                                        addTarget(imageReader.surface)
+                                        set(
+                                            CaptureRequest.CONTROL_MODE,
+                                            CaptureRequest.CONTROL_MODE_AUTO
+                                        )
+                                        set(
+                                            CaptureRequest.CONTROL_AF_MODE,
+                                            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                                        )
+                                        set(
+                                            CaptureRequest.CONTROL_AE_MODE,
+                                            CaptureRequest.CONTROL_AE_MODE_ON
+                                        )
+                                        set(CaptureRequest.JPEG_QUALITY, 90.toByte())
+                                        characteristics.get(
+                                            CameraCharacteristics.SENSOR_ORIENTATION
+                                        )?.let { orientation ->
+                                            set(CaptureRequest.JPEG_ORIENTATION, orientation)
+                                        }
+                                    }
+                                    session.capture(
+                                        builder.build(),
+                                        object : CameraCaptureSession.CaptureCallback() {
+                                            override fun onCaptureFailed(
+                                                session: CameraCaptureSession,
+                                                request: CaptureRequest,
+                                                failure: CaptureFailure
+                                            ) {
+                                                finishWithError(
+                                                    "camera capture failed (reason=${failure.reason})"
+                                                )
+                                            }
+                                        },
+                                        handler
+                                    )
+                                } catch (error: Exception) {
+                                    finishWithError("camera capture request failed: ${error.describe()}")
+                                }
+                            }
+
+                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                finishWithError("camera capture session configuration failed")
+                            }
+                        }
+
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            val sessionConfig = SessionConfiguration(
+                                SessionConfiguration.SESSION_REGULAR,
+                                listOf(OutputConfiguration(imageReader.surface)),
+                                { command -> handler.post(command) },
+                                sessionCallback
+                            )
+                            camera.createCaptureSession(sessionConfig)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            camera.createCaptureSession(
+                                listOf(imageReader.surface),
+                                sessionCallback,
+                                handler
+                            )
+                        }
+                    } catch (error: Exception) {
+                        finishWithError("failed to create camera session: ${error.describe()}")
+                    }
+                }
+
+                override fun onDisconnected(camera: CameraDevice) {
+                    camera.close()
+                    finishWithError("camera disconnected during capture")
+                }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    camera.close()
+                    finishWithError("camera device error (code=$error)")
+                }
+            }
+
+            return try {
+                cameraManager.openCamera(cameraId, stateCallback, handler)
+                val finished = latch.await(CAMERA_CAPTURE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                val bytes = capturedBytes
+                if (!finished || bytes == null) {
+                    unavailable(
+                        captureError ?: "camera capture timed out after ${CAMERA_CAPTURE_TIMEOUT_MS / 1000}s"
+                    )
+                } else {
+                    val outFile = File(
+                        appContext.cacheDir,
+                        "rhm_photo_${System.currentTimeMillis()}.jpg"
+                    )
+                    outFile.writeBytes(bytes)
+                    JSONObject()
+                        .put("available", true)
+                        .put("source", SOURCE_ANDROID_SDK)
+                        .put("action", "camera_photo")
+                        .put("path", outFile.absolutePath)
+                        .put("size_bytes", outFile.length())
+                        .put("width", capturedWidth)
+                        .put("height", capturedHeight)
+                        .put("camera_id", cameraId)
+                }
+            } catch (_: SecurityException) {
+                JSONObject()
+                    .put("available", false)
+                    .put("error", "permission denied: CAMERA permission not granted")
+            } catch (error: Exception) {
+                unavailable(error.describe())
+            } finally {
+                try {
+                    activeSession?.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    openedCamera?.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    imageReader.close()
+                } catch (_: Exception) {
+                }
+                handlerThread.quitSafely()
+            }
+        }
+    }
+
+    private fun micRecordStartAction(args: JSONObject): JSONObject {
+        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            return JSONObject()
+                .put("available", false)
+                .put("error", "permission denied: RECORD_AUDIO permission not granted")
+        }
+
+        val maxSeconds = args.optInt("seconds", DEFAULT_MIC_SECONDS)
+            .coerceIn(1, MAX_MIC_SECONDS)
+
+        synchronized(micLock) {
+            if (micRecordingActive) {
+                return JSONObject()
+                    .put("available", false)
+                    .put("error", "microphone recording is already active")
+                    .put("active", true)
+                    .put("path", micRecordingPath ?: JSONObject.NULL)
+                    .put("started_at", micRecordingStartedAt)
+                    .put("max_seconds", micRecordingMaxSeconds)
+            }
+
+            val outFile = File(
+                appContext.cacheDir,
+                "rhm_audio_${System.currentTimeMillis()}.m4a"
+            )
+            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                MediaRecorder(appContext)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaRecorder()
+            }
+
+            return try {
+                recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+                recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                recorder.setAudioSamplingRate(44_100)
+                recorder.setAudioEncodingBitRate(128_000)
+                recorder.setOutputFile(outFile.absolutePath)
+                recorder.prepare()
+                recorder.start()
+
+                val startedAt = System.currentTimeMillis()
+                mediaRecorder = recorder
+                micRecordingActive = true
+                micRecordingPath = outFile.absolutePath
+                micRecordingStartedAt = startedAt
+                micRecordingMaxSeconds = maxSeconds
+
+                val targetPath = outFile.absolutePath
+                micAutoStopFuture?.cancel(false)
+                micAutoStopFuture = micScheduler.schedule({
+                    synchronized(micLock) {
+                        if (micRecordingActive && micRecordingPath == targetPath) {
+                            stopRecorderLocked()
+                        }
+                    }
+                }, maxSeconds.toLong(), TimeUnit.SECONDS)
+
+                JSONObject()
+                    .put("available", true)
+                    .put("source", SOURCE_ANDROID_SDK)
+                    .put("action", "mic_record_start")
+                    .put("active", true)
+                    .put("path", outFile.absolutePath)
+                    .put("started_at", startedAt)
+                    .put("max_seconds", maxSeconds)
+            } catch (_: SecurityException) {
+                releaseRecorderQuietly(recorder)
+                outFile.delete()
+                JSONObject()
+                    .put("available", false)
+                    .put("error", "permission denied: RECORD_AUDIO permission not granted")
+            } catch (error: Exception) {
+                releaseRecorderQuietly(recorder)
+                outFile.delete()
+                unavailable("failed to start microphone recording: ${error.describe()}")
+            }
+        }
+    }
+
+    private fun micRecordStopAction(): JSONObject {
+        synchronized(micLock) {
+            val wasActive = micRecordingActive
+            val path = micRecordingPath
+            val startedAt = micRecordingStartedAt
+            val maxSeconds = micRecordingMaxSeconds
+
+            if (wasActive) {
+                stopRecorderLocked()
+            }
+
+            val sizeBytes = path?.let { File(it).takeIf(File::exists)?.length() } ?: 0L
+            val durationMs = if (wasActive && startedAt > 0L) {
+                (System.currentTimeMillis() - startedAt).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+
+            return JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("action", "mic_record_stop")
+                .put("active", false)
+                .put("stopped", wasActive)
+                .put("path", path ?: JSONObject.NULL)
+                .put("size_bytes", sizeBytes)
+                .put("started_at", if (startedAt > 0L) startedAt else JSONObject.NULL)
+                .put("max_seconds", maxSeconds)
+                .put("duration_ms", durationMs)
+        }
+    }
+
+    private fun micRecordStatusAction(): JSONObject {
+        synchronized(micLock) {
+            val path = micRecordingPath
+            val sizeBytes = path?.let { File(it).takeIf(File::exists)?.length() } ?: 0L
+            val elapsedSeconds = if (micRecordingActive && micRecordingStartedAt > 0L) {
+                ((System.currentTimeMillis() - micRecordingStartedAt) / 1000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            return JSONObject()
+                .put("available", true)
+                .put("source", SOURCE_ANDROID_SDK)
+                .put("action", "mic_record_status")
+                .put("active", micRecordingActive)
+                .put("path", path ?: JSONObject.NULL)
+                .put(
+                    "started_at",
+                    if (micRecordingStartedAt > 0L) micRecordingStartedAt else JSONObject.NULL
+                )
+                .put("max_seconds", micRecordingMaxSeconds)
+                .put("elapsed_seconds", elapsedSeconds)
+                .put("size_bytes", sizeBytes)
+        }
+    }
+
+    private fun stopRecorderLocked() {
+        micAutoStopFuture?.cancel(false)
+        micAutoStopFuture = null
+        val recorder = mediaRecorder
+        mediaRecorder = null
+        micRecordingActive = false
+        if (recorder != null) {
+            try {
+                recorder.stop()
+            } catch (_: RuntimeException) {
+            }
+            releaseRecorderQuietly(recorder)
+        }
+    }
+
+    private fun releaseRecorderQuietly(recorder: MediaRecorder) {
+        try {
+            recorder.reset()
+        } catch (_: Exception) {
+        }
+        try {
+            recorder.release()
+        } catch (_: Exception) {
         }
     }
 
@@ -799,8 +1342,10 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
 
             val permission = when (action) {
                 "sms_list" -> Manifest.permission.READ_SMS
+                "sms_send" -> Manifest.permission.SEND_SMS
                 "call_log" -> Manifest.permission.READ_CALL_LOG
                 "contacts" -> Manifest.permission.READ_CONTACTS
+                "call" -> Manifest.permission.CALL_PHONE
                 else -> return errorObject("unsupported action: $action").toString()
             }
 
@@ -810,17 +1355,79 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
                 ).toString()
             }
 
-            val limit = args.optInt("limit", 10).coerceIn(1, 50)
-            val query = args.optString("query", "").trim().takeIf { it.isNotEmpty() }
+            when (action) {
+                "sms_send" -> smsSendAction(args).toString()
+                "call" -> callAction(args).toString()
+                else -> {
+                    val limit = args.optInt("limit", 10).coerceIn(1, 50)
+                    val query = args.optString("query", "").trim().takeIf { it.isNotEmpty() }
 
-            val items = when (action) {
-                "sms_list" -> querySms(limit, query)
-                "call_log" -> queryCallLog(limit, query)
-                else -> queryContacts(limit, query)
+                    val items = when (action) {
+                        "sms_list" -> querySms(limit, query)
+                        "call_log" -> queryCallLog(limit, query)
+                        else -> queryContacts(limit, query)
+                    }
+                    items.toString()
+                }
             }
-            items.toString()
         } catch (error: Exception) {
             errorResult(error)
+        }
+    }
+
+    private fun smsSendAction(args: JSONObject): JSONObject {
+        return try {
+            val number = args.optString("number", "").trim()
+            val text = args.optString("text", "")
+            if (number.isEmpty()) {
+                return errorObject("number is required")
+            }
+            if (text.isBlank()) {
+                return errorObject("text is required")
+            }
+
+            val smsManager = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                appContext.getSystemService(SmsManager::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                SmsManager.getDefault()
+            } ?: return errorObject("SMS service unavailable")
+
+            val parts = smsManager.divideMessage(text)
+            if (parts.size > 1) {
+                smsManager.sendMultipartTextMessage(number, null, parts, null, null)
+            } else {
+                smsManager.sendTextMessage(number, null, text, null, null)
+            }
+            okObject()
+                .put("action", "sms_send")
+                .put("number", number)
+                .put("parts", parts.size)
+                .put("length", text.length)
+        } catch (_: SecurityException) {
+            errorObject("permission denied: SEND_SMS permission not granted")
+        } catch (error: Exception) {
+            errorObject(error.describe())
+        }
+    }
+
+    private fun callAction(args: JSONObject): JSONObject {
+        return try {
+            val number = args.optString("number", "").trim()
+            if (number.isEmpty()) {
+                return errorObject("number is required")
+            }
+            val intent = Intent(Intent.ACTION_CALL, Uri.parse("tel:$number")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            appContext.startActivity(intent)
+            okObject()
+                .put("action", "call")
+                .put("number", number)
+        } catch (_: SecurityException) {
+            errorObject("permission denied: CALL_PHONE permission not granted")
+        } catch (error: Exception) {
+            errorObject(error.describe())
         }
     }
 
@@ -1048,5 +1655,9 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
         const val DEFAULT_NOTIFICATION_ID = 4202
         const val TTS_INIT_TIMEOUT_MS = 4_000L
         const val CLIPBOARD_LOOPER_TIMEOUT_MS = 3_000L
+        const val CAMERA_CAPTURE_TIMEOUT_MS = 10_000L
+        const val MAX_PHOTO_PIXELS = 2_500_000L
+        const val DEFAULT_MIC_SECONDS = 10
+        const val MAX_MIC_SECONDS = 120
     }
 }

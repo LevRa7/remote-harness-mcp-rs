@@ -73,6 +73,7 @@ const SKIP_DIRS: &[&str] = &[
 
 /// Tracks a background refresh started through the tool entry point.
 static BACKGROUND_RUNNING: AtomicBool = AtomicBool::new(false);
+static WRITE_PROBE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Serializes tests that temporarily set `MESH_FS_INDEX_DB` (shared by the
 /// `fs_search` and `fs_tools` test modules too).
@@ -136,6 +137,10 @@ pub fn fs_index_tool_definitions() -> Vec<ToolDefinition> {
 // ---------------------------------------------------------------------------
 
 /// Resolve the index database path, honouring `MESH_FS_INDEX_DB`.
+///
+/// Falls back to [`std::env::temp_dir`] when the resolved base directory is not
+/// writable (for example on Android when `HOME` is unset or points to a
+/// read-only location).
 pub fn default_db_path() -> PathBuf {
     if let Some(value) = std::env::var_os(FS_INDEX_DB_ENV) {
         let trimmed = value.to_string_lossy();
@@ -145,9 +150,37 @@ pub fn default_db_path() -> PathBuf {
         }
     }
 
-    user_config_dir()
+    let primary_dir = user_config_dir().join("remote-harness-mcp");
+    if is_dir_writable(&primary_dir) {
+        return primary_dir.join("file_index.db");
+    }
+
+    std::env::temp_dir()
         .join("remote-harness-mcp")
         .join("file_index.db")
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(
+        ".rhm-write-probe-{}-{}",
+        std::process::id(),
+        WRITE_PROBE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+    ));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn user_config_dir() -> PathBuf {
@@ -169,7 +202,11 @@ fn user_config_dir() -> PathBuf {
         return PathBuf::from(home).join(".config");
     }
 
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        return PathBuf::from(xdg_data);
+    }
+
+    std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
 }
 
 // ---------------------------------------------------------------------------

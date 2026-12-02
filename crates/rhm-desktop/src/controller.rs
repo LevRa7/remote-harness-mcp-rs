@@ -442,6 +442,19 @@ impl NodeController {
                 }
                 self.push_log("ERROR", format!("Tailscale Funnel error: {message}"));
             }
+            NodeEvent::ToolCall {
+                tool,
+                args_summary,
+                result_summary,
+                ok,
+                elapsed_ms,
+            } => {
+                let level = if ok { "MCP" } else { "ERROR" };
+                self.push_log(
+                    level,
+                    format!("{tool}({args_summary}) [{elapsed_ms}ms] -> {result_summary}"),
+                );
+            }
             NodeEvent::Stopped => {
                 {
                     let mut view = lock(&self.runtime);

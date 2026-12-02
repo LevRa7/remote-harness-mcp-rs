@@ -296,12 +296,25 @@ object RhmEngineBridge {
         val tsFunnelBin = File(appContext.applicationInfo.nativeLibraryDir, "libtsfunnel.so")
         try {
             Os.setenv("RHM_TSFUNNEL_BIN", tsFunnelBin.absolutePath, true)
+            Os.setenv("HOME", appContext.filesDir.absolutePath, true)
+            Os.setenv("XDG_CACHE_HOME", appContext.cacheDir.absolutePath, true)
+            Os.setenv("XDG_DATA_HOME", appContext.filesDir.absolutePath, true)
+            val model = Build.MODEL?.trim().orEmpty()
+            if (model.isNotEmpty()) {
+                Os.setenv("RHM_ANDROID_MODEL", model, true)
+            }
+            val socModel = (
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MODEL else Build.HARDWARE
+            )?.trim().orEmpty()
+            if (socModel.isNotEmpty()) {
+                Os.setenv("RHM_ANDROID_SOC_MODEL", socModel, true)
+            }
             val dnsList = resolveAndroidDnsServers(appContext)
             if (dnsList.isNotEmpty()) {
                 Os.setenv("RHM_ANDROID_DNS", dnsList, true)
             }
         } catch (error: Throwable) {
-            appendLog("WARN", "Failed to set tsfunnel env: ${error.message}")
+            appendLog("WARN", "Failed to set native env: ${error.message}")
         }
         val workspaceDir = Environment.getExternalStorageDirectory()?.absolutePath
             ?: appContext.filesDir.absolutePath
@@ -476,6 +489,14 @@ object RhmEngineBridge {
             }
             is AndroidNodeEvent.TailscaleError -> {
                 onEngineError("Tailscale: ${event.message}")
+            }
+            is AndroidNodeEvent.ToolCall -> {
+                val level = if (event.ok) "MCP" else "ERROR"
+                val argsPart = if (event.argsSummary.isBlank()) "" else "(${event.argsSummary})"
+                appendLog(
+                    level,
+                    "${event.tool}$argsPart [${event.elapsedMs}ms] → ${event.resultSummary}"
+                )
             }
             is AndroidNodeEvent.Stopped -> {
                 _state.update {

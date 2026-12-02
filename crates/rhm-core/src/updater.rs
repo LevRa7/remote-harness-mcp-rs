@@ -282,7 +282,47 @@ fn arg_bool(args: &Value, name: &str, default: bool) -> Result<bool, String> {
     }
 }
 
+fn is_android_apk_mode() -> bool {
+    cfg!(target_os = "android")
+}
+
+fn android_apk_status_response(config: &UpdaterConfig) -> Value {
+    json!({
+        "action": "status",
+        "mode": "android_apk",
+        "self_update_supported": false,
+        "current_version": CURRENT_VERSION,
+        "repo": config.repo.as_str(),
+        "channel": config.channel.as_str(),
+        "target_triple": current_target_triple(),
+        "asset_name": Value::Null,
+        "enabled": config.enabled,
+        "auto": false,
+        "restart": false,
+        "dry_run": config.dry_run,
+        "last_state": load_state(&config.state_file).unwrap_or(Value::Null),
+        "note": "Android builds are distributed as an APK; binary self-update is disabled. Download and install a newer APK from GitHub Releases.",
+    })
+}
+
+#[allow(dead_code)]
+fn android_apk_apply_response(config: &UpdaterConfig) -> Value {
+    json!({
+        "action": "apply",
+        "applied": false,
+        "mode": "android_apk",
+        "self_update_supported": false,
+        "current_version": CURRENT_VERSION,
+        "repo": config.repo.as_str(),
+        "releases_url": format!("https://github.com/{}/releases", config.repo),
+        "message": "Binary self-update is not supported for Android APK builds; download and install the latest APK from GitHub Releases.",
+    })
+}
+
 fn status_response(config: &UpdaterConfig) -> Value {
+    if is_android_apk_mode() {
+        return android_apk_status_response(config);
+    }
     json!({
         "action": "status",
         "current_version": CURRENT_VERSION,
@@ -305,6 +345,22 @@ fn offline_check_response(
     reason: &str,
     last_state: Option<Value>,
 ) -> Value {
+    if is_android_apk_mode() {
+        return json!({
+            "action": "check",
+            "mode": "android_apk",
+            "self_update_supported": false,
+            "offline": true,
+            "checked": false,
+            "update_available": false,
+            "current_version": CURRENT_VERSION,
+            "repo": config.repo.as_str(),
+            "channel": config.channel.as_str(),
+            "asset_name": Value::Null,
+            "last_state": last_state.unwrap_or(Value::Null),
+            "reason": reason,
+        });
+    }
     json!({
         "action": "check",
         "offline": true,
@@ -355,6 +411,9 @@ pub fn current_target_triple() -> String {
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu".to_string(),
         ("macos", "aarch64") => "aarch64-apple-darwin".to_string(),
         ("macos", "x86_64") => "x86_64-apple-darwin".to_string(),
+        ("android", "aarch64") => "aarch64-linux-android".to_string(),
+        ("android", "x86_64") => "x86_64-linux-android".to_string(),
+        ("android", "arm") => "armv7-linux-androideabi".to_string(),
         (os, arch) => format!("{arch}-unknown-{os}"),
     }
 }
@@ -670,12 +729,26 @@ struct CheckResult {
 fn perform_check(config: &UpdaterConfig) -> Result<CheckResult, String> {
     let release = fetch_release(config)?;
     let update_available = is_newer_version(&release.version_text, CURRENT_VERSION);
-    let asset_name = current_asset_name();
-    let asset = release
-        .assets
-        .iter()
-        .find(|asset| asset.name == asset_name && asset.size > 0)
-        .cloned();
+    let (asset_name, asset) = if is_android_apk_mode() {
+        let apk = release
+            .assets
+            .iter()
+            .find(|asset| asset.name.to_ascii_lowercase().ends_with(".apk") && asset.size > 0)
+            .cloned();
+        let name = apk
+            .as_ref()
+            .map(|asset| asset.name.clone())
+            .unwrap_or_default();
+        (name, apk)
+    } else {
+        let name = current_asset_name();
+        let matched = release
+            .assets
+            .iter()
+            .find(|asset| asset.name == name && asset.size > 0)
+            .cloned();
+        (name, matched)
+    };
     let checksum = release
         .assets
         .iter()
@@ -829,6 +902,26 @@ fn snippet(value: &str) -> String {
 }
 
 fn check_response(checked: &CheckResult) -> Value {
+    if is_android_apk_mode() {
+        return json!({
+            "action": "check",
+            "mode": "android_apk",
+            "self_update_supported": false,
+            "offline": false,
+            "checked": true,
+            "update_available": checked.update_available,
+            "current_version": CURRENT_VERSION,
+            "latest_version": checked.release.version_text.as_str(),
+            "tag": checked.release.tag.as_str(),
+            "html_url": checked.release.html_url.as_str(),
+            "asset_name": (!checked.asset_name.is_empty()).then_some(checked.asset_name.as_str()),
+            "asset_url": checked.asset.as_ref().map(|asset| asset.url.as_str()),
+            "checksum_url": checked.checksum.as_ref().map(|asset| asset.url.as_str()),
+            "checksum_available": checked.checksum.is_some(),
+            "prerelease": checked.release.prerelease,
+            "note": "Android builds update via APK installation rather than binary self-update.",
+        });
+    }
     json!({
         "action": "check",
         "offline": false,
@@ -853,7 +946,7 @@ fn check_state(checked: &CheckResult) -> Value {
         "latest_version": checked.release.version_text.as_str(),
         "tag": checked.release.tag.as_str(),
         "html_url": checked.release.html_url.as_str(),
-        "asset_name": checked.asset_name.as_str(),
+        "asset_name": (!checked.asset_name.is_empty()).then_some(checked.asset_name.as_str()),
         "asset_url": checked.asset.as_ref().map(|asset| asset.url.as_str()),
         "checksum_url": checked.checksum.as_ref().map(|asset| asset.url.as_str()),
         "checksum_available": checked.checksum.is_some(),
@@ -875,6 +968,9 @@ fn apply_update(
 ) -> Result<Value, String> {
     if policy.read_only {
         return Err("mesh_update apply is blocked in read-only mode".to_string());
+    }
+    if is_android_apk_mode() {
+        return Ok(android_apk_apply_response(config));
     }
     if offline {
         return Err("cannot apply update in offline mode".to_string());

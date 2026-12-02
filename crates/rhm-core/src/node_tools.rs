@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, RefreshKind, System};
@@ -38,6 +38,7 @@ switched off on this node, so settings cannot be changed over the network. Turn 
 it back on at the machine: `rhm remote-control on` (or `r` in the rhm console menu).";
 
 static SCHEDULE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PROCESS_STARTED_AT: OnceLock<Instant> = OnceLock::new();
 
 // ---------------------------------------------------------------------------
 // Runtime state
@@ -234,6 +235,7 @@ fn lock_policy(policy_lock: &Mutex<NodePolicy>) -> MutexGuard<'_, NodePolicy> {
 /// Replace the process-wide policy, e.g. when the server starts with
 /// `--workspace` / `--read-only`.
 pub fn initialize_node_state(policy: NodePolicy) {
+    let _ = PROCESS_STARTED_AT.get_or_init(Instant::now);
     let mut state = lock_node_state();
     state.policy = policy;
 }
@@ -645,8 +647,8 @@ pub fn mesh_status(args: &Value) -> Result<Value, String> {
     let mut state = lock_node_state();
     fire_due(&mut state.schedules, now);
 
-    let hostname = System::host_name().unwrap_or_else(|| "unknown".to_string());
-    let uptime = System::uptime();
+    let hostname = resolved_hostname(&state.policy.server_name);
+    let uptime = resolved_uptime();
     let schedule = schedule_summary(&state.schedules, now);
     let workspace = display_path(&state.policy.workspace);
 
@@ -681,6 +683,9 @@ pub fn mesh_status(args: &Value) -> Result<Value, String> {
 /// policy in a local lock rather than the process-wide state).
 pub fn mesh_status_for_policy(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let mut value = mesh_status(args)?;
+    let hostname = resolved_hostname(&policy.server_name);
+    value["hostname"] = json!(&hostname);
+    value["pid_namespace"] = json!(&hostname);
     value["workspace"] = json!(display_path(&policy.workspace));
     // The active policy lock is authoritative; NODE_STATE can lag behind it.
     value["access_mode"] = json!(if policy.read_only {
@@ -711,13 +716,14 @@ pub fn system_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let memory = memory_block(&system);
     let disks = disk_entries();
     let primary = primary_disk(&disks, &policy.workspace);
-    let uptime = System::uptime();
+    let uptime = resolved_uptime();
     let os_name = System::name().unwrap_or_else(|| std::env::consts::OS.to_string());
     let kernel = System::kernel_version().unwrap_or_default();
     let os_version = System::os_version().unwrap_or_default();
     let long_os_version = System::long_os_version().unwrap_or_default();
     let arch = System::cpu_arch();
-    let hostname = System::host_name().unwrap_or_else(|| "unknown".to_string());
+    let hostname = resolved_hostname(&policy.server_name);
+    let cpu_brand = resolved_cpu_brand(&system);
     let workspace = display_path(&policy.workspace);
     let load = load_block();
     let shell = preferred_shell();
@@ -754,7 +760,7 @@ pub fn system_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
             "usage_percent": usage,
             "cores": cores,
             "physical_cores": physical_cores,
-            "brand": system.cpus().first().map(|cpu| cpu.brand().to_string()).unwrap_or_default(),
+            "brand": cpu_brand,
         },
         "cpu_usage": usage,
         "cpu_usage_percent": usage,
@@ -786,11 +792,12 @@ pub fn system_vitals(policy: &NodePolicy, args: &Value) -> Result<Value, String>
     let disks = disk_entries();
     // Use the active policy lock, not the possibly stale global node state.
     let primary = primary_disk(&disks, &policy.workspace);
-    let uptime = System::uptime();
+    let uptime = resolved_uptime();
+    let hostname = resolved_hostname(&policy.server_name);
 
     Ok(json!({
         "ok": true,
-        "hostname": System::host_name().unwrap_or_else(|| "unknown".to_string()),
+        "hostname": hostname,
         "os": System::name().unwrap_or_else(|| std::env::consts::OS.to_string()),
         "arch": System::cpu_arch(),
         "pid": std::process::id(),
@@ -813,6 +820,92 @@ pub fn system_vitals(policy: &NodePolicy, args: &Value) -> Result<Value, String>
         "disks": disks,
         "checked_at": iso_from_unix(now_secs()),
     }))
+}
+
+fn resolved_hostname(server_name: &str) -> String {
+    let raw = System::host_name().unwrap_or_else(|| "unknown".to_string());
+    resolve_hostname_with(
+        &raw,
+        cfg!(target_os = "android"),
+        std::env::var("RHM_ANDROID_MODEL").ok().as_deref(),
+        server_name,
+    )
+}
+
+fn resolve_hostname_with(
+    raw_hostname: &str,
+    is_android: bool,
+    android_model: Option<&str>,
+    server_name: &str,
+) -> String {
+    if is_android && raw_hostname.trim().eq_ignore_ascii_case("localhost") {
+        if let Some(model) = android_model.map(str::trim).filter(|m| !m.is_empty()) {
+            return model.to_string();
+        }
+        let fallback = server_name.trim();
+        if !fallback.is_empty() {
+            return fallback.to_string();
+        }
+    }
+    raw_hostname.to_string()
+}
+
+fn resolved_cpu_brand(system: &System) -> String {
+    let raw = system
+        .cpus()
+        .first()
+        .map(|cpu| cpu.brand().trim().to_string())
+        .unwrap_or_default();
+    resolve_cpu_brand_with(
+        &raw,
+        cfg!(target_os = "android"),
+        std::env::var("RHM_ANDROID_SOC_MODEL").ok().as_deref(),
+    )
+}
+
+fn resolve_cpu_brand_with(
+    raw_brand: &str,
+    is_android: bool,
+    android_soc_model: Option<&str>,
+) -> String {
+    if is_android && raw_brand.trim().is_empty() {
+        if let Some(soc) = android_soc_model.map(str::trim).filter(|s| !s.is_empty()) {
+            return soc.to_string();
+        }
+    }
+    raw_brand.to_string()
+}
+
+fn resolved_uptime() -> u64 {
+    if cfg!(target_os = "android") {
+        if let Some(secs) = read_proc_uptime_seconds(Path::new("/proc/uptime")) {
+            return secs;
+        }
+        return process_uptime_seconds();
+    }
+    System::uptime()
+}
+
+fn read_proc_uptime_seconds(path: &Path) -> Option<u64> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    parse_proc_uptime_seconds(&contents)
+}
+
+fn parse_proc_uptime_seconds(contents: &str) -> Option<u64> {
+    let first = contents.split_whitespace().next()?;
+    let secs: f64 = first.parse().ok()?;
+    if secs.is_finite() && secs >= 0.0 {
+        Some(secs as u64)
+    } else {
+        None
+    }
+}
+
+fn process_uptime_seconds() -> u64 {
+    PROCESS_STARTED_AT
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_secs()
 }
 
 /// Sample twice because `sysinfo` needs one interval between CPU readings.

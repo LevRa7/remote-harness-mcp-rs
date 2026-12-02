@@ -63,6 +63,24 @@ const SKIP_TOP_LEVEL: &[&str] = &[
     "msocache",
 ];
 
+/// Primary external storage root on Android devices.
+const ANDROID_STORAGE_ROOT: &str = "/storage/emulated/0";
+
+/// Standard user-visible directories under `/storage/emulated/0` on Android.
+const ANDROID_KNOWN_FOLDERS: &[(&str, &str)] = &[
+    ("downloads", "Download"),
+    ("dcim", "DCIM"),
+    ("pictures", "Pictures"),
+    ("documents", "Documents"),
+    ("music", "Music"),
+    ("movies", "Movies"),
+];
+
+/// System mount prefixes filtered out of `win_places` drives on Android.
+const ANDROID_SKIP_MOUNT_PREFIXES: &[&str] = &[
+    "/apex", "/system", "/vendor", "/product", "/odm", "/dev", "/proc", "/sys",
+];
+
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 // MS-SHLLINK constants.
@@ -201,6 +219,17 @@ fn known_folders_with<F>(os: &str, get_env: F) -> BTreeMap<String, PathBuf>
 where
     F: Fn(&str) -> Option<String>,
 {
+    known_folders_with_android_root(os, get_env, Path::new(ANDROID_STORAGE_ROOT))
+}
+
+fn known_folders_with_android_root<F>(
+    os: &str,
+    get_env: F,
+    android_storage_root: &Path,
+) -> BTreeMap<String, PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let mut out = BTreeMap::new();
 
     let home_var = if os == "windows" {
@@ -208,13 +237,28 @@ where
     } else {
         get_env("HOME")
     };
-    let Some(home) = home_var
+    let home = home_var
         .filter(|value| !value.trim().is_empty())
-        .and_then(|value| normalize_existing_dir(Path::new(&value)))
-    else {
+        .and_then(|value| normalize_existing_dir(Path::new(&value)));
+
+    if let Some(ref home) = home {
+        out.insert("home".to_string(), home.clone());
+    }
+
+    if os == "android" {
+        if let Some(storage) = normalize_existing_dir(android_storage_root) {
+            for &(key, folder) in ANDROID_KNOWN_FOLDERS {
+                if let Some(path) = normalize_existing_dir(&storage.join(folder)) {
+                    out.insert(key.to_string(), path);
+                }
+            }
+        }
+        return out;
+    }
+
+    let Some(home) = home else {
         return out;
     };
-    out.insert("home".to_string(), home.clone());
 
     if os == "windows" {
         for &(key, folder) in KNOWN_FOLDER_FALLBACKS {
@@ -387,6 +431,16 @@ fn should_keep_disk(is_removable: bool, total_space: u64) -> bool {
     !is_removable || total_space > 0
 }
 
+fn is_android_system_mount(mount: &Path) -> bool {
+    let text = mount.to_string_lossy();
+    ANDROID_SKIP_MOUNT_PREFIXES.iter().any(|prefix| {
+        text == *prefix
+            || text
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 fn drives_overview(top_level_limit: usize) -> Vec<Value> {
     let disks = Disks::new_with_refreshed_list();
     let mut snapshots = Vec::new();
@@ -394,6 +448,9 @@ fn drives_overview(top_level_limit: usize) -> Vec<Value> {
 
     for disk in disks.list() {
         let root = disk.mount_point().to_path_buf();
+        if cfg!(target_os = "android") && is_android_system_mount(&root) {
+            continue;
+        }
         if !seen.insert(display_root(&root).to_ascii_lowercase()) {
             continue;
         }
@@ -975,6 +1032,67 @@ mod tests {
         assert!(folders.contains_key("desktop"));
         assert!(!folders.contains_key("documents"));
         assert!(!folders.contains_key("downloads"));
+    }
+
+    #[test]
+    fn filters_android_system_mounts_and_resolves_android_storage_folders() {
+        for skip in [
+            "/apex",
+            "/apex/com.android.art",
+            "/system",
+            "/system/bin",
+            "/vendor/etc",
+            "/product/app",
+            "/odm/lib",
+            "/dev/pts",
+            "/proc/1",
+            "/sys/fs",
+        ] {
+            assert!(
+                is_android_system_mount(Path::new(skip)),
+                "expected system mount to be skipped: {skip}"
+            );
+        }
+        for keep in ["/storage/emulated/0", "/data", "/sdcard", "/systematic"] {
+            assert!(
+                !is_android_system_mount(Path::new(keep)),
+                "expected user mount to be kept: {keep}"
+            );
+        }
+
+        let dir = TestDir::new("android-known");
+        let home = dir.path.join("files");
+        let storage = dir.path.join("storage");
+        fs::create_dir_all(&home).unwrap();
+        for name in [
+            "Download",
+            "DCIM",
+            "Pictures",
+            "Documents",
+            "Music",
+            "Movies",
+        ] {
+            fs::create_dir_all(storage.join(name)).unwrap();
+        }
+        let env = BTreeMap::from([("HOME".to_string(), env_value(&home))]);
+        let folders =
+            known_folders_with_android_root("android", |key| env.get(key).cloned(), &storage);
+        assert_eq!(folders["home"], normalize_path(&home));
+        assert_eq!(
+            folders["downloads"],
+            normalize_path(&storage.join("Download"))
+        );
+        assert_eq!(folders["dcim"], normalize_path(&storage.join("DCIM")));
+        assert_eq!(
+            folders["pictures"],
+            normalize_path(&storage.join("Pictures"))
+        );
+        assert_eq!(
+            folders["documents"],
+            normalize_path(&storage.join("Documents"))
+        );
+        assert_eq!(folders["music"], normalize_path(&storage.join("Music")));
+        assert_eq!(folders["movies"], normalize_path(&storage.join("Movies")));
     }
 
     #[test]

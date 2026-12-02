@@ -67,6 +67,13 @@ pub enum AndroidNodeEvent {
     TailscaleError {
         message: String,
     },
+    ToolCall {
+        tool: String,
+        args_summary: String,
+        result_summary: String,
+        ok: bool,
+        elapsed_ms: u64,
+    },
     Stopped,
 }
 
@@ -121,6 +128,19 @@ impl From<NodeEvent> for AndroidNodeEvent {
             NodeEvent::TailscaleAuthUrl { url } => Self::TailscaleAuthUrl { url },
             NodeEvent::TailscaleReady { url, mcp_url } => Self::TailscaleReady { url, mcp_url },
             NodeEvent::TailscaleError { message } => Self::TailscaleError { message },
+            NodeEvent::ToolCall {
+                tool,
+                args_summary,
+                result_summary,
+                ok,
+                elapsed_ms,
+            } => Self::ToolCall {
+                tool,
+                args_summary,
+                result_summary,
+                ok,
+                elapsed_ms,
+            },
             NodeEvent::Stopped => Self::Stopped,
         }
     }

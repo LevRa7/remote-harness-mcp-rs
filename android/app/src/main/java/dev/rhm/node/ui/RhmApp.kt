@@ -870,6 +870,7 @@ private fun LogsScreen(
                     val levelColor = when (entry.level) {
                         "ERROR" -> MaterialTheme.colorScheme.error
                         "WARN" -> Color(0xFFF59E0B)
+                        "MCP" -> Color(0xFF10B981)
                         "DEBUG" -> MaterialTheme.colorScheme.onSurfaceVariant
                         else -> MaterialTheme.colorScheme.primary
                     }

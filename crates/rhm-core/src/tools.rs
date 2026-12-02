@@ -137,7 +137,9 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
     ];
     tools.extend(shell_tools::shell_tool_definitions());
-    tools.extend(git_tools::git_tool_definitions());
+    if !cfg!(target_os = "android") || is_git_in_path() {
+        tools.extend(git_tools::git_tool_definitions());
+    }
     tools.extend(fs_search::search_tool_definitions());
     tools.extend(fs_index::fs_index_tool_definitions());
     tools.extend(node_tools::node_tool_definitions());
@@ -259,6 +261,37 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
             }
         }
         _ => Err(format!("unknown tool: {name}")),
+    }
+}
+
+fn is_git_in_path() -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    has_executable_in_path(&path_var, "git")
+}
+
+fn has_executable_in_path(path_var: &std::ffi::OsStr, binary: &str) -> bool {
+    std::env::split_paths(path_var).any(|dir| {
+        if dir.as_os_str().is_empty() {
+            return false;
+        }
+        is_executable_file(&dir.join(binary))
+    })
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && (metadata.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
     }
 }
 
@@ -544,5 +577,23 @@ mod tests {
         assert_eq!(dry_run["dry_run"], true);
         assert_eq!(dry_run["completed"], 1);
         assert_eq!(fs::read_to_string(&target).unwrap(), "world");
+    }
+
+    #[test]
+    fn detects_git_binary_in_path() {
+        let dir = TestDir::new();
+        let empty_path = std::env::join_paths([&dir.path]).unwrap();
+        assert!(!has_executable_in_path(&empty_path, "git"));
+
+        let fake_git = dir.path.join("git");
+        fs::write(&fake_git, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_git).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_git, perms).unwrap();
+        }
+        assert!(has_executable_in_path(&empty_path, "git"));
     }
 }

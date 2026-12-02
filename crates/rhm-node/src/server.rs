@@ -105,6 +105,13 @@ pub enum NodeEvent {
     TailscaleError {
         message: String,
     },
+    ToolCall {
+        tool: String,
+        args_summary: String,
+        result_summary: String,
+        ok: bool,
+        elapsed_ms: u64,
+    },
     Stopped,
 }
 
@@ -340,7 +347,8 @@ pub async fn start_node(
         None
     };
 
-    let state = AppState::new(policy, effective_token.clone(), no_auth);
+    let mut state = AppState::new(policy, effective_token.clone(), no_auth);
+    state.on_event = on_event.clone();
     let auth_mode = if state.no_auth {
         "no-auth"
     } else if state.token.is_some() {
@@ -564,6 +572,7 @@ struct AppState {
     landing_lang: Arc<Mutex<String>>,
     bound_port: Arc<AtomicU16>,
     public_url: Arc<Mutex<Option<String>>>,
+    on_event: Option<EventCallback>,
 }
 
 fn initial_landing_lang() -> String {
@@ -586,6 +595,7 @@ impl AppState {
             landing_lang: Arc::new(Mutex::new(initial_landing_lang())),
             bound_port: Arc::new(AtomicU16::new(0)),
             public_url: Arc::new(Mutex::new(None)),
+            on_event: None,
         }
     }
 }
@@ -1219,7 +1229,29 @@ fn dispatch_rpc(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let arguments = remote_tool_arguments(&params);
+            let args_summary = summarize_tool_args(&arguments);
+            let started = Instant::now();
             let result = tools::call_tool_with_policy_lock(state.policy.as_ref(), name, &arguments);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let (ok, result_summary) = summarize_tool_result(name, &result);
+            tracing::info!(
+                tool = %name,
+                args = %args_summary,
+                ok,
+                elapsed_ms,
+                result = %result_summary,
+                "mcp tools/call"
+            );
+            emit_event(
+                state.on_event.as_ref(),
+                NodeEvent::ToolCall {
+                    tool: name.to_string(),
+                    args_summary,
+                    result_summary,
+                    ok,
+                    elapsed_ms,
+                },
+            );
             JsonRpcResponse::ok(id, mcp_call_tool_result_for(name, result))
         }
         other => JsonRpcResponse::err(id, -32601, format!("method not found: {other}")),
@@ -1270,6 +1302,217 @@ async fn mcp_rpc(
 /// v0.7.6 parity: `job_output` reports killed jobs and non-zero exit codes as
 /// ordinary fields (`status` / `exit_code`) in a successful result, so those
 /// results must never be promoted to `isError: true` by the transport.
+fn truncate_for_log(raw: &str, max_chars: usize) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(max_chars).collect();
+        format!("{head}…")
+    }
+}
+
+fn is_sensitive_arg_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("auth_key")
+}
+
+fn format_log_value(val: &Value, max_chars: usize) -> String {
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("\"{}\"", truncate_for_log(s, max_chars)),
+        Value::Array(arr) => format!("[{} items]", arr.len()),
+        Value::Object(map) => format!("{{{} keys}}", map.len()),
+    }
+}
+
+fn summarize_tool_args(args: &Value) -> String {
+    let Some(map) = args.as_object() else {
+        return String::new();
+    };
+    const PRIORITY_KEYS: &[&str] = &[
+        "action", "section", "path", "paths", "command", "pattern", "query", "url", "name", "id",
+        "job_id", "number", "stream", "on", "value", "mode", "dry_run", "ops",
+    ];
+    let mut parts: Vec<String> = Vec::new();
+    for key in PRIORITY_KEYS {
+        if let Some(val) = map.get(*key) {
+            if *key == "ops" {
+                if let Some(arr) = val.as_array() {
+                    let op_paths: Vec<String> = arr
+                        .iter()
+                        .take(3)
+                        .map(|item| {
+                            let op_name = item
+                                .get("tool")
+                                .or_else(|| item.get("op"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("op");
+                            let p = item
+                                .get("path")
+                                .or_else(|| item.get("args").and_then(|a| a.get("path")))
+                                .and_then(Value::as_str);
+                            match p {
+                                Some(path) => format!("{op_name}:{}", truncate_for_log(path, 36)),
+                                None => op_name.to_string(),
+                            }
+                        })
+                        .collect();
+                    let suffix = if arr.len() > 3 { ", …" } else { "" };
+                    parts.push(format!(
+                        "ops={} [{}{suffix}]",
+                        arr.len(),
+                        op_paths.join(", ")
+                    ));
+                }
+            } else if *key == "paths" {
+                if let Some(arr) = val.as_array() {
+                    let preview: Vec<String> = arr
+                        .iter()
+                        .take(2)
+                        .filter_map(Value::as_str)
+                        .map(|s| truncate_for_log(s, 36))
+                        .collect();
+                    parts.push(format!("paths={} [{}]", arr.len(), preview.join(", ")));
+                }
+            } else {
+                parts.push(format!("{key}={}", format_log_value(val, 64)));
+            }
+        }
+    }
+    if let Some(content) = map.get("content").and_then(Value::as_str) {
+        parts.push(format!("content={}B", content.len()));
+    }
+    if let Some(text) = map.get("text").and_then(Value::as_str) {
+        parts.push(format!("text=\"{}\"", truncate_for_log(text, 48)));
+    }
+    if map.contains_key("old_string") || map.contains_key("new_string") {
+        let old_len = map
+            .get("old_string")
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
+        let new_len = map
+            .get("new_string")
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
+        parts.push(format!("diff={old_len}B->{new_len}B"));
+    }
+    if parts.is_empty() {
+        for (k, v) in map {
+            if k.starts_with('_') || is_sensitive_arg_key(k) {
+                continue;
+            }
+            parts.push(format!("{k}={}", format_log_value(v, 48)));
+            if parts.len() >= 4 {
+                break;
+            }
+        }
+    }
+    truncate_for_log(&parts.join(", "), 220)
+}
+
+fn summarize_tool_result(tool_name: &str, result: &Result<Value, String>) -> (bool, String) {
+    let (value, is_error) = match result {
+        Ok(value) => {
+            let is_job_output = tool_name == "job_output" && value.get("status").is_some();
+            let is_error = (value.get("error").is_some() && !is_job_output)
+                || value.get("ok").and_then(Value::as_bool) == Some(false);
+            (value, is_error)
+        }
+        Err(message) => return (false, format!("error: {}", truncate_for_log(message, 160))),
+    };
+
+    if let Some(arr) = value.as_array() {
+        return (!is_error, format!("{} item(s)", arr.len()));
+    }
+    let Some(map) = value.as_object() else {
+        return (!is_error, format_log_value(value, 140));
+    };
+
+    if let Some(err) = map.get("error").and_then(Value::as_str) {
+        return (false, format!("error: {}", truncate_for_log(err, 160)));
+    }
+    if map.get("available").and_then(Value::as_bool) == Some(false) {
+        let reason = map
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("unavailable");
+        return (
+            false,
+            format!("unavailable: {}", truncate_for_log(reason, 140)),
+        );
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for key in [
+        "path",
+        "bytes",
+        "replacements",
+        "total_lines",
+        "count",
+        "completed",
+        "failed",
+        "exit_code",
+        "status",
+        "job_id",
+        "url",
+        "local_url",
+        "name",
+        "action",
+        "message",
+    ] {
+        if let Some(val) = map.get(key) {
+            if !val.is_null() {
+                parts.push(format!("{key}={}", format_log_value(val, 64)));
+            }
+        }
+    }
+    if let Some(stdout) = map.get("stdout").and_then(Value::as_str) {
+        let s = truncate_for_log(stdout, 96);
+        if !s.is_empty() {
+            parts.push(format!("out=\"{s}\""));
+        }
+    }
+    if let Some(stderr) = map.get("stderr").and_then(Value::as_str) {
+        let s = truncate_for_log(stderr, 80);
+        if !s.is_empty() {
+            parts.push(format!("err=\"{s}\""));
+        }
+    }
+    if parts.is_empty() {
+        for (k, v) in map {
+            if k == "content" || k == "lines" || k == "data" || is_sensitive_arg_key(k) {
+                continue;
+            }
+            parts.push(format!("{k}={}", format_log_value(v, 48)));
+            if parts.len() >= 4 {
+                break;
+            }
+        }
+    }
+    let summary = if parts.is_empty() {
+        "ok".to_string()
+    } else {
+        truncate_for_log(&parts.join(", "), 220)
+    };
+    (!is_error, summary)
+}
+
 fn mcp_call_tool_result_for(tool_name: &str, result: Result<Value, String>) -> Value {
     let (value, is_error) = match result {
         Ok(value) => {

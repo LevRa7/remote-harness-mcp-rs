@@ -47,7 +47,92 @@ const DEFAULT_CLIENT_ID: &str = "";
 const DEFAULT_CLIENT_SECRET: &str = "";
 
 pub static SHARE_REGISTRY: OnceLock<Mutex<ShareRegistry>> = OnceLock::new();
+static PUBLIC_BASE_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static RANDOM_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn public_base_slot() -> &'static Mutex<Option<String>> {
+    PUBLIC_BASE_URL.get_or_init(|| Mutex::new(None))
+}
+
+/// Set (or clear) the active public tunnel base URL (Tailscale Funnel or
+/// Cloudflare Quick Tunnel) used to construct share links.
+pub fn set_public_base_url(url: Option<String>) {
+    let normalized = url
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty());
+    let mut slot = public_base_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = normalized;
+}
+
+/// Outcome of resolving an HTTP `GET`/`HEAD` request against `/share/{slug}`
+/// on the main node server.
+pub enum ShareHttpResponse {
+    File {
+        path: PathBuf,
+        content_type: &'static str,
+    },
+    Html(String),
+    Redirect(String),
+    NotFound,
+    PayloadTooLarge,
+}
+
+/// Resolve an incoming public share request (`/share/{slug}` or
+/// `/share/{slug}/{*rest}`) against the active [`SHARE_REGISTRY`].
+pub fn resolve_share_http(slug: &str, sub_path: &str, raw_request_path: &str) -> ShareHttpResponse {
+    let root = {
+        let registry = lock_registry();
+        registry.shares.get(slug).map(|entry| entry.root.clone())
+    };
+    let Some(root) = root else {
+        return ShareHttpResponse::NotFound;
+    };
+    let Some(path) = resolve_share_path(&root, sub_path) else {
+        return ShareHttpResponse::NotFound;
+    };
+    let Ok(metadata) = fs::metadata(&path) else {
+        return ShareHttpResponse::NotFound;
+    };
+
+    if metadata.is_dir() {
+        if !raw_request_path.ends_with('/') {
+            return ShareHttpResponse::Redirect(format!("{raw_request_path}/"));
+        }
+        let index = fs::canonicalize(path.join("index.html"))
+            .ok()
+            .filter(|index| index.is_file() && path_is_within(&path, index));
+        if let Some(index) = index {
+            let Ok(index_meta) = fs::metadata(&index) else {
+                return ShareHttpResponse::NotFound;
+            };
+            if index_meta.len() > max_share_bytes() {
+                return ShareHttpResponse::PayloadTooLarge;
+            }
+            return ShareHttpResponse::File {
+                content_type: content_type_for(&index),
+                path: index,
+            };
+        }
+        return match render_directory_listing_html(&path, sub_path) {
+            Ok(html) => ShareHttpResponse::Html(html),
+            Err(_) => ShareHttpResponse::NotFound,
+        };
+    }
+
+    if metadata.is_file() {
+        if metadata.len() > max_share_bytes() {
+            return ShareHttpResponse::PayloadTooLarge;
+        }
+        return ShareHttpResponse::File {
+            content_type: content_type_for(&path),
+            path,
+        };
+    }
+
+    ShareHttpResponse::NotFound
+}
 
 /// In-memory registry of active local shares. The registry itself is guarded by
 /// a process-wide [`Mutex`] (see [`share_registry`]).
@@ -854,12 +939,7 @@ fn serve_file(stream: &mut TcpStream, path: &Path, head: bool) -> io::Result<()>
     stream.flush()
 }
 
-fn serve_directory_listing(
-    stream: &mut TcpStream,
-    dir: &Path,
-    request_path: &str,
-    head: bool,
-) -> io::Result<()> {
+fn render_directory_listing_html(dir: &Path, request_path: &str) -> io::Result<String> {
     let mut entries: Vec<(String, bool)> = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -889,7 +969,16 @@ fn serve_directory_listing(
         html.push_str("</a></li>");
     }
     html.push_str("</ul></body></html>");
-    let body = html.into_bytes();
+    Ok(html)
+}
+
+fn serve_directory_listing(
+    stream: &mut TcpStream,
+    dir: &Path,
+    request_path: &str,
+    head: bool,
+) -> io::Result<()> {
+    let body = render_directory_listing_html(dir, request_path)?.into_bytes();
     write!(
         stream,
         "HTTP/1.1 200 OK\r\n\
@@ -1043,16 +1132,25 @@ fn component_key(component: Component<'_>) -> String {
     }
 }
 
-fn configured_public_base() -> Option<String> {
-    std::env::var("MESH_PUBLIC_URL")
+/// Return the active public base URL from `MESH_PUBLIC_URL` or the runtime
+/// tunnel URL set via [`set_public_base_url`].
+pub fn configured_public_base() -> Option<String> {
+    if let Some(env_url) = std::env::var("MESH_PUBLIC_URL")
         .ok()
         .map(|value| value.trim().trim_end_matches('/').to_string())
         .filter(|value| !value.is_empty())
+    {
+        return Some(env_url);
+    }
+    public_base_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 fn public_link(slug: &str, suffix: &str, port: u16) -> String {
     match configured_public_base() {
-        Some(base) => format!("{base}/{slug}{suffix}"),
+        Some(base) => format!("{base}/share/{slug}{suffix}"),
         None => format!("http://127.0.0.1:{port}/{slug}{suffix}"),
     }
 }
