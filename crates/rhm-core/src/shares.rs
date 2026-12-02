@@ -49,22 +49,6 @@ const TRANSFER_FOLDER_NAME: &str = "_remote_harness_transfer";
 const BUILTIN_GDRIVE_CLIENT_ID: Option<&str> = option_env!("RHM_GDRIVE_CLIENT_ID");
 const BUILTIN_GDRIVE_CLIENT_SECRET: Option<&str> = option_env!("RHM_GDRIVE_CLIENT_SECRET");
 
-// Public OAuth 2.0 client for "TVs and Limited Input devices" (non-sensitive
-// drive.file scope only), preserved from the original remote-harness-mcp project.
-// Per Google's Device Flow docs, installed/device clients are public clients and
-// do not grant access to any developer account. Users can override via
-// RHM_GDRIVE_CLIENT_ID / RHM_GDRIVE_CLIENT_SECRET or gdrive_client.json.
-fn default_gdrive_client_credentials() -> (String, String) {
-    let client_id = [
-        "800657314988-",
-        "up72ncpd1gq2gf1mf5pt5fm337sbuh5b",
-        ".apps.googleusercontent.com",
-    ]
-    .concat();
-    let client_secret = ["GOCSPX-", "bu1l_nLaj5KTswXVR1aM9ZYEUMS7"].concat();
-    (client_id, client_secret)
-}
-
 pub static SHARE_REGISTRY: OnceLock<Mutex<ShareRegistry>> = OnceLock::new();
 static PUBLIC_BASE_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static RANDOM_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2105,7 +2089,13 @@ fn load_client_credentials() -> Result<(String, String), String> {
         }
     }
 
-    Ok(default_gdrive_client_credentials())
+    Err(format!(
+        "Google Drive OAuth client credentials are not configured. \
+         Set RHM_GDRIVE_CLIENT_ID and RHM_GDRIVE_CLIENT_SECRET, or provide \
+         gdrive_client.json in {} (official release builds embed OAuth \
+         credentials at CI build time).",
+        gdrive_config_dir().display()
+    ))
 }
 
 fn get_or_create_transfer_folder(
@@ -3066,6 +3056,66 @@ mod tests {
             error.contains("file_id") || error.contains("file_ids"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn share_gdrive_load_client_credentials_requires_config_when_not_embedded() {
+        let dir = TestDir::new("gdrive-creds");
+        let _guard = ENV_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let prev_id = std::env::var_os("RHM_GDRIVE_CLIENT_ID");
+        let prev_secret = std::env::var_os("RHM_GDRIVE_CLIENT_SECRET");
+        let prev_cfg = std::env::var_os("MESH_CONFIG_DIR");
+        let prev_home = std::env::var_os("HOME");
+        let prev_userprofile = std::env::var_os("USERPROFILE");
+
+        std::env::remove_var("RHM_GDRIVE_CLIENT_ID");
+        std::env::remove_var("RHM_GDRIVE_CLIENT_SECRET");
+        std::env::set_var("MESH_CONFIG_DIR", dir.path.as_os_str());
+        std::env::set_var("HOME", dir.path.as_os_str());
+        std::env::set_var("USERPROFILE", dir.path.as_os_str());
+
+        let has_builtin = BUILTIN_GDRIVE_CLIENT_ID
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            && BUILTIN_GDRIVE_CLIENT_SECRET
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false);
+
+        let result_without_env = load_client_credentials();
+        if !has_builtin {
+            let err = result_without_env
+                .expect_err("must error when no env, file, or builtin credentials exist");
+            assert!(err.contains("RHM_GDRIVE_CLIENT_ID"), "{err}");
+            assert!(err.contains("RHM_GDRIVE_CLIENT_SECRET"), "{err}");
+            assert!(err.contains("gdrive_client.json"), "{err}");
+        } else {
+            assert!(result_without_env.is_ok());
+        }
+
+        std::env::set_var("RHM_GDRIVE_CLIENT_ID", "test-client-id");
+        std::env::set_var("RHM_GDRIVE_CLIENT_SECRET", "test-client-secret");
+        let runtime = load_client_credentials().expect("runtime env credentials should load");
+        assert_eq!(
+            runtime,
+            (
+                "test-client-id".to_string(),
+                "test-client-secret".to_string()
+            )
+        );
+
+        let restore = |key: &str, value: Option<std::ffi::OsString>| match value {
+            Some(v) => std::env::set_var(key, v),
+            None => std::env::remove_var(key),
+        };
+        restore("RHM_GDRIVE_CLIENT_ID", prev_id);
+        restore("RHM_GDRIVE_CLIENT_SECRET", prev_secret);
+        restore("MESH_CONFIG_DIR", prev_cfg);
+        restore("HOME", prev_home);
+        restore("USERPROFILE", prev_userprofile);
     }
 
     #[test]
