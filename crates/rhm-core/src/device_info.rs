@@ -459,7 +459,9 @@ fn android_device_class() -> &'static str {
 }
 
 fn desktop_device_class() -> &'static str {
-    if cfg!(target_os = "linux") && linux_battery_present() {
+    if (cfg!(target_os = "linux") && linux_battery_present())
+        || (cfg!(windows) && windows_battery_present())
+    {
         "laptop"
     } else if cfg!(windows) || cfg!(target_os = "macos") || has_desktop_session() {
         "desktop"
@@ -537,6 +539,93 @@ fn termux_battery() -> Value {
     })
 }
 
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct SystemPowerStatus {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    system_status_flag: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+}
+
+#[cfg(windows)]
+fn query_windows_power_status() -> Option<SystemPowerStatus> {
+    let mut status = SystemPowerStatus::default();
+    let ok = unsafe { GetSystemPowerStatus(&mut status) };
+    if ok != 0 {
+        Some(status)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_battery_present() -> bool {
+    query_windows_power_status()
+        .is_some_and(|s| (s.battery_flag & 128) == 0 && s.battery_life_percent != 255)
+}
+
+#[cfg(not(windows))]
+fn windows_battery_present() -> bool {
+    false
+}
+
+fn windows_battery_from_status(
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+) -> Value {
+    if (battery_flag & 128) != 0 && battery_life_percent == 255 {
+        return unavailable("no system battery detected", "win32:GetSystemPowerStatus");
+    }
+
+    let percent = (battery_life_percent != 255 && battery_life_percent <= 100)
+        .then_some(battery_life_percent);
+    let is_charging = ac_line_status == 1 || (battery_flag & 8) != 0;
+    let status = if (battery_flag & 8) != 0 {
+        "charging"
+    } else if ac_line_status == 1 && percent == Some(100) {
+        "full"
+    } else if ac_line_status == 1 {
+        "charging"
+    } else if ac_line_status == 0 {
+        "discharging"
+    } else {
+        "unknown"
+    };
+
+    json!({
+        "available": true,
+        "source": "win32:GetSystemPowerStatus",
+        "percent": percent,
+        "is_charging": is_charging,
+        "charging": is_charging,
+        "status": status,
+    })
+}
+
+#[cfg(windows)]
+fn desktop_battery() -> Value {
+    match query_windows_power_status() {
+        Some(status) => windows_battery_from_status(
+            status.ac_line_status,
+            status.battery_flag,
+            status.battery_life_percent,
+        ),
+        None => unavailable("GetSystemPowerStatus failed", "win32:GetSystemPowerStatus"),
+    }
+}
+
+#[cfg(not(windows))]
 fn desktop_battery() -> Value {
     if cfg!(target_os = "linux") {
         if let Some(found) = sysfs_battery_from_root(Path::new(POWER_SUPPLY)) {
@@ -2409,5 +2498,35 @@ mod tests {
         ] {
             assert_eq!(utc_offset_value(zone), Value::Null, "zone {zone:?}");
         }
+    }
+
+    #[test]
+    fn windows_battery_status_mapping_covers_charging_discharging_full_and_absent() {
+        let charging = windows_battery_from_status(1, 8, 72);
+        assert_eq!(charging["available"], true);
+        assert_eq!(charging["percent"], 72);
+        assert_eq!(charging["is_charging"], true);
+        assert_eq!(charging["status"], "charging");
+
+        let full = windows_battery_from_status(1, 1, 100);
+        assert_eq!(full["available"], true);
+        assert_eq!(full["percent"], 100);
+        assert_eq!(full["is_charging"], true);
+        assert_eq!(full["status"], "full");
+
+        let discharging = windows_battery_from_status(0, 1, 64);
+        assert_eq!(discharging["available"], true);
+        assert_eq!(discharging["percent"], 64);
+        assert_eq!(discharging["is_charging"], false);
+        assert_eq!(discharging["status"], "discharging");
+
+        let unknown = windows_battery_from_status(255, 0, 255);
+        assert_eq!(unknown["available"], true);
+        assert!(unknown["percent"].is_null());
+        assert_eq!(unknown["is_charging"], false);
+        assert_eq!(unknown["status"], "unknown");
+
+        let no_battery = windows_battery_from_status(1, 128, 255);
+        assert_eq!(no_battery["available"], false);
     }
 }

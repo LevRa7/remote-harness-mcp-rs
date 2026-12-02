@@ -666,7 +666,7 @@ pub fn mesh_status(args: &Value) -> Result<Value, String> {
         "agent_pid": std::process::id(),
         "pid": std::process::id(),
         "checked_at": iso_from_unix(now),
-        "node_utc_offset": "+0000",
+        "node_utc_offset": local_utc_offset(),
         "workspace": workspace,
         "pid_namespace": hostname,
         "uptime": uptime,
@@ -873,7 +873,7 @@ fn resolve_cpu_brand_with(
             return soc.to_string();
         }
     }
-    raw_brand.to_string()
+    raw_brand.trim().to_string()
 }
 
 fn resolved_uptime() -> u64 {
@@ -1074,9 +1074,99 @@ fn empty_disk(mount: String) -> Value {
     })
 }
 
+fn format_utc_offset_minutes(offset_minutes: i32) -> String {
+    let sign = if offset_minutes >= 0 { '+' } else { '-' };
+    let abs = offset_minutes.unsigned_abs();
+    let hours = abs / 60;
+    let minutes = abs % 60;
+    format!("{sign}{hours:02}{minutes:02}")
+}
+
+#[cfg(windows)]
+fn local_utc_offset() -> String {
+    #[repr(C)]
+    struct SystemTimeWin {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: SystemTimeWin,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: SystemTimeWin,
+        daylight_bias: i32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
+    }
+
+    const TIME_ZONE_ID_STANDARD: u32 = 1;
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+    const TIME_ZONE_ID_INVALID: u32 = 0xFFFF_FFFF;
+
+    let mut tzi = std::mem::MaybeUninit::<TimeZoneInformation>::zeroed();
+    let id = unsafe { GetTimeZoneInformation(tzi.as_mut_ptr()) };
+    if id == TIME_ZONE_ID_INVALID {
+        return "+0000".to_string();
+    }
+    let tzi = unsafe { tzi.assume_init() };
+    let effective_bias = match id {
+        TIME_ZONE_ID_STANDARD => tzi.bias.saturating_add(tzi.standard_bias),
+        TIME_ZONE_ID_DAYLIGHT => tzi.bias.saturating_add(tzi.daylight_bias),
+        _ => tzi.bias,
+    };
+    // Win32 defines `UTC = local + bias`, so local UTC offset is `-effective_bias`.
+    format_utc_offset_minutes(effective_bias.saturating_neg())
+}
+
+#[cfg(all(unix, target_pointer_width = "64"))]
+fn local_utc_offset() -> String {
+    extern "C" {
+        fn time(tloc: *mut i64) -> i64;
+        fn localtime_r(timep: *const i64, result: *mut u8) -> *mut u8;
+        fn strftime(s: *mut u8, max: usize, format: *const u8, tm: *const u8) -> usize;
+    }
+
+    let now = unsafe { time(std::ptr::null_mut()) };
+    let mut tm_buf = [0_u64; 16];
+    let tm_ptr = unsafe { localtime_r(&now, tm_buf.as_mut_ptr().cast::<u8>()) };
+    if tm_ptr.is_null() {
+        return "+0000".to_string();
+    }
+    let mut out = [0_u8; 16];
+    let fmt = b"%z\0";
+    let written = unsafe { strftime(out.as_mut_ptr(), out.len(), fmt.as_ptr(), tm_ptr) };
+    if written == 5 {
+        if let Ok(text) = std::str::from_utf8(&out[..5]) {
+            let bytes = text.as_bytes();
+            if (bytes[0] == b'+' || bytes[0] == b'-') && bytes[1..].iter().all(u8::is_ascii_digit) {
+                return text.to_string();
+            }
+        }
+    }
+    "+0000".to_string()
+}
+
+#[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+fn local_utc_offset() -> String {
+    "+0000".to_string()
+}
+
 fn preferred_shell() -> String {
     if cfg!(windows) {
-        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+        "powershell.exe".to_string()
     } else if let Ok(shell) = std::env::var("SHELL") {
         if !shell.is_empty() && Path::new(&shell).is_file() {
             return shell;
@@ -2143,5 +2233,25 @@ mod tests {
             &json!({ "action": "mode", "mode": "full", "_origin": "local" }),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn utc_offset_formatting_and_windows_shell_and_cpu_brand_trim() {
+        assert_eq!(format_utc_offset_minutes(330), "+0530");
+        assert_eq!(format_utc_offset_minutes(-300), "-0500");
+        assert_eq!(format_utc_offset_minutes(0), "+0000");
+
+        let offset = local_utc_offset();
+        assert_eq!(offset.len(), 5, "unexpected offset: {offset:?}");
+        assert!(offset.starts_with('+') || offset.starts_with('-'));
+        assert!(offset[1..].chars().all(|c| c.is_ascii_digit()));
+
+        assert_eq!(
+            resolve_cpu_brand_with("Intel(R) Core(TM) i7   ", false, None),
+            "Intel(R) Core(TM) i7"
+        );
+        if cfg!(windows) {
+            assert_eq!(preferred_shell(), "powershell.exe");
+        }
     }
 }

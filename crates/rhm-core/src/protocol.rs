@@ -50,10 +50,39 @@ impl JsonRpcResponse {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAnnotations {
+    pub read_only_hint: bool,
+    pub destructive_hint: bool,
+    pub idempotent_hint: bool,
+    pub open_world_hint: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ToolDefinition {
     pub name: &'static str,
     pub description: &'static str,
-    #[serde(rename = "inputSchema")]
     pub input_schema: Value,
+}
+
+impl ToolDefinition {
+    pub fn annotations(&self) -> ToolAnnotations {
+        crate::tools::tool_annotations(self.name)
+    }
+}
+
+impl Serialize for ToolDefinition {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("ToolDefinition", 4)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("description", &self.description)?;
+        state.serialize_field("inputSchema", &self.input_schema)?;
+        state.serialize_field("annotations", &self.annotations())?;
+        state.end()
+    }
 }

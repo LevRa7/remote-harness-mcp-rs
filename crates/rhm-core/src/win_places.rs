@@ -81,6 +81,10 @@ const ANDROID_SKIP_MOUNT_PREFIXES: &[&str] = &[
     "/apex", "/system", "/vendor", "/product", "/odm", "/dev", "/proc", "/sys",
 ];
 
+/// System mount prefixes filtered out of `win_places` drives on Linux/WSL2
+/// (e.g. WSL2 kernel module squashfs and snap loop mounts).
+const LINUX_SKIP_MOUNT_PREFIXES: &[&str] = &["/lib/modules", "/usr/lib/modules", "/snap"];
+
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 // MS-SHLLINK constants.
@@ -431,14 +435,22 @@ fn should_keep_disk(is_removable: bool, total_space: u64) -> bool {
     !is_removable || total_space > 0
 }
 
-fn is_android_system_mount(mount: &Path) -> bool {
+fn has_mount_prefix(mount: &Path, prefixes: &[&str]) -> bool {
     let text = mount.to_string_lossy();
-    ANDROID_SKIP_MOUNT_PREFIXES.iter().any(|prefix| {
+    prefixes.iter().any(|prefix| {
         text == *prefix
             || text
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with('/'))
     })
+}
+
+fn is_android_system_mount(mount: &Path) -> bool {
+    has_mount_prefix(mount, ANDROID_SKIP_MOUNT_PREFIXES)
+}
+
+fn is_linux_system_mount(mount: &Path) -> bool {
+    has_mount_prefix(mount, LINUX_SKIP_MOUNT_PREFIXES)
 }
 
 fn drives_overview(top_level_limit: usize) -> Vec<Value> {
@@ -449,6 +461,9 @@ fn drives_overview(top_level_limit: usize) -> Vec<Value> {
     for disk in disks.list() {
         let root = disk.mount_point().to_path_buf();
         if cfg!(target_os = "android") && is_android_system_mount(&root) {
+            continue;
+        }
+        if cfg!(target_os = "linux") && is_linux_system_mount(&root) {
             continue;
         }
         if !seen.insert(display_root(&root).to_ascii_lowercase()) {
@@ -1296,5 +1311,37 @@ mod tests {
 
         assert!(win_places(&json!([])).is_err());
         assert!(win_places(&json!({ "recent_limit": "many" })).is_err());
+    }
+
+    #[test]
+    fn filters_linux_kernel_module_and_snap_mounts() {
+        for skipped in [
+            "/lib/modules",
+            "/lib/modules/6.6.87.2-microsoft-standard-WSL2",
+            "/usr/lib/modules",
+            "/usr/lib/modules/6.6.87.2-microsoft-standard-WSL2",
+            "/snap",
+            "/snap/core22/123",
+        ] {
+            assert!(
+                is_linux_system_mount(Path::new(skipped)),
+                "expected {skipped} to be filtered out"
+            );
+        }
+
+        for kept in [
+            "/",
+            "/home",
+            "/mnt/c",
+            "/mnt/d",
+            "/snapshot",
+            "/lib/modules-custom",
+            "/usr/lib/modules-extra",
+        ] {
+            assert!(
+                !is_linux_system_mount(Path::new(kept)),
+                "expected {kept} to be kept"
+            );
+        }
     }
 }

@@ -717,7 +717,10 @@ fn build_shell_command(command: &str) -> Command {
     {
         use std::os::windows::process::CommandExt;
         let mut builder = Command::new("powershell");
-        builder.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        let utf8_command = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; {command}"
+        );
+        builder.args(["-NoProfile", "-NonInteractive", "-Command", &utf8_command]);
         builder.creation_flags(CREATE_NO_WINDOW);
         builder
     }
@@ -1453,5 +1456,21 @@ mod tests {
         let policy = dir.policy();
         assert_eq!(policy.workspace, dir.path);
         assert!(dir.path.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bash_exec_preserves_utf8_cyrillic_output() {
+        let dir = TestDir::new("bash-utf8");
+        let policy = dir.policy();
+
+        let result =
+            bash_exec(&policy, &json!({ "command": "Write-Output 'Привет мир'" })).unwrap();
+        assert_eq!(result["exit_code"], 0);
+        assert!(
+            result["stdout"].as_str().unwrap().contains("Привет мир"),
+            "expected UTF-8 Cyrillic stdout, got: {:?}",
+            result["stdout"]
+        );
     }
 }

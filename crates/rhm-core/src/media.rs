@@ -1202,6 +1202,21 @@ fn capture_primary_screen() -> Result<DynamicImage, String> {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const X11_BAD_MATCH_REASON: &str = "screen_capture is not supported on WSLg/XWayland root window (X11 BadMatch); use a native X11 session or Xvfb";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn format_x11_get_image_error(error_code: Option<u8>, detail: &str) -> String {
+    if error_code == Some(8)
+        || detail.contains("BadMatch")
+        || (detail.contains("error_code: 8") && detail.contains("Match"))
+    {
+        X11_BAD_MATCH_REASON.to_string()
+    } else {
+        format!("X11 GetImage failed: {detail}")
+    }
+}
+
 /// Linux X11 screen capture through pure-Rust `x11rb`: connect to the display,
 /// read the root window as ZPixmap and convert the server's pixel layout.
 #[cfg(target_os = "linux")]
@@ -1237,7 +1252,13 @@ fn capture_primary_screen() -> Result<DynamicImage, String> {
     )
     .map_err(|error| format!("X11 GetImage request failed: {error}"))?
     .reply()
-    .map_err(|error| format!("X11 GetImage failed: {error}"))?;
+    .map_err(|error| {
+        let error_code = match &error {
+            x11rb::errors::ReplyError::X11Error(x11_error) => Some(x11_error.error_code),
+            _ => None,
+        };
+        format_x11_get_image_error(error_code, &error.to_string())
+    })?;
 
     let format = setup
         .pixmap_formats
@@ -1601,5 +1622,24 @@ mod tests {
 
         let bytes = fs::read(&target).expect("read captured PNG");
         assert!(bytes.starts_with(PNG_SIGNATURE));
+    }
+
+    #[test]
+    fn formats_x11_bad_match_as_wslg_xwayland_hint() {
+        assert_eq!(
+            format_x11_get_image_error(Some(8), "X11 error: Match"),
+            X11_BAD_MATCH_REASON
+        );
+        assert_eq!(
+            format_x11_get_image_error(
+                None,
+                "X11 error: X11Error { error_kind: Match, error_code: 8 }"
+            ),
+            X11_BAD_MATCH_REASON
+        );
+        assert_eq!(
+            format_x11_get_image_error(Some(9), "BadDrawable"),
+            "X11 GetImage failed: BadDrawable"
+        );
     }
 }

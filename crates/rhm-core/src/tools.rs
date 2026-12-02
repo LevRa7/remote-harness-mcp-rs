@@ -13,7 +13,7 @@ use crate::git_tools;
 use crate::media;
 use crate::node_tools;
 use crate::policy::NodePolicy;
-use crate::protocol::ToolDefinition;
+use crate::protocol::{ToolAnnotations, ToolDefinition};
 use crate::shares;
 use crate::shell_tools;
 use crate::termux_api;
@@ -165,6 +165,91 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         tools.push(def);
     }
     tools
+}
+
+/// Standard MCP tool annotations (`readOnlyHint`, `destructiveHint`,
+/// `idempotentHint`, `openWorldHint`) for every tool exposed by `list_tools()`.
+pub fn tool_annotations(name: &str) -> ToolAnnotations {
+    match name {
+        // Read-only, idempotent, closed-world tools
+        "list_dir" | "read_file" | "batch_read" | "glob_find" | "grep_search" | "git_status"
+        | "git_diff" | "job_list" | "job_output" | "mesh_status" | "system_info"
+        | "system_vitals" | "device_info" | "win_places" | "share_list" | "read_media" => {
+            ToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            }
+        }
+        // Read-only screen capture (non-idempotent because screen contents change)
+        "screen_capture" => ToolAnnotations {
+            read_only_hint: true,
+            destructive_hint: false,
+            idempotent_hint: false,
+            open_world_hint: false,
+        },
+        // Local filesystem mutations
+        "write_file" => ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: true,
+            open_world_hint: false,
+        },
+        "edit_file" | "batch_edit" | "desktop_input" => ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: false,
+            open_world_hint: false,
+        },
+        // Arbitrary shell / background execution
+        "bash_exec" | "run_job" => ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: false,
+            open_world_hint: true,
+        },
+        "job_kill" => ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: true,
+            open_world_hint: false,
+        },
+        // Local node & index state management
+        "node_control" | "fs_index" | "unshare" => ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: true,
+            open_world_hint: false,
+        },
+        "schedule" | "device_control" | "device_capture" => ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: false,
+            open_world_hint: false,
+        },
+        // Network / external sharing
+        "share_file" | "serve_dir" | "share_gdrive" => ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: false,
+            idempotent_hint: false,
+            open_world_hint: true,
+        },
+        // Destructive external / self-update / messaging actions
+        "mesh_update" | "device_messages" => ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: false,
+            open_world_hint: true,
+        },
+        // Conservative MCP default for any unrecognized tool
+        _ => ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: false,
+            open_world_hint: true,
+        },
+    }
 }
 
 pub fn call_tool(policy: &NodePolicy, name: &str, args: &Value) -> Result<Value, String> {
@@ -595,5 +680,95 @@ mod tests {
             fs::set_permissions(&fake_git, perms).unwrap();
         }
         assert!(has_executable_in_path(&empty_path, "git"));
+    }
+
+    #[test]
+    fn all_tools_expose_mcp_annotations() {
+        let tools = list_tools();
+        assert!(!tools.is_empty());
+
+        for tool in &tools {
+            let serialized = serde_json::to_value(tool).expect("serialize tool definition");
+            let annotations = serialized
+                .get("annotations")
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("missing annotations for tool {}", tool.name));
+            for key in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(
+                    annotations.get(key).and_then(Value::as_bool).is_some(),
+                    "tool {} missing boolean annotation {key}",
+                    tool.name
+                );
+            }
+        }
+
+        for name in [
+            "list_dir",
+            "read_file",
+            "batch_read",
+            "glob_find",
+            "grep_search",
+            "git_status",
+            "git_diff",
+            "job_list",
+            "job_output",
+            "mesh_status",
+            "system_info",
+            "system_vitals",
+            "device_info",
+            "win_places",
+            "share_list",
+            "read_media",
+        ] {
+            let ann = tool_annotations(name);
+            assert!(ann.read_only_hint, "{name} should be readOnlyHint=true");
+            assert!(
+                !ann.destructive_hint,
+                "{name} should be destructiveHint=false"
+            );
+            assert!(ann.idempotent_hint, "{name} should be idempotentHint=true");
+            assert!(!ann.open_world_hint, "{name} should be openWorldHint=false");
+        }
+
+        let sc = tool_annotations("screen_capture");
+        assert!(sc.read_only_hint);
+        assert!(!sc.destructive_hint);
+        assert!(!sc.idempotent_hint);
+        assert!(!sc.open_world_hint);
+
+        for name in [
+            "write_file",
+            "edit_file",
+            "batch_edit",
+            "bash_exec",
+            "run_job",
+            "job_kill",
+            "node_control",
+            "schedule",
+            "fs_index",
+            "share_file",
+            "serve_dir",
+            "unshare",
+            "share_gdrive",
+            "mesh_update",
+            "desktop_input",
+            "device_control",
+            "device_capture",
+            "device_messages",
+        ] {
+            let ann = tool_annotations(name);
+            assert!(!ann.read_only_hint, "{name} should be readOnlyHint=false");
+        }
+
+        assert!(tool_annotations("bash_exec").destructive_hint);
+        assert!(tool_annotations("bash_exec").open_world_hint);
+        assert!(tool_annotations("share_file").open_world_hint);
+        assert!(tool_annotations("mesh_update").destructive_hint);
+        assert!(tool_annotations("mesh_update").open_world_hint);
     }
 }

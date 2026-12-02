@@ -387,6 +387,27 @@ fn current_exe_string() -> String {
 // ---------------------------------------------------------------------------
 
 /// Map an OS and architecture to the asset name produced by `release.yml`.
+/// Map a binary prefix, OS and architecture to the release asset name.
+pub fn platform_asset_name_with_prefix(prefix: &str, os: &str, arch: &str) -> String {
+    let os = os.trim().to_ascii_lowercase();
+    let arch = normalize_arch(arch);
+    let suffix = if os == "windows" { ".exe" } else { "" };
+    format!("{prefix}-{os}-{arch}{suffix}")
+}
+
+fn asset_prefix_for_exe(exe_path: &str) -> &'static str {
+    let file_name = exe_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(exe_path)
+        .to_ascii_lowercase();
+    if file_name.contains("rhm-desktop") {
+        "rhm-desktop"
+    } else {
+        "rhm-node"
+    }
+}
+
 pub fn platform_asset_name(os: &str, arch: &str) -> String {
     let os = os.trim().to_ascii_lowercase();
     let arch = normalize_arch(arch);
@@ -420,7 +441,8 @@ pub fn current_target_triple() -> String {
 
 /// The release asset for the running platform.
 pub fn current_asset_name() -> String {
-    platform_asset_name(std::env::consts::OS, std::env::consts::ARCH)
+    let prefix = asset_prefix_for_exe(&current_exe_string());
+    platform_asset_name_with_prefix(prefix, std::env::consts::OS, std::env::consts::ARCH)
 }
 
 // ---------------------------------------------------------------------------
@@ -1504,6 +1526,23 @@ mod tests {
             platform_asset_name("freebsd", "riscv64"),
             "rhm-node-freebsd-riscv64"
         );
+        assert_eq!(
+            platform_asset_name_with_prefix("rhm-desktop", "windows", "x86_64"),
+            "rhm-desktop-windows-x86_64.exe"
+        );
+        assert_eq!(
+            asset_prefix_for_exe(r"C:\Program Files\RHM\rhm-desktop.exe"),
+            "rhm-desktop"
+        );
+        assert_eq!(
+            asset_prefix_for_exe("/usr/local/bin/rhm-desktop"),
+            "rhm-desktop"
+        );
+        assert_eq!(
+            asset_prefix_for_exe(r"C:\rhm-desktop\rhm-node.exe"),
+            "rhm-node"
+        );
+        assert_eq!(asset_prefix_for_exe("unknown"), "rhm-node");
         assert!(current_target_triple().contains('-'));
         assert!(current_asset_name().starts_with("rhm-node-"));
     }
