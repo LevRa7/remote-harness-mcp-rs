@@ -1,5 +1,5 @@
 //! Orchestrator Mode runtime, public facade for `rhm-node` & `rhm-desktop`,
-//! and MCP tool definitions/handlers (`orchestrator_status`,
+//! and MCP tool definitions/handlers (`orchestrator_config`, `orchestrator_status`,
 //! `orchestrator_dispatch`, `orchestrator_jobs`).
 
 pub mod config;
@@ -9,6 +9,7 @@ pub mod runner_cli;
 pub mod runner_http;
 pub mod runs;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -38,7 +39,8 @@ use crate::shell_tools::{ensure_shell_allowed, resolve_cwd};
 
 const DEFAULT_OUTPUT_MAX_CHARS: usize = 16_000;
 const MAX_OUTPUT_MAX_CHARS: usize = 512 * 1024;
-const MAX_WAIT_MS: u64 = 120_000;
+const DEFAULT_WAIT_MS: u64 = 15_000;
+const MAX_WAIT_MS: u64 = 20_000;
 const MAX_DISPATCH_TASKS: usize = 16;
 
 /// Partial update payload for an existing CLI harness.
@@ -339,6 +341,7 @@ impl OrchestratorRuntime {
                 name,
                 base_url,
                 api_key,
+                extra_headers: Default::default(),
                 enabled: upsert.enabled,
                 discovered_models: upsert.discovered_models.unwrap_or_default(),
                 allowed_models,
@@ -349,6 +352,30 @@ impl OrchestratorRuntime {
                 last_error: None,
             });
         }
+        self.persist_and_snapshot(&mut cfg)
+    }
+
+    pub fn set_api_endpoint_extra_headers(
+        &self,
+        id: &str,
+        extra_headers: BTreeMap<String, String>,
+    ) -> Result<SanitizedOrchestratorSnapshot, String> {
+        let cleaned: BTreeMap<String, String> = extra_headers
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let k = k.trim().to_string();
+                if k.is_empty() {
+                    None
+                } else {
+                    Some((k, v.trim().to_string()))
+                }
+            })
+            .collect();
+        let mut cfg = self.write_cfg();
+        let Some(ep) = cfg.api_endpoints.iter_mut().find(|e| e.id == id) else {
+            return Err(format!("API endpoint not found: {id}"));
+        };
+        ep.extra_headers = cleaned;
         self.persist_and_snapshot(&mut cfg)
     }
 
@@ -437,11 +464,19 @@ impl OrchestratorRuntime {
             return None;
         }
         let mut lines = Vec::new();
-        lines.push("Orchestrator Mode is ENABLED on this node.".to_string());
+        lines.push(format!(
+            "Orchestrator Mode is ENABLED on this node (live max_parallel_runs={}).",
+            cfg.max_parallel_runs
+        ));
+        lines.push(format!(
+            "ORCHESTRATOR MODE SYSTEM CONTRACT (DEFAULT OPERATING MODE): While Orchestrator Mode is ENABLED, orchestration is your DEFAULT operating mode—you MUST operate as an orchestrator (planner, delegator, and verifier) rather than performing heavy multi-step coding, refactoring, or deep codebase analysis inline. Treat BOTH host native-model subagents (running on your own native model) AND external local harnesses/APIs via `orchestrator_dispatch` (up to live `max_parallel_runs={}`) as equal peers in one unified subagent pool. Decompose multi-step tasks into concrete, parallelizable subtasks across this unified pool, inspect external targets via `orchestrator_status`, and monitor, poll, or cancel external runs via `orchestrator_jobs` before synthesizing and verifying the final outcome.",
+            cfg.max_parallel_runs
+        ));
         lines.push(
-            "Autonomously choose the most suitable target and model from the enabled list below and delegate sub-tasks in parallel via `orchestrator_dispatch` (pass `target` and `model` explicitly), inspect agents via `orchestrator_status`, and track or cancel runs via `orchestrator_jobs`."
+            "Model-awareness & routing discipline: Stay explicitly aware of what your own native model is and route subtasks deliberately across the unified subagent pool. Use host native-model subagents (your own native model) for complex architecture, deep reasoning, nuanced synthesis, and work requiring tight native tool or context integration. Route to external fast or specialized subagents via `orchestrator_dispatch` (pass `target` and `model` explicitly) for parallel codebase scanning, routine edits, boilerplate, `jev-1.14`/`gemini-decision-1` structured decisions, and cost/token optimization (e.g. `gemini-4-hydrogen-*`, `deepseek-flash`, or other enabled models below), keeping your primary context focused on planning, delegation, and verification."
                 .to_string(),
         );
+        lines.push(harness_docs::orchestrator_runtime_note().to_string());
 
         let enabled_cli: Vec<String> = cfg
             .cli_harnesses
@@ -556,9 +591,67 @@ impl OrchestratorRuntime {
     // MCP tool handlers (bound to `self` so unit tests can run isolated)
     // -----------------------------------------------------------------------
 
-    pub fn handle_status(&self, policy: &NodePolicy, _args: &Value) -> Result<Value, String> {
+    pub fn handle_status(&self, policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+        let include_disabled = args
+            .get("include_disabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let snap = self.snapshot();
         let (active_runs, total_runs) = self.run_manager.counts();
+
+        let (cli_harnesses, api_endpoints) = if include_disabled {
+            (json!(snap.cli_harnesses), json!(snap.api_endpoints))
+        } else {
+            let cli: Vec<Value> = snap
+                .cli_harnesses
+                .iter()
+                .filter(|h| h.enabled && (h.detected || h.is_custom))
+                .map(|h| {
+                    let models = if !h.allowed_models.is_empty() {
+                        &h.allowed_models
+                    } else {
+                        &h.discovered_models
+                    };
+                    json!({
+                        "id": h.id,
+                        "name": h.name,
+                        "kind": h.kind,
+                        "role": h.role,
+                        "version": h.version,
+                        "default_model": h.default_model,
+                        "models": models,
+                        "providers": h.providers,
+                        "mutates_workspace": h.mutates_workspace,
+                        "supports_read_only_sandbox": matches!(h.kind, CliHarnessKind::Codex | CliHarnessKind::Dsh),
+                    })
+                })
+                .collect();
+            let api: Vec<Value> = snap
+                .api_endpoints
+                .iter()
+                .filter(|e| e.enabled)
+                .map(|e| {
+                    let models = if !e.allowed_models.is_empty() {
+                        &e.allowed_models
+                    } else {
+                        &e.discovered_models
+                    };
+                    json!({
+                        "id": e.id,
+                        "name": e.name,
+                        "role": e.role,
+                        "base_url": e.base_url,
+                        "default_model": e.default_model,
+                        "models": models,
+                        "has_api_key": e.has_api_key,
+                        "last_test_ok": e.last_test_ok,
+                        "last_test_latency_ms": e.last_test_latency_ms,
+                    })
+                })
+                .collect();
+            (Value::Array(cli), Value::Array(api))
+        };
+
         Ok(json!({
             "enabled": snap.enabled,
             "state_revision": snap.state_revision,
@@ -570,8 +663,8 @@ impl OrchestratorRuntime {
                 "read_only": policy.read_only,
                 "allow_shell": policy.allow_shell,
             },
-            "cli_harnesses": snap.cli_harnesses,
-            "api_endpoints": snap.api_endpoints,
+            "cli_harnesses": cli_harnesses,
+            "api_endpoints": api_endpoints,
             "runs": {
                 "active": active_runs,
                 "total": total_runs,
@@ -620,13 +713,13 @@ impl OrchestratorRuntime {
                     harness.id.clone(),
                     "cli".to_string(),
                     model.clone(),
-                    harness.role,
+                    spec.role.unwrap_or(harness.role),
                 ),
                 ResolvedTarget::Api { endpoint, model } => (
                     endpoint.id.clone(),
                     "api".to_string(),
                     Some(model.clone()),
-                    endpoint.role,
+                    spec.role.unwrap_or(endpoint.role),
                 ),
             };
 
@@ -803,7 +896,7 @@ impl OrchestratorRuntime {
                 let wait_ms = args
                     .get("wait_ms")
                     .and_then(Value::as_u64)
-                    .unwrap_or(30_000)
+                    .unwrap_or(DEFAULT_WAIT_MS)
                     .clamp(0, MAX_WAIT_MS);
                 let timeout = Duration::from_millis(wait_ms);
                 if let Some(batch_id) = args
@@ -831,6 +924,197 @@ impl OrchestratorRuntime {
             }
             other => Err(format!(
                 "unknown orchestrator_jobs action '{other}'; expected list, output, wait, cancel, or clear"
+            )),
+        }
+    }
+
+    pub fn handle_config(&self, policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+        let action = required_str(args, "action")?.to_ascii_lowercase();
+
+        if action != "get" {
+            if policy.read_only {
+                return Err(
+                    "server is in read-only mode; orchestrator_config mutation is blocked"
+                        .to_string(),
+                );
+            }
+            if current_subagent_depth() >= 1 {
+                return Err(
+                    "nested orchestrator_config mutation is blocked (RHM_SUBAGENT_DEPTH >= 1)"
+                        .to_string(),
+                );
+            }
+        }
+
+        let serialize_snap = |snap: SanitizedOrchestratorSnapshot| -> Result<Value, String> {
+            serde_json::to_value(&snap)
+                .map_err(|err| format!("failed to serialize orchestrator snapshot: {err}"))
+        };
+
+        match action.as_str() {
+            "get" => serialize_snap(self.snapshot()),
+            "set_enabled" => {
+                let enabled = args
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| "enabled is required and must be a boolean".to_string())?;
+                serialize_snap(self.set_enabled(enabled)?)
+            }
+            "update_settings" => {
+                let max_parallel_runs = match args.get("max_parallel_runs") {
+                    None => None,
+                    Some(v) => Some(
+                        v.as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| {
+                                "max_parallel_runs must be a non-negative integer".to_string()
+                            })?,
+                    ),
+                };
+                let default_timeout_sec = match args.get("default_timeout_sec") {
+                    None => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| {
+                        "default_timeout_sec must be a non-negative integer".to_string()
+                    })?),
+                };
+                let custom_instructions = optional_nullable_str(args, "custom_instructions")?;
+                serialize_snap(self.update_settings(
+                    max_parallel_runs,
+                    default_timeout_sec,
+                    custom_instructions,
+                )?)
+            }
+            "scan" => serialize_snap(self.scan_harnesses()?),
+            "update_harness" => {
+                let id = required_str(args, "id")?;
+                let patch = HarnessUpdate {
+                    name: optional_str(args, "name")?,
+                    enabled: optional_bool(args, "enabled")?,
+                    command: optional_str(args, "command")?,
+                    args_template: optional_str_vec(args, "args_template")?,
+                    prompt_via_stdin: optional_bool(args, "prompt_via_stdin")?,
+                    allowed_models: optional_str_vec(args, "allowed_models")?,
+                    default_model: optional_nullable_str(args, "default_model")?,
+                    role: optional_role(args, "role")?,
+                    mutates_workspace: optional_bool(args, "mutates_workspace")?,
+                };
+                serialize_snap(self.update_harness(&id, patch)?)
+            }
+            "add_custom_harness" => {
+                let id = required_str(args, "id")?;
+                let command = required_str(args, "command")?;
+                let name = optional_str(args, "name")?
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| id.clone());
+                let enabled = optional_bool(args, "enabled")?.unwrap_or(true);
+                let args_template = optional_str_vec(args, "args_template")?.unwrap_or_default();
+                let prompt_via_stdin = optional_bool(args, "prompt_via_stdin")?.unwrap_or(false);
+                let allowed_models = optional_str_vec(args, "allowed_models")?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                let default_model = optional_nullable_str(args, "default_model")?
+                    .flatten()
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty());
+                let role = optional_role(args, "role")?.unwrap_or_default();
+                let mutates_workspace = optional_bool(args, "mutates_workspace")?.unwrap_or(true);
+
+                let harness = CliHarnessConfig {
+                    id,
+                    name,
+                    kind: CliHarnessKind::Custom,
+                    enabled,
+                    command,
+                    version: None,
+                    detected: true,
+                    is_custom: true,
+                    args_template,
+                    prompt_via_stdin,
+                    providers: Vec::new(),
+                    discovered_models: Vec::new(),
+                    models_updated_at_unix_ms: None,
+                    allowed_models,
+                    default_model,
+                    role,
+                    mutates_workspace,
+                };
+                serialize_snap(self.add_custom_harness(harness)?)
+            }
+            "remove_custom_harness" => {
+                let id = required_str(args, "id")?;
+                serialize_snap(self.delete_custom_harness(&id)?)
+            }
+            "upsert_api_endpoint" => {
+                let id = required_str(args, "id")?;
+                let existing = self
+                    .read_cfg()
+                    .api_endpoints
+                    .iter()
+                    .find(|e| e.id == id)
+                    .cloned();
+
+                let name = optional_str(args, "name")?
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| existing.as_ref().map(|e| e.name.clone()))
+                    .unwrap_or_else(|| id.clone());
+                let base_url = optional_str(args, "base_url")?
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| existing.as_ref().map(|e| e.base_url.clone()))
+                    .ok_or_else(|| {
+                        "base_url is required and must be a non-empty string".to_string()
+                    })?;
+                let api_key = optional_str(args, "api_key")?;
+                let enabled = optional_bool(args, "enabled")?
+                    .or_else(|| existing.as_ref().map(|e| e.enabled))
+                    .unwrap_or(true);
+                let allowed_models = optional_str_vec(args, "allowed_models")?
+                    .or_else(|| existing.as_ref().map(|e| e.allowed_models.clone()))
+                    .unwrap_or_default();
+                let default_model = match optional_nullable_str(args, "default_model")? {
+                    Some(v) => v,
+                    None => existing.as_ref().and_then(|e| e.default_model.clone()),
+                };
+                let role = optional_role(args, "role")?
+                    .or_else(|| existing.as_ref().map(|e| e.role))
+                    .unwrap_or_default();
+                let extra_headers = optional_string_map(args, "extra_headers")?;
+
+                let mut snap = self.upsert_api_endpoint(ApiEndpointUpsert {
+                    id: id.clone(),
+                    name,
+                    base_url,
+                    api_key,
+                    enabled,
+                    discovered_models: None,
+                    allowed_models,
+                    default_model,
+                    role,
+                })?;
+                if let Some(headers) = extra_headers {
+                    snap = self.set_api_endpoint_extra_headers(&id, headers)?;
+                }
+                serialize_snap(snap)
+            }
+            "remove_api_endpoint" => {
+                let id = required_str(args, "id")?;
+                serialize_snap(self.delete_api_endpoint(&id)?)
+            }
+            "test_api_endpoint" => {
+                let id = required_str(args, "id")?;
+                let (latency_ms, model_count) = self.test_api_endpoint(&id)?;
+                Ok(json!({
+                    "ok": true,
+                    "id": id,
+                    "latency_ms": latency_ms,
+                    "model_count": model_count,
+                    "snapshot": self.snapshot(),
+                }))
+            }
+            other => Err(format!(
+                "unknown orchestrator_config action '{other}'; expected get, set_enabled, update_settings, scan, update_harness, add_custom_harness, remove_custom_harness, upsert_api_endpoint, remove_api_endpoint, or test_api_endpoint"
             )),
         }
     }
@@ -975,8 +1259,6 @@ fn resolve_dispatch_target(
     policy: &NodePolicy,
     spec: &DispatchTaskSpec,
 ) -> Result<ResolvedTarget, String> {
-    let effective_read_only = policy.read_only || spec.read_only;
-
     if let Some(raw_target) = &spec.target_id {
         let (kind_hint, id) = if let Some(rest) = raw_target.strip_prefix("cli:") {
             (Some("cli"), rest)
@@ -988,7 +1270,7 @@ fn resolve_dispatch_target(
 
         if kind_hint != Some("api") {
             if let Some(h) = cfg.cli_harnesses.iter().find(|h| h.id == id) {
-                return validate_cli_target(h, policy, effective_read_only, spec.model.as_deref());
+                return validate_cli_target(h, policy, spec.read_only, spec.model.as_deref());
             }
         }
         if kind_hint != Some("cli") {
@@ -1010,7 +1292,7 @@ fn resolve_dispatch_target(
             .filter(|h| h.enabled && h.detected && h.role == wanted_role)
         {
             if let Ok(resolved) =
-                validate_cli_target(h, policy, effective_read_only, spec.model.as_deref())
+                validate_cli_target(h, policy, spec.read_only, spec.model.as_deref())
             {
                 return Ok(resolved);
             }
@@ -1031,7 +1313,7 @@ fn resolve_dispatch_target(
     if policy.allow_shell {
         for h in cfg.cli_harnesses.iter().filter(|h| h.enabled && h.detected) {
             if let Ok(resolved) =
-                validate_cli_target(h, policy, effective_read_only, spec.model.as_deref())
+                validate_cli_target(h, policy, spec.read_only, spec.model.as_deref())
             {
                 return Ok(resolved);
             }
@@ -1052,7 +1334,7 @@ fn resolve_dispatch_target(
 fn validate_cli_target(
     harness: &CliHarnessConfig,
     policy: &NodePolicy,
-    effective_read_only: bool,
+    task_read_only: bool,
     requested_model: Option<&str>,
 ) -> Result<ResolvedTarget, String> {
     if !harness.enabled {
@@ -1070,12 +1352,25 @@ fn validate_cli_target(
             harness.id
         ));
     }
-    if effective_read_only && harness.mutates_workspace {
+    let supports_read_only_sandbox =
+        matches!(harness.kind, CliHarnessKind::Codex | CliHarnessKind::Dsh);
+    if policy.read_only && harness.mutates_workspace && !supports_read_only_sandbox {
         return Err(format!(
             "server is in read-only mode; mutating CLI harness '{}' is blocked",
             harness.id
         ));
     }
+    if !policy.read_only
+        && task_read_only
+        && harness.mutates_workspace
+        && !supports_read_only_sandbox
+    {
+        return Err(format!(
+            "task requested read_only=true, but CLI harness '{}' has no read-only sandbox",
+            harness.id
+        ));
+    }
+    let effective_read_only = policy.read_only || task_read_only;
     if !effective_read_only {
         ensure_shell_allowed(policy)?;
     }
@@ -1115,6 +1410,78 @@ fn required_str(args: &Value, key: &str) -> Result<String, String> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .ok_or_else(|| format!("{key} is required and must be a non-empty string"))
+}
+
+fn optional_str(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn optional_nullable_str(args: &Value, key: &str) -> Result<Option<Option<String>>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
+        Some(_) => Err(format!("{key} must be a string or null")),
+    }
+}
+
+fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
+fn optional_str_vec(args: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("{key} must be an array of strings"))?;
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(format!("{key} must be an array of strings")),
+    }
+}
+
+fn optional_role(args: &Value, key: &str) -> Result<Option<AgentRole>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => AgentRole::parse(s)
+            .map(Some)
+            .ok_or_else(|| format!("invalid role '{s}'; expected fast, coding, review, or reasoning")),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn optional_string_map(
+    args: &Value,
+    key: &str,
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Object(map)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                let val = v
+                    .as_str()
+                    .ok_or_else(|| format!("{key}.{k} must be a string"))?;
+                out.insert(k.clone(), val.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(format!("{key} must be an object mapping strings to strings")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1176,6 +1543,13 @@ pub fn upsert_api_endpoint(
     global_runtime().upsert_api_endpoint(upsert)
 }
 
+pub fn set_api_endpoint_extra_headers(
+    id: &str,
+    extra_headers: BTreeMap<String, String>,
+) -> Result<SanitizedOrchestratorSnapshot, String> {
+    global_runtime().set_api_endpoint_extra_headers(id, extra_headers)
+}
+
 pub fn delete_api_endpoint(id: &str) -> Result<SanitizedOrchestratorSnapshot, String> {
     global_runtime().delete_api_endpoint(id)
 }
@@ -1216,6 +1590,71 @@ pub fn health_summary() -> Value {
 // MCP tool schemas & dispatchers
 // ---------------------------------------------------------------------------
 
+pub fn orchestrator_config_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "orchestrator_config",
+        description: "Inspect or configure Orchestrator Mode remotely: toggle enabled ON/OFF, list all providers/harnesses/models (including disabled/undetected), scan host harnesses, configure built-in/custom CLI harnesses, or add/update/test/remove API endpoints.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "get",
+                        "set_enabled",
+                        "update_settings",
+                        "scan",
+                        "update_harness",
+                        "add_custom_harness",
+                        "remove_custom_harness",
+                        "upsert_api_endpoint",
+                        "remove_api_endpoint",
+                        "test_api_endpoint"
+                    ]
+                },
+                "enabled": { "type": "boolean" },
+                "max_parallel_runs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_PARALLEL_RUNS_CAP
+                },
+                "default_timeout_sec": {
+                    "type": "integer",
+                    "minimum": MIN_TIMEOUT_SEC,
+                    "maximum": MAX_TIMEOUT_SEC_CAP
+                },
+                "custom_instructions": { "type": ["string", "null"] },
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "command": { "type": "string" },
+                "args_template": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "prompt_via_stdin": { "type": "boolean" },
+                "allowed_models": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "default_model": { "type": ["string", "null"] },
+                "role": {
+                    "type": "string",
+                    "enum": ["fast", "coding", "review", "reasoning"]
+                },
+                "mutates_workspace": { "type": "boolean" },
+                "base_url": { "type": "string" },
+                "api_key": { "type": "string" },
+                "extra_headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }),
+    }
+}
+
 pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -1223,13 +1662,18 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
             description: "Inspect Orchestrator Mode status, enabled CLI harnesses, sanitized API endpoints, policy constraints, and active run counts.",
             input_schema: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "include_disabled": {
+                        "type": "boolean",
+                        "description": "Include disabled/undetected targets and full discovered model catalogs (default false)."
+                    }
+                },
                 "additionalProperties": false
             }),
         },
         ToolDefinition {
             name: "orchestrator_dispatch",
-            description: "Dispatch one or more subagent tasks to enabled CLI harnesses or OpenAI-compatible HTTP API endpoints with policy and model allowlist enforcement.",
+            description: "[PRIMARY — ORCHESTRATOR MODE ON] Dispatch one or more subagent tasks to enabled CLI harnesses or OpenAI-compatible HTTP API endpoints with policy and model allowlist enforcement; pair alongside host native-model subagents as equal peers in a unified subagent pool.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1277,7 +1721,7 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
                     "run_id": { "type": "string" },
                     "batch_id": { "type": "string" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 64 },
-                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000 },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS },
                     "cursor": { "type": "integer", "minimum": 0 },
                     "max_chars": { "type": "integer", "minimum": 1 }
                 },
@@ -1312,6 +1756,10 @@ pub fn maybe_refresh_stale_models_async() {
             let _ = rt.refresh_harness_kinds(&stale);
             rt.refresh_in_flight.store(false, Ordering::Release);
         });
+}
+
+pub fn tool_orchestrator_config(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    global_runtime().handle_config(policy, args)
 }
 
 pub fn tool_orchestrator_status(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
@@ -1408,6 +1856,7 @@ mod tests {
                 name: "Local vLLM".to_string(),
                 base_url: "http://127.0.0.1:8000/v1".to_string(),
                 api_key: Some("sk-super-secret-token-9876".to_string()),
+                extra_headers: Default::default(),
                 enabled: true,
                 discovered_models: vec!["qwen-2.5".to_string()],
                 allowed_models: vec!["qwen-2.5".to_string()],
@@ -1856,6 +2305,25 @@ mod tests {
 
         let instr = rt.build_initialize_instructions(&policy).unwrap();
         assert!(instr.contains("Orchestrator Mode is ENABLED"));
+        assert!(instr.contains("DEFAULT operating mode"));
+        assert!(instr.contains("MUST operate as an orchestrator"));
+        assert!(instr.contains("native-model subagents"));
+        assert!(instr.contains("equal peers"));
+        assert!(instr.contains("unified subagent pool"));
+        assert!(instr.contains("orchestrator_dispatch"));
+        assert!(instr.contains("Model-awareness"));
+        assert!(instr.contains("jev-1.14"));
+        assert!(instr.contains("gemini-decision-1"));
+        assert!(instr.contains("gemini-4-hydrogen-*"));
+        assert!(instr.contains("deepseek-flash"));
+        assert!(instr.contains(&format!("max_parallel_runs={}", snap.max_parallel_runs)));
+        assert!(instr.contains("20_000"));
+        assert!(instr.contains("read_only: true"));
+
+        let updated = rt.update_settings(Some(6), None, None).unwrap();
+        assert_eq!(updated.max_parallel_runs, 6);
+        let instr_updated = rt.build_initialize_instructions(&policy).unwrap();
+        assert!(instr_updated.contains("max_parallel_runs=6"));
 
         let health = rt.health_summary();
         assert_eq!(health["enabled"], true);
@@ -1940,5 +2408,269 @@ mod tests {
             1_000_000 + DEFAULT_MODEL_CACHE_TTL_MS,
             DEFAULT_MODEL_CACHE_TTL_MS
         ));
+    }
+
+    #[test]
+    fn read_only_sandbox_routing_and_wait_cap() {
+        assert_eq!(MAX_WAIT_MS, 20_000);
+        assert_eq!(DEFAULT_WAIT_MS, 15_000);
+
+        let dir = TempDir::new("ro-routing");
+        let cfg = OrchestratorConfig {
+            enabled: true,
+            cli_harnesses: vec![
+                sample_cli_harness("agy", CliHarnessKind::Agy),
+                sample_cli_harness("dsh", CliHarnessKind::Dsh),
+                sample_cli_harness("codex", CliHarnessKind::Codex),
+            ],
+            ..OrchestratorConfig::default()
+        };
+
+        let make_spec = |target: Option<&str>, read_only: bool| DispatchTaskSpec {
+            prompt: "inspect repo".to_string(),
+            target_id: target.map(ToOwned::to_owned),
+            role: Some(AgentRole::Coding),
+            model: None,
+            cwd: dir.path.clone(),
+            timeout_sec: 60,
+            read_only,
+            execution_mode: HttpExecutionMode::PromptResponse,
+            max_turns: 4,
+            system_prompt: None,
+        };
+
+        let rw_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+        let ro_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: true,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+        let no_shell_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: false,
+            ..NodePolicy::default()
+        };
+
+        // Per-task read_only=true succeeds on dsh and codex (both support read-only sandbox).
+        match resolve_dispatch_target(&cfg, &rw_policy, &make_spec(Some("dsh"), true)).unwrap() {
+            ResolvedTarget::Cli { harness, .. } => assert_eq!(harness.id, "dsh"),
+            ResolvedTarget::Api { .. } => panic!("expected CLI target for dsh"),
+        }
+        match resolve_dispatch_target(&cfg, &rw_policy, &make_spec(Some("codex"), true)).unwrap() {
+            ResolvedTarget::Cli { harness, .. } => assert_eq!(harness.id, "codex"),
+            ResolvedTarget::Api { .. } => panic!("expected CLI target for codex"),
+        }
+
+        // Per-task read_only=true is rejected on agy with a task-specific error.
+        let err_agy_task = resolve_dispatch_target(&cfg, &rw_policy, &make_spec(Some("agy"), true))
+            .err()
+            .expect("agy should reject per-task read_only=true");
+        assert!(
+            err_agy_task.contains("task requested read_only=true, but CLI harness 'agy' has no read-only sandbox"),
+            "unexpected error: {err_agy_task}"
+        );
+
+        // Role-based routing with read_only=true skips agy and picks dsh.
+        match resolve_dispatch_target(&cfg, &rw_policy, &make_spec(None, true)).unwrap() {
+            ResolvedTarget::Cli { harness, .. } => assert_eq!(harness.id, "dsh"),
+            ResolvedTarget::Api { .. } => panic!("expected CLI target for role routing"),
+        }
+
+        // Server-level read_only blocks agy with server error, but still allows dsh/codex.
+        let err_agy_srv = resolve_dispatch_target(&cfg, &ro_policy, &make_spec(Some("agy"), false))
+            .err()
+            .expect("agy should be blocked in server read-only mode");
+        assert!(
+            err_agy_srv.contains("server is in read-only mode; mutating CLI harness 'agy' is blocked"),
+            "unexpected error: {err_agy_srv}"
+        );
+        assert!(resolve_dispatch_target(&cfg, &ro_policy, &make_spec(Some("dsh"), false)).is_ok());
+        assert!(resolve_dispatch_target(&cfg, &ro_policy, &make_spec(Some("codex"), false)).is_ok());
+
+        // !allow_shell still blocks dsh and codex even with read_only=true.
+        assert!(
+            resolve_dispatch_target(&cfg, &no_shell_policy, &make_spec(Some("codex"), true))
+                .err()
+                .expect("codex should be blocked without shell")
+                .contains("shell access is disabled")
+        );
+        assert!(
+            resolve_dispatch_target(&cfg, &no_shell_policy, &make_spec(Some("dsh"), true))
+                .err()
+                .expect("dsh should be blocked without shell")
+                .contains("shell access is disabled")
+        );
+    }
+
+    #[test]
+    fn handle_config_crud_and_read_only_rejection() {
+        let def = orchestrator_config_tool_definition();
+        assert_eq!(def.name, "orchestrator_config");
+        assert_eq!(def.input_schema["required"], json!(["action"]));
+
+        let dir = TempDir::new("config-tool");
+        let rt = OrchestratorRuntime::with_config_path(dir.path.join("orchestrator.json"));
+        let rw_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+        let ro_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: true,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+
+        // `get` works initially (even when OFF) and in read-only mode.
+        let initial = rt.handle_config(&rw_policy, &json!({ "action": "get" })).unwrap();
+        assert_eq!(initial["enabled"], false);
+        assert_eq!(initial["state_revision"], 1);
+        assert!(rt.handle_config(&ro_policy, &json!({ "action": "get" })).is_ok());
+
+        // `set_enabled` toggles ON and bumps revision.
+        let enabled = rt
+            .handle_config(&rw_policy, &json!({ "action": "set_enabled", "enabled": true }))
+            .unwrap();
+        assert_eq!(enabled["enabled"], true);
+        assert!(enabled["state_revision"].as_u64().unwrap() > 1);
+
+        // `update_settings` updates limits and custom_instructions, and null clears it.
+        let updated = rt
+            .handle_config(
+                &rw_policy,
+                &json!({
+                    "action": "update_settings",
+                    "max_parallel_runs": 6,
+                    "default_timeout_sec": 240,
+                    "custom_instructions": "Prefer fast models for scans."
+                }),
+            )
+            .unwrap();
+        assert_eq!(updated["max_parallel_runs"], 6);
+        assert_eq!(updated["default_timeout_sec"], 240);
+        assert_eq!(updated["custom_instructions"], "Prefer fast models for scans.");
+
+        let cleared = rt
+            .handle_config(
+                &rw_policy,
+                &json!({
+                    "action": "update_settings",
+                    "custom_instructions": null
+                }),
+            )
+            .unwrap();
+        assert!(cleared["custom_instructions"].is_null());
+
+        // `add_custom_harness` adds a custom CLI harness (including disabled ones visible in `get`).
+        let added_h = rt
+            .handle_config(
+                &rw_policy,
+                &json!({
+                    "action": "add_custom_harness",
+                    "id": "my-cli",
+                    "name": "My Custom CLI",
+                    "command": "my-cli-bin",
+                    "args_template": ["--prompt", "{prompt}"],
+                    "prompt_via_stdin": false,
+                    "allowed_models": ["model-a", "model-b"],
+                    "default_model": "model-a",
+                    "role": "review",
+                    "mutates_workspace": false,
+                    "enabled": false
+                }),
+            )
+            .unwrap();
+        let harnesses = added_h["cli_harnesses"].as_array().unwrap();
+        assert_eq!(harnesses.len(), 1);
+        assert_eq!(harnesses[0]["id"], "my-cli");
+        assert_eq!(harnesses[0]["enabled"], false);
+        assert_eq!(harnesses[0]["role"], "review");
+        assert_eq!(harnesses[0]["mutates_workspace"], false);
+        assert_eq!(harnesses[0]["allowed_models"], json!(["model-a", "model-b"]));
+
+        // `update_harness` enables it and updates default_model.
+        let updated_h = rt
+            .handle_config(
+                &rw_policy,
+                &json!({
+                    "action": "update_harness",
+                    "id": "my-cli",
+                    "enabled": true,
+                    "default_model": "model-b"
+                }),
+            )
+            .unwrap();
+        assert_eq!(updated_h["cli_harnesses"][0]["enabled"], true);
+        assert_eq!(updated_h["cli_harnesses"][0]["default_model"], "model-b");
+
+        // `upsert_api_endpoint` creates endpoint with extra_headers (redacting sensitive ones).
+        let added_ep = rt
+            .handle_config(
+                &rw_policy,
+                &json!({
+                    "action": "upsert_api_endpoint",
+                    "id": "local-llm",
+                    "name": "Local LLM",
+                    "base_url": "http://127.0.0.1:8080/v1",
+                    "api_key": "sk-secret-value-1234",
+                    "enabled": true,
+                    "allowed_models": ["qwen-3"],
+                    "default_model": "qwen-3",
+                    "role": "fast",
+                    "extra_headers": {
+                        "X-Custom-Tag": "bench",
+                        "X-Api-Token": "top-secret"
+                    }
+                }),
+            )
+            .unwrap();
+        let eps = added_ep["api_endpoints"].as_array().unwrap();
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0]["id"], "local-llm");
+        assert_eq!(eps[0]["has_api_key"], true);
+        assert_eq!(eps[0]["extra_headers"]["X-Custom-Tag"], "bench");
+        assert_eq!(eps[0]["extra_headers"]["X-Api-Token"], "<redacted>");
+        assert!(!added_ep.to_string().contains("sk-secret-value-1234"));
+        assert!(!added_ep.to_string().contains("top-secret"));
+
+        // `remove_custom_harness` and `remove_api_endpoint` clean up.
+        let after_rm_h = rt
+            .handle_config(
+                &rw_policy,
+                &json!({ "action": "remove_custom_harness", "id": "my-cli" }),
+            )
+            .unwrap();
+        assert!(after_rm_h["cli_harnesses"].as_array().unwrap().is_empty());
+
+        let after_rm_ep = rt
+            .handle_config(
+                &rw_policy,
+                &json!({ "action": "remove_api_endpoint", "id": "local-llm" }),
+            )
+            .unwrap();
+        assert!(after_rm_ep["api_endpoints"].as_array().unwrap().is_empty());
+
+        // Read-only policy blocks all mutating actions.
+        for payload in [
+            json!({ "action": "set_enabled", "enabled": false }),
+            json!({ "action": "update_settings", "max_parallel_runs": 2 }),
+            json!({ "action": "add_custom_harness", "id": "x", "command": "x" }),
+            json!({ "action": "upsert_api_endpoint", "id": "e", "base_url": "http://127.0.0.1:8000/v1" }),
+        ] {
+            let err = rt.handle_config(&ro_policy, &payload).unwrap_err();
+            assert_eq!(
+                err,
+                "server is in read-only mode; orchestrator_config mutation is blocked"
+            );
+        }
     }
 }

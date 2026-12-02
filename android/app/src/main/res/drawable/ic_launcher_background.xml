@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Material 3 Dark Teal primaryContainer (#00504A) -->
+    <path
+        android:fillColor="#00504A"
+        android:pathData="M0,0h108v108h-108z" />
+
+    <!-- Subtle radial highlight glow centered behind mesh glyph -->
+    <path
+        android:fillColor="#1680CBC4"
+        android:pathData="M54,54m-42,0a42,42 0,1 1,84 0a42,42 0,1 1,-84 0" />
+    <path
+        android:fillColor="#12A7F3EB"
+        android:pathData="M54,54m-26,0a26,26 0,1 1,52 0a26,26 0,1 1,-52 0" />
+
+    <!-- Subtle primary (#80CBC4) circular rim accent near adaptive mask edge -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#3380CBC4"
+        android:strokeWidth="1.5"
+        android:pathData="M54,54m-35.5,0a35.5,35.5 0,1 1,71 0a35.5,35.5 0,1 1,-71 0" />
+</vector>

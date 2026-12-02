@@ -19,4 +19,15 @@ fn main() {
             manifest.display()
         );
     }
+
+    #[cfg(windows)]
+    if target_os == "windows" {
+        let icon_path = "../../assets/icons/rhm-app.ico";
+        println!("cargo:rerun-if-changed={icon_path}");
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon(icon_path)
+            .set("ProductName", "Remote Harness MCP")
+            .set("FileDescription", "Remote Harness MCP Desktop Launcher");
+        res.compile().expect("failed to compile Windows icon resource");
+    }
 }

@@ -144,6 +144,8 @@ pub fn build_cli_invocation(
             args.push("-p".to_string());
             args.push("--mode".to_string());
             args.push("json".to_string());
+            #[cfg(windows)]
+            args.push("--no-pty".to_string());
             if let Some(m) = model_opt {
                 args.push("--model".to_string());
                 args.push(m.to_string());
@@ -168,15 +170,15 @@ pub fn build_cli_invocation(
                 args.push(m.to_string());
             }
             args.push("--allow-all-tools".to_string());
+            args.push("--no-auto-update".to_string());
             args.push("--stream".to_string());
             args.push("off".to_string());
         }
         CliHarnessKind::Dsh => {
-            if let Some(bin_js) = harness.args_template.first() {
-                if !bin_js.trim().is_empty() {
-                    env.push(("ELECTRON_RUN_AS_NODE".to_string(), "1".to_string()));
-                    args.push(bin_js.clone());
-                }
+            if let Some(bin_js) = resolve_dsh_electron_bin_js(program, &harness.args_template)? {
+                env.push(("ELECTRON_RUN_AS_NODE".to_string(), "1".to_string()));
+                env.push(("ELECTRON_NO_ATTACH_CONSOLE".to_string(), "1".to_string()));
+                args.push(bin_js);
             }
             args.push("--profile".to_string());
             args.push("headless".to_string());
@@ -270,6 +272,58 @@ fn load_opencode_auth_key(provider: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// Resolve the bundled `dsh` CLI entry script (`bin.js`) when invoking `dsh`
+/// via the Electron desktop executable (`DeepSeek Harness.exe`).
+///
+/// Standard `node.exe` cannot read modules inside `app.asar`, so Electron must
+/// be launched with `ELECTRON_RUN_AS_NODE=1` and `bin.js` as `argv[1]`.
+/// Launching `DeepSeek Harness.exe` without `ELECTRON_RUN_AS_NODE=1` and
+/// `bin.js` boots the Electron GUI (`lib/main.js` / `NsisUpdater`), which fails
+/// with `EPIPE` on piped stdio. Refuses to launch an Electron wrapper if
+/// `bin.js` cannot be resolved.
+fn resolve_dsh_electron_bin_js(
+    program: &str,
+    args_template: &[String],
+) -> Result<Option<String>, String> {
+    if let Some(bin_js) = args_template
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(bin_js.to_string()));
+    }
+
+    let prog_path = Path::new(program);
+    let sibling_asar = prog_path
+        .parent()
+        .map(|dir| dir.join("resources").join("app.asar"))
+        .filter(|p| p.is_file());
+
+    if let Some(asar) = sibling_asar {
+        let derived = asar
+            .join("dsh")
+            .join("node_modules")
+            .join("@deepseek-ai")
+            .join("dsh")
+            .join("lib")
+            .join("bin.js");
+        return Ok(Some(derived.to_string_lossy().into_owned()));
+    }
+
+    let lower_name = prog_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if lower_name.contains("deepseek harness") || lower_name.contains("electron") {
+        return Err(format!(
+            "refusing to launch Electron GUI executable '{program}' without dsh bin.js entry point (resources/app.asar not found)"
+        ));
+    }
+
+    Ok(None)
 }
 
 /// Execute a CLI harness directly without a shell wrapper, enforcing bounded
@@ -407,7 +461,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
     let timeout = Duration::from_secs(req.timeout_sec.max(1));
     let mut poll_us = 500u64;
 
-    let (status, exit_code, error) = loop {
+    let (mut status, exit_code, mut error) = loop {
         if req.cancel.load(Ordering::Acquire) {
             kill_process_tree(pid, &mut child);
             let _ = child.wait();
@@ -479,6 +533,12 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
         stdout_overflow.load(Ordering::Relaxed) || stderr_overflow.load(Ordering::Relaxed);
 
     let extracted = extract_cli_output(req.harness.kind, &raw_stdout);
+    if matches!(status, RunStatus::Succeeded | RunStatus::Failed) {
+        if let Some(json_err) = detect_json_cli_error(req.harness.kind, &raw_stdout) {
+            status = RunStatus::Failed;
+            error = Some(json_err);
+        }
+    }
     let final_output =
         if extracted.is_empty() && !raw_stderr.is_empty() && status != RunStatus::Succeeded {
             raw_stderr.clone()
@@ -549,6 +609,120 @@ fn wait_readers(stdout_done: &AtomicBool, stderr_done: &AtomicBool, grace: Durat
     }
 }
 
+fn is_json_cli_harness(kind: CliHarnessKind) -> bool {
+    matches!(
+        kind,
+        CliHarnessKind::ClaudeCode
+            | CliHarnessKind::Agy
+            | CliHarnessKind::OpenCode
+            | CliHarnessKind::Omp
+    )
+}
+
+/// Inspect JSON (or NDJSON) stdout from JSON-formatted CLI harnesses for
+/// structured error payloads (`is_error: true`, `status` in ERROR/FAILED/DENIED,
+/// or a non-empty `error` field), returning the extracted error message if found.
+fn detect_json_cli_error(kind: CliHarnessKind, raw: &str) -> Option<String> {
+    if !is_json_cli_harness(kind) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return json_value_error(&val);
+    }
+    // Fallback for newline-delimited JSON streams (e.g., OpenCode / Omp):
+    // scan from the last line backwards so the terminal error event wins.
+    for line in trimmed.lines().rev() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(line) {
+            if let Some(err) = json_value_error(&val) {
+                return Some(err);
+            }
+        }
+    }
+    None
+}
+
+fn json_value_error(val: &Value) -> Option<String> {
+    let obj = val.as_object()?;
+
+    let is_error_flag = obj
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let bad_status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            s.eq_ignore_ascii_case("error")
+                || s.eq_ignore_ascii_case("failed")
+                || s.eq_ignore_ascii_case("denied")
+        });
+
+    let error_field_msg = obj.get("error").and_then(|err_val| match err_val {
+        Value::Null | Value::Bool(false) => None,
+        Value::Bool(true) => Some("CLI reported error: true".to_string()),
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        Value::Object(map) if !map.is_empty() => map
+            .get("message")
+            .or_else(|| map.get("error"))
+            .or_else(|| map.get("detail"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| Some(err_val.to_string())),
+        Value::Array(arr) if !arr.is_empty() => Some(err_val.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+
+    if !is_error_flag && bad_status.is_none() && error_field_msg.is_none() {
+        return None;
+    }
+
+    if let Some(msg) = error_field_msg {
+        return Some(msg);
+    }
+
+    for key in [
+        "message",
+        "error_message",
+        "reason",
+        "detail",
+        "result",
+        "response",
+        "output",
+        "content",
+    ] {
+        if let Some(s) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+
+    if let Some(st) = bad_status {
+        Some(format!("CLI returned status '{st}'"))
+    } else {
+        Some("CLI reported JSON error".to_string())
+    }
+}
+
 /// Best-effort extraction of assistant response text from JSON-formatted CLI
 /// harnesses (`claude`, `agy`, `opencode`, `omp`), falling back to raw stdout.
 fn extract_cli_output(kind: CliHarnessKind, raw: &str) -> String {
@@ -556,13 +730,7 @@ fn extract_cli_output(kind: CliHarnessKind, raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if !matches!(
-        kind,
-        CliHarnessKind::ClaudeCode
-            | CliHarnessKind::Agy
-            | CliHarnessKind::OpenCode
-            | CliHarnessKind::Omp
-    ) {
+    if !is_json_cli_harness(kind) {
         return trimmed.to_string();
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
@@ -579,4 +747,184 @@ fn extract_cli_output(kind: CliHarnessKind, raw: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_harness(kind: CliHarnessKind, command: &str, args_template: Vec<String>) -> CliHarnessConfig {
+        CliHarnessConfig {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            kind,
+            enabled: true,
+            command: command.to_string(),
+            version: None,
+            detected: true,
+            is_custom: false,
+            args_template,
+            prompt_via_stdin: false,
+            providers: Vec::new(),
+            discovered_models: Vec::new(),
+            models_updated_at_unix_ms: None,
+            allowed_models: Vec::new(),
+            default_model: None,
+            role: Default::default(),
+            mutates_workspace: false,
+        }
+    }
+
+    #[test]
+    fn detect_json_error_is_error_true() {
+        let raw = r#"{"type":"result","is_error":true,"result":"Credit balance is too low"}"#;
+        assert_eq!(
+            detect_json_cli_error(CliHarnessKind::ClaudeCode, raw),
+            Some("Credit balance is too low".to_string())
+        );
+    }
+
+    #[test]
+    fn detect_json_error_status_case_insensitive() {
+        assert_eq!(
+            detect_json_cli_error(
+                CliHarnessKind::Agy,
+                r#"{"status":"ERROR","message":"quota exceeded"}"#
+            ),
+            Some("quota exceeded".to_string())
+        );
+        assert_eq!(
+            detect_json_cli_error(
+                CliHarnessKind::OpenCode,
+                r#"{"status":"Failed","output":"permission denied"}"#
+            ),
+            Some("permission denied".to_string())
+        );
+        assert_eq!(
+            detect_json_cli_error(
+                CliHarnessKind::Omp,
+                r#"{"status":"denied","reason":"policy blocked"}"#
+            ),
+            Some("policy blocked".to_string())
+        );
+        assert_eq!(
+            detect_json_cli_error(CliHarnessKind::Agy, r#"{"status":"ERROR"}"#),
+            Some("CLI returned status 'ERROR'".to_string())
+        );
+    }
+
+    #[test]
+    fn detect_json_error_non_empty_error_field_and_ndjson() {
+        assert_eq!(
+            detect_json_cli_error(
+                CliHarnessKind::ClaudeCode,
+                r#"{"status":"ok","error":"invalid api key"}"#
+            ),
+            Some("invalid api key".to_string())
+        );
+        assert_eq!(
+            detect_json_cli_error(
+                CliHarnessKind::Omp,
+                r#"{"error":{"code":429,"message":"rate limit reached"}}"#
+            ),
+            Some("rate limit reached".to_string())
+        );
+        let ndjson = "{\"type\":\"start\"}\n{\"type\":\"error\",\"error\":\"model not found\"}\n";
+        assert_eq!(
+            detect_json_cli_error(CliHarnessKind::OpenCode, ndjson),
+            Some("model not found".to_string())
+        );
+    }
+
+    #[test]
+    fn detect_json_error_ignores_success_and_non_json_harnesses() {
+        assert_eq!(
+            detect_json_cli_error(
+                CliHarnessKind::ClaudeCode,
+                r#"{"is_error":false,"status":"ok","error":null,"result":"all good"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            detect_json_cli_error(
+                CliHarnessKind::Agy,
+                r#"{"status":"SUCCESS","error":"","response":"done"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            detect_json_cli_error(
+                CliHarnessKind::Codex,
+                r#"{"is_error":true,"status":"ERROR","error":"ignored"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            detect_json_cli_error(
+                CliHarnessKind::Dsh,
+                r#"{"is_error":true,"status":"ERROR","error":"ignored"}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn dsh_electron_sets_node_env_and_refuses_gui_without_bin_js() {
+        let h_with_bin = test_harness(
+            CliHarnessKind::Dsh,
+            r"D:\Programs\DeepSeek Harness\DeepSeek Harness.exe",
+            vec![r"D:\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js".to_string()],
+        );
+        let inv = build_cli_invocation(&h_with_bin, "hi", None, Path::new("."), true)
+            .expect("dsh with bin.js should build");
+        assert!(inv
+            .env
+            .iter()
+            .any(|(k, v)| k == "ELECTRON_RUN_AS_NODE" && v == "1"));
+        assert!(inv
+            .env
+            .iter()
+            .any(|(k, v)| k == "ELECTRON_NO_ATTACH_CONSOLE" && v == "1"));
+        assert_eq!(
+            inv.args.first().map(String::as_str),
+            Some(r"D:\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js")
+        );
+
+        let h_gui_missing_asar = test_harness(
+            CliHarnessKind::Dsh,
+            r"Z:\nonexistent\DeepSeek Harness.exe",
+            Vec::new(),
+        );
+        let err = build_cli_invocation(&h_gui_missing_asar, "hi", None, Path::new("."), true)
+            .expect_err("Electron exe without bin.js or app.asar must be rejected");
+        assert!(err.contains("refusing to launch Electron GUI executable"));
+
+        let h_native = test_harness(CliHarnessKind::Dsh, "dsh", Vec::new());
+        let inv_native = build_cli_invocation(&h_native, "hi", None, Path::new("."), true)
+            .expect("native dsh should build");
+        assert!(!inv_native.env.iter().any(|(k, _)| k == "ELECTRON_RUN_AS_NODE"));
+        assert_eq!(inv_native.args.first().map(String::as_str), Some("--profile"));
+    }
+
+    #[test]
+    fn omp_and_copilot_include_safety_flags() {
+        let omp = test_harness(CliHarnessKind::Omp, "omp", Vec::new());
+        let inv_omp = build_cli_invocation(&omp, "hi", Some("openai/gpt-5"), Path::new("."), false)
+            .expect("omp should build");
+        #[cfg(windows)]
+        assert!(inv_omp.args.contains(&"--no-pty".to_string()));
+        #[cfg(not(windows))]
+        assert!(!inv_omp.args.contains(&"--no-pty".to_string()));
+
+        let copilot = test_harness(CliHarnessKind::Copilot, "copilot", Vec::new());
+        let inv_copilot = build_cli_invocation(
+            &copilot,
+            "hi",
+            Some("gpt-5.1-codex"),
+            Path::new("."),
+            false,
+        )
+        .expect("copilot should build");
+        assert!(inv_copilot.args.contains(&"--no-auto-update".to_string()));
+    }
 }

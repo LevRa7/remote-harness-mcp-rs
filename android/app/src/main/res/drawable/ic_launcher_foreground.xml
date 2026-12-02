@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 3-node connected mesh triangle edges (#80CBC4), centered inside 66dp safe zone -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#80CBC4"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M54,39 L42.5,61 L65.5,61 Z" />
+
+    <!-- Top node (#A7F3EB) -->
+    <path
+        android:fillColor="#A7F3EB"
+        android:pathData="M54,39m-6,0a6,6 0,1 1,12 0a6,6 0,1 1,-12 0" />
+
+    <!-- Bottom-left node (#A7F3EB) -->
+    <path
+        android:fillColor="#A7F3EB"
+        android:pathData="M42.5,61m-6,0a6,6 0,1 1,12 0a6,6 0,1 1,-12 0" />
+
+    <!-- Bottom-right node (#A7F3EB) -->
+    <path
+        android:fillColor="#A7F3EB"
+        android:pathData="M65.5,61m-6,0a6,6 0,1 1,12 0a6,6 0,1 1,-12 0" />
+
+    <!-- Online status indicator halo (#0E1414), well inside 66dp safe zone -->
+    <path
+        android:fillColor="#0E1414"
+        android:pathData="M71,70.5m-6.8,0a6.8,6.8 0,1 1,13.6 0a6.8,6.8 0,1 1,-13.6 0" />
+
+    <!-- Online status indicator dot (#22C55E) -->
+    <path
+        android:fillColor="#22C55E"
+        android:pathData="M71,70.5m-4.8,0a4.8,4.8 0,1 1,9.6 0a4.8,4.8 0,1 1,-9.6 0" />
+</vector>

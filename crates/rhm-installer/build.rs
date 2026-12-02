@@ -15,6 +15,17 @@ fn main() {
         println!("cargo:rustc-link-arg=/MANIFESTUAC:level='asInvoker' uiAccess='false'");
     }
 
+    #[cfg(windows)]
+    if target_os == "windows" {
+        let icon_path = "../../assets/icons/rhm-installer.ico";
+        println!("cargo:rerun-if-changed={icon_path}");
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon(icon_path)
+            .set("ProductName", "Remote Harness MCP")
+            .set("FileDescription", "Remote Harness MCP Windows Installer");
+        res.compile().expect("failed to compile Windows icon resource");
+    }
+
     // Optional self-contained payload ZIP (rhm-node.exe, rhm-desktop.exe, tsfunnel.dll)
     // produced by scripts/build-win-installer.ps1 before building rhm-installer.
     if let Ok(raw) = std::env::var("RHM_EMBED_PAYLOAD_ZIP") {

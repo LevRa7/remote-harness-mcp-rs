@@ -25,9 +25,27 @@
     --offline: #647474;
     --border: rgba(128, 203, 196, 0.14);
     --border-strong: rgba(128, 203, 196, 0.28);
+    /* Designer SVG QR tokens — a future Theme Editor only needs to update --qr-* variables to re-theme the QR live while preserving high camera-scan contrast */
+    --qr-bg: #F2FBF9;
+    --qr-fg-start: #042F2E;
+    --qr-fg-mid: #00504A;
+    --qr-fg-end: #0F4C5C;
+    --qr-eye-outer: #003D38;
+    --qr-eye-inner: #0D9488;
+    --qr-logo-bg: #00504A;
+    --qr-logo-edge: #80CBC4;
+    --qr-logo-node: #A7F3EB;
+    --qr-logo-dot: #22C55E;
     --radius-lg: 20px;
     --radius-md: 16px;
     --radius-sm: 12px;
+    --space-main-y: clamp(10px, 1.8vh, 18px);
+    --space-main-x: clamp(14px, 2vw, 20px);
+    --space-grid-gap: clamp(8px, 1.4vh, 14px);
+    --space-card-y: clamp(11px, 1.7vh, 16px);
+    --space-card-x: clamp(14px, 1.8vw, 18px);
+    --space-field-top: clamp(7px, 1.2vh, 12px);
+    --space-field-gap: clamp(4px, 0.6vh, 6px);
     --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
     --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
   }
@@ -61,7 +79,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 12px 20px;
+    gap: 10px;
+    padding: clamp(8px, 1.3vh, 12px) var(--space-main-x);
     background: var(--surface);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
@@ -206,8 +225,9 @@
   /* Scrollable Main Area */
   .main {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
-    padding: 18px 20px 24px;
+    padding: var(--space-main-y) var(--space-main-x) clamp(12px, 2vh, 20px);
   }
 
   .main::-webkit-scrollbar {
@@ -226,24 +246,24 @@
 
   .view {
     display: none;
-    max-width: 980px;
+    width: 100%;
+    max-width: none;
     margin: 0 auto;
   }
   .view.active {
     display: block;
   }
+  #view-dashboard.active {
+    display: flex;
+    flex-direction: column;
+    min-height: 100%;
+  }
 
   .grid-2 {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 14px;
-    margin-top: 14px;
-  }
-
-  @media (max-width: 760px) {
-    .grid-2 {
-      grid-template-columns: 1fr;
-    }
+    gap: var(--space-grid-gap);
+    margin-top: var(--space-grid-gap);
   }
 
   /* Cards */
@@ -251,21 +271,21 @@
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
-    padding: 16px 18px;
+    padding: var(--space-card-y) var(--space-card-x);
   }
 
   .card-hero {
     background: linear-gradient(135deg, rgba(30, 41, 41, 0.92), rgba(20, 28, 28, 0.98));
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-lg);
-    padding: 18px 20px;
+    padding: clamp(11px, 1.8vh, 18px) clamp(14px, 2vw, 20px);
   }
 
   .card-title-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 12px;
+    margin-bottom: clamp(7px, 1.2vh, 12px);
   }
 
   .card-title {
@@ -497,7 +517,7 @@
     font-family: var(--font-sans);
     font-size: 12.5px;
     font-weight: 500;
-    padding: 8px 10px;
+    padding: clamp(5px, 0.85vh, 8px) 10px;
     cursor: pointer;
     transition: background 0.15s ease, color 0.15s ease;
     white-space: nowrap;
@@ -529,8 +549,8 @@
   .field-group {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    margin-top: 12px;
+    gap: var(--space-field-gap);
+    margin-top: var(--space-field-top);
   }
 
   .field-label {
@@ -551,7 +571,7 @@
     color: var(--text);
     border: 1px solid var(--border-strong);
     border-radius: 10px;
-    padding: 8px 11px;
+    padding: clamp(6px, 0.9vh, 8px) 11px;
     font-family: var(--font-sans);
     font-size: 13px;
     outline: none;
@@ -579,8 +599,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding-top: 12px;
-    margin-top: 12px;
+    padding-top: var(--space-field-top);
+    margin-top: var(--space-field-top);
     border-top: 1px solid var(--border);
   }
 
@@ -649,14 +669,14 @@
 
   /* MCP Endpoint & QR Card */
   .mcp-card {
-    margin-top: 14px;
+    margin-top: var(--space-grid-gap);
     overflow: hidden;
   }
 
   .mcp-layout {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 168px;
-    gap: 18px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: clamp(14px, 2vw, 22px);
     align-items: center;
   }
 
@@ -681,7 +701,7 @@
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 10px;
-    padding: 8px 10px;
+    padding: clamp(5px, 0.85vh, 8px) 10px;
   }
 
   .code-text {
@@ -707,25 +727,30 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 8px;
+    justify-content: center;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .qr-box {
-    width: 152px;
-    height: 152px;
-    background: #FFFFFF;
-    border-radius: 16px;
-    padding: 10px;
+    width: clamp(164px, 23vh, 208px);
+    height: clamp(164px, 23vh, 208px);
+    background: var(--qr-bg);
+    border: 1px solid color-mix(in srgb, var(--primary) 45%, transparent);
+    border-radius: 14px;
+    padding: 7px;
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: transform 0.15s ease, box-shadow 0.15s ease;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28), 0 0 0 1px color-mix(in srgb, var(--primary) 10%, transparent);
+    transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
   }
 
   .qr-box:hover {
-    transform: scale(1.02);
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    transform: translateY(-2px) scale(1.02);
+    border-color: color-mix(in srgb, var(--primary) 68%, transparent);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36), 0 0 0 2px color-mix(in srgb, var(--primary) 18%, transparent);
   }
 
   .qr-box svg {
@@ -738,6 +763,7 @@
     font-size: 11px;
     color: var(--text-muted);
     text-align: center;
+    line-height: 1.25;
   }
 
   /* Logs View */
@@ -768,23 +794,190 @@
     user-select: text;
   }
 
-  .log-line {
-    display: flex;
-    gap: 8px;
-    padding: 3px 0;
-    border-bottom: 1px solid rgba(128, 203, 196, 0.05);
-    word-break: break-word;
+  @keyframes logRunPulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.75); }
   }
 
-  .log-ts { color: var(--text-muted); flex-shrink: 0; }
-  .log-lvl { font-weight: 700; flex-shrink: 0; }
+  .logs-running-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: 8px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #2DD4BF;
+    background: rgba(45, 212, 191, 0.14);
+    border: 1px solid rgba(45, 212, 191, 0.35);
+    vertical-align: middle;
+  }
+
+  .log-run-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #2DD4BF;
+    box-shadow: 0 0 6px rgba(45, 212, 191, 0.8);
+    animation: logRunPulse 1.2s ease-in-out infinite;
+    flex-shrink: 0;
+  }
+
+  .log-line {
+    display: flex;
+    flex-direction: column;
+    padding: 5px 8px;
+    margin: 0 -8px;
+    border-radius: 6px;
+    border-bottom: 1px solid rgba(128, 203, 196, 0.06);
+    cursor: pointer;
+    transition: background 0.12s ease;
+  }
+
+  .log-line.running {
+    background: rgba(45, 212, 191, 0.06);
+    border-left: 2px solid #2DD4BF;
+    padding-left: 6px;
+  }
+
+  .log-line:hover {
+    background: rgba(128, 203, 196, 0.08);
+  }
+
+  .log-line.expanded {
+    background: rgba(128, 203, 196, 0.10);
+  }
+
+  .log-row-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .log-chevron {
+    flex-shrink: 0;
+    width: 12px;
+    color: var(--text-muted);
+    font-size: 10px;
+    line-height: 18px;
+    text-align: center;
+    opacity: 0.7;
+    transition: transform 0.14s ease, color 0.12s ease, opacity 0.12s ease;
+  }
+
+  .log-chevron.empty {
+    opacity: 0;
+  }
+
+  .log-line.expanded .log-chevron {
+    transform: rotate(90deg);
+    color: var(--primary);
+    opacity: 1;
+  }
+
+  .log-ts { color: var(--text-muted); flex-shrink: 0; line-height: 18px; }
+  .log-lvl { font-weight: 700; flex-shrink: 0; line-height: 18px; }
   .log-lvl.INFO { color: var(--primary); }
   .log-lvl.WARN { color: var(--warn); }
   .log-lvl.ERROR { color: var(--error); }
   .log-lvl.DEBUG { color: var(--text-muted); }
-  .log-lvl.MCP { color: #93C5FD; }
-  .log-lvl.ORCH { color: var(--on-primary-container); }
-  .log-msg { color: var(--text); }
+  .log-lvl.MCP { color: #34D399; }
+  .log-lvl.ORCH { color: #818CF8; }
+  .log-lvl.RUN {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 6px;
+    border-radius: 4px;
+    color: #2DD4BF;
+    background: rgba(45, 212, 191, 0.14);
+    border: 1px solid rgba(45, 212, 191, 0.35);
+    font-size: 11px;
+    line-height: 16px;
+  }
+
+  .log-msg {
+    color: var(--text);
+    flex: 1;
+    min-width: 0;
+    line-height: 18px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .log-line.expanded .log-msg {
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .log-details {
+    display: none;
+    margin: 6px 0 2px 20px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.28);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-x: auto;
+    user-select: text;
+    cursor: text;
+  }
+
+  .log-line.expanded .log-details {
+    display: block;
+  }
+
+  .log-copy-btn {
+    flex-shrink: 0;
+    margin-left: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 20px;
+    padding: 0;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-variant);
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0.45;
+    transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .log-line:hover .log-copy-btn,
+  .log-line.expanded .log-copy-btn,
+  .log-copy-btn:focus-visible,
+  .log-copy-btn.copied {
+    opacity: 1;
+  }
+
+  .log-copy-btn:hover {
+    background: var(--surface-elevated);
+    color: var(--primary);
+    border-color: var(--border-strong);
+  }
+
+  .log-copy-btn.copied {
+    color: var(--online);
+    border-color: rgba(34, 197, 94, 0.45);
+    background: rgba(34, 197, 94, 0.12);
+  }
 
   /* Orchestrator View */
   .orch-stack {
@@ -1136,13 +1329,14 @@
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 8px;
-    padding: 8px 10px;
+    padding: 10px 12px;
     font-family: var(--font-mono);
     font-size: 11.5px;
+    line-height: 1.5;
     color: var(--secondary);
     white-space: pre-wrap;
     word-break: break-word;
-    max-height: 180px;
+    max-height: 420px;
     overflow-y: auto;
     user-select: text;
   }
@@ -1219,15 +1413,17 @@
   }
 
   .modal-qr {
-    width: 224px;
-    height: 224px;
+    width: clamp(220px, 38vh, 280px);
+    height: clamp(220px, 38vh, 280px);
     margin: 0 auto;
-    background: #FFFFFF;
-    border-radius: 16px;
-    padding: 12px;
+    background: var(--qr-bg);
+    border: 1px solid color-mix(in srgb, var(--primary) 45%, transparent);
+    border-radius: 14px;
+    padding: 10px;
     display: flex;
     align-items: center;
     justify-content: center;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.32), 0 0 0 1px color-mix(in srgb, var(--primary) 12%, transparent);
   }
 
   .modal-qr svg {
@@ -1280,6 +1476,232 @@
   .snackbar.show {
     opacity: 1;
     transform: translateX(-50%) translateY(0);
+  }
+
+  /* Responsive Viewport Height & Width Adaptation */
+  @media (max-height: 760px) {
+    :root {
+      --space-main-y: 10px;
+      --space-grid-gap: 10px;
+      --space-card-y: 11px;
+      --space-card-x: 15px;
+      --space-field-top: 8px;
+      --space-field-gap: 4px;
+    }
+
+    .topbar {
+      padding: 8px var(--space-main-x);
+    }
+
+    .card-hero {
+      padding: 11px 16px;
+    }
+
+    .hero-meta {
+      gap: 3px;
+    }
+
+    .node-name {
+      font-size: 18px;
+    }
+
+    .card-title-row {
+      margin-bottom: 8px;
+    }
+
+    .btn {
+      padding: 6px 13px;
+      font-size: 12.5px;
+    }
+
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 11.5px;
+    }
+
+    .seg-btn {
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+
+    .input {
+      padding: 6px 10px;
+      font-size: 12.5px;
+    }
+
+    .code-box {
+      padding: 6px 9px;
+    }
+
+    .qr-box {
+      width: clamp(148px, 22vh, 184px);
+      height: clamp(148px, 22vh, 184px);
+      padding: 6px;
+    }
+
+    .logs-shell {
+      height: calc(100vh - 92px);
+    }
+  }
+
+  @media (max-height: 660px) {
+    :root {
+      --space-main-y: 8px;
+      --space-grid-gap: 8px;
+      --space-card-y: 9px;
+      --space-card-x: 13px;
+      --space-field-top: 6px;
+      --space-field-gap: 3px;
+    }
+
+    .topbar {
+      padding: 6px var(--space-main-x);
+    }
+
+    .card-hero {
+      padding: 9px 14px;
+    }
+
+    .node-name {
+      font-size: 16.5px;
+    }
+
+    .card-title-row {
+      margin-bottom: 6px;
+    }
+
+    .seg-btn {
+      padding: 5px 7px;
+      font-size: 11.5px;
+    }
+
+    .input {
+      padding: 5px 9px;
+      font-size: 12px;
+    }
+
+    .code-box {
+      padding: 5px 8px;
+    }
+
+    .toggle-sub {
+      font-size: 11px;
+      margin-top: 1px;
+    }
+
+    .qr-box {
+      width: clamp(132px, 21vh, 160px);
+      height: clamp(132px, 21vh, 160px);
+      padding: 5px;
+      border-radius: 10px;
+    }
+
+    .qr-hint {
+      font-size: 10.5px;
+    }
+
+    .logs-shell {
+      height: calc(100vh - 80px);
+    }
+  }
+
+  @media (min-width: 1280px) {
+    .main {
+      padding: clamp(14px, 2.2vh, 24px) clamp(20px, 2.6vw, 36px);
+    }
+
+    #view-dashboard.active > .grid-2 {
+      flex: 1 1 auto;
+      align-items: stretch;
+    }
+
+    #view-dashboard.active > .mcp-card {
+      flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+    }
+
+    .qr-box {
+      width: clamp(190px, 26vh, 260px);
+      height: clamp(190px, 26vh, 260px);
+    }
+  }
+
+  @media (max-width: 800px) {
+    .topbar {
+      flex-wrap: wrap;
+      row-gap: 6px;
+      padding: 8px 14px;
+    }
+
+    .topbar-right {
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .nav-tab {
+      padding: 4px 10px;
+      font-size: 12px;
+    }
+
+    .grid-2 {
+      grid-template-columns: 1fr;
+    }
+
+    .mcp-layout {
+      gap: 14px;
+    }
+
+    .qr-box {
+      width: clamp(148px, 24vw, 184px);
+      height: clamp(148px, 24vw, 184px);
+    }
+  }
+
+  @media (max-width: 640px) {
+    .main {
+      padding: 10px 10px 16px;
+    }
+
+    .card-hero {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+    }
+
+    .hero-actions {
+      width: 100%;
+      justify-content: stretch;
+    }
+
+    .hero-actions .btn {
+      flex: 1 1 auto;
+    }
+
+    .mcp-layout {
+      grid-template-columns: 1fr;
+      justify-items: stretch;
+    }
+
+    .qr-col {
+      align-items: center;
+      margin-top: 6px;
+    }
+
+    .qr-box {
+      width: min(240px, 70vw);
+      height: min(240px, 70vw);
+    }
+
+    .code-box {
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .code-text {
+      width: 100%;
+    }
   }
 </style>
 </head>
@@ -1369,7 +1791,7 @@
             </div>
           </div>
 
-          <div class="input-row" style="margin-top: 12px;">
+          <div class="input-row" style="margin-top: var(--space-field-top);">
             <div style="flex: 1.6;">
               <label class="field-label" for="inputServerName" data-i18n="nodeName">Node Name</label>
               <input id="inputServerName" class="input" type="text" placeholder="matebook16" onchange="commitServerName()" />
@@ -1401,7 +1823,7 @@
 
           <div>
             <span class="field-label" data-i18n="modeLabel">Mode</span>
-            <div class="segmented" style="margin-top: 6px;">
+            <div class="segmented" style="margin-top: var(--space-field-gap);">
               <button id="mode-ro" class="seg-btn" data-i18n="modeReadOnly" onclick="send({cmd:'set_read_only', read_only: true})">Read-only</button>
               <button id="mode-full" class="seg-btn" data-i18n="modeFull" onclick="send({cmd:'set_read_only', read_only: false})">Full access</button>
             </div>
@@ -1469,7 +1891,7 @@
               </div>
             </div>
 
-            <div class="input-row" style="margin-top: 12px; flex-wrap: wrap;">
+            <div class="input-row" style="margin-top: var(--space-field-top); flex-wrap: wrap;">
               <button class="btn btn-tonal btn-sm" data-i18n="copyClientJson" onclick="copyClientJson()">Copy Client JSON (Claude / Gemini / Cursor)</button>
               <button class="btn btn-outlined btn-sm" data-i18n="expandQr" onclick="openQrModal()">Expand QR Code</button>
             </div>
@@ -1508,6 +1930,23 @@
               </div>
               <button id="btnScanMachine" class="btn btn-tonal" data-i18n="orchScanMachine" onclick="send({cmd:'scan_harnesses'})">Scan Machine</button>
             </div>
+          </div>
+
+          <div id="orchMaxParallelRow" class="toggle-row hidden">
+            <div>
+              <div class="toggle-title" data-i18n="orchMaxParallelTitle">Max Parallel Runs</div>
+              <div class="toggle-sub" data-i18n="orchMaxParallelSub">Concurrent subagent runs allowed (1–8, applies immediately)</div>
+            </div>
+            <select id="selOrchMaxParallel" class="select-input input-mono" style="width: auto; min-width: 72px;" aria-label="Max Parallel Runs" onchange="commitOrchMaxParallel()">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+              <option value="6">6</option>
+              <option value="7">7</option>
+              <option value="8">8</option>
+            </select>
           </div>
 
           <div id="orchZeroModelsBanner" class="banner banner-warn hidden">
@@ -1770,6 +2209,8 @@
       orchOff: 'OFF',
       orchScanMachine: 'Scan Machine',
       orchScanning: 'Scanning…',
+      orchMaxParallelTitle: 'Max Parallel Runs',
+      orchMaxParallelSub: 'Concurrent subagent runs allowed (1–8, applies immediately)',
       orchZeroModelsWarn: 'Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.',
       orchCliTitle: 'Installed CLI Harnesses',
       orchAddCustomCli: '+ Add Custom CLI',
@@ -1914,6 +2355,8 @@
       orchOff: 'ВЫКЛ',
       orchScanMachine: 'Сканировать ПК',
       orchScanning: 'Сканирование…',
+      orchMaxParallelTitle: 'Макс. параллельных запусков',
+      orchMaxParallelSub: 'Одновременных субагентов (1–8, применяется сразу)',
       orchZeroModelsWarn: 'Оркестратор включён, но выбрано 0 моделей. Включите хотя бы один CLI-агент или API-эндпоинт с моделями ниже.',
       orchCliTitle: 'Установленные CLI-агенты',
       orchAddCustomCli: '+ Добавить CLI',
@@ -1988,6 +2431,10 @@
   const openHarnesses = new Set();
   const openEndpoints = new Set();
   const openRuns = new Set();
+  const expandedLogKeys = new Set();
+  const copiedLogTimers = new Map();
+  let renderedLogEntries = [];
+  let lastRenderedLogsSignature = '';
   const harnessFilters = {};
   const harnessDisabledProviders = {};
   let formSelectedModels = new Set();
@@ -2021,6 +2468,13 @@
       return n + ' ' + ruPlural(n, 'событие', 'события', 'событий');
     }
     return n + (n === 1 ? ' event' : ' events');
+  }
+
+  function formatRunningCount(n) {
+    if (currentLang === 'ru') {
+      return n + ' ' + (n === 1 ? 'выполняется' : 'выполняются');
+    }
+    return n + ' running';
   }
 
   function applyLanguage(lang) {
@@ -2142,8 +2596,83 @@
 
   function copyAllLogs() {
     if (!state || !state.logs.length) return;
-    const dump = state.logs.map(l => `[${l.timestamp}] [${l.level}] ${l.message}`).join('\n');
+    const dump = state.logs.map(l => {
+      const head = `[${l.timestamp}] [${l.level}] ${l.message}`;
+      return l.details ? `${head}\n${l.details}` : head;
+    }).join('\n');
     copyWithFeedback(t('labelLogs'), dump);
+  }
+
+  const LOG_COPY_ICON_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+
+  function copyTextFallback(text) {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      send({ cmd: 'copy_text', label: t('labelLogs'), text });
+      return;
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch (_) {}
+  }
+
+  function toggleLogRow(idx) {
+    const sel = window.getSelection && window.getSelection();
+    if (sel && sel.toString().length > 0) return;
+    const entry = renderedLogEntries[idx];
+    if (!entry) return;
+    const row = document.querySelector(`#logsList .log-line[data-log-idx="${idx}"]`);
+    if (expandedLogKeys.has(entry.key)) {
+      expandedLogKeys.delete(entry.key);
+      if (row) {
+        row.classList.remove('expanded');
+        row.setAttribute('aria-expanded', 'false');
+      }
+    } else {
+      expandedLogKeys.add(entry.key);
+      if (row) {
+        row.classList.add('expanded');
+        row.setAttribute('aria-expanded', 'true');
+      }
+    }
+  }
+
+  function copyLogRow(event, idx) {
+    event.stopPropagation();
+    const entry = renderedLogEntries[idx];
+    if (!entry) return;
+    const text = entry.fullText;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).catch(() => copyTextFallback(text));
+    } else {
+      copyTextFallback(text);
+    }
+    const prevTimer = copiedLogTimers.get(entry.key);
+    if (prevTimer) clearTimeout(prevTimer);
+    const btn = event.currentTarget;
+    if (btn) {
+      btn.classList.add('copied');
+      btn.textContent = '✓';
+    }
+    const timerId = setTimeout(() => {
+      copiedLogTimers.delete(entry.key);
+      const curIdx = renderedLogEntries.findIndex(e => e.key === entry.key);
+      if (curIdx !== -1) {
+        const curBtn = document.querySelector(`#logsList .log-line[data-log-idx="${curIdx}"] .log-copy-btn`);
+        if (curBtn) {
+          curBtn.classList.remove('copied');
+          curBtn.innerHTML = LOG_COPY_ICON_SVG;
+        }
+      }
+    }, 1200);
+    copiedLogTimers.set(entry.key, timerId);
   }
 
   function openTailscaleAuth() {
@@ -2627,6 +3156,26 @@
     if (state) renderRunsList(state.orchestrator_runs || []);
   }
 
+  function copyRunOutput(event, runId) {
+    if (event) event.stopPropagation();
+    const runs = (state && state.orchestrator_runs) || [];
+    const run = runs.find(r => r.run_id === runId);
+    if (!run) return;
+    const text = run.full_output || run.output_preview || '';
+    if (!text) return;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).catch(() => copyTextFallback(text));
+    } else {
+      copyTextFallback(text);
+    }
+    const btn = event && event.currentTarget;
+    if (btn) {
+      const orig = btn.textContent;
+      btn.textContent = '✓';
+      setTimeout(() => { btn.textContent = orig; }, 1200);
+    }
+  }
+
   function cancelSubagent(runId) {
     send({ cmd: 'cancel_subagent', run_id: runId });
   }
@@ -2835,6 +3384,7 @@
       const isExpanded = openRuns.has(r.run_id);
       const targetModel = r.model ? `${r.target_id} / ${r.model}` : r.target_id;
       const statusLabel = t('run_' + r.status) || String(r.status || '').toUpperCase();
+      const fullOut = r.full_output || r.output_preview || '';
       return `<div class="run-card">
         <div class="run-top">
           <div class="run-meta">
@@ -2844,15 +3394,25 @@
             <span class="provider-chip">${escapeHtml(formatElapsedMs(r.elapsed_ms))}</span>
           </div>
           <div class="input-row">
+            ${isExpanded && fullOut ? `<button type="button" class="btn btn-outlined btn-sm" onclick="copyRunOutput(event, ${idJson})">${escapeHtml(t('copy'))}</button>` : ''}
             <button type="button" class="btn btn-outlined btn-sm" onclick="toggleRunOpen(${idJson})">${escapeHtml(isExpanded ? t('orchOutputHide') : t('orchOutputShow'))}</button>
             ${isActive ? `<button type="button" class="btn btn-danger btn-sm" onclick="cancelSubagent(${idJson})">${escapeHtml(t('orchCancelRun'))}</button>` : ''}
           </div>
         </div>
         <div class="run-prompt">${escapeHtml(r.prompt_summary || r.run_id)}</div>
         ${r.error ? `<div class="run-error">${escapeHtml(r.error)}</div>` : ''}
-        ${isExpanded ? `<div class="run-output">${escapeHtml(r.output_preview || t('orchNoOutputYet'))}</div>` : ''}
+        ${isExpanded ? `<div class="run-output">${escapeHtml(fullOut || t('orchNoOutputYet'))}</div>` : ''}
       </div>`;
     }).join('');
+  }
+
+  function commitOrchMaxParallel() {
+    const sel = document.getElementById('selOrchMaxParallel');
+    if (!sel) return;
+    const val = parseInt(sel.value, 10);
+    if (val >= 1 && val <= 8) {
+      send({ cmd: 'set_orchestrator_max_parallel_runs', max_parallel_runs: val });
+    }
   }
 
   function renderOrchestrator(next) {
@@ -2897,6 +3457,19 @@
     scanBtn.disabled = !!next.orchestrator_scanning;
     scanBtn.textContent = next.orchestrator_scanning ? t('orchScanning') : t('orchScanMachine');
     scanBtn.classList.toggle('hidden', !orch.enabled);
+
+    const maxParallelRow = document.getElementById('orchMaxParallelRow');
+    if (maxParallelRow) {
+      maxParallelRow.classList.toggle('hidden', !orch.enabled);
+    }
+    const selMaxParallel = document.getElementById('selOrchMaxParallel');
+    if (selMaxParallel) {
+      const curMax = Math.min(8, Math.max(1, Number(orch.max_parallel_runs) || 4));
+      const target = String(curMax);
+      if (selMaxParallel.value !== target) {
+        selMaxParallel.value = target;
+      }
+    }
 
     document.getElementById('orchEnabledBody')
       .classList.toggle('hidden', !orch.enabled);
@@ -3069,16 +3642,71 @@
 
     // Logs
     const logs = next.logs || [];
+    const runningCount = logs.filter(l => l.running).length;
     document.getElementById('logCountBadge').textContent = String(logs.length);
-    document.getElementById('logsSummary').textContent = formatEventsCount(logs.length);
+    const logsSummaryEl = document.getElementById('logsSummary');
+    if (runningCount > 0) {
+      logsSummaryEl.innerHTML =
+        escapeHtml(formatEventsCount(logs.length)) +
+        `<span class="logs-running-indicator"><span class="log-run-dot"></span>${escapeHtml(formatRunningCount(runningCount))}</span>`;
+    } else {
+      logsSummaryEl.textContent = formatEventsCount(logs.length);
+    }
     const logsList = document.getElementById('logsList');
-    const atBottom = logsList.scrollHeight - logsList.scrollTop - logsList.clientHeight < 40;
-    logsList.innerHTML = logs.map(l =>
-      `<div class="log-line"><span class="log-ts">${escapeHtml(l.timestamp)}</span>` +
-      `<span class="log-lvl ${escapeHtml(l.level)}">[${escapeHtml(l.level)}]</span>` +
-      `<span class="log-msg">${escapeHtml(l.message)}</span></div>`
-    ).join('');
-    if (atBottom) logsList.scrollTop = logsList.scrollHeight;
+    const nextEntries = logs.map((l, idx) => {
+      const key = l.id !== undefined && l.id !== null ? String(l.id) : `idx:${idx}`;
+      const head = `[${l.timestamp}] [${l.level}] ${l.message}`;
+      const fullText = l.details ? `${head}\n${l.details}` : head;
+      return { key, fullText, entry: l };
+    });
+    const activeLogKeys = new Set(nextEntries.map(e => e.key));
+    for (const k of expandedLogKeys) {
+      if (!activeLogKeys.has(k)) expandedLogKeys.delete(k);
+    }
+    const nextLogsSignature =
+      nextEntries
+        .map(e => `${e.key}|${e.entry.level}|${e.entry.running ? 1 : 0}|${e.entry.message}|${e.entry.details || ''}`)
+        .join('\n') +
+      '|' +
+      currentLang;
+    renderedLogEntries = nextEntries;
+    if (nextLogsSignature !== lastRenderedLogsSignature) {
+      lastRenderedLogsSignature = nextLogsSignature;
+      const atBottom = logsList.scrollHeight - logsList.scrollTop - logsList.clientHeight < 40;
+      const prevScrollTop = logsList.scrollTop;
+      const copyTitle = escapeAttr(t('copy'));
+      logsList.innerHTML = nextEntries.map((item, idx) => {
+        const l = item.entry;
+        const isExpanded = expandedLogKeys.has(item.key);
+        const isCopied = copiedLogTimers.has(item.key);
+        const hasDetails = Boolean(l.details && l.details.length > 0);
+        const isExpandable = hasDetails || (l.message && l.message.length > 85);
+        const lvlHtml = l.level === 'RUN'
+          ? `<span class="log-lvl RUN"><span class="log-run-dot"></span>RUN</span>`
+          : `<span class="log-lvl ${escapeHtml(l.level)}">[${escapeHtml(l.level)}]</span>`;
+        return (
+          `<div class="log-line${isExpanded ? ' expanded' : ''}${l.running ? ' running' : ''}" data-log-idx="${idx}" ` +
+          `role="button" tabindex="0" aria-expanded="${isExpanded ? 'true' : 'false'}" ` +
+          `onclick="toggleLogRow(${idx})" ` +
+          `onkeydown="if(event.target===this&&(event.key==='Enter'||event.key===' ')){event.preventDefault();toggleLogRow(${idx});}">` +
+          `<div class="log-row-main">` +
+          `<span class="log-chevron${isExpandable ? '' : ' empty'}" aria-hidden="true">▸</span>` +
+          `<span class="log-ts">${escapeHtml(l.timestamp)}</span>` +
+          lvlHtml +
+          `<span class="log-msg">${escapeHtml(l.message)}</span>` +
+          `<button type="button" class="log-copy-btn${isCopied ? ' copied' : ''}" ` +
+          `title="${copyTitle}" aria-label="${copyTitle}" ` +
+          `onclick="copyLogRow(event, ${idx})">${isCopied ? '✓' : LOG_COPY_ICON_SVG}</button>` +
+          `</div>` +
+          (hasDetails
+            ? `<pre class="log-details" onclick="event.stopPropagation()">${escapeHtml(l.details)}</pre>`
+            : '') +
+          `</div>`
+        );
+      }).join('');
+      if (atBottom) logsList.scrollTop = logsList.scrollHeight;
+      else logsList.scrollTop = prevScrollTop;
+    }
 
     // Orchestrator
     renderOrchestrator(next);

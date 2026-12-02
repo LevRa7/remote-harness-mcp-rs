@@ -26,12 +26,20 @@ pub const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_CAPTURE_CAP: usize = 256 * 1024;
 
 #[cfg(windows)]
-const DSH_ELECTRON_EXE: &str = r"D:\Programs\DeepSeek Harness\DeepSeek Harness.exe";
-#[cfg(windows)]
-const DSH_ELECTRON_ASAR: &str = r"D:\Programs\DeepSeek Harness\resources\app.asar";
-#[cfg(windows)]
-const DSH_ELECTRON_BIN_JS: &str =
-    r"D:\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js";
+fn dsh_electron_roots() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from(r"D:\Programs\DeepSeek Harness")];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        roots.push(
+            PathBuf::from(local)
+                .join("Programs")
+                .join("DeepSeek Harness"),
+        );
+    }
+    if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(pf).join("DeepSeek Harness"));
+    }
+    roots
+}
 
 /// Result of probing a single built-in CLI harness.
 #[derive(Debug, Clone)]
@@ -101,14 +109,18 @@ pub fn merge_discovered_harnesses(
             .find(|h| !h.is_custom && h.kind == probe.kind)
         {
             entry.detected = probe.detected;
-            if probe.detected && !probe.command.is_empty() {
-                entry.command = probe.command;
-            }
-            if probe.version.is_some() {
-                entry.version = probe.version;
-            }
-            if !probe.args_template.is_empty() {
-                entry.args_template = probe.args_template;
+            if probe.detected {
+                if !probe.command.is_empty() {
+                    entry.command = probe.command;
+                }
+                if probe.version.is_some() {
+                    entry.version = probe.version;
+                }
+                entry.args_template = probe.args_template.clone();
+            } else {
+                entry.command.clear();
+                entry.version = None;
+                entry.args_template.clear();
             }
             if !probe.providers.is_empty() || !probe.detected {
                 entry.providers = probe.providers;
@@ -227,6 +239,17 @@ fn probe_opencode() -> DiscoveredHarness {
     #[cfg(windows)]
     {
         extra.push(PathBuf::from(r"D:\Programs\Opencode\opencode.exe"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            extra.push(
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("Opencode")
+                    .join("opencode.exe"),
+            );
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
+            extra.push(PathBuf::from(pf).join("Opencode").join("opencode.exe"));
+        }
         if let Some(home) = home_dir() {
             extra.push(home.join(".opencode").join("bin").join("opencode.exe"));
             extra.push(home.join(".opencode").join("bin").join("opencode.cmd"));
@@ -305,11 +328,40 @@ fn probe_opencode() -> DiscoveredHarness {
     }
 }
 
+fn select_dsh_default_model(discovered_models: &[String]) -> Option<String> {
+    if discovered_models.iter().any(|m| m == "deepseek-chat") {
+        Some("deepseek-chat".to_string())
+    } else {
+        discovered_models.first().cloned()
+    }
+}
+
+fn normalize_dsh_provider(provider: &str) -> String {
+    let trimmed = provider.trim();
+    if trimmed.eq_ignore_ascii_case("deepseek-official") {
+        "deepseek".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_dsh_model(model: &str) -> String {
+    let trimmed = model.trim();
+    if let Some(rest) = trimmed.strip_prefix("deepseek-official/") {
+        rest.trim().to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("deepseek/") {
+        rest.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn probe_dsh() -> DiscoveredHarness {
     if let Some(bin) = find_executable("dsh", &[]) {
         let version = probe_version(&bin, &["--version"], &[]);
         let (providers, discovered_models) =
             discover_dsh_providers_and_models(Some(&bin), None, &[]);
+        let default_model = select_dsh_default_model(&discovered_models);
         let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
         return DiscoveredHarness {
             kind: CliHarnessKind::Dsh,
@@ -320,37 +372,48 @@ fn probe_dsh() -> DiscoveredHarness {
             providers,
             discovered_models,
             models_updated_at_unix_ms: updated_at,
-            default_model: None,
+            default_model,
         };
     }
 
     #[cfg(windows)]
     {
-        let electron = Path::new(DSH_ELECTRON_EXE);
-        let asar = Path::new(DSH_ELECTRON_ASAR);
-        if electron.is_file() && asar.is_file() {
-            let version = probe_version(
-                electron,
-                &[DSH_ELECTRON_BIN_JS, "--version"],
-                &[("ELECTRON_RUN_AS_NODE", "1")],
-            );
-            let (providers, discovered_models) = discover_dsh_providers_and_models(
-                Some(electron),
-                Some(DSH_ELECTRON_BIN_JS),
-                &[("ELECTRON_RUN_AS_NODE", "1")],
-            );
-            let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
-            return DiscoveredHarness {
-                kind: CliHarnessKind::Dsh,
-                detected: true,
-                command: DSH_ELECTRON_EXE.to_string(),
-                version,
-                args_template: vec![DSH_ELECTRON_BIN_JS.to_string()],
-                providers,
-                discovered_models,
-                models_updated_at_unix_ms: updated_at,
-                default_model: None,
-            };
+        for root in dsh_electron_roots() {
+            let electron = root.join("DeepSeek Harness.exe");
+            let asar = root.join("resources").join("app.asar");
+            if electron.is_file() && asar.is_file() {
+                let bin_js = asar
+                    .join("dsh")
+                    .join("node_modules")
+                    .join("@deepseek-ai")
+                    .join("dsh")
+                    .join("lib")
+                    .join("bin.js");
+                let bin_js_str = bin_js.to_string_lossy().into_owned();
+                let version = probe_version(
+                    &electron,
+                    &[&bin_js_str, "--version"],
+                    &[("ELECTRON_RUN_AS_NODE", "1")],
+                );
+                let (providers, discovered_models) = discover_dsh_providers_and_models(
+                    Some(&electron),
+                    Some(&bin_js_str),
+                    &[("ELECTRON_RUN_AS_NODE", "1")],
+                );
+                let default_model = select_dsh_default_model(&discovered_models);
+                let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
+                return DiscoveredHarness {
+                    kind: CliHarnessKind::Dsh,
+                    detected: true,
+                    command: electron.to_string_lossy().into_owned(),
+                    version,
+                    args_template: vec![bin_js_str],
+                    providers,
+                    discovered_models,
+                    models_updated_at_unix_ms: updated_at,
+                    default_model,
+                };
+            }
         }
     }
 
@@ -378,16 +441,16 @@ fn discover_dsh_providers_and_models(
         if let Some(out) = run_probe_command(exe, &dump_args, extra_env, CLI_PROBE_TIMEOUT) {
             let (p_list, m_list) = parse_dsh_yaml_providers_models(&out);
             for p in p_list {
-                // Map internal `deepseek-official` to `deepseek` alongside the raw name
-                if p == "deepseek-official" {
-                    providers.insert("deepseek".to_string());
-                } else {
-                    providers.insert(p);
+                let normalized = normalize_dsh_provider(&p);
+                if !normalized.is_empty() {
+                    providers.insert(normalized);
                 }
             }
             for m in m_list {
-                let normalized = m.strip_prefix("deepseek-official/").unwrap_or(&m);
-                models.insert(normalized.to_string());
+                let normalized = normalize_dsh_model(&m);
+                if !normalized.is_empty() {
+                    models.insert(normalized);
+                }
             }
         }
     }
@@ -404,8 +467,18 @@ fn discover_dsh_providers_and_models(
                 let p = dsh_dir.join("profiles").join(profile).join(fname);
                 if let Ok(raw) = fs::read_to_string(&p) {
                     let (p_list, m_list) = parse_dsh_yaml_providers_models(&raw);
-                    providers.extend(p_list);
-                    models.extend(m_list);
+                    for prov in p_list {
+                        let normalized = normalize_dsh_provider(&prov);
+                        if !normalized.is_empty() {
+                            providers.insert(normalized);
+                        }
+                    }
+                    for model in m_list {
+                        let normalized = normalize_dsh_model(&model);
+                        if !normalized.is_empty() {
+                            models.insert(normalized);
+                        }
+                    }
                 }
             }
         }
@@ -434,20 +507,30 @@ fn discover_dsh_providers_and_models(
                             let prov = last
                                 .get("provider")
                                 .and_then(Value::as_str)
-                                .map(str::trim)
+                                .map(normalize_dsh_provider)
                                 .filter(|s| !s.is_empty());
                             let mod_name = last
                                 .get("model")
                                 .and_then(Value::as_str)
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty());
-                            if let Some(p) = prov {
-                                providers.insert(p.to_string());
+                            if let Some(ref p) = prov {
+                                providers.insert(p.clone());
                             }
-                            if let (Some(p), Some(m)) = (prov, mod_name) {
-                                models.insert(format!("{p}/{m}"));
+                            if let (Some(p), Some(m)) = (&prov, mod_name) {
+                                let normalized = if m.contains('/') {
+                                    normalize_dsh_model(m)
+                                } else {
+                                    normalize_dsh_model(&format!("{p}/{m}"))
+                                };
+                                if !normalized.is_empty() {
+                                    models.insert(normalized);
+                                }
                             } else if let Some(m) = mod_name {
-                                models.insert(m.to_string());
+                                let normalized = normalize_dsh_model(m);
+                                if !normalized.is_empty() {
+                                    models.insert(normalized);
+                                }
                             }
                         }
                     }
@@ -465,7 +548,10 @@ fn discover_dsh_providers_and_models(
             .join("auth.json");
         if let Ok(raw) = fs::read_to_string(&auth_path) {
             for p in parse_opencode_auth_providers(&raw) {
-                providers.insert(p);
+                let normalized = normalize_dsh_provider(&p);
+                if !normalized.is_empty() {
+                    providers.insert(normalized);
+                }
             }
         }
     }
@@ -475,7 +561,12 @@ fn discover_dsh_providers_and_models(
     if let (Some(exe), Some(js)) = (bin, bin_js) {
         let prov_list: Vec<String> = providers.iter().cloned().collect();
         if let Some(catalog_models) = query_dsh_piai_catalog(exe, js, extra_env, &prov_list) {
-            models.extend(catalog_models);
+            for m in catalog_models {
+                let normalized = normalize_dsh_model(&m);
+                if !normalized.is_empty() {
+                    models.insert(normalized);
+                }
+            }
         }
     }
 
@@ -518,10 +609,38 @@ fn query_dsh_piai_catalog(
     serde_json::from_str::<Vec<String>>(raw.trim()).ok()
 }
 
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
 fn split_yaml_kv(line: &str) -> Option<(&str, &str)> {
-    let (k, v) = line.split_once(':')?;
-    let key = k.trim();
-    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+    let stripped = strip_yaml_comment(line).trim();
+    let (k, v) = stripped.split_once(':')?;
+    let key = k.trim().trim_matches('"').trim_matches('\'').trim();
+    let val = v.trim();
+    let val = if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+        || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+    {
+        val[1..val.len() - 1].trim()
+    } else {
+        val
+    };
     if key.is_empty() || val.is_empty() {
         None
     } else {
@@ -535,31 +654,52 @@ pub(crate) fn parse_dsh_yaml_providers_models(raw: &str) -> (Vec<String>, Vec<St
     let mut in_providers = false;
     let mut providers_indent: usize = 0;
     let mut provider_entry_indent: Option<usize> = None;
-    let mut current_provider: Option<String> = None;
+    let mut current_provider: Option<(usize, String)> = None;
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let no_comment = strip_yaml_comment(line);
+        let trimmed = no_comment.trim();
+        if trimmed.is_empty() {
             continue;
         }
         let indent = line.len() - line.trim_start().len();
+        let is_list_item = trimmed.starts_with("- ") || trimmed == "-";
+        if let Some((prov_indent, _)) = &current_provider {
+            if indent < *prov_indent || (is_list_item && indent <= *prov_indent) {
+                current_provider = None;
+            }
+        }
         if in_providers && (indent <= providers_indent || trimmed.starts_with("- id:")) {
             in_providers = false;
             provider_entry_indent = None;
         }
-        if trimmed.starts_with("providers:") {
+        if trimmed == "providers:" || trimmed.starts_with("providers:") {
             in_providers = true;
             providers_indent = indent;
             provider_entry_indent = None;
             current_provider = None;
             continue;
         }
+        let (key_indent, kv_source) = if let Some(rest) = trimmed.strip_prefix("- ") {
+            let rest_trimmed = rest.trim_start();
+            let offset = trimmed.len() - rest_trimmed.len();
+            (indent + offset, rest_trimmed)
+        } else {
+            (indent, trimmed)
+        };
         if in_providers {
             let entry_indent = *provider_entry_indent.get_or_insert(indent);
             if indent == entry_indent {
-                let candidate = if let Some((k, _)) = split_yaml_kv(trimmed) {
+                let candidate = if let Some((k, _)) = split_yaml_kv(kv_source) {
                     Some(k)
                 } else if trimmed.ends_with(':') {
-                    Some(trimmed.trim_end_matches(':').trim())
+                    Some(
+                        trimmed
+                            .trim_end_matches(':')
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .trim(),
+                    )
                 } else {
                     None
                 };
@@ -571,20 +711,35 @@ pub(crate) fn parse_dsh_yaml_providers_models(raw: &str) -> (Vec<String>, Vec<St
                             "config" | "models" | "fork" | "spawn" | "disabled" | "name"
                         )
                     {
-                        providers.insert(name.to_string());
+                        let normalized = normalize_dsh_provider(name);
+                        if !normalized.is_empty() {
+                            providers.insert(normalized);
+                        }
                     }
                 }
             }
         }
-        if let Some((k, v)) = split_yaml_kv(trimmed) {
+        if let Some((k, v)) = split_yaml_kv(kv_source) {
             if k == "provider" && !is_secret_key(v) {
-                providers.insert(v.to_string());
-                current_provider = Some(v.to_string());
+                let normalized = normalize_dsh_provider(v);
+                if !normalized.is_empty() {
+                    providers.insert(normalized.clone());
+                    current_provider = Some((key_indent, normalized));
+                }
             } else if k == "model" && !is_secret_key(v) {
-                if let Some(p) = &current_provider {
-                    models.insert(format!("{p}/{v}"));
+                let model = if v.contains('/') {
+                    normalize_dsh_model(v)
+                } else if let Some((prov_indent, p)) = &current_provider {
+                    if key_indent == *prov_indent {
+                        normalize_dsh_model(&format!("{p}/{v}"))
+                    } else {
+                        normalize_dsh_model(v)
+                    }
                 } else {
-                    models.insert(v.to_string());
+                    normalize_dsh_model(v)
+                };
+                if !model.is_empty() {
+                    models.insert(model);
                 }
             }
         }
@@ -1776,5 +1931,162 @@ fn run_probe_command(
         None
     } else {
         Some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_yaml_kv_strips_inline_comments_outside_quotes() {
+        assert_eq!(
+            split_yaml_kv("model: deepseek-chat # default chat model"),
+            Some(("model", "deepseek-chat"))
+        );
+        assert_eq!(
+            split_yaml_kv("model: \"deepseek-chat #1\" # trailing comment"),
+            Some(("model", "deepseek-chat #1"))
+        );
+        assert_eq!(
+            split_yaml_kv("provider: 'openrouter#beta' # inline"),
+            Some(("provider", "openrouter#beta"))
+        );
+        assert_eq!(split_yaml_kv("model:   # only comment"), None);
+    }
+
+    #[test]
+    fn parse_dsh_yaml_normalizes_deepseek_and_prevents_provider_leak() {
+        let yaml = r#"
+providers: # active providers
+  deepseek-official: # built-in deepseek
+    enabled: true
+  openrouter: # custom provider
+    enabled: true
+agents:
+  - id: coder
+    provider: deepseek-official # should normalize to deepseek
+    model: deepseek-chat # bare model
+  - id: reasoner
+    provider: deepseek
+    model: deepseek/deepseek-reasoner # should strip deepseek/
+  - id: router
+    provider: openrouter
+    model: openrouter/anthropic/claude-3.7-sonnet # already prefixed
+  - id: fallback
+    model: deepseek-official/deepseek-chat # must not inherit openrouter
+"#;
+        let (providers, models) = parse_dsh_yaml_providers_models(yaml);
+        assert_eq!(
+            providers,
+            vec!["deepseek".to_string(), "openrouter".to_string()]
+        );
+        assert_eq!(
+            models,
+            vec![
+                "deepseek-chat".to_string(),
+                "deepseek-reasoner".to_string(),
+                "openrouter/anthropic/claude-3.7-sonnet".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn select_dsh_default_model_prefers_deepseek_chat() {
+        assert_eq!(
+            select_dsh_default_model(&[
+                "anthropic/claude-sonnet".to_string(),
+                "deepseek-chat".to_string(),
+                "deepseek-reasoner".to_string(),
+            ]),
+            Some("deepseek-chat".to_string())
+        );
+        assert_eq!(
+            select_dsh_default_model(&["openrouter/qwen-3".to_string()]),
+            Some("openrouter/qwen-3".to_string())
+        );
+        assert_eq!(select_dsh_default_model(&[]), None);
+    }
+
+    #[test]
+    fn merge_discovered_harnesses_clears_stale_args_and_undetected_fields() {
+        let mut existing = vec![
+            CliHarnessConfig {
+                id: "dsh".to_string(),
+                name: "DeepSeek Harness".to_string(),
+                kind: CliHarnessKind::Dsh,
+                enabled: true,
+                command: r"D:\Programs\DeepSeek Harness\DeepSeek Harness.exe".to_string(),
+                version: Some("1.0.0".to_string()),
+                detected: true,
+                is_custom: false,
+                args_template: vec![r"D:\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js".to_string()],
+                prompt_via_stdin: false,
+                providers: vec!["deepseek".to_string()],
+                discovered_models: vec!["deepseek-chat".to_string()],
+                models_updated_at_unix_ms: Some(100),
+                allowed_models: vec!["deepseek-chat".to_string()],
+                default_model: Some("deepseek-chat".to_string()),
+                role: AgentRole::Reasoning,
+                mutates_workspace: true,
+            },
+            CliHarnessConfig {
+                id: "opencode".to_string(),
+                name: "OpenCode".to_string(),
+                kind: CliHarnessKind::OpenCode,
+                enabled: true,
+                command: r"D:\Programs\Opencode\opencode.exe".to_string(),
+                version: Some("0.9.0".to_string()),
+                detected: true,
+                is_custom: false,
+                args_template: vec!["--legacy".to_string()],
+                prompt_via_stdin: false,
+                providers: vec!["openai".to_string()],
+                discovered_models: vec!["openai/gpt-4o".to_string()],
+                models_updated_at_unix_ms: Some(100),
+                allowed_models: Vec::new(),
+                default_model: Some("openai/gpt-4o".to_string()),
+                role: AgentRole::Coding,
+                mutates_workspace: true,
+            },
+        ];
+
+        merge_discovered_harnesses(
+            &mut existing,
+            vec![
+                DiscoveredHarness {
+                    kind: CliHarnessKind::Dsh,
+                    detected: true,
+                    command: r"C:\Users\me\bin\dsh.exe".to_string(),
+                    version: Some("1.1.0".to_string()),
+                    args_template: Vec::new(),
+                    providers: vec!["deepseek".to_string()],
+                    discovered_models: vec!["deepseek-chat".to_string()],
+                    models_updated_at_unix_ms: Some(200),
+                    default_model: Some("deepseek-chat".to_string()),
+                },
+                empty_discovered(CliHarnessKind::OpenCode),
+            ],
+        );
+
+        let dsh = existing
+            .iter()
+            .find(|h| h.kind == CliHarnessKind::Dsh)
+            .unwrap();
+        assert!(dsh.detected);
+        assert_eq!(dsh.command, r"C:\Users\me\bin\dsh.exe");
+        assert_eq!(dsh.version.as_deref(), Some("1.1.0"));
+        assert!(dsh.args_template.is_empty());
+
+        let opencode = existing
+            .iter()
+            .find(|h| h.kind == CliHarnessKind::OpenCode)
+            .unwrap();
+        assert!(!opencode.detected);
+        assert!(opencode.command.is_empty());
+        assert_eq!(opencode.version, None);
+        assert!(opencode.args_template.is_empty());
+        assert!(opencode.providers.is_empty());
+        assert!(opencode.discovered_models.is_empty());
     }
 }

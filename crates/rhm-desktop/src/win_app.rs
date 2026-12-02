@@ -64,13 +64,19 @@ pub fn run() -> anyhow::Result<()> {
         });
     }
 
-    // Native Window
+    // Native Window (adapt initial & min size to the primary monitor's logical work area)
+    let monitor_logical = event_loop
+        .primary_monitor()
+        .or_else(|| event_loop.available_monitors().next())
+        .map(|monitor| monitor.size().to_logical::<f64>(monitor.scale_factor()));
+    let (initial_size, min_size) = compute_window_sizes(monitor_logical);
+
     let win_rgba = generate_rgba_icon(NodeStatus::Stopped);
     let win_icon = WindowIcon::from_rgba(win_rgba, ICON_SIZE, ICON_SIZE).ok();
     let window = WindowBuilder::new()
         .with_title("Remote Harness MCP")
-        .with_inner_size(LogicalSize::new(920.0, 740.0))
-        .with_min_inner_size(LogicalSize::new(720.0, 580.0))
+        .with_inner_size(initial_size)
+        .with_min_inner_size(min_size)
         .with_window_icon(win_icon)
         .build(&event_loop)?;
 
@@ -383,6 +389,38 @@ pub fn run() -> anyhow::Result<()> {
             _ => {}
         }
     });
+}
+
+/// Compute initial and minimum logical window sizes adapted to the monitor's logical area.
+/// Targets 980x740 (min 720x560) while never exceeding ~92% of monitor width or ~88% of
+/// monitor height so the titlebar and Windows taskbar always fit comfortably.
+fn compute_window_sizes(
+    monitor_logical: Option<LogicalSize<f64>>,
+) -> (LogicalSize<f64>, LogicalSize<f64>) {
+    const TARGET_W: f64 = 980.0;
+    const TARGET_H: f64 = 740.0;
+    const BASE_MIN_W: f64 = 380.0;
+    const BASE_MIN_H: f64 = 520.0;
+
+    let (init_w, init_h) = match monitor_logical {
+        Some(mon) if mon.width > 0.0 && mon.height > 0.0 => {
+            let max_w = (mon.width * 0.92).floor();
+            let max_h = (mon.height * 0.88).floor();
+            (
+                TARGET_W.min(max_w).max(480.0),
+                TARGET_H.min(max_h).max(420.0),
+            )
+        }
+        _ => (TARGET_W, TARGET_H),
+    };
+
+    let min_w = BASE_MIN_W.min(init_w);
+    let min_h = BASE_MIN_H.min(init_h);
+
+    (
+        LogicalSize::new(init_w, init_h),
+        LogicalSize::new(min_w, min_h),
+    )
 }
 
 fn localized_status(status: NodeStatus, is_ru: bool) -> &'static str {

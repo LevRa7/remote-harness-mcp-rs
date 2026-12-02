@@ -107,6 +107,11 @@ pub enum OrchestratorAction {
         /// Run ID to cancel.
         run_id: String,
     },
+    /// Set the maximum number of concurrent Orchestrator subagent runs.
+    Parallel {
+        /// Maximum number of parallel subagent runs (1..=8).
+        max_parallel: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -475,6 +480,9 @@ async fn run_orchestrator_command(
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
                 println!("Orchestrator: {}", if enabled { "ON" } else { "OFF" });
+                if let Some(max_parallel) = result.get("max_parallel_runs").and_then(Value::as_u64) {
+                    println!("Max parallel:  {max_parallel}");
+                }
                 println!("CLI harnesses: {cli_count}");
                 println!("API endpoints: {api_count}");
                 println!("Runs:          {active_runs} active / {total_runs} total");
@@ -596,6 +604,19 @@ async fn run_orchestrator_command(
                     "action": "orchestrator",
                     "op": "cancel",
                     "run_id": run_id,
+                }),
+            )
+            .await?;
+            print_control_result(&result);
+            Ok(())
+        }
+        OrchestratorAction::Parallel { max_parallel } => {
+            let result = call_node_control(
+                target,
+                json!({
+                    "action": "orchestrator",
+                    "op": "set_settings",
+                    "max_parallel_runs": max_parallel,
                 }),
             )
             .await?;
@@ -1039,6 +1060,10 @@ mod tests {
                 OrchestratorAction::Cancel {
                     run_id: "run-abc-123".to_string(),
                 },
+            ),
+            (
+                vec!["rhm", "orchestrator", "parallel", "4"],
+                OrchestratorAction::Parallel { max_parallel: 4 },
             ),
         ];
 

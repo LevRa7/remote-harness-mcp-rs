@@ -105,14 +105,29 @@ pub enum NodeEvent {
     TailscaleError {
         message: String,
     },
-    ToolCall {
+    ToolCallStarted {
+        call_id: u64,
         tool: String,
         args_summary: String,
+        args_full: String,
+    },
+    ToolCall {
+        call_id: u64,
+        tool: String,
+        args_summary: String,
+        args_full: String,
         result_summary: String,
+        result_full: String,
         ok: bool,
         elapsed_ms: u64,
     },
     Stopped,
+}
+
+static TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_tool_call_id() -> u64 {
+    TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Callback invoked for every [`NodeEvent`].
@@ -1292,14 +1307,18 @@ fn cached_tools_list_payload() -> Value {
 fn finish_tool_call(
     state: &AppState,
     id: Option<Value>,
+    call_id: u64,
     name: &str,
     args_summary: String,
+    args_full: String,
     started: Instant,
     result: Result<Value, String>,
 ) -> JsonRpcResponse {
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let (ok, result_summary) = summarize_tool_result(name, &result);
+    let result_full = format_tool_result_full(&result);
     tracing::info!(
+        call_id,
         tool = %name,
         args = %args_summary,
         ok,
@@ -1310,9 +1329,12 @@ fn finish_tool_call(
     emit_event(
         state.on_event.as_ref(),
         NodeEvent::ToolCall {
+            call_id,
             tool: name.to_string(),
             args_summary,
+            args_full,
             result_summary,
+            result_full,
             ok,
             elapsed_ms,
         },
@@ -1363,15 +1385,35 @@ fn dispatch_rpc(
         "tools/list" => JsonRpcResponse::ok(id, cached_tools_list_payload()),
         "tools/call" => {
             state.tool_calls.fetch_add(1, Ordering::Relaxed);
+            let call_id = next_tool_call_id();
             let name = params
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let arguments = remote_tool_arguments(&params);
             let args_summary = summarize_tool_args(&arguments);
+            let args_full = format_tool_args_full(&arguments);
+            emit_event(
+                state.on_event.as_ref(),
+                NodeEvent::ToolCallStarted {
+                    call_id,
+                    tool: name.to_string(),
+                    args_summary: args_summary.clone(),
+                    args_full: args_full.clone(),
+                },
+            );
             let started = Instant::now();
             let result = tools::call_tool_with_policy_lock(state.policy.as_ref(), name, &arguments);
-            finish_tool_call(state, id, name, args_summary, started, result)
+            finish_tool_call(
+                state,
+                id,
+                call_id,
+                name,
+                args_summary,
+                args_full,
+                started,
+                result,
+            )
         }
         other => JsonRpcResponse::err(id, -32601, format!("method not found: {other}")),
     };
@@ -1401,6 +1443,7 @@ async fn dispatch_rpc_async(
 
     let JsonRpcRequest { id, params, .. } = request;
     state.tool_calls.fetch_add(1, Ordering::Relaxed);
+    let call_id = next_tool_call_id();
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -1408,7 +1451,18 @@ async fn dispatch_rpc_async(
         .to_string();
     let arguments = remote_tool_arguments(&params);
     let args_summary = summarize_tool_args(&arguments);
+    let args_full = format_tool_args_full(&arguments);
+    emit_event(
+        state.on_event.as_ref(),
+        NodeEvent::ToolCallStarted {
+            call_id,
+            tool: name.clone(),
+            args_summary: args_summary.clone(),
+            args_full: args_full.clone(),
+        },
+    );
     let started = Instant::now();
+    let rev_before = rhm_core::orchestrator::state_revision();
     let policy = Arc::clone(&state.policy);
     let name_for_task = name.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -1416,13 +1470,18 @@ async fn dispatch_rpc_async(
     })
     .await
     .unwrap_or_else(|err| Err(format!("orchestrator tool task failed: {err}")));
+    if rhm_core::orchestrator::state_revision() != rev_before {
+        state.notify_tools_list_changed();
+    }
 
     RpcOutcome {
         response: Some(finish_tool_call(
             state,
             id,
+            call_id,
             &name,
             args_summary,
+            args_full,
             started,
             result,
         )),
@@ -1498,6 +1557,61 @@ fn is_sensitive_arg_key(key: &str) -> bool {
         || lower.contains("api_key")
         || lower.contains("authorization")
         || lower.contains("bearer")
+        || lower.contains("extra_headers")
+}
+
+const MAX_FULL_LOG_CHARS: usize = 16_000;
+
+fn redact_sensitive_json(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_arg_key(k) {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                } else {
+                    out.insert(k.clone(), redact_sensitive_json(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_sensitive_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn cap_full_log_text(raw: String) -> String {
+    if raw.chars().count() <= MAX_FULL_LOG_CHARS {
+        raw
+    } else {
+        let head: String = raw.chars().take(MAX_FULL_LOG_CHARS).collect();
+        format!("{head}\n[...truncated at 16KB]")
+    }
+}
+
+fn format_tool_args_full(args: &Value) -> String {
+    match args {
+        Value::Null => String::new(),
+        Value::Object(map) if map.is_empty() => String::new(),
+        _ => {
+            let redacted = redact_sensitive_json(args);
+            let formatted = serde_json::to_string_pretty(&redacted)
+                .unwrap_or_else(|_| redacted.to_string());
+            cap_full_log_text(formatted)
+        }
+    }
+}
+
+fn format_tool_result_full(result: &Result<Value, String>) -> String {
+    match result {
+        Err(e) => cap_full_log_text(e.clone()),
+        Ok(v) => {
+            let redacted = redact_sensitive_json(v);
+            let formatted = serde_json::to_string_pretty(&redacted)
+                .unwrap_or_else(|_| redacted.to_string());
+            cap_full_log_text(formatted)
+        }
+    }
 }
 
 fn format_log_value(val: &Value, max_chars: usize) -> String {
@@ -1820,6 +1934,29 @@ async fn handle_local_orchestrator_control(
                 "snapshot": snap,
             }))
         }
+        "set_settings" | "set_max_parallel" | "parallel" => {
+            let max_parallel = args
+                .get("max_parallel_runs")
+                .or_else(|| args.get("max_parallel"))
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "missing positive integer 'max_parallel_runs' field".to_string())?;
+            if max_parallel == 0 {
+                return Err("'max_parallel_runs' must be at least 1".to_string());
+            }
+            let n = usize::try_from(max_parallel)
+                .map_err(|_| "'max_parallel_runs' is out of range".to_string())?;
+            let snap = rhm_core::orchestrator::update_settings(Some(n), None, None)?;
+            state.notify_tools_list_changed();
+            Ok(json!({
+                "max_parallel_runs": snap.max_parallel_runs,
+                "state_revision": snap.state_revision,
+                "message": format!(
+                    "Orchestrator max_parallel_runs set to {}",
+                    snap.max_parallel_runs
+                ),
+                "snapshot": snap,
+            }))
+        }
         "scan" => {
             let snap = tokio::task::spawn_blocking(rhm_core::orchestrator::scan_harnesses)
                 .await
@@ -1876,7 +2013,7 @@ async fn handle_local_orchestrator_control(
             }))
         }
         other => Err(format!(
-            "unknown orchestrator op '{other}'; expected status, set_enabled, scan, list, tasks, or cancel"
+            "unknown orchestrator op '{other}'; expected status, set_enabled, set_settings, scan, list, tasks, or cancel"
         )),
     }
 }
@@ -2885,10 +3022,12 @@ mod tests {
         rhm_core::orchestrator::set_enabled(false).expect("disable orchestrator");
         let names_off = list_names();
         assert!(!names_off.iter().any(|name| name == "orchestrator_dispatch"));
+        assert!(names_off.iter().any(|name| name == "orchestrator_config"));
 
         rhm_core::orchestrator::set_enabled(true).expect("enable orchestrator");
         let names_on = list_names();
         for expected in [
+            "orchestrator_config",
             "orchestrator_status",
             "orchestrator_dispatch",
             "orchestrator_jobs",
@@ -2904,6 +3043,9 @@ mod tests {
         assert!(!names_off_again
             .iter()
             .any(|name| name == "orchestrator_dispatch"));
+        assert!(names_off_again
+            .iter()
+            .any(|name| name == "orchestrator_config"));
     }
 
     #[test]
@@ -2943,6 +3085,8 @@ mod tests {
             "authorization",
             "bearer_token",
             "bearer",
+            "extra_headers",
+            "EXTRA_HEADERS",
         ] {
             assert!(is_sensitive_arg_key(key), "expected sensitive key: {key}");
         }
@@ -2953,7 +3097,8 @@ mod tests {
             "model": "gpt-5",
             "run_id": "run-42",
             "target_id": "cli:codex",
-            "api_key": "sk-secret"
+            "api_key": "sk-secret",
+            "extra_headers": { "X-Api-Key": "hdr-secret" }
         }));
         assert!(summary.contains("harness=\"codex\""));
         assert!(summary.contains("endpoint=\"local\""));
@@ -2961,5 +3106,106 @@ mod tests {
         assert!(summary.contains("run_id=\"run-42\""));
         assert!(summary.contains("target_id=\"cli:codex\""));
         assert!(!summary.contains("sk-secret"));
+        assert!(!summary.contains("hdr-secret"));
+    }
+
+    #[test]
+    fn format_tool_args_and_result_full_redact_secrets_and_preserve_long_values() {
+        let long_path = "D:\\MyProjects\\remote-harness-mcp-rs\\crates\\rhm-node\\src\\very\\deeply\\nested\\directory\\structure\\server.rs";
+        let args = json!({
+            "path": long_path,
+            "api_key": "sk-live-secret",
+            "extra_headers": { "Authorization": "Bearer top-secret" },
+            "nested": {
+                "token": "tok-123",
+                "password": "pw-456",
+                "secret_value": "sec-789",
+                "keep": "visible"
+            }
+        });
+        let full_args = format_tool_args_full(&args);
+        assert!(full_args.contains("server.rs"));
+        assert!(full_args.contains("visible"));
+        assert!(full_args.contains("[REDACTED]"));
+        assert!(!full_args.contains("sk-live-secret"));
+        assert!(!full_args.contains("top-secret"));
+        assert!(!full_args.contains("tok-123"));
+        assert!(!full_args.contains("pw-456"));
+        assert!(!full_args.contains("sec-789"));
+
+        let ok_full = format_tool_result_full(&Ok(json!({
+            "status": "ok",
+            "authorization": "Bearer hidden",
+            "stdout": "full untruncated output"
+        })));
+        assert!(ok_full.contains("full untruncated output"));
+        assert!(ok_full.contains("[REDACTED]"));
+        assert!(!ok_full.contains("Bearer hidden"));
+
+        let err_full = format_tool_result_full(&Err("boom: detailed error message".to_string()));
+        assert_eq!(err_full, "boom: detailed error message");
+
+        let huge = "x".repeat(MAX_FULL_LOG_CHARS + 500);
+        let capped = format_tool_result_full(&Err(huge));
+        assert!(capped.ends_with("\n[...truncated at 16KB]"));
+    }
+
+    #[test]
+    fn dispatch_rpc_emits_tool_call_started_before_tool_call_with_matching_id() {
+        let events = Arc::new(Mutex::new(Vec::<NodeEvent>::new()));
+        let events_cb = Arc::clone(&events);
+        let mut state = AppState::new(NodePolicy::default(), None, true);
+        state.on_event = Some(Arc::new(move |ev| {
+            events_cb.lock().unwrap().push(ev);
+        }));
+
+        let req = request(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "unknown_tool_for_event_test",
+                "arguments": {
+                    "path": "D:\\MyProjects\\remote-harness-mcp-rs\\Cargo.toml",
+                    "api_key": "sk-do-not-leak"
+                }
+            }
+        }));
+        let _ = dispatch_rpc(&state, req, None);
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        let started_id = match &recorded[0] {
+            NodeEvent::ToolCallStarted {
+                call_id,
+                tool,
+                args_full,
+                ..
+            } => {
+                assert_eq!(tool, "unknown_tool_for_event_test");
+                assert!(args_full.contains("Cargo.toml"));
+                assert!(!args_full.contains("sk-do-not-leak"));
+                *call_id
+            }
+            other => panic!("expected ToolCallStarted first, got {other:?}"),
+        };
+        match &recorded[1] {
+            NodeEvent::ToolCall {
+                call_id,
+                tool,
+                args_full,
+                result_full,
+                ok,
+                ..
+            } => {
+                assert_eq!(*call_id, started_id);
+                assert_eq!(tool, "unknown_tool_for_event_test");
+                assert!(args_full.contains("Cargo.toml"));
+                assert!(!args_full.contains("sk-do-not-leak"));
+                assert!(!result_full.is_empty());
+                assert!(!ok);
+            }
+            other => panic!("expected ToolCall second, got {other:?}"),
+        }
     }
 }

@@ -3,19 +3,21 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use rhm_core::orchestrator::config::{CliHarnessConfig, CliHarnessKind};
+use rhm_core::orchestrator::config::{CliHarnessConfig, CliHarnessKind, MAX_PARALLEL_RUNS_CAP};
 use rhm_core::orchestrator::runs::RunEvent;
 use rhm_core::orchestrator::{self, ApiEndpointUpsert, HarnessUpdate};
+use rhm_core::policy::NodePolicy;
 use rhm_node::server::{EventCallback, NodeConfig, NodeEvent, NodeHandle};
 use tokio::runtime::Runtime;
 
 use crate::config::{normalize_language, DesktopConfig, IsolationMode, TunnelMode};
 use crate::ipc::UiCommand;
 use crate::qr::{build_client_config_json, build_mcp_endpoint_url, render_qr_svg};
-use crate::state::{DesktopStateSnapshot, LogEntry, NodeStatus};
+use crate::state::{DesktopStateSnapshot, DesktopSubagentRun, LogEntry, NodeStatus};
 
 const MAX_LOGS: usize = 400;
 
@@ -65,6 +67,7 @@ pub struct NodeController {
     runtime: Mutex<RuntimeView>,
     handle: Mutex<Option<NodeHandle>>,
     logs: Mutex<VecDeque<LogEntry>>,
+    next_log_id: AtomicU64,
     on_change: Mutex<Option<StateChangedCallback>>,
 }
 
@@ -99,6 +102,7 @@ impl NodeController {
             }),
             handle: Mutex::new(None),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOGS)),
+            next_log_id: AtomicU64::new(1),
             on_change: Mutex::new(None),
         });
 
@@ -206,11 +210,25 @@ impl NodeController {
     }
 
     pub fn push_log(&self, level: &str, message: impl Into<String>) {
-        let msg = message.into();
+        self.push_log_entry(level, message.into(), None, false, None);
+    }
+
+    fn push_log_entry(
+        &self,
+        level: &str,
+        message: String,
+        details: Option<String>,
+        running: bool,
+        call_id: Option<u64>,
+    ) {
         let entry = LogEntry {
+            id: self.next_log_id.fetch_add(1, Ordering::Relaxed),
             timestamp: format_wall_clock(),
             level: level.to_string(),
-            message: msg,
+            message,
+            details,
+            running,
+            call_id,
         };
         let mut logs = lock(&self.logs);
         if logs.len() >= MAX_LOGS {
@@ -543,18 +561,66 @@ impl NodeController {
                 }
                 self.push_log("ERROR", format!("Tailscale Funnel error: {message}"));
             }
-            NodeEvent::ToolCall {
+            NodeEvent::ToolCallStarted {
+                call_id,
                 tool,
                 args_summary,
+                args_full,
+            } => {
+                let label = human_tool_label(&tool);
+                let args_trimmed = args_summary.trim();
+                let message = if args_trimmed.is_empty() {
+                    format!("{label} — running...")
+                } else {
+                    format!("{label} · {args_trimmed} — running...")
+                };
+                let details = Some(format!(
+                    "Tool: {tool}\nStatus: RUNNING\n\nArguments:\n{args_full}"
+                ));
+                self.push_log_entry("RUN", message, details, true, Some(call_id));
+            }
+            NodeEvent::ToolCall {
+                call_id,
+                tool,
+                args_summary,
+                args_full,
                 result_summary,
+                result_full,
                 ok,
                 elapsed_ms,
             } => {
                 let level = if ok { "MCP" } else { "ERROR" };
-                self.push_log(
-                    level,
-                    format!("{tool}({args_summary}) [{elapsed_ms}ms] -> {result_summary}"),
-                );
+                let label = human_tool_label(&tool);
+                let args_trimmed = args_summary.trim();
+                let message = if args_trimmed.is_empty() {
+                    format!("{label} [{elapsed_ms}ms] → {result_summary}")
+                } else {
+                    format!("{label} · {args_trimmed} [{elapsed_ms}ms] → {result_summary}")
+                };
+                let status = if ok { "OK" } else { "ERROR" };
+                let details = Some(format!(
+                    "Tool: {tool}\nStatus: {status} ({elapsed_ms}ms)\n\nArguments:\n{args_full}\n\nResult:\n{result_full}"
+                ));
+                let mut logs = lock(&self.logs);
+                if let Some(existing) = logs.iter_mut().rev().find(|e| e.call_id == Some(call_id)) {
+                    existing.level = level.to_string();
+                    existing.running = false;
+                    existing.message = message;
+                    existing.details = details;
+                } else {
+                    if logs.len() >= MAX_LOGS {
+                        logs.pop_front();
+                    }
+                    logs.push_back(LogEntry {
+                        id: self.next_log_id.fetch_add(1, Ordering::Relaxed),
+                        timestamp: format_wall_clock(),
+                        level: level.to_string(),
+                        message,
+                        details,
+                        running: false,
+                        call_id: Some(call_id),
+                    });
+                }
             }
             NodeEvent::Stopped => {
                 {
@@ -884,6 +950,27 @@ impl NodeController {
                     }
                     Err(err) => {
                         self.push_log("WARN", format!("[ORCH] Failed to toggle mode: {err}"));
+                        self.push_orchestrator_toast(err);
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::SetOrchestratorMaxParallelRuns { max_parallel_runs } => {
+                let clamped = max_parallel_runs.clamp(1, MAX_PARALLEL_RUNS_CAP);
+                match orchestrator::update_settings(Some(clamped), None, None) {
+                    Ok(snap) => {
+                        lock(&self.runtime).last_orch_revision = snap.state_revision;
+                        self.push_log(
+                            "ORCH",
+                            format!("Max parallel subagent runs set to {}", snap.max_parallel_runs),
+                        );
+                    }
+                    Err(err) => {
+                        self.push_log(
+                            "WARN",
+                            format!("[ORCH] Failed to update max_parallel_runs: {err}"),
+                        );
                         self.push_orchestrator_toast(err);
                     }
                 }
@@ -1295,8 +1382,34 @@ impl NodeController {
         let view = lock(&self.runtime);
         let logs: Vec<LogEntry> = lock(&self.logs).iter().cloned().collect();
         let orchestrator_snap = orchestrator::snapshot();
-        let mut orchestrator_runs = orchestrator::list_runs(64, None);
-        orchestrator_runs.sort_by_key(|a| std::cmp::Reverse(a.started_at_unix_ms));
+        let mut raw_runs = orchestrator::list_runs(64, None);
+        raw_runs.sort_by_key(|a| std::cmp::Reverse(a.started_at_unix_ms));
+        const MAX_RUN_OUTPUT_CHARS: usize = 64_000;
+        let default_policy = NodePolicy::default();
+        let orchestrator_runs: Vec<DesktopSubagentRun> = raw_runs
+            .into_iter()
+            .map(|run| {
+                let full_output = orchestrator::global_runtime()
+                    .handle_jobs(
+                        &default_policy,
+                        &serde_json::json!({
+                            "action": "output",
+                            "run_id": run.run_id,
+                            "cursor": 0,
+                            "max_chars": MAX_RUN_OUTPUT_CHARS,
+                        }),
+                    )
+                    .ok()
+                    .and_then(|val| {
+                        val.get("output")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| run.output_preview.clone());
+                DesktopSubagentRun { run, full_output }
+            })
+            .collect();
 
         let effective_port = view.bound_port.unwrap_or(cfg.port);
         let local_url = format!("http://127.0.0.1:{effective_port}");
@@ -1353,6 +1466,44 @@ impl NodeController {
             orchestrator_toast: view.orchestrator_toast.clone(),
             orchestrator_toast_seq: view.orchestrator_toast_seq,
         }
+    }
+}
+
+fn human_tool_label(tool: &str) -> &str {
+    match tool {
+        "read_file" => "Read file",
+        "write_file" => "Write file",
+        "edit_file" => "Edit file",
+        "batch_read" => "Batch read",
+        "batch_edit" => "Batch edit",
+        "list_dir" => "List dir",
+        "glob_find" => "Find files",
+        "grep_search" => "Search code",
+        "bash_exec" => "Run shell",
+        "run_job" => "Start job",
+        "job_output" => "Job output",
+        "job_list" => "List jobs",
+        "job_kill" => "Kill job",
+        "git_status" => "Git status",
+        "git_diff" => "Git diff",
+        "orchestrator_status" => "Orchestrator status",
+        "orchestrator_dispatch" => "Dispatch subagents",
+        "orchestrator_jobs" => "Subagent jobs",
+        "orchestrator_config" => "Orchestrator config",
+        "system_info" => "System info",
+        "system_vitals" => "System vitals",
+        "device_info" => "Device info",
+        "mesh_status" => "Mesh status",
+        "node_control" => "Node control",
+        "screen_capture" => "Screen capture",
+        "desktop_input" => "Desktop input",
+        "read_media" => "Read media",
+        "share_file" => "Share file",
+        "serve_dir" => "Serve dir",
+        "share_gdrive" => "Share to Drive",
+        "win_places" => "Windows places",
+        "fs_index" => "File index",
+        other => other,
     }
 }
 

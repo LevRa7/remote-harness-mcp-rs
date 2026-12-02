@@ -165,8 +165,12 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         }
         tools.push(def);
     }
+    tools.push(orchestrator::orchestrator_config_tool_definition());
     if orchestrator::is_enabled() {
         tools.extend(orchestrator::orchestrator_tool_definitions());
+        for tool in &mut tools {
+            tool.description = orchestrator_tool_description(tool.name, tool.description, true);
+        }
     }
     tools
 }
@@ -232,7 +236,7 @@ pub fn tool_annotations(name: &str) -> ToolAnnotations {
             open_world_hint: false,
         },
         // Local node & index state management
-        "node_control" | "fs_index" | "unshare" => ToolAnnotations {
+        "node_control" | "fs_index" | "unshare" | "orchestrator_config" => ToolAnnotations {
             read_only_hint: false,
             destructive_hint: false,
             idempotent_hint: true,
@@ -299,7 +303,7 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    match name {
+    let result = match name {
         "list_dir" => tool_response(fs_tools::list_dir(&policy, args)),
         "read_file" => tool_response(fs_tools::read_file(&policy, args)),
         "write_file" => tool_response(fs_tools::write_file(&policy, args)),
@@ -330,6 +334,9 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         "share_list" => tool_response(shares::share_list()),
         "unshare" => tool_response(shares::unshare(&policy, args)),
         "share_gdrive" => tool_response(shares::share_gdrive(&policy, args)),
+        "orchestrator_config" => {
+            tool_response(orchestrator::tool_orchestrator_config(&policy, args))
+        }
         "orchestrator_status" => {
             tool_response(orchestrator::tool_orchestrator_status(&policy, args))
         }
@@ -369,7 +376,13 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
             }
         }
         _ => Err(format!("unknown tool: {name}")),
-    }
+    };
+    inject_orchestrator_hint_if_needed(
+        name,
+        result,
+        orchestrator::is_enabled(),
+        subagent_depth(),
+    )
 }
 
 fn is_git_in_path() -> bool {
@@ -409,6 +422,78 @@ fn tool_response(result: Result<Value, String>) -> Result<Value, String> {
     match result {
         Ok(value) => Ok(value),
         Err(error) => Ok(json!({ "error": error })),
+    }
+}
+
+const ORCHESTRATOR_TOOL_HINT: &str = "Orchestrator Mode is ON: prefer delegating multi-step coding/analysis to subagents (native-model subagents or orchestrator_dispatch) and use direct tools mainly for quick verification/builds.";
+
+macro_rules! with_orchestrator_prefix {
+    ($base:literal) => {
+        concat!(
+            "[ORCHESTRATOR MODE ON: delegate coding/analysis via subagents (native-model subagents or orchestrator_dispatch); use directly only for quick checks, builds, or tiny fixes] ",
+            $base
+        )
+    };
+}
+
+fn is_orchestrator_direct_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "write_file" | "edit_file" | "batch_edit" | "bash_exec" | "run_job"
+    )
+}
+
+fn orchestrator_tool_description(
+    name: &str,
+    base: &'static str,
+    orchestrator_enabled: bool,
+) -> &'static str {
+    if !orchestrator_enabled {
+        return base;
+    }
+    match name {
+        "write_file" => {
+            with_orchestrator_prefix!("Atomically write file (blocks .git/hooks & .git/config).")
+        }
+        "edit_file" => {
+            with_orchestrator_prefix!("Replace exact substring (optional expected_sha256).")
+        }
+        "batch_edit" => {
+            with_orchestrator_prefix!("Apply up to 16 edit/write ops (supports dry_run).")
+        }
+        "bash_exec" => {
+            with_orchestrator_prefix!("Run a host shell command with timeout and paginated output.")
+        }
+        "run_job" => with_orchestrator_prefix!("Start a background command; returns a job id."),
+        _ => base,
+    }
+}
+
+fn subagent_depth() -> u32 {
+    std::env::var("RHM_SUBAGENT_DEPTH")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn inject_orchestrator_hint_if_needed(
+    name: &str,
+    result: Result<Value, String>,
+    orchestrator_enabled: bool,
+    subagent_depth: u32,
+) -> Result<Value, String> {
+    if !orchestrator_enabled || subagent_depth != 0 || !is_orchestrator_direct_tool(name) {
+        return result;
+    }
+    match result {
+        Ok(Value::Object(mut map)) => {
+            map.insert(
+                "_orchestrator_hint".to_string(),
+                Value::String(ORCHESTRATOR_TOOL_HINT.to_string()),
+            );
+            Ok(Value::Object(map))
+        }
+        other => other,
     }
 }
 
@@ -772,6 +857,7 @@ mod tests {
             "run_job",
             "job_kill",
             "node_control",
+            "orchestrator_config",
             "schedule",
             "fs_index",
             "share_file",
@@ -793,5 +879,115 @@ mod tests {
         assert!(tool_annotations("share_file").open_world_hint);
         assert!(tool_annotations("mesh_update").destructive_hint);
         assert!(tool_annotations("mesh_update").open_world_hint);
+    }
+
+    #[test]
+    fn orchestrator_tool_description_annotates_only_direct_write_and_shell_tools() {
+        let prefix = "[ORCHESTRATOR MODE ON: delegate coding/analysis via subagents (native-model subagents or orchestrator_dispatch); use directly only for quick checks, builds, or tiny fixes] ";
+        let direct_tools = [
+            (
+                "write_file",
+                "Atomically write file (blocks .git/hooks & .git/config).",
+            ),
+            (
+                "edit_file",
+                "Replace exact substring (optional expected_sha256).",
+            ),
+            (
+                "batch_edit",
+                "Apply up to 16 edit/write ops (supports dry_run).",
+            ),
+            (
+                "bash_exec",
+                "Run a host shell command with timeout and paginated output.",
+            ),
+            ("run_job", "Start a background command; returns a job id."),
+        ];
+
+        for (name, base) in direct_tools {
+            assert_eq!(orchestrator_tool_description(name, base, false), base);
+            assert_eq!(
+                orchestrator_tool_description(name, base, true),
+                format!("{prefix}{base}")
+            );
+        }
+
+        for (name, base) in [
+            ("list_dir", "List directory entries (defaults to workspace)."),
+            ("read_file", "Read numbered UTF-8 text lines from a file."),
+            ("batch_read", "Run up to 16 read-only tool calls in one call."),
+            ("orchestrator_dispatch", "Dispatch subagent tasks."),
+        ] {
+            assert_eq!(orchestrator_tool_description(name, base, false), base);
+            assert_eq!(orchestrator_tool_description(name, base, true), base);
+        }
+    }
+
+    #[test]
+    fn orchestrator_hint_injection_respects_mode_depth_tool_and_payload() {
+        for name in [
+            "write_file",
+            "edit_file",
+            "batch_edit",
+            "bash_exec",
+            "run_job",
+        ] {
+            let injected = inject_orchestrator_hint_if_needed(
+                name,
+                Ok(json!({ "ok": true })),
+                true,
+                0,
+            )
+            .unwrap();
+            assert_eq!(injected["ok"], true);
+            assert_eq!(injected["_orchestrator_hint"], ORCHESTRATOR_TOOL_HINT);
+
+            let disabled = inject_orchestrator_hint_if_needed(
+                name,
+                Ok(json!({ "ok": true })),
+                false,
+                0,
+            )
+            .unwrap();
+            assert!(disabled.get("_orchestrator_hint").is_none());
+
+            let nested = inject_orchestrator_hint_if_needed(
+                name,
+                Ok(json!({ "ok": true })),
+                true,
+                1,
+            )
+            .unwrap();
+            assert!(nested.get("_orchestrator_hint").is_none());
+        }
+
+        for non_direct in ["read_file", "list_dir", "batch_read", "orchestrator_dispatch"] {
+            let untouched = inject_orchestrator_hint_if_needed(
+                non_direct,
+                Ok(json!({ "ok": true })),
+                true,
+                0,
+            )
+            .unwrap();
+            assert!(untouched.get("_orchestrator_hint").is_none());
+        }
+
+        let non_object = inject_orchestrator_hint_if_needed(
+            "write_file",
+            Ok(json!(["plain"])),
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(non_object, json!(["plain"]));
+
+        let err = inject_orchestrator_hint_if_needed(
+            "bash_exec",
+            Err("unknown tool: bash_exec".to_string()),
+            true,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(err, "unknown tool: bash_exec");
     }
 }

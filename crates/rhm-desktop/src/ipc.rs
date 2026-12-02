@@ -57,6 +57,9 @@ pub enum UiCommand {
     SetOrchestratorEnabled {
         enabled: bool,
     },
+    SetOrchestratorMaxParallelRuns {
+        max_parallel_runs: usize,
+    },
     ScanHarnesses,
     UpdateHarness {
         id: String,
@@ -224,6 +227,15 @@ mod tests {
         assert_eq!(
             parse_command(r#"{"cmd":"set_orchestrator_enabled","enabled":true}"#).unwrap(),
             UiCommand::SetOrchestratorEnabled { enabled: true }
+        );
+        assert_eq!(
+            parse_command(
+                r#"{"cmd":"set_orchestrator_max_parallel_runs","max_parallel_runs":6}"#
+            )
+            .unwrap(),
+            UiCommand::SetOrchestratorMaxParallelRuns {
+                max_parallel_runs: 6
+            }
         );
         assert_eq!(
             parse_command(r#"{"cmd":"scan_harnesses"}"#).unwrap(),

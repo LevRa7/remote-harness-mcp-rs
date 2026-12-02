@@ -37,9 +37,26 @@ impl NodeStatus {
 /// One line in the real-time desktop log viewer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
+    pub id: u64,
     pub timestamp: String,
     pub level: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<u64>,
+}
+
+/// Subagent run entry in the desktop snapshot, extending `SubagentRunSnapshot`
+/// with the full untruncated output buffer (capped at 64,000 chars).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopSubagentRun {
+    #[serde(flatten)]
+    pub run: SubagentRunSnapshot,
+    #[serde(default)]
+    pub full_output: String,
 }
 
 /// Complete state payload pushed to the WebView2 UI and used to refresh the
@@ -79,7 +96,7 @@ pub struct DesktopStateSnapshot {
     pub orchestrator_fetching_models: bool,
     pub orchestrator_testing_endpoint: Option<String>,
     pub orchestrator_fetched_models: Vec<String>,
-    pub orchestrator_runs: Vec<SubagentRunSnapshot>,
+    pub orchestrator_runs: Vec<DesktopSubagentRun>,
     pub orchestrator_toast: Option<String>,
     pub orchestrator_toast_seq: u64,
 }

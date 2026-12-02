@@ -128,8 +128,7 @@ impl RunEntry {
         self.cancel.load(Ordering::Acquire)
     }
 
-    pub fn snapshot(&self) -> SubagentRunSnapshot {
-        let st = lock_or_recover(&self.state);
+    fn snapshot_from_state(&self, st: &RunState) -> SubagentRunSnapshot {
         let elapsed_ms = st
             .finished_elapsed_ms
             .unwrap_or_else(|| self.started_at.elapsed().as_millis() as u64);
@@ -153,15 +152,22 @@ impl RunEntry {
         }
     }
 
+    pub fn snapshot(&self) -> SubagentRunSnapshot {
+        let st = lock_or_recover(&self.state);
+        self.snapshot_from_state(&st)
+    }
+
     pub fn wait_for_finish(&self, timeout: Duration) -> SubagentRunSnapshot {
         let st = lock_or_recover(&self.state);
-        if !st.status.is_terminal() {
-            let (_guard, _) = self
-                .finished_cv
+        let st = if !st.status.is_terminal() {
+            self.finished_cv
                 .wait_timeout_while(st, timeout, |s| !s.status.is_terminal())
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-        self.snapshot()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0
+        } else {
+            st
+        };
+        self.snapshot_from_state(&st)
     }
 
     pub fn read_output_page(&self, cursor: usize, max_chars: usize) -> RunOutputPage {
@@ -173,27 +179,7 @@ impl RunEntry {
             let end = offset.saturating_add(max_chars).min(total);
             let chunk: String = st.output.chars().skip(offset).take(end - offset).collect();
             let next = if end < total { Some(end) } else { None };
-            let elapsed_ms = st
-                .finished_elapsed_ms
-                .unwrap_or_else(|| self.started_at.elapsed().as_millis() as u64);
-            let snap = SubagentRunSnapshot {
-                run_id: self.run_id.clone(),
-                batch_id: self.batch_id.clone(),
-                target_id: self.target_id.clone(),
-                target_kind: self.target_kind.clone(),
-                model: self.model.clone(),
-                role: self.role,
-                prompt_summary: self.prompt_summary.clone(),
-                status: st.status,
-                started_at_unix_ms: self.started_at_unix_ms,
-                elapsed_ms,
-                exit_code: st.exit_code,
-                turns_used: st.turns_used,
-                output_preview: preview_text(&st.output, PREVIEW_MAX_CHARS),
-                output_chars: st.output_chars,
-                truncated: st.truncated,
-                error: st.error.clone(),
-            };
+            let snap = self.snapshot_from_state(&st);
             (snap, chunk, next, next.is_some() || st.truncated)
         };
 
@@ -556,4 +542,179 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_for_finish_returns_immediately_when_already_succeeded() {
+        let mgr = RunManager::new(2);
+        let entry = mgr
+            .register_run(
+                None,
+                "target-1".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "test succeeded run",
+            )
+            .expect("register_run should succeed");
+
+        mgr.finish_run(
+            &entry,
+            RunStatus::Succeeded,
+            Some(0),
+            2,
+            Some("all good".to_string()),
+            false,
+            None,
+        );
+
+        let start = Instant::now();
+        let snap = entry.wait_for_finish(Duration::from_secs(5));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "wait_for_finish should return immediately for an already-succeeded run"
+        );
+        assert_eq!(snap.status, RunStatus::Succeeded);
+        assert_eq!(snap.exit_code, Some(0));
+        assert_eq!(snap.turns_used, 2);
+        assert_eq!(snap.output_preview, "all good");
+        assert!(snap.error.is_none());
+    }
+
+    #[test]
+    fn wait_for_finish_returns_immediately_when_already_failed() {
+        let mgr = RunManager::new(2);
+        let entry = mgr
+            .register_run(
+                None,
+                "target-2".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "test failed run",
+            )
+            .expect("register_run should succeed");
+
+        mgr.finish_run(
+            &entry,
+            RunStatus::Failed,
+            Some(1),
+            1,
+            None,
+            false,
+            Some("boom".to_string()),
+        );
+
+        let start = Instant::now();
+        let snap = mgr
+            .wait_for_run(&entry.run_id, Duration::from_secs(5))
+            .expect("wait_for_run should succeed");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "wait_for_run should return immediately for an already-failed run"
+        );
+        assert_eq!(snap.status, RunStatus::Failed);
+        assert_eq!(snap.exit_code, Some(1));
+        assert_eq!(snap.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn wait_for_batch_returns_immediately_for_already_terminal_runs() {
+        let mgr = RunManager::new(4);
+        let batch_id = RunManager::new_batch_id();
+
+        let ok_entry = mgr
+            .register_run(
+                Some(batch_id.clone()),
+                "target-ok".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "batch run ok",
+            )
+            .expect("register ok_entry");
+        let err_entry = mgr
+            .register_run(
+                Some(batch_id.clone()),
+                "target-err".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Review,
+                "batch run err",
+            )
+            .expect("register err_entry");
+
+        mgr.finish_run(
+            &ok_entry,
+            RunStatus::Succeeded,
+            Some(0),
+            1,
+            Some("ok output".to_string()),
+            false,
+            None,
+        );
+        mgr.finish_run(
+            &err_entry,
+            RunStatus::Failed,
+            Some(2),
+            1,
+            None,
+            false,
+            Some("failed output".to_string()),
+        );
+
+        let start = Instant::now();
+        let snapshots = mgr
+            .wait_for_batch(&batch_id, Duration::from_secs(5))
+            .expect("wait_for_batch should succeed");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "wait_for_batch should return immediately when all runs are already terminal"
+        );
+        assert_eq!(snapshots.len(), 2);
+        assert_eq!(snapshots[0].run_id, ok_entry.run_id);
+        assert_eq!(snapshots[0].status, RunStatus::Succeeded);
+        assert_eq!(snapshots[1].run_id, err_entry.run_id);
+        assert_eq!(snapshots[1].status, RunStatus::Failed);
+        assert_eq!(snapshots[1].error.as_deref(), Some("failed output"));
+    }
+
+    #[test]
+    fn wait_for_finish_wakes_when_finished_from_another_thread() {
+        let mgr = Arc::new(RunManager::new(2));
+        let entry = mgr
+            .register_run(
+                None,
+                "target-async".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "async finish",
+            )
+            .expect("register_run should succeed");
+
+        let mgr_bg = Arc::clone(&mgr);
+        let entry_bg = Arc::clone(&entry);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            mgr_bg.finish_run(
+                &entry_bg,
+                RunStatus::Succeeded,
+                Some(0),
+                1,
+                Some("done".to_string()),
+                false,
+                None,
+            );
+        });
+
+        let snap = entry.wait_for_finish(Duration::from_secs(5));
+        handle.join().expect("background thread should join");
+        assert_eq!(snap.status, RunStatus::Succeeded);
+        assert_eq!(snap.output_preview, "done");
+    }
 }

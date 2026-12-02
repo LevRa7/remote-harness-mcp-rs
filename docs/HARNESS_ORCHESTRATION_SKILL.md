@@ -8,10 +8,12 @@ Complete operational guide for orchestrating local AI coding CLI harnesses (`ope
    - Every built-in CLI harness queries its own CLI or runtime catalog during `Scan Machine` and caches `discovered_models`, `providers`, and `models_updated_at_unix_ms` in `orchestrator.json`.
    - Cached model lists auto-refresh asynchronously in the background when older than **6 hours** (`DEFAULT_MODEL_CACHE_TTL_MS`) during `orchestrator_status`, `orchestrator_dispatch`, or desktop startup.
    - Transient probe failures preserve previously cached models rather than wiping them.
-2. **Routing & Dispatch**:
+2. **Routing, Read-Only Enforcement & Parallelism**:
    - Call `orchestrator_status` first to confirm enabled targets, `allowed_models` (or `discovered_models`), and `mutates_workspace` policy constraints.
    - Always pass `target` (`cli:<id>` or `api:<id>`) and an exact `model` string from the harness's listed models.
-   - Never run two workspace-mutating tasks on the same files in parallel; parallelize read-only analysis/review tasks freely.
+   - **`read_only: true` enforcement**: Natively supported only on `cli:dsh` (`--permission-mode read-only`) and `cli:codex` (`--sandbox read-only`). Non-sandboxed harnesses (`opencode`, `agy`, `claude`, `omp`, `kimi`, `copilot`, `custom`) reject per-task `read_only: true` requests.
+   - **Wait & Concurrency Limits**: `wait_ms` on `orchestrator_dispatch` / `orchestrator_jobs` is capped at **`20_000` ms** (default **`15_000` ms**); poll `orchestrator_jobs` for longer runs. `max_parallel_runs` is live-editable (**1–8**) via the Desktop UI or `rhm orchestrator parallel <N>`.
+   - **Parallel Write Isolation (`git worktree`)**: Parallelize read-only analysis/review tasks freely, but never run two workspace-mutating agents in the same directory/files concurrently. For parallel write agents, create a dedicated `git worktree` per writer (`git worktree add ../wt-<task> -b <branch>`) and pass each worktree as that task's `cwd`, then review and merge/cherry-pick back cleanly before removing worktrees (`git worktree remove`).
 
 ---
 
@@ -40,8 +42,9 @@ Complete operational guide for orchestrating local AI coding CLI harnesses (`ope
   - Model selection has no `--model` CLI flag; `rhm-core` generates a temporary `--patch` YAML overlay setting `llm-pi-ai` provider and `agent-default-model`.
 - **Windows & Orchestrator Quirks**:
   - Launcher flags (`--profile`, `--patch`) **must** precede app flags (`--permission-mode`, `--approval-policy`, `--json`).
-  - `headless` profile disables GUI `.credentials.yaml` by default; API keys must come from env vars (`rhm-core` auto-bridges `OPENCODE_API_KEY` for `opencode-go`).
-  - On Windows Electron installs, `rhm-core` invokes `DeepSeek Harness.exe` with `ELECTRON_RUN_AS_NODE=1` and `app.asar/.../@deepseek-ai/dsh/lib/bin.js`.
+  - `headless` profile disables GUI `.credentials.yaml` by default; API keys must come from env vars: native DeepSeek models require `DEEPSEEK_API_KEY`, whereas `opencode-go/*` models use `OPENCODE_API_KEY` (`rhm-core` auto-bridges `OPENCODE_API_KEY` from `~/.local/share/opencode/auth.json` when unset).
+  - On Windows Electron installs, `rhm-core` invokes `DeepSeek Harness.exe` with `ELECTRON_RUN_AS_NODE=1`, `ELECTRON_NO_ATTACH_CONSOLE=1`, and `app.asar/.../@deepseek-ai/dsh/lib/bin.js` as `argv[1]` (refusing to launch the Electron GUI executable if `bin.js` cannot be resolved).
+  - Natively enforces `read_only: true` via `--permission-mode read-only`.
   - If Windows ACL sandbox fails with `SetNamedSecurityInfoW failed (Win32 5)` on Admin-owned folders, fix folder ownership or use `--permission-mode danger-full-access`.
 
 ---
@@ -93,9 +96,9 @@ Complete operational guide for orchestrating local AI coding CLI harnesses (`ope
   - `omp models --json` (returns structured JSON with `provider`, `id`, `selector`, `limits`, `cost`); force refresh via `omp models refresh`.
   - Config/cache: `~/.omp/agent/config.yml`, `models.yml`, `models.db`.
 - **Headless Execution**:
-  - `omp --cwd <cwd> -p --mode json --model <provider/id> "<prompt>"` (optional `--thinking`, `--yolo`, `--no-session`, `--no-pty`, `--max-time`, `--max-cost` which exits with code `3`).
+  - `omp --cwd <cwd> -p --mode json [--no-pty on Windows] --model <provider/id> "<prompt>"` (optional `--thinking`, `--yolo`, `--no-session`, `--max-time`, `--max-cost` which exits with code `3`).
 - **Windows & Orchestrator Quirks**:
-  - Always pass `--no-pty` on Windows to prevent console windows from flashing.
+  - `runner_cli.rs` automatically passes `--no-pty` on Windows (`#[cfg(windows)]`) to prevent console windows from flashing.
   - Non-TTY `stdin` is read to EOF automatically (close stdin when not piping; do not pass `-`).
   - Place `--config` / `--cwd` after non-launch subcommands or use `PI_CONFIG_FILES`.
 
@@ -122,7 +125,7 @@ Complete operational guide for orchestrating local AI coding CLI harnesses (`ope
   - Primary: parse multi-line `--model <model> ... (choices: ...)` from `copilot --help`.
   - BYOK providers/models: `~/.copilot/providers.json` (`$COPILOT_PROVIDERS_CONFIG`), referenced as `<provider>/<model-id>`.
 - **Headless Execution**:
-  - `copilot -p "<prompt>" --model <id> --allow-all-tools --stream off` (newer versions also support `-C <dir>`, `--allow-all`, `--no-ask-user`, `--no-auto-update`, `--output-format=json -s`).
+  - `copilot -p "<prompt>" --model <id> --allow-all-tools --no-auto-update --stream off` (newer versions also support `-C <dir>`, `--allow-all`, `--no-ask-user`, `--output-format=json -s`).
 - **Windows & Orchestrator Quirks**:
-  - Avoid auto-update drift with `--no-auto-update` / `COPILOT_AUTO_UPDATE=false`.
+  - `runner_cli.rs` always passes `--no-auto-update` (also configurable via `COPILOT_AUTO_UPDATE=false`) to prevent version drift during headless runs.
   - On Windows npm installs (`copilot.cmd`), prefer native `.exe` or piped `stdin` for complex multiline prompts to avoid `cmd.exe` quote mangling.

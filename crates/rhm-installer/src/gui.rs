@@ -61,8 +61,8 @@ mod win_gui {
     use tao::dpi::LogicalSize;
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
-    use tao::platform::windows::WindowExtWindows;
-    use tao::window::WindowBuilder;
+    use tao::platform::windows::{IconExtWindows, WindowExtWindows};
+    use tao::window::{Icon, WindowBuilder};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
         DWMWCP_ROUND,
@@ -148,12 +148,14 @@ mod win_gui {
             format!("{APP_NAME} Setup")
         };
 
+        let window_icon = Icon::from_resource(1, None).ok();
         let window = WindowBuilder::new()
             .with_title(window_title)
             .with_inner_size(LogicalSize::new(720.0, 520.0))
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(false)
+            .with_window_icon(window_icon)
             .build(&event_loop)?;
 
         // Apply Windows 11 dark mode & rounded corners on the frameless window

@@ -1,6 +1,7 @@
 //! Configuration schema, atomic private persistence, secret masking, and URL
 //! validation for Orchestrator Mode.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -225,6 +226,8 @@ pub struct ApiEndpointConfig {
     pub base_url: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
@@ -250,6 +253,7 @@ impl fmt::Debug for ApiEndpointConfig {
             .field("name", &self.name)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("extra_headers", &sanitize_extra_headers(&self.extra_headers))
             .field("enabled", &self.enabled)
             .field("discovered_models", &self.discovered_models)
             .field("allowed_models", &self.allowed_models)
@@ -260,6 +264,30 @@ impl fmt::Debug for ApiEndpointConfig {
             .field("last_error", &self.last_error)
             .finish()
     }
+}
+
+/// Return a copy of `extra_headers` with sensitive header values redacted.
+///
+/// Any header whose lowercase name contains `auth`, `key`, `token`, `secret`,
+/// or `cookie` has its value replaced with `"<redacted>"`.
+pub fn sanitize_extra_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    headers
+        .iter()
+        .map(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            let is_sensitive = lower.contains("auth")
+                || lower.contains("key")
+                || lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("cookie");
+            let safe_val = if is_sensitive {
+                "<redacted>".to_string()
+            } else {
+                v.clone()
+            };
+            (k.clone(), safe_val)
+        })
+        .collect()
 }
 
 impl ApiEndpointConfig {
@@ -291,6 +319,7 @@ impl ApiEndpointConfig {
             base_url: self.base_url.clone(),
             has_api_key: self.has_api_key(),
             api_key_hint: self.api_key_hint(),
+            extra_headers: sanitize_extra_headers(&self.extra_headers),
             enabled: self.enabled,
             discovered_models: self.discovered_models.clone(),
             allowed_models: self.allowed_models.clone(),
@@ -344,6 +373,8 @@ pub struct ApiEndpointSnapshot {
     pub base_url: String,
     pub has_api_key: bool,
     pub api_key_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_headers: BTreeMap<String, String>,
     pub enabled: bool,
     pub discovered_models: Vec<String>,
     pub allowed_models: Vec<String>,

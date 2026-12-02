@@ -264,6 +264,8 @@ fn create_lnk(
     working_dir: &Path,
     description: &str,
 ) -> Result<()> {
+    let target_str = target.display().to_string();
+    let icon_location = format!("{target_str},0");
     let script = format!(
         "$ws = New-Object -ComObject WScript.Shell; \
          $s = $ws.CreateShortcut('{}'); \
@@ -271,12 +273,14 @@ fn create_lnk(
          $s.Arguments = '{}'; \
          $s.WorkingDirectory = '{}'; \
          $s.Description = '{}'; \
+         $s.IconLocation = '{}'; \
          $s.Save()",
         ps_escape(&lnk_path.display().to_string()),
-        ps_escape(&target.display().to_string()),
+        ps_escape(&target_str),
         ps_escape(arguments),
         ps_escape(&working_dir.display().to_string()),
         ps_escape(description),
+        ps_escape(&icon_location),
     );
 
     let status = Command::new("powershell")
