@@ -76,8 +76,7 @@ jobs:
           set -euo pipefail
           DEB="$(find dist -maxdepth 1 -name '*.deb' -print -quit)"
           test -n "$DEB"
-          sudo apt-get update
-          sudo apt-get install -y "$DEB"
+          sudo dpkg -i "./$DEB"
           rhm-node --version
           rhm --version
           test -f /usr/lib/systemd/user/rhm-node.service
