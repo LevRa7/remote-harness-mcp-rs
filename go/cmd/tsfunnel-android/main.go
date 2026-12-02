@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -20,8 +22,88 @@ import (
 	"time"
 
 	_ "tailscale.com/feature/androidbin"
+	"tailscale.com/ipn/ipnlocal"
+	"tailscale.com/ipn/localapi"
 	"tailscale.com/tsnet"
+	"tailscale.com/tsweb"
 )
+
+// Tailscale's ipn/localapi/cert.go has `//go:build !ios && !android`, which
+// leaves `/localapi/v0/cert/` unregistered (404) on GOOS=android even though
+// `feature/acme` and `LocalBackend.GetCertPEMWithValidity` are compiled in.
+// Register the cert endpoints here so tsnet.ListenFunnel can issue Let's Encrypt
+// TLS certificates on Android.
+func init() {
+	localapi.Register("cert/", serveAndroidCert)
+	localapi.Register("cert-status/", serveAndroidCertStatus)
+}
+
+func serveAndroidCertStatus(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
+	if !h.PermitRead {
+		http.Error(w, "cert status access denied", http.StatusForbidden)
+		return
+	}
+	domain, ok := strings.CutPrefix(r.URL.Path, "/localapi/v0/cert-status/")
+	if !ok {
+		http.Error(w, "internal handler config wired wrong", http.StatusInternalServerError)
+		return
+	}
+	info, err := h.LocalBackend().CertStatus(domain)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(info)
+}
+
+func serveAndroidCert(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
+	if !h.PermitWrite && !h.PermitCert {
+		http.Error(w, "cert access denied", http.StatusForbidden)
+		return
+	}
+	domain, ok := strings.CutPrefix(r.URL.Path, "/localapi/v0/cert/")
+	if !ok {
+		http.Error(w, "internal handler config wired wrong", http.StatusInternalServerError)
+		return
+	}
+	var minValidity time.Duration
+	if minValidityStr := r.URL.Query().Get("min_validity"); minValidityStr != "" {
+		var err error
+		minValidity, err = time.ParseDuration(minValidityStr)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid validity parameter: %v", err), http.StatusBadRequest)
+			return
+		}
+	}
+	pair, err := h.LocalBackend().GetCertPEMWithValidity(r.Context(), domain, minValidity)
+	if err != nil {
+		if hs, ok := errors.AsType[tsweb.HTTPStatuser](err); ok {
+			resp := hs.HTTPStatus()
+			maps.Copy(w.Header(), resp.Header)
+			http.Error(w, resp.Msg, resp.Code)
+			return
+		}
+		http.Error(w, fmt.Sprint(err), http.StatusInternalServerError)
+		return
+	}
+	serveAndroidKeyPair(w, r, pair)
+}
+
+func serveAndroidKeyPair(w http.ResponseWriter, r *http.Request, p *ipnlocal.TLSCertKeyPair) {
+	w.Header().Set("Content-Type", "text/plain")
+	switch r.URL.Query().Get("type") {
+	case "", "crt", "cert":
+		_, _ = w.Write(p.CertPEM)
+	case "key":
+		_, _ = w.Write(p.KeyPEM)
+	case "pair":
+		_, _ = w.Write(p.KeyPEM)
+		_, _ = w.Write(p.CertPEM)
+	default:
+		http.Error(w, `invalid type; want "cert" (default), "key", or "pair"`, http.StatusBadRequest)
+	}
+}
 
 type eventMsg struct {
 	Kind  string `json:"kind"`
