@@ -2,10 +2,20 @@ package dev.rhm.node.bridge
 
 import android.content.Context
 import android.os.Build
+import android.os.Environment
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import uniffi.rhm_android.AndroidDeviceBridge
+import uniffi.rhm_android.AndroidEventListener
+import uniffi.rhm_android.AndroidNodeConfig
+import uniffi.rhm_android.AndroidNodeEvent
+import uniffi.rhm_android.RhmAndroidRuntime
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -36,7 +46,6 @@ data class NodeUiState(
     val serverName: String = defaultAndroidServerName(),
     val readOnly: Boolean = false,
     val paused: Boolean = false,
-    val noAuth: Boolean = false,
     val allowDeviceActions: Boolean = true,
     val allowPim: Boolean = false,
     val localUrl: String? = null,
@@ -44,13 +53,18 @@ data class NodeUiState(
     val mcpEndpoint: String? = null,
     val bearerToken: String? = null,
     val tailscaleAuthUrl: String? = null,
+    val tailscaleState: String? = null,
     val lastError: String? = null,
     val nativeLoaded: Boolean = false,
     val logs: List<LogEntry> = emptyList(),
 ) {
+    /** Cloudflare Quick Tunnel is always No-Auth; Tailscale Funnel uses Bearer auth. */
+    val isNoAuth: Boolean
+        get() = tunnelMode == TunnelMode.CLOUDFLARE
+
     fun buildClientConfigJson(): String {
         val url = mcpEndpoint ?: localUrl?.let { "$it/mcp" } ?: "http://127.0.0.1:$port/mcp"
-        val headersBlock = if (!noAuth && !bearerToken.isNullOrBlank()) {
+        val headersBlock = if (!isNoAuth && !bearerToken.isNullOrBlank()) {
             """,
       "headers": {
         "Authorization": "Bearer $bearerToken"
@@ -78,16 +92,17 @@ fun defaultAndroidServerName(): String {
 }
 
 /**
- * Process-wide state holder and UniFFI bridge adapter.
- *
- * When `librhm_node.so` (Phase 6.1b-core) is bundled in `jniLibs/arm64-v8a/`,
- * this object delegates lifecycle calls to the generated UniFFI bindings.
+ * Process-wide state holder and UniFFI bridge adapter for `librhm_android.so`.
  */
 object RhmEngineBridge {
     private val _state = MutableStateFlow(NodeUiState())
     val state: StateFlow<NodeUiState> = _state.asStateFlow()
 
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
+    @Volatile
+    private var runtime: RhmAndroidRuntime? = null
 
     init {
         val loaded = tryLoadNativeLib()
@@ -95,7 +110,7 @@ object RhmEngineBridge {
         appendLog(
             if (loaded) "INFO" else "WARN",
             if (loaded) "Loaded native librhm_android.so"
-            else "librhm_android.so not bundled yet (UI preview mode; run Phase 6.1b-core cargo-ndk build)"
+            else "librhm_android.so not bundled yet"
         )
     }
 
@@ -106,8 +121,22 @@ object RhmEngineBridge {
         false
     }
 
+    private fun getOrCreateRuntime(): RhmAndroidRuntime {
+        runtime?.let { return it }
+        return synchronized(this) {
+            runtime ?: RhmAndroidRuntime().also { runtime = it }
+        }
+    }
+
     fun updateTunnelMode(mode: TunnelMode) {
-        _state.update { it.copy(tunnelMode = mode) }
+        _state.update {
+            it.copy(
+                tunnelMode = mode,
+                tailscaleAuthUrl = null,
+                tailscaleState = null,
+                lastError = null,
+            )
+        }
     }
 
     fun updatePort(port: Int) {
@@ -123,16 +152,18 @@ object RhmEngineBridge {
     fun setReadOnly(enabled: Boolean) {
         _state.update { it.copy(readOnly = enabled) }
         appendLog("INFO", "Policy updated: read_only=$enabled")
-        // Phase 6.1b-core hook: call nativeHandle?.setReadOnly(enabled)
+        engineScope.launch {
+            try {
+                runtime?.setReadOnly(enabled)
+            } catch (error: Throwable) {
+                appendLog("WARN", "Failed to update native read_only: ${error.message}")
+            }
+        }
     }
 
     fun setPaused(paused: Boolean) {
         _state.update { it.copy(paused = paused) }
         appendLog("INFO", if (paused) "Node paused (control/status only)" else "Node resumed")
-    }
-
-    fun setNoAuth(enabled: Boolean) {
-        _state.update { it.copy(noAuth = enabled) }
     }
 
     fun setAllowDeviceActions(enabled: Boolean) {
@@ -149,49 +180,88 @@ object RhmEngineBridge {
         val current = _state.value
         if (current.status == NodeStatus.RUNNING || current.status == NodeStatus.STARTING) return
 
-        val stateDir = File(context.filesDir, "tsnet-state").apply { mkdirs() }
-        val tokenFile = File(context.filesDir, ".mcp_token")
+        val appContext = context.applicationContext ?: context
+        val stateDir = File(appContext.filesDir, "tsnet-state").apply { mkdirs() }
+        val tokenFile = File(appContext.filesDir, ".mcp_token")
+        val workspaceDir = Environment.getExternalStorageDirectory()?.absolutePath
+            ?: appContext.filesDir.absolutePath
+        val isCloudflare = current.tunnelMode == TunnelMode.CLOUDFLARE
 
         _state.update {
             it.copy(
                 status = NodeStatus.STARTING,
                 lastError = null,
                 tailscaleAuthUrl = null,
+                tailscaleState = null,
                 publicUrl = null,
                 mcpEndpoint = null,
+                bearerToken = if (isCloudflare) null else it.bearerToken,
             )
         }
         appendLog(
             "INFO",
-            "Starting node '${current.serverName}' on 127.0.0.1:${current.port} (${current.tunnelMode.label})"
+            "Starting '${current.serverName}' on 127.0.0.1:${current.port} (${current.tunnelMode.label})"
         )
-        appendLog("DEBUG", "State dir: ${stateDir.absolutePath}, token file: ${tokenFile.absolutePath}")
 
         if (!current.nativeLoaded) {
-            _state.update {
-                it.copy(
-                    status = NodeStatus.ERROR,
-                    lastError = "Native librhm_node.so is not bundled yet. Build crates/rhm-android with cargo-ndk.",
-                )
-            }
-            appendLog("ERROR", "Cannot start engine: librhm_node.so missing")
+            onEngineError("Native librhm_android.so is not bundled in this APK.")
             return
         }
 
-        // Phase 6.1b-core UniFFI integration point:
-        // startNativeNode(current, stateDir.absolutePath, tokenFile.absolutePath)
-        _state.update {
-            it.copy(
-                status = NodeStatus.RUNNING,
-                localUrl = "http://127.0.0.1:${current.port}",
-            )
+        val config = AndroidNodeConfig(
+            host = "127.0.0.1",
+            port = current.port.toUShort(),
+            workspace = workspaceDir,
+            readOnly = current.readOnly,
+            noShell = false,
+            token = null,
+            noAuth = isCloudflare,
+            serverName = current.serverName.ifBlank { null },
+            funnel = !isCloudflare,
+            cloudflare = isCloudflare,
+            tokenFile = tokenFile.absolutePath,
+            stateDir = stateDir.absolutePath,
+        )
+
+        val deviceBridgeImpl = AndroidDeviceBridgeImpl(appContext)
+        val deviceBridge = object : AndroidDeviceBridge {
+            override fun deviceInfo(argsJson: String): String =
+                deviceBridgeImpl.deviceInfo(argsJson)
+
+            override fun deviceControl(argsJson: String): String =
+                deviceBridgeImpl.deviceControl(argsJson)
+
+            override fun deviceCapture(argsJson: String): String =
+                deviceBridgeImpl.deviceCapture(argsJson)
+
+            override fun deviceMessages(argsJson: String): String =
+                deviceBridgeImpl.deviceMessages(argsJson)
+        }
+
+        val listener = object : AndroidEventListener {
+            override fun onEvent(event: AndroidNodeEvent) {
+                handleNativeEvent(event)
+            }
+        }
+
+        engineScope.launch {
+            try {
+                val rt = getOrCreateRuntime()
+                if (rt.isRunning()) {
+                    rt.stop()
+                }
+                val boundAddr = rt.start(config, listener, deviceBridge)
+                appendLog("INFO", "Engine bound on $boundAddr")
+            } catch (error: Throwable) {
+                onEngineError(error.message ?: error.javaClass.simpleName)
+            }
         }
     }
 
     fun stop() {
-        if (_state.value.status == NodeStatus.STOPPED) return
+        val currentStatus = _state.value.status
+        if (currentStatus == NodeStatus.STOPPED && runtime?.isRunning() != true) return
         appendLog("INFO", "Stopping rhm-node...")
-        // Phase 6.1b-core UniFFI integration point: stopNativeNode()
         _state.update {
             it.copy(
                 status = NodeStatus.STOPPED,
@@ -199,9 +269,76 @@ object RhmEngineBridge {
                 publicUrl = null,
                 mcpEndpoint = null,
                 tailscaleAuthUrl = null,
+                tailscaleState = null,
             )
         }
-        appendLog("INFO", "Node stopped")
+        engineScope.launch {
+            try {
+                runtime?.stop()
+                appendLog("INFO", "Node stopped")
+            } catch (error: Throwable) {
+                appendLog("WARN", "Stop warning: ${error.message}")
+            }
+        }
+    }
+
+    private fun handleNativeEvent(event: AndroidNodeEvent) {
+        when (event) {
+            is AndroidNodeEvent.Listening -> {
+                val isTailscale = _state.value.tunnelMode == TunnelMode.TAILSCALE
+                _state.update {
+                    it.copy(
+                        // Stay in STARTING until Tailscale Funnel finishes auth/ready;
+                        // CloudflareReady fires right after start_node binds.
+                        status = if (isTailscale && it.publicUrl == null) NodeStatus.STARTING else NodeStatus.RUNNING,
+                        localUrl = "http://${event.addr}",
+                        bearerToken = event.bearerToken,
+                    )
+                }
+                appendLog("INFO", "Listening on http://${event.addr} (${event.authMode})")
+            }
+            is AndroidNodeEvent.CloudflareReady -> {
+                _state.update {
+                    it.copy(
+                        status = NodeStatus.RUNNING,
+                        publicUrl = event.url.trimEnd('/'),
+                        mcpEndpoint = event.mcpUrl,
+                        lastError = null,
+                    )
+                }
+                appendLog("INFO", "Cloudflare Quick Tunnel active (${event.edge}): ${event.mcpUrl}")
+            }
+            is AndroidNodeEvent.TailscaleStarting -> {
+                _state.update { it.copy(tailscaleState = "Starting") }
+                appendLog("INFO", "Starting Tailscale Funnel (${event.hostname}:${event.port})...")
+            }
+            is AndroidNodeEvent.TailscaleState -> {
+                _state.update { it.copy(tailscaleState = event.state) }
+                appendLog("INFO", "Tailscale state: ${event.state}")
+            }
+            is AndroidNodeEvent.TailscaleAuthUrl -> {
+                onTailscaleAuthUrl(event.url)
+            }
+            is AndroidNodeEvent.TailscaleReady -> {
+                onTunnelReady(event.url, _state.value.bearerToken)
+            }
+            is AndroidNodeEvent.TailscaleError -> {
+                onEngineError("Tailscale: ${event.message}")
+            }
+            is AndroidNodeEvent.Stopped -> {
+                _state.update {
+                    it.copy(
+                        status = NodeStatus.STOPPED,
+                        localUrl = null,
+                        publicUrl = null,
+                        mcpEndpoint = null,
+                        tailscaleAuthUrl = null,
+                        tailscaleState = null,
+                    )
+                }
+                appendLog("INFO", "Engine stopped")
+            }
+        }
     }
 
     fun onTailscaleAuthUrl(url: String) {
@@ -218,6 +355,8 @@ object RhmEngineBridge {
                 mcpEndpoint = "$normalized/mcp",
                 bearerToken = token ?: it.bearerToken,
                 tailscaleAuthUrl = null,
+                tailscaleState = "Running",
+                lastError = null,
             )
         }
         appendLog("INFO", "Tunnel active: $normalized/mcp")

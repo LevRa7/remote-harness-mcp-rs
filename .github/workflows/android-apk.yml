@@ -95,10 +95,15 @@ jobs:
         run: |
           rm -rf android/app/src/main/java/uniffi \
                  android/app/src/main/java/dev/rhm/node/uniffi
+          # Build unstripped host cdylib so UniFFI metadata symbols are preserved
+          # (release profile has strip = true).
+          cargo build -p rhm-android --lib
           cargo run -p rhm-android --features bindgen-cli --bin uniffi-bindgen -- generate \
-            --library target/aarch64-linux-android/release/librhm_android.so \
+            --library target/debug/librhm_android.so \
             --language kotlin \
+            --no-format \
             --out-dir android/app/src/main/java
+          test -f android/app/src/main/java/uniffi/rhm_android/rhm_android.kt
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4

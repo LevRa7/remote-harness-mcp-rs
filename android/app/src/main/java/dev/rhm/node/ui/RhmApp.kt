@@ -70,6 +70,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -114,6 +115,18 @@ fun RhmApp(
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var lastOpenedAuthUrl by rememberSaveable { mutableStateOf<String?>(null) }
+
+    // Automatically launch Tailscale authorization page as soon as tsnet emits AuthURL.
+    LaunchedEffect(state.tailscaleAuthUrl) {
+        val authUrl = state.tailscaleAuthUrl
+        if (authUrl != null && authUrl != lastOpenedAuthUrl) {
+            lastOpenedAuthUrl = authUrl
+            onOpenAuthUrl(authUrl)
+        } else if (authUrl == null) {
+            lastOpenedAuthUrl = null
+        }
+    }
 
     fun copyToClipboard(label: String, text: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -373,7 +386,15 @@ private fun DashboardScreen(
             TunnelMode.entries.forEachIndexed { idx, mode ->
                 SegmentedButton(
                     selected = state.tunnelMode == mode,
-                    onClick = { if (!isRunning) RhmEngineBridge.updateTunnelMode(mode) },
+                    onClick = {
+                        if (!isRunning) {
+                            RhmEngineBridge.updateTunnelMode(mode)
+                            if (mode == TunnelMode.TAILSCALE) {
+                                // Immediately start Tailscale Funnel to trigger auth page & activate on completion.
+                                onStart()
+                            }
+                        }
+                    },
                     enabled = !isRunning,
                     shape = SegmentedButtonDefaults.itemShape(idx, TunnelMode.entries.size),
                     label = { Text(mode.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -431,14 +452,6 @@ private fun DashboardScreen(
                     checked = state.paused,
                     enabled = isRunning,
                     onCheckedChange = { RhmEngineBridge.setPaused(it) },
-                )
-                HorizontalDivider()
-                ToggleRow(
-                    title = "No-Auth (Cloudflare only)",
-                    subtitle = "Disable Bearer token requirement for quick clients",
-                    checked = state.noAuth,
-                    enabled = !isRunning,
-                    onCheckedChange = { RhmEngineBridge.setNoAuth(it) },
                 )
             }
         }
