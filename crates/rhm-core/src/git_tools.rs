@@ -252,6 +252,8 @@ fn run_git(mut command: Command, cwd: &Path, max_chars: usize) -> Result<Value, 
     let stderr_reader = spawn_bounded_reader(stderr, GIT_STDERR_CAP);
 
     let started = Instant::now();
+    let mut poll_us: u64 = 500;
+    let max_poll_us = GIT_POLL_INTERVAL.as_micros() as u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -264,7 +266,8 @@ fn run_git(mut command: Command, cwd: &Path, max_chars: usize) -> Result<Value, 
                         GIT_TIMEOUT.as_secs()
                     ));
                 }
-                thread::sleep(GIT_POLL_INTERVAL);
+                thread::sleep(Duration::from_micros(poll_us));
+                poll_us = (poll_us * 2).min(max_poll_us);
             }
             Err(error) => {
                 crate::shell_tools::kill_process_tree(pid, &mut child);

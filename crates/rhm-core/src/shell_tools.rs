@@ -183,6 +183,8 @@ pub fn bash_exec(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         BASH_EXEC_CAPTURE_CAP,
     );
 
+    let mut poll_us: u64 = 500;
+    let max_poll_us = POLL_INTERVAL.as_micros() as u64;
     let (exit_code, timed_out) = loop {
         match child.try_wait() {
             Ok(Some(status)) => break (status.code(), false),
@@ -192,7 +194,8 @@ pub fn bash_exec(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
                     let _ = child.wait();
                     break (Some(124), true);
                 }
-                thread::sleep(POLL_INTERVAL);
+                thread::sleep(Duration::from_micros(poll_us));
+                poll_us = (poll_us * 2).min(max_poll_us);
             }
             Err(error) => {
                 kill_process_tree(pid, &mut child);
@@ -896,10 +899,12 @@ fn append_bounded(buffer: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
 
 fn wait_for_readers(stdout_done: &AtomicBool, stderr_done: &AtomicBool, timeout: Duration) {
     let deadline = Instant::now() + timeout;
+    let mut poll_us: u64 = 200;
     while (!stdout_done.load(Ordering::Acquire) || !stderr_done.load(Ordering::Acquire))
         && Instant::now() < deadline
     {
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_micros(poll_us));
+        poll_us = (poll_us * 2).min(5_000);
     }
 }
 
