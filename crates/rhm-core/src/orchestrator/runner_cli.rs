@@ -1,9 +1,10 @@
 //! Headless CLI subagent runner (direct `Command::new`, no shell wrapper).
 
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +18,17 @@ use crate::shell_tools::{kill_process_tree, sanitize_output};
 const STREAM_CAPTURE_CAP: usize = 2 * 1024 * 1024;
 const READER_GRACE: Duration = Duration::from_millis(500);
 const MAX_POLL_US: u64 = 15_000;
+static PATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFilesGuard(Vec<PathBuf>);
+
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
 
 /// Built CLI invocation (program + argv + extra env + optional stdin payload).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +37,7 @@ pub struct CliInvocation {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub stdin_payload: Option<String>,
+    pub temp_files: Vec<PathBuf>,
 }
 
 /// Request parameters for executing a CLI harness.
@@ -68,6 +81,7 @@ pub fn build_cli_invocation(
     let mut args = Vec::new();
     let mut env = vec![("RHM_SUBAGENT_DEPTH".to_string(), "1".to_string())];
     let mut stdin_payload = None;
+    let mut temp_files = Vec::new();
 
     match harness.kind {
         CliHarnessKind::Agy => {
@@ -161,12 +175,46 @@ pub fn build_cli_invocation(
                     args.push(bin_js.clone());
                 }
             }
-            args.push("-p".to_string());
-            args.push(prompt.to_string());
+            args.push("--profile".to_string());
+            args.push("headless".to_string());
             if let Some(m) = model_opt {
-                args.push("--model".to_string());
-                args.push(m.to_string());
+                let (provider, model_name) = match m.split_once('/') {
+                    Some((p, name)) if !p.trim().is_empty() && !name.trim().is_empty() => {
+                        (p.trim(), name.trim())
+                    }
+                    _ => ("deepseek", m),
+                };
+                if provider == "opencode-go"
+                    && std::env::var_os("OPENCODE_API_KEY")
+                        .filter(|v| !v.is_empty())
+                        .is_none()
+                {
+                    if let Some(key) = load_opencode_auth_key(provider) {
+                        env.push(("OPENCODE_API_KEY".to_string(), key));
+                    }
+                }
+                let seq = PATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+                let patch_path = std::env::temp_dir()
+                    .join(format!("rhm-dsh-patch-{}-{seq}.yml", std::process::id()));
+                let patch_yaml = format!(
+                    "- id: llm-pi-ai\n  config:\n    providers:\n      {provider}: {{}}\n- id: agent-default-model\n  config:\n    provider: {provider}\n    model: {model_name}\n"
+                );
+                fs::write(&patch_path, patch_yaml)
+                    .map_err(|e| format!("failed to write dsh patch file: {e}"))?;
+                args.push("--patch".to_string());
+                args.push(patch_path.to_string_lossy().into_owned());
+                temp_files.push(patch_path);
             }
+            args.push("--permission-mode".to_string());
+            args.push(if read_only {
+                "read-only".to_string()
+            } else {
+                "workspace-write".to_string()
+            });
+            args.push("--approval-policy".to_string());
+            args.push("never".to_string());
+            args.push("-".to_string());
+            stdin_payload = Some(prompt.to_string());
         }
         CliHarnessKind::Custom => {
             let model_str = model_opt.unwrap_or("");
@@ -194,7 +242,31 @@ pub fn build_cli_invocation(
         args,
         env,
         stdin_payload,
+        temp_files,
     })
+}
+
+fn load_opencode_auth_key(provider: &str) -> Option<String> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    let auth_path = home
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("auth.json");
+    let raw = fs::read_to_string(auth_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let entry = val.get(provider)?;
+    entry
+        .get("key")
+        .or_else(|| entry.get("apiKey"))
+        .or_else(|| entry.get("token"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// Execute a CLI harness directly without a shell wrapper, enforcing bounded
@@ -230,6 +302,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
             };
         }
     };
+    let _temp_guard = TempFilesGuard(inv.temp_files.clone());
 
     let mut cmd = Command::new(&inv.program);
     cmd.args(&inv.args)

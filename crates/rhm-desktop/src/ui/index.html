@@ -1535,24 +1535,6 @@
               </div>
             </div>
 
-            <div class="controls-grid">
-              <div class="field-group" style="margin-top: 0;">
-                <label class="field-label" for="apiRole" data-i18n="orchRoleLabel">Role</label>
-                <select id="apiRole" class="select-input">
-                  <option value="fast" data-i18n="role_fast">Fast</option>
-                  <option value="coding" selected data-i18n="role_coding">Coding</option>
-                  <option value="review" data-i18n="role_review">Review</option>
-                  <option value="reasoning" data-i18n="role_reasoning">Reasoning</option>
-                </select>
-              </div>
-              <div class="field-group" style="margin-top: 0;">
-                <label class="field-label" for="apiDefaultModel" data-i18n="orchDefaultModelLabel">Default Model</label>
-                <select id="apiDefaultModel" class="select-input">
-                  <option value="" data-i18n="orchAutoModel">Auto (first allowed)</option>
-                </select>
-              </div>
-            </div>
-
             <div id="apiFetchedModelsWrap" class="field-group hidden">
               <div class="model-toolbar">
                 <span class="field-label" data-i18n="orchAllowedModelsLabel">Allowed Models</span>
@@ -2396,8 +2378,6 @@
   function renderFormModelsBox() {
     const wrap = document.getElementById('apiFetchedModelsWrap');
     const box = document.getElementById('apiFormModelsBox');
-    const defSelect = document.getElementById('apiDefaultModel');
-    const prevDef = defSelect.value;
 
     wrap.classList.toggle('hidden', formAvailableModels.length === 0);
     box.innerHTML = formAvailableModels.map(m => {
@@ -2406,16 +2386,6 @@
         `<input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleFormModel(${escapeAttr(JSON.stringify(m))}, this.checked)" />` +
         `<span>${escapeHtml(m)}</span></label>`;
     }).join('');
-
-    const allowedList = formAvailableModels.filter(m => formSelectedModels.has(m));
-    const opts = allowedList.length ? allowedList : formAvailableModels;
-    defSelect.innerHTML = `<option value="">${escapeHtml(t('orchAutoModel'))}</option>` +
-      opts.map(m => `<option value="${escapeAttr(m)}">${escapeHtml(m)}</option>`).join('');
-    if (prevDef && opts.includes(prevDef)) {
-      defSelect.value = prevDef;
-    } else if (opts.length) {
-      defSelect.value = opts[0];
-    }
   }
 
   function toggleFormModel(model, checked) {
@@ -2459,8 +2429,6 @@
       return;
     }
     const keyRaw = document.getElementById('apiKey').value.trim();
-    const role = document.getElementById('apiRole').value || 'coding';
-    const default_model = document.getElementById('apiDefaultModel').value || null;
     const allowed_models = Array.from(formSelectedModels);
     const existing = idVal ? findEndpoint(idVal) : null;
     send({
@@ -2471,8 +2439,8 @@
       api_key: keyRaw ? keyRaw : null,
       enabled: existing ? !!existing.enabled : true,
       allowed_models,
-      default_model,
-      role
+      default_model: null,
+      role: existing ? (existing.role || 'coding') : 'coding'
     });
     resetApiForm();
   }
@@ -2488,13 +2456,9 @@
     keyInput.placeholder = ep.has_api_key
       ? `${ep.api_key_hint || '****'} — ${t('orchApiKeyKeepHint')}`
       : 'sk-...';
-    document.getElementById('apiRole').value = ep.role || 'coding';
     formAvailableModels = unionModels(ep.discovered_models, ep.allowed_models);
     formSelectedModels = new Set(ep.allowed_models || []);
     renderFormModelsBox();
-    if (ep.default_model) {
-      document.getElementById('apiDefaultModel').value = ep.default_model;
-    }
     document.getElementById('apiFormHeading').textContent = t('orchEditEndpointTitle');
     document.getElementById('btnApiFormReset').classList.remove('hidden');
     document.getElementById('btnTestFormEndpoint').classList.remove('hidden');
@@ -2507,7 +2471,6 @@
     const keyInput = document.getElementById('apiKey');
     keyInput.value = '';
     keyInput.placeholder = 'sk-...';
-    document.getElementById('apiRole').value = 'coding';
     formAvailableModels = [];
     formSelectedModels = new Set();
     renderFormModelsBox();
@@ -2625,11 +2588,6 @@
         ? `${allowedSet.size}/${models.length}`
         : '';
 
-      const defOpts = `<option value="">${escapeHtml(t('orchAutoModel'))}</option>` +
-        models.map(m =>
-          `<option value="${escapeAttr(m)}" ${h.default_model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`
-        ).join('');
-
       const providersHtml = providers.length
         ? `<div class="field-group" style="margin-top:0; margin-bottom:10px;">
             <span class="field-label">${escapeHtml(t('orchProvidersLabel'))}</span>
@@ -2667,7 +2625,6 @@
               <div class="acc-title-line">
                 <span class="acc-name">${escapeHtml(h.name || h.id)}</span>
                 <span class="${badgeClass}">${escapeHtml(badgeText)}</span>
-                <span class="role-badge">${escapeHtml(t('role_' + (h.role || 'coding')))}</span>
                 ${modelCountTag ? `<span class="provider-chip">${escapeHtml(modelCountTag)}</span>` : ''}
               </div>
               <div class="acc-sub">${escapeHtml(h.command || h.id)}</div>
@@ -2684,16 +2641,6 @@
         <div class="acc-body">
           ${providersHtml}
           ${modelsHtml}
-          <div class="controls-grid">
-            <div class="field-group" style="margin-top:0;">
-              <span class="field-label">${escapeHtml(t('orchDefaultModelLabel'))}</span>
-              <select class="select-input" onchange="setHarnessDefaultModel(${idJson}, this.value)">${defOpts}</select>
-            </div>
-            <div class="field-group" style="margin-top:0;">
-              <span class="field-label">${escapeHtml(t('orchRoleLabel'))}</span>
-              <select class="select-input" onchange="setHarnessRole(${idJson}, this.value)">${roleOptionsHtml(h.role || 'coding')}</select>
-            </div>
-          </div>
         </div>
       </div>`;
     }).join('');
@@ -2723,11 +2670,6 @@
       } else if (ep.last_test_ok === false) {
         statusPill = `<span class="status-pill error" title="${escapeAttr(ep.last_error || '')}">${escapeHtml(t('orchTestFail'))}</span>`;
       }
-
-      const defOpts = `<option value="">${escapeHtml(t('orchAutoModel'))}</option>` +
-        models.map(m =>
-          `<option value="${escapeAttr(m)}" ${ep.default_model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`
-        ).join('');
 
       const modelsHtml = models.length
         ? `<div class="model-toolbar">
@@ -2759,7 +2701,6 @@
               <div class="acc-title-line">
                 <span class="acc-name">${escapeHtml(ep.name || ep.id)}</span>
                 ${statusPill}
-                <span class="role-badge">${escapeHtml(t('role_' + (ep.role || 'coding')))}</span>
                 ${ep.api_key_hint ? `<span class="provider-chip">${escapeHtml(ep.api_key_hint)}</span>` : ''}
               </div>
               <div class="acc-sub">${escapeHtml(ep.base_url)}</div>
@@ -2781,16 +2722,6 @@
             <button type="button" class="btn btn-outlined btn-sm" ${next.orchestrator_fetching_models ? 'disabled' : ''} onclick="fetchSavedEndpointModels(${idJson})">${escapeHtml(next.orchestrator_fetching_models ? t('orchFetching') : t('orchFetchModels'))}</button>
           </div>
           ${modelsHtml}
-          <div class="controls-grid">
-            <div class="field-group" style="margin-top:0;">
-              <span class="field-label">${escapeHtml(t('orchDefaultModelLabel'))}</span>
-              <select class="select-input" onchange="setEndpointDefaultModel(${idJson}, this.value)">${defOpts}</select>
-            </div>
-            <div class="field-group" style="margin-top:0;">
-              <span class="field-label">${escapeHtml(t('orchRoleLabel'))}</span>
-              <select class="select-input" onchange="setEndpointRole(${idJson}, this.value)">${roleOptionsHtml(ep.role || 'coding')}</select>
-            </div>
-          </div>
         </div>
       </div>`;
     }).join('');

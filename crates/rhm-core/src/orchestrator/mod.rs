@@ -409,7 +409,7 @@ impl OrchestratorRuntime {
         let mut lines = Vec::new();
         lines.push("Orchestrator Mode is ENABLED on this node.".to_string());
         lines.push(
-            "You can delegate sub-tasks in parallel via `orchestrator_dispatch`, inspect available agents via `orchestrator_status`, and track or cancel runs via `orchestrator_jobs`."
+            "Autonomously choose the most suitable target and model from the enabled list below and delegate sub-tasks in parallel via `orchestrator_dispatch` (pass `target` and `model` explicitly), inspect agents via `orchestrator_status`, and track or cancel runs via `orchestrator_jobs`."
                 .to_string(),
         );
 
@@ -418,20 +418,24 @@ impl OrchestratorRuntime {
             .iter()
             .filter(|h| h.enabled && h.detected)
             .map(|h| {
-                let models = if !h.allowed_models.is_empty() {
-                    format!("allowed_models=[{}]", h.allowed_models.join(", "))
-                } else if let Some(def) = &h.default_model {
-                    format!("default_model={def}")
+                let model_list = if !h.allowed_models.is_empty() {
+                    &h.allowed_models
                 } else {
-                    "default".to_string()
+                    &h.discovered_models
+                };
+                let models = if !model_list.is_empty() {
+                    format!("models=[{}]", model_list.join(", "))
+                } else {
+                    "models=[default]".to_string()
+                };
+                let providers = if !h.providers.is_empty() {
+                    format!(", providers=[{}]", h.providers.join(", "))
+                } else {
+                    String::new()
                 };
                 format!(
-                    "- cli:{} ({}, role={}, mutates_workspace={}, {})",
-                    h.id,
-                    h.name,
-                    h.role.as_str(),
-                    h.mutates_workspace,
-                    models
+                    "- target=cli:{} ({}, mutates_workspace={}{}, {})",
+                    h.id, h.name, h.mutates_workspace, providers, models
                 )
             })
             .collect();
@@ -441,20 +445,17 @@ impl OrchestratorRuntime {
             .iter()
             .filter(|e| e.enabled)
             .map(|e| {
-                let models = if !e.allowed_models.is_empty() {
-                    format!("allowed_models=[{}]", e.allowed_models.join(", "))
-                } else if let Some(def) = &e.default_model {
-                    format!("default_model={def}")
+                let model_list = if !e.allowed_models.is_empty() {
+                    &e.allowed_models
                 } else {
-                    format!("{} discovered", e.discovered_models.len())
+                    &e.discovered_models
                 };
-                format!(
-                    "- api:{} ({}, role={}, {})",
-                    e.id,
-                    e.name,
-                    e.role.as_str(),
-                    models
-                )
+                let models = if !model_list.is_empty() {
+                    format!("models=[{}]", model_list.join(", "))
+                } else {
+                    "models=[none]".to_string()
+                };
+                format!("- target=api:{} ({}, {})", e.id, e.name, models)
             })
             .collect();
 

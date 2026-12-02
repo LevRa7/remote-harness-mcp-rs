@@ -278,23 +278,173 @@ fn probe_dsh() -> DiscoveredHarness {
                 &[DSH_ELECTRON_BIN_JS, "--version"],
                 &[("ELECTRON_RUN_AS_NODE", "1")],
             );
+            let (providers, discovered_models) = discover_dsh_providers_and_models();
             return DiscoveredHarness {
                 kind: CliHarnessKind::Dsh,
                 detected: true,
                 command: DSH_ELECTRON_EXE.to_string(),
                 version,
                 args_template: vec![DSH_ELECTRON_BIN_JS.to_string()],
-                providers: vec!["deepseek".to_string()],
-                discovered_models: vec![
-                    "deepseek-chat".to_string(),
-                    "deepseek-reasoner".to_string(),
-                ],
-                default_model: Some("deepseek-chat".to_string()),
+                providers,
+                discovered_models,
+                default_model: None,
             };
         }
     }
 
     empty_discovered(CliHarnessKind::Dsh)
+}
+
+fn discover_dsh_providers_and_models() -> (Vec<String>, Vec<String>) {
+    let mut providers = BTreeSet::new();
+    let mut models = BTreeSet::new();
+    providers.insert("deepseek".to_string());
+    models.insert("deepseek-chat".to_string());
+    models.insert("deepseek-reasoner".to_string());
+
+    let dsh_home = std::env::var_os("DSH_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home_dir().map(|h| h.join(".dsh")));
+
+    if let Some(dsh_dir) = dsh_home {
+        // 1. Inspect profile cordis*.yml / cordis.patch.yml (non-secret provider/model keys only).
+        for profile in ["headless", "web", "tui"] {
+            for fname in ["cordis.patch.yml", "cordis.yml"] {
+                let p = dsh_dir.join("profiles").join(profile).join(fname);
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    let (p_list, m_list) = parse_dsh_yaml_providers_models(&raw);
+                    providers.extend(p_list);
+                    models.extend(m_list);
+                }
+            }
+        }
+
+        // 2. Inspect recent dsh session cache for custom providers/models actually used (e.g. opencode-go/deepseek-v4.1-flash).
+        let sess_dir = dsh_dir
+            .join("storages")
+            .join("session_projcache")
+            .join("sessions");
+        if let Ok(entries) = fs::read_dir(&sess_dir) {
+            let mut files: Vec<_> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "json"))
+                .filter_map(|p| {
+                    let mtime = fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+                    Some((mtime, p))
+                })
+                .collect();
+            files.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, path) in files.into_iter().take(25) {
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(last) = val.pointer("/record/rows/modelSelection/val/lastUsed")
+                        {
+                            let prov = last
+                                .get("provider")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            let mod_name = last
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let Some(p) = prov {
+                                providers.insert(p.to_string());
+                            }
+                            if let (Some(p), Some(m)) = (prov, mod_name) {
+                                models.insert(format!("{p}/{m}"));
+                            } else if let Some(m) = mod_name {
+                                models.insert(m.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Also check opencode auth.json provider names (without reading secrets).
+    if let Some(home) = home_dir() {
+        let auth_path = home
+            .join(".local")
+            .join("share")
+            .join("opencode")
+            .join("auth.json");
+        if let Ok(raw) = fs::read_to_string(&auth_path) {
+            for p in parse_opencode_auth_providers(&raw) {
+                providers.insert(p);
+            }
+        }
+    }
+
+    (
+        providers.into_iter().collect(),
+        models.into_iter().collect(),
+    )
+}
+
+fn split_yaml_kv(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.split_once(':')?;
+    let key = k.trim();
+    let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+    if key.is_empty() || val.is_empty() {
+        None
+    } else {
+        Some((key, val))
+    }
+}
+
+pub(crate) fn parse_dsh_yaml_providers_models(raw: &str) -> (Vec<String>, Vec<String>) {
+    let mut providers = BTreeSet::new();
+    let mut models = BTreeSet::new();
+    let mut in_providers = false;
+    let mut current_provider: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if trimmed.starts_with("providers:") {
+            in_providers = true;
+            current_provider = None;
+            continue;
+        }
+        if indent == 0 || trimmed.starts_with("- id:") {
+            in_providers = false;
+        }
+        if in_providers {
+            if let Some((k, _)) = split_yaml_kv(trimmed) {
+                if !is_secret_key(k) && k != "config" && k != "models" {
+                    providers.insert(k.to_string());
+                }
+            } else if trimmed.ends_with(':') {
+                let name = trimmed.trim_end_matches(':').trim();
+                if !name.is_empty() && !is_secret_key(name) && name != "config" {
+                    providers.insert(name.to_string());
+                }
+            }
+        }
+        if let Some((k, v)) = split_yaml_kv(trimmed) {
+            if k == "provider" && !is_secret_key(v) {
+                providers.insert(v.to_string());
+                current_provider = Some(v.to_string());
+            } else if k == "model" && !is_secret_key(v) {
+                if let Some(p) = &current_provider {
+                    models.insert(format!("{p}/{v}"));
+                } else {
+                    models.insert(v.to_string());
+                }
+            }
+        }
+    }
+    (
+        providers.into_iter().collect(),
+        models.into_iter().collect(),
+    )
 }
 
 fn probe_codex() -> DiscoveredHarness {
