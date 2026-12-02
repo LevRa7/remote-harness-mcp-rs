@@ -115,12 +115,14 @@ pub fn device_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let section = parse_section(args)?;
     let _fresh = bool_arg(args, "fresh");
     let quick = bool_arg(args, "quick");
+    // Reject an unsafe sensor name before any Termux:API command can run. The
+    // validator also rejects an empty value, so a present `sensor` must be a
+    // usable name rather than being silently ignored.
     let sensor = args
         .get("sensor")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string);
+        .map(crate::device_actions::validate_sensor_name)
+        .transpose()?;
 
     let termux = termux_api::is_termux_env();
 
@@ -1164,6 +1166,7 @@ fn collect_time(termux: bool) -> Value {
     } else {
         std::env::var("TZ").unwrap_or_default()
     };
+    let utc_offset = utc_offset_value(&timezone);
 
     json!({
         "available": true,
@@ -1172,8 +1175,31 @@ fn collect_time(termux: bool) -> Value {
         "utc": iso.clone(),
         "iso8601": iso,
         "timezone": timezone,
-        "utc_offset": "+0000",
+        "utc_offset": utc_offset,
     })
+}
+
+/// `+0000` only when the detected zone really is UTC; otherwise the offset is
+/// unknown (it is not safe to infer one), so it is reported as JSON null.
+fn utc_offset_value(timezone: &str) -> Value {
+    let zone = timezone.trim();
+    let is_utc = [
+        "UTC",
+        "Etc/UTC",
+        "GMT",
+        "Etc/GMT",
+        "Z",
+        "UTC+0",
+        "UTC+00:00",
+    ]
+    .iter()
+    .any(|utc| zone.eq_ignore_ascii_case(utc));
+
+    if is_utc {
+        json!("+0000")
+    } else {
+        Value::Null
+    }
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` using pure std calendar math.
@@ -1303,6 +1329,13 @@ fn cpu_json(system: &System) -> Value {
 }
 
 fn load_json() -> Value {
+    if cfg!(windows) {
+        return json!({
+            "available": false,
+            "reason": "load average is not available on Windows",
+        });
+    }
+
     let load = System::load_average();
     json!({
         "1m": round2(load.one),
@@ -1510,7 +1543,7 @@ fn parse_thermal_millidegrees(label: &str, raw: i64) -> Option<f64> {
         return None;
     }
 
-    let celsius = if raw.abs() > 1_000 {
+    let celsius = if raw.unsigned_abs() > 1_000 {
         raw as f64 / 1_000.0
     } else {
         raw as f64
@@ -2130,6 +2163,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_sensor_names_are_rejected_before_running_termux_sensor() {
+        let policy = NodePolicy::default();
+
+        for sensor in ["-a", "accel;rm", "../foo", ""] {
+            let error = device_info(&policy, &json!({ "section": "sensors", "sensor": sensor }))
+                .expect_err("unsafe sensor name should be rejected");
+            assert!(
+                error.to_ascii_lowercase().contains("sensor"),
+                "unexpected error for {sensor:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn cpu_model_skips_numeric_processor_entries() {
         assert_eq!(
             parse_cpu_model("processor\t: 0\nmodel name\t: Example CPU\n").as_deref(),
@@ -2219,6 +2266,32 @@ mod tests {
     }
 
     #[test]
+    fn negative_thermal_millidegrees_are_scaled_without_overflow() {
+        assert_eq!(parse_thermal_millidegrees("cpu-0", -5_000), Some(-5.0));
+        assert_eq!(parse_thermal_millidegrees("cpu-0", -38_300), Some(-38.3));
+        assert_eq!(parse_thermal_millidegrees("cpu-0", i64::MIN), None);
+    }
+
+    #[test]
+    fn load_average_is_not_fabricated_on_windows() {
+        let load = load_json();
+
+        if cfg!(windows) {
+            assert_eq!(
+                load,
+                json!({
+                    "available": false,
+                    "reason": "load average is not available on Windows",
+                })
+            );
+        } else {
+            assert!(load.get("1m").and_then(Value::as_f64).is_some());
+            assert!(load.get("5m").and_then(Value::as_f64).is_some());
+            assert!(load.get("15m").and_then(Value::as_f64).is_some());
+        }
+    }
+
+    #[test]
     fn locale_tags_are_split_into_language_and_region() {
         assert_eq!(
             parse_locale_tag("en-US"),
@@ -2305,5 +2378,36 @@ mod tests {
         assert_eq!(format_utc_iso8601(1), "1970-01-01T00:00:01Z");
         assert_eq!(format_utc_iso8601(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(format_utc_iso8601(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn utc_offset_is_only_emitted_for_utc_timezones() {
+        for zone in [
+            "UTC",
+            "utc",
+            "Etc/UTC",
+            "etc/utc",
+            "GMT",
+            "Etc/GMT",
+            "Z",
+            "UTC+0",
+            "utc+00:00",
+            " UTC ",
+        ] {
+            assert_eq!(utc_offset_value(zone), json!("+0000"), "zone {zone:?}");
+        }
+
+        for zone in [
+            "",
+            "Asia/Kolkata",
+            "America/New_York",
+            "Europe/London",
+            "GMT+1",
+            "UTC+05:30",
+            "Etc/GMT+5",
+            "unknown",
+        ] {
+            assert_eq!(utc_offset_value(zone), Value::Null, "zone {zone:?}");
+        }
     }
 }

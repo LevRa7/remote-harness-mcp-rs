@@ -6,16 +6,18 @@
 //! shell is involved, and every argument is validated and clamped before the
 //! command is built. Two operator switches gate the surface:
 //!
-//! * `MESH_DEVICE_ACTIONS` (default enabled) guards `device_control` and
-//!   `device_capture`.
-//! * `MESH_DEVICE_PIM` (default disabled) guards `device_messages`, because SMS,
-//!   contacts and the call log are private data.
+//! * `MESH_DEVICE_ACTIONS` (default enabled) guards `device_control` (except
+//!   `call`) and `device_capture`.
+//! * `MESH_DEVICE_PIM` (default disabled) guards `device_messages` and the
+//!   `call` control action, because SMS, contacts, the call log and phone calls
+//!   are private data.
 //!
 //! A read-only [`NodePolicy`] further restricts both tools to the observation
 //! actions. On a host that is not Termux/Android the tools answer
 //! `{"available": false, ...}` rather than failing: a phone action on a laptop is
 //! an explanation, not an error.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -96,6 +98,8 @@ const CAPTURE_DIR_NAME: &str = "rhm-captures";
 const ACTIONS_DISABLED: &str = "device actions are disabled by MESH_DEVICE_ACTIONS";
 const PIM_DISABLED: &str = "device messages are disabled: set MESH_DEVICE_PIM=1 to enable \
 SMS, call log and contacts";
+const CALL_PIM_DISABLED: &str = "phone calls are disabled: set MESH_DEVICE_PIM=1 to enable the \
+call action";
 
 static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -195,7 +199,13 @@ pub fn device_control(
     args: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let action = require_action(args, "device_control", CONTROL_ACTIONS)?;
-    if !device_actions_enabled() {
+    // `call` dials a phone number, so it belongs to the private-data surface
+    // (`MESH_DEVICE_PIM`) rather than the general device-actions switch.
+    if action == "call" {
+        if !device_pim_enabled() {
+            return Err(CALL_PIM_DISABLED.to_string());
+        }
+    } else if !device_actions_enabled() {
         return Err(ACTIONS_DISABLED.to_string());
     }
     if policy.read_only && !READ_ONLY_ACTIONS.contains(&action.as_str()) {
@@ -374,14 +384,142 @@ fn command_timeout(args: &Value, default_ms: u64) -> Result<u64, String> {
 }
 
 /// Resolve a caller path against the workspace and reject unusable input.
+///
+/// A leading `-` is refused so a path can never be read as a `termux-*`
+/// command-line option, including after leading whitespace.
 fn resolved_path(policy: &NodePolicy, raw: &str) -> Result<PathBuf, String> {
-    if raw.trim().is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err("path must not be empty".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("path must not start with '-'".to_string());
     }
     if raw.contains('\0') {
         return Err("path must not contain NUL".to_string());
     }
-    Ok(policy.resolve_path(raw))
+    let target = policy.resolve_path(raw);
+    if target.to_string_lossy().starts_with('-') {
+        return Err("path must not start with '-'".to_string());
+    }
+    Ok(target)
+}
+
+/// Canonicalize the deepest existing ancestor of `path` and re-append the
+/// missing tail. Resolving the existing prefix is what makes symlinked parents
+/// visible to the containment check, while the tail keeps targets that do not
+/// exist yet (for example a capture not written yet) usable.
+fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+    let normalized = crate::policy::normalize_lexically(path);
+    if let Ok(canonical) = normalized.canonicalize() {
+        return canonical;
+    }
+
+    let mut ancestor = normalized.clone();
+    let mut missing: Vec<OsString> = Vec::new();
+    while let Some(name) = ancestor.file_name() {
+        missing.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        ancestor = parent.to_path_buf();
+        if let Ok(canonical) = ancestor.canonicalize() {
+            let mut resolved = canonical;
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+    }
+
+    normalized
+}
+
+/// Roots a `share` / `open` / `media_player play` path may come from: the
+/// workspace, every configured write root, and the app-owned capture directory.
+fn contained_roots(policy: &NodePolicy) -> Vec<PathBuf> {
+    let mut roots = Vec::with_capacity(policy.write_roots.len() + 2);
+    roots.push(canonicalize_existing_ancestor(&policy.workspace));
+    for root in &policy.write_roots {
+        let resolved = if root.is_absolute() {
+            root.clone()
+        } else {
+            policy.workspace.join(root)
+        };
+        roots.push(canonicalize_existing_ancestor(&resolved));
+    }
+    roots.push(canonicalize_existing_ancestor(
+        &std::env::temp_dir().join(CAPTURE_DIR_NAME),
+    ));
+    roots
+}
+
+/// Reject a path that canonicalizes outside every allowed root. This catches
+/// both `..` traversal and symlinks that point out of the workspace.
+fn ensure_contained(policy: &NodePolicy, target: &Path) -> Result<(), String> {
+    let candidate = canonicalize_existing_ancestor(target);
+    if contained_roots(policy)
+        .iter()
+        .any(|root| path_contains(root, &candidate))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "path is outside allowed roots (workspace, write roots, capture directory): {}",
+            target.display()
+        ))
+    }
+}
+
+/// Resolve a `share` / `open` / `media_player play` target and enforce the
+/// allowed-root containment rule.
+fn required_contained_path(policy: &NodePolicy, args: &Value) -> Result<PathBuf, String> {
+    let raw = required_non_empty_string(args, "path")?;
+    let target = resolved_path(policy, &raw)?;
+    ensure_contained(policy, &target)?;
+    Ok(target)
+}
+
+#[cfg(windows)]
+fn path_contains(root: &Path, candidate: &Path) -> bool {
+    let root: Vec<String> = root.components().map(windows_component_key).collect();
+    let candidate: Vec<String> = candidate.components().map(windows_component_key).collect();
+    candidate.len() >= root.len() && candidate[..root.len()] == root[..]
+}
+
+#[cfg(not(windows))]
+fn path_contains(root: &Path, candidate: &Path) -> bool {
+    candidate == root || candidate.starts_with(root)
+}
+
+/// Key used for component-wise Windows path containment.
+///
+/// Canonicalization returns `\\?\` verbatim paths while configured roots often
+/// do not, and Windows filesystems are case-insensitive. Dropping the verbatim
+/// prefix and lowercasing every component makes both sides comparable while
+/// still keeping `C:\foo` distinct from `C:\foobar`.
+#[cfg(windows)]
+fn windows_component_key(component: std::path::Component<'_>) -> String {
+    match component {
+        std::path::Component::Prefix(prefix) => {
+            let raw = prefix.as_os_str().to_string_lossy();
+            let normalized = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{rest}")
+            } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+                rest.to_string()
+            } else {
+                raw.into_owned()
+            };
+            normalized.to_lowercase()
+        }
+        std::path::Component::RootDir => "\\".to_string(),
+        std::path::Component::CurDir => ".".to_string(),
+        std::path::Component::ParentDir => "..".to_string(),
+        std::path::Component::Normal(part) => part.to_string_lossy().to_lowercase(),
+    }
 }
 
 /// Resolve a capture destination and enforce the policy write guards.
@@ -458,6 +596,37 @@ fn validate_phone(raw: &str) -> Result<String, String> {
     Ok(number.to_string())
 }
 
+/// Characters that would turn a sensor name into more than one argv token or
+/// make it usable as a path/shell fragment.
+const SENSOR_METACHARS: &[char] = &[
+    '/', '\\', ';', '&', '|', '$', '`', '"', '\'', '<', '>', '(', ')', '*', '?', '!', '#', '~',
+    '{', '}', '[', ']',
+];
+
+/// Validate and trim a `termux-sensor` name.
+///
+/// Sensor names are passed as one argv element, so shell quoting is not the
+/// risk; the risk is a value interpreted as an option or as a path by the
+/// Termux:API app. Only plain names are accepted.
+pub(crate) fn validate_sensor_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("sensor must not be empty".to_string());
+    }
+    if name.starts_with('-') {
+        return Err("sensor must not start with '-'".to_string());
+    }
+    for ch in name.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            return Err("sensor must not contain whitespace or control characters".to_string());
+        }
+        if SENSOR_METACHARS.contains(&ch) {
+            return Err(format!("sensor contains an unsupported character: {ch:?}"));
+        }
+    }
+    Ok(name.to_string())
+}
+
 /// Validate one infrared pulse pattern: comma-separated non-negative integers,
 /// with whitespace allowed only around the separators.
 fn validate_ir_pattern(raw: &str) -> Result<String, String> {
@@ -513,6 +682,9 @@ enum PostProcess {
 struct PreparedCommand {
     command: &'static str,
     argv: Vec<String>,
+    /// Payload written to the child's stdin. Text actions use this instead of a
+    /// positional argument so a leading `-` can never become an option.
+    stdin: Option<String>,
     timeout_ms: u64,
     output: OutputMode,
     post: PostProcess,
@@ -523,6 +695,7 @@ impl PreparedCommand {
         Self {
             command,
             argv,
+            stdin: None,
             timeout_ms,
             output: OutputMode::Json,
             post: PostProcess::None,
@@ -533,10 +706,16 @@ impl PreparedCommand {
         Self {
             command,
             argv,
+            stdin: None,
             timeout_ms,
             output: OutputMode::Text,
             post: PostProcess::None,
         }
+    }
+
+    fn with_stdin(mut self, stdin: String) -> Self {
+        self.stdin = Some(stdin);
+        self
     }
 
     fn with_post(mut self, post: PostProcess) -> Self {
@@ -595,11 +774,10 @@ fn build_control_command(
         }
         "toast" => {
             let text = required_non_empty_string(args, "text")?;
-            Ok(PreparedCommand::json(
-                "termux-toast",
-                vec![text],
-                command_timeout(args, 15_000)?,
-            ))
+            Ok(
+                PreparedCommand::json("termux-toast", Vec::new(), command_timeout(args, 15_000)?)
+                    .with_stdin(text),
+            )
         }
         "notify" => {
             let content = match optional_string(args, "content")? {
@@ -632,6 +810,9 @@ fn build_control_command(
         )),
         "notify_remove" => {
             let id = required_non_empty_string(args, "id")?;
+            if id.trim_start().starts_with('-') {
+                return Err("id must not start with '-'".to_string());
+            }
             Ok(PreparedCommand::json(
                 "termux-notification-remove",
                 vec![id],
@@ -642,9 +823,10 @@ fn build_control_command(
             let text = required_non_empty_string(args, "text")?;
             Ok(PreparedCommand::json(
                 "termux-tts-speak",
-                vec![text],
+                Vec::new(),
                 command_timeout(args, 15_000)?,
-            ))
+            )
+            .with_stdin(text))
         }
         "clipboard_get" => Ok(PreparedCommand::text(
             "termux-clipboard-get",
@@ -655,9 +837,10 @@ fn build_control_command(
             let text = required_non_empty_string(args, "text")?;
             Ok(PreparedCommand::text(
                 "termux-clipboard-set",
-                vec![text],
+                Vec::new(),
                 command_timeout(args, 8_000)?,
-            ))
+            )
+            .with_stdin(text))
         }
         "open_url" => {
             let url = required_non_empty_string(args, "url")?;
@@ -669,8 +852,7 @@ fn build_control_command(
             ))
         }
         "open" => {
-            let raw = required_non_empty_string(args, "path")?;
-            let target = resolved_path(policy, &raw)?;
+            let target = required_contained_path(policy, args)?;
             Ok(PreparedCommand::json(
                 "termux-open",
                 vec![path_arg(&target)],
@@ -678,8 +860,7 @@ fn build_control_command(
             ))
         }
         "share" => {
-            let raw = required_non_empty_string(args, "path")?;
-            let target = resolved_path(policy, &raw)?;
+            let target = required_contained_path(policy, args)?;
             Ok(PreparedCommand::json(
                 "termux-share",
                 vec![path_arg(&target)],
@@ -690,8 +871,7 @@ fn build_control_command(
             let command = validated_choice(args, "command", MEDIA_COMMANDS, "info")?;
             let mut argv = vec![command.clone()];
             if command == "play" {
-                let raw = required_non_empty_string(args, "path")?;
-                let target = resolved_path(policy, &raw)?;
+                let target = required_contained_path(policy, args)?;
                 argv.push(path_arg(&target));
             }
             Ok(PreparedCommand::json(
@@ -848,24 +1028,15 @@ fn build_capture_command(
         "sensor" => {
             let limit = clamped_int(args, "limit", 1, 100, 1)?;
             let sensor = optional_string(args, "sensor")?
-                .map(|sensor| sensor.trim().to_string())
-                .filter(|sensor| !sensor.is_empty());
+                .map(|sensor| validate_sensor_name(&sensor))
+                .transpose()?;
             let argv = match sensor {
-                Some(sensor) => {
-                    if sensor.starts_with('-')
-                        || sensor
-                            .chars()
-                            .any(|ch| ch.is_control() || ch.is_whitespace())
-                    {
-                        return Err("sensor must be a plain sensor name".to_string());
-                    }
-                    vec![
-                        "-s".to_string(),
-                        sensor,
-                        "-n".to_string(),
-                        limit.to_string(),
-                    ]
-                }
+                Some(sensor) => vec![
+                    "-s".to_string(),
+                    sensor,
+                    "-n".to_string(),
+                    limit.to_string(),
+                ],
                 None => vec!["-l".to_string()],
             };
             Ok(PreparedCommand::json(
@@ -910,9 +1081,10 @@ fn build_message_command(action: &str, args: &Value) -> Result<PreparedCommand, 
             let text = required_non_empty_string(args, "text")?;
             Ok(PreparedCommand::json(
                 "termux-sms-send",
-                vec!["-n".to_string(), number, text],
+                vec!["-n".to_string(), number],
                 command_timeout(args, 20_000)?,
-            ))
+            )
+            .with_stdin(text))
         }
         "call_log" => {
             let limit = clamped_int(args, "limit", 1, 50, 10)?;
@@ -955,6 +1127,7 @@ fn run_prepared(action: &str, prepared: PreparedCommand) -> Result<Value, String
     let PreparedCommand {
         command,
         argv,
+        stdin,
         timeout_ms,
         output,
         post,
@@ -967,9 +1140,20 @@ fn run_prepared(action: &str, prepared: PreparedCommand) -> Result<Value, String
     }
 
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let stdin_bytes = stdin.as_deref().map(str::as_bytes);
     let raw = match output {
-        OutputMode::Json => crate::termux_api::run_termux_json(command, &argv_refs, timeout_ms),
-        OutputMode::Text => crate::termux_api::run_termux_text(command, &argv_refs, timeout_ms),
+        OutputMode::Json => crate::termux_api::run_termux_json_with_stdin(
+            command,
+            &argv_refs,
+            stdin_bytes,
+            timeout_ms,
+        ),
+        OutputMode::Text => crate::termux_api::run_termux_text_with_stdin(
+            command,
+            &argv_refs,
+            stdin_bytes,
+            timeout_ms,
+        ),
     };
 
     let mut value = shape_result(action, command, &argv, raw);
@@ -978,15 +1162,24 @@ fn run_prepared(action: &str, prepared: PreparedCommand) -> Result<Value, String
 }
 
 /// Preserve the adapter's failure shape, but add the action metadata and turn a
-/// successful `value` into `result` (the shape the Python tools return).
+/// successful payload into `result` (the shape the Python tools return).
+///
+/// `run_termux_*_with_stdin` wraps parsed JSON in `{ok, data, parsed}`. Passing
+/// that envelope through would hide the payload from post-processing (contacts
+/// filtering in particular), so a parsed answer unwraps to `data`; text answers
+/// expose `raw`/`value`/`result` and only fall back to the envelope itself.
 fn shape_result(action: &str, command: &str, argv: &[String], raw: Value) -> Value {
     match raw.get("ok").and_then(Value::as_bool) {
         Some(true) => {
-            let value = raw
-                .get("value")
-                .or_else(|| raw.get("result"))
-                .cloned()
-                .unwrap_or_else(|| raw.clone());
+            let value = if raw.get("parsed").and_then(Value::as_bool) == Some(true) {
+                raw.get("data").cloned().unwrap_or(Value::Null)
+            } else {
+                raw.get("raw")
+                    .or_else(|| raw.get("value"))
+                    .or_else(|| raw.get("result"))
+                    .cloned()
+                    .unwrap_or_else(|| raw.clone())
+            };
             json!({
                 "ok": true,
                 "action": action,
@@ -1065,7 +1258,7 @@ fn filter_contacts(value: &mut Value, query: &str, limit: usize) {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::{Mutex, MutexGuard};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1144,6 +1337,18 @@ mod tests {
             "rhm-device-actions-{tag}-{}-{stamp}",
             std::process::id()
         ))
+    }
+
+    #[cfg(any(unix, windows))]
+    fn create_file_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src, dst)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(src, dst)
+        }
     }
 
     fn enum_values(definition: &ToolDefinition) -> Vec<String> {
@@ -1563,6 +1768,71 @@ mod tests {
     }
 
     #[test]
+    fn text_payloads_use_stdin_instead_of_positional_argv() {
+        let toast = control("toast", json!({"text": "--help"}));
+        assert_eq!(toast.command, "termux-toast");
+        assert!(toast.argv.is_empty());
+        assert_eq!(toast.stdin.as_deref(), Some("--help"));
+
+        let tts = control("tts", json!({"text": "hello"}));
+        assert_eq!(tts.command, "termux-tts-speak");
+        assert!(tts.argv.is_empty());
+        assert_eq!(tts.stdin.as_deref(), Some("hello"));
+
+        let clipboard = control("clipboard_set", json!({"text": "--version"}));
+        assert_eq!(clipboard.command, "termux-clipboard-set");
+        assert!(clipboard.argv.is_empty());
+        assert_eq!(clipboard.stdin.as_deref(), Some("--version"));
+        assert!(matches!(clipboard.output, OutputMode::Text));
+
+        let sms = message("sms_send", json!({"number": "+15550100", "text": "--help"}));
+        assert_eq!(sms.command, "termux-sms-send");
+        assert_eq!(sms.argv, vec!["-n", "+15550100"]);
+        assert_eq!(sms.stdin.as_deref(), Some("--help"));
+    }
+
+    #[test]
+    fn flag_injection_is_rejected_for_ids_paths_and_sensors() {
+        for id in ["--help", "-1", " -x"] {
+            assert!(
+                build_control_command(&policy(), "notify_remove", &json!({"id": id})).is_err(),
+                "id {id:?} must be rejected"
+            );
+        }
+        assert!(build_control_command(&policy(), "notify_remove", &json!({"id": "42"})).is_ok());
+
+        for action in ["open", "share"] {
+            for path in ["--help", "-x", " -rst"] {
+                assert!(
+                    build_control_command(&policy(), action, &json!({"path": path})).is_err(),
+                    "{action} path {path:?} must be rejected"
+                );
+            }
+        }
+        assert!(build_control_command(
+            &policy(),
+            "media_player",
+            &json!({"command": "play", "path": "--help"})
+        )
+        .is_err());
+
+        assert_eq!(
+            validate_sensor_name(" accelerometer ").unwrap(),
+            "accelerometer"
+        );
+        for bad in [
+            "", "   ", "--help", "a/b", "a\\b", "a;b", "a&b", "a|b", "a$b", "a`b", "a\"b", "a'b",
+            "a<b", "a>b", "a(b)", "a*b", "a?b", "a!b", "a#b", "a~b", "a{b}", "a[b]", "a b", "a\tb",
+        ] {
+            assert!(
+                validate_sensor_name(bad).is_err(),
+                "sensor {bad:?} must be rejected"
+            );
+        }
+        assert!(build_capture_command(&policy(), "sensor", &json!({"sensor": "a/b"})).is_err());
+    }
+
+    #[test]
     fn infrared_pattern_and_frequency_are_validated() {
         let command = control(
             "infrared_transmit",
@@ -1626,6 +1896,129 @@ mod tests {
     }
 
     #[test]
+    fn share_open_and_media_play_are_contained_in_allowed_roots() {
+        let base = unique_temp_dir("containment");
+        let workspace = base.join("workspace");
+        let relative_write_root = base.join("relative-write-root");
+        let absolute_write_root = base.join("absolute-write-root");
+        let outside = base.join("outside");
+        for directory in [
+            &workspace,
+            &relative_write_root,
+            &absolute_write_root,
+            &outside,
+        ] {
+            std::fs::create_dir_all(directory).expect("create test directory");
+        }
+        let inside_file = workspace.join("inside.txt");
+        let relative_write_file = relative_write_root.join("relative.txt");
+        let absolute_write_file = absolute_write_root.join("absolute.txt");
+        let outside_file = outside.join("secret.txt");
+        for file in [
+            &inside_file,
+            &relative_write_file,
+            &absolute_write_file,
+            &outside_file,
+        ] {
+            std::fs::write(file, "x").expect("write test file");
+        }
+
+        let target = NodePolicy {
+            workspace: workspace.clone(),
+            // The relative root lives outside the workspace, so only write-root
+            // resolution can make its files reachable.
+            write_roots: vec![PathBuf::from("../relative-write-root"), absolute_write_root],
+            ..NodePolicy::default()
+        };
+
+        let paths = |path: &Path| json!({"path": path.to_string_lossy()});
+        for action in ["open", "share"] {
+            assert!(
+                build_control_command(&target, action, &paths(&inside_file)).is_ok(),
+                "{action}: workspace path should be allowed"
+            );
+            assert!(
+                build_control_command(&target, action, &paths(&relative_write_file)).is_ok(),
+                "{action}: relative write root should be allowed"
+            );
+            assert!(
+                build_control_command(&target, action, &paths(&absolute_write_file)).is_ok(),
+                "{action}: absolute write root should be allowed"
+            );
+            let error = build_control_command(&target, action, &paths(&outside_file))
+                .expect_err("outside path must be rejected");
+            assert!(error.contains("outside"), "{action}: {error}");
+            let escape = workspace.join("..").join("outside").join("secret.txt");
+            assert!(
+                build_control_command(&target, action, &paths(&escape)).is_err(),
+                "{action}: '..' escape must be rejected"
+            );
+        }
+
+        let play = |path: &Path| json!({"command": "play", "path": path.to_string_lossy()});
+        assert!(
+            build_control_command(&target, "media_player", &play(&inside_file)).is_ok(),
+            "media_player: workspace path should be allowed"
+        );
+        assert!(build_control_command(&target, "media_player", &play(&outside_file)).is_err());
+        let escape = workspace.join("..").join("outside").join("secret.txt");
+        assert!(build_control_command(&target, "media_player", &play(&escape)).is_err());
+
+        let capture_dir = std::env::temp_dir().join(CAPTURE_DIR_NAME);
+        std::fs::create_dir_all(&capture_dir).expect("create capture directory");
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let capture_file =
+            capture_dir.join(format!("containment-{}-{stamp}.txt", std::process::id()));
+        std::fs::write(&capture_file, "x").expect("write capture file");
+        assert!(build_control_command(&target, "share", &paths(&capture_file)).is_ok());
+        assert!(build_control_command(&target, "media_player", &play(&capture_file)).is_ok());
+
+        let _ = std::fs::remove_file(&capture_file);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn symlink_escaping_the_workspace_is_rejected() {
+        let base = unique_temp_dir("symlink-escape");
+        let workspace = base.join("workspace");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        std::fs::create_dir_all(&outside).expect("create outside directory");
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, "x").expect("write outside file");
+
+        let link = workspace.join("link.txt");
+        if create_file_symlink(&outside_file, &link).is_err() {
+            // Windows may require Developer Mode. The lexical containment cases
+            // still cover the rest of the contract when symlinks are unavailable.
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+
+        let target = NodePolicy {
+            workspace,
+            ..NodePolicy::default()
+        };
+        for action in ["open", "share"] {
+            let error = build_control_command(&target, action, &json!({"path": "link.txt"}))
+                .expect_err("symlink escape must be rejected");
+            assert!(error.contains("outside"), "{action}: {error}");
+        }
+        assert!(build_control_command(
+            &target,
+            "media_player",
+            &json!({"command": "play", "path": "link.txt"})
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn phone_numbers_are_validated() {
         assert_eq!(
             validate_phone(" +1 (555) 010-9999 ").unwrap(),
@@ -1639,6 +2032,46 @@ mod tests {
         assert!(build_control_command(&policy(), "call", &json!({"number": "911"})).is_ok());
         assert!(build_control_command(&policy(), "call", &json!({"number": "-911"})).is_err());
         assert!(build_control_command(&policy(), "call", &json!({})).is_err());
+    }
+
+    #[test]
+    fn call_is_gated_by_pim_not_device_actions() {
+        if crate::termux_api::is_termux_env() {
+            return;
+        }
+
+        let guard = EnvGuard::new();
+        let target = policy();
+        let call = json!({"action": "call", "number": "911"});
+
+        // MESH_DEVICE_ACTIONS alone must not unlock dialling.
+        guard.set_actions(Some("1"));
+        guard.set_pim(None);
+        let error = device_control(&target, &call).unwrap_err();
+        assert!(error.contains("MESH_DEVICE_PIM"), "{error}");
+
+        for off in ["0", "false", "no", "off", "", "maybe"] {
+            guard.set_pim(Some(off));
+            let error = device_control(&target, &call).unwrap_err();
+            assert!(
+                error.contains("MESH_DEVICE_PIM"),
+                "off value {off:?}: {error}"
+            );
+        }
+
+        // PIM is the only switch for `call`; the actions switch keeps gating
+        // every other control action.
+        guard.set_actions(Some("1"));
+        guard.set_pim(Some("1"));
+        let result = device_control(&target, &call).expect("call allowed with PIM enabled");
+        assert_eq!(result["available"], json!(false));
+
+        guard.set_actions(Some("0"));
+        guard.set_pim(Some("1"));
+        let result = device_control(&target, &call).expect("PIM enabled alone allows call");
+        assert_eq!(result["available"], json!(false));
+        let error = device_control(&target, &json!({"action": "volume_get"})).unwrap_err();
+        assert_eq!(error, ACTIONS_DISABLED);
     }
 
     #[test]
@@ -1660,10 +2093,9 @@ mod tests {
             vec!["-l", "1", "-o", "10000"]
         );
 
-        assert_eq!(
-            message("sms_send", json!({"number": "+15550100", "text": "hi"})).argv,
-            vec!["-n", "+15550100", "hi"]
-        );
+        let sms = message("sms_send", json!({"number": "+15550100", "text": "hi"}));
+        assert_eq!(sms.argv, vec!["-n", "+15550100"]);
+        assert_eq!(sms.stdin.as_deref(), Some("hi"));
         assert!(build_message_command("sms_send", &json!({"number": "+1555"})).is_err());
         assert!(
             build_message_command("sms_send", &json!({"number": "+1555", "text": "  "})).is_err()
@@ -1694,6 +2126,28 @@ mod tests {
         assert_eq!(value["total_matches"], json!(2));
         assert_eq!(value["result"].as_array().unwrap().len(), 1);
         assert_eq!(value["result"][0]["name"], json!("Alice Smith"));
+    }
+
+    #[test]
+    fn parsed_contacts_flow_through_shape_result_and_post_processing() {
+        let raw = crate::termux_api::parse_termux_json_output(
+            "termux-contact-list",
+            r#"[{"name":"Alice Smith","number":"1"},{"name":"Bob","number":"2"},{"name":"ALICE Jones","number":"3"}]"#,
+        );
+        let mut value = shape_result("contacts", "termux-contact-list", &[], raw);
+        apply_post_process(
+            &mut value,
+            PostProcess::Contacts {
+                query: "alice".to_string(),
+                limit: 1,
+            },
+        );
+
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["action"], json!("contacts"));
+        assert_eq!(value["result"].as_array().unwrap().len(), 1);
+        assert_eq!(value["result"][0]["name"], json!("Alice Smith"));
+        assert_eq!(value["total_matches"], json!(2));
     }
 
     #[test]

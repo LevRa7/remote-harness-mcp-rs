@@ -12,7 +12,7 @@
 //! answer instead of a missing permission, so the JSON payload is inspected on
 //! success as well.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::{self, JoinHandle};
@@ -100,11 +100,15 @@ storage permission it asks for";
 pub const DEFAULT_TIMEOUT_MS: u64 = 6_000;
 
 const MIN_TIMEOUT_MS: u64 = 500;
-const MAX_TIMEOUT_MS: u64 = 60_000;
+const MAX_TIMEOUT_MS: u64 = 125_000;
 
 /// Where Termux really lives. `$PREFIX` is not trusted on its own - many build
 /// systems export it - so the application data path is an independent signal.
 const TERMUX_BIN_DIR: &str = "/data/data/com.termux/files/usr/bin";
+
+/// Hard cap on the amount of stdout/stderr retained for one command. More than
+/// this is drained to a sink so the child never blocks on a full pipe.
+const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Android permission-denial vocabulary from the Termux:API app.
 const PERMISSION_PHRASES: &[&str] = &[
@@ -142,12 +146,27 @@ pub fn is_termux_env() -> bool {
     if cfg!(windows) {
         return false;
     }
-    if cfg!(target_os = "android") {
-        return true;
-    }
-    std::env::var("TERMUX_VERSION").is_ok_and(|value| !value.trim().is_empty())
-        || std::env::var("PREFIX").is_ok_and(|value| value.contains("com.termux"))
-        || Path::new(TERMUX_BIN_DIR).is_dir()
+    let termux_version = std::env::var("TERMUX_VERSION").ok();
+    let prefix = std::env::var("PREFIX").ok();
+    detect_termux_env(
+        termux_version.as_deref(),
+        prefix.as_deref(),
+        Path::new(TERMUX_BIN_DIR).is_dir(),
+    )
+}
+
+/// Pure detection rule behind [`is_termux_env`].
+///
+/// A native Android APK is not Termux just because it runs on Android: one of
+/// the three Termux signals must be present.
+fn detect_termux_env(
+    termux_version: Option<&str>,
+    prefix: Option<&str>,
+    bin_dir_exists: bool,
+) -> bool {
+    termux_version.is_some_and(|value| !value.trim().is_empty())
+        || prefix.is_some_and(|value| value.contains("com.termux"))
+        || bin_dir_exists
 }
 
 /// The security guard: only bare `termux-*` names from the allowlist may run.
@@ -276,13 +295,21 @@ pub fn run_termux_raw(
     let stdout_handle = child.stdout.take().map(spawn_pipe_reader);
     let stderr_handle = child.stderr.take().map(spawn_pipe_reader);
 
-    if let Some(data) = stdin_data {
-        if let Some(mut stdin) = child.stdin.take() {
-            // Dropping the handle after the write closes the pipe, so the child
-            // observes EOF instead of waiting for more input.
-            let _ = stdin.write_all(data);
+    // The stdin write also runs on its own thread: a child that never reads its
+    // stdin must not be able to block this function past its timeout. The
+    // handle is joined only after the child has exited or been killed and
+    // reaped, which closes the read end so the writer cannot block forever.
+    let mut writer_handle: Option<JoinHandle<()>> = match (stdin_data, child.stdin.take()) {
+        (Some(data), Some(mut stdin)) => {
+            let data = data.to_vec();
+            Some(thread::spawn(move || {
+                // Dropping the handle after the write closes the pipe, so the
+                // child observes EOF instead of waiting for more input.
+                let _ = stdin.write_all(&data);
+            }))
         }
-    }
+        _ => None,
+    };
 
     let deadline = Instant::now() + Duration::from_millis(clamped_ms);
     let status = loop {
@@ -292,6 +319,7 @@ pub fn run_termux_raw(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    join_writer(writer_handle.take());
                     // The reader threads own the pipe handles. They are detached
                     // when this function returns: joining could block forever if
                     // the killed child left a grandchild holding a pipe open,
@@ -311,6 +339,7 @@ pub fn run_termux_raw(
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                join_writer(writer_handle.take());
                 return json!({
                     "ok": false,
                     "reason": "error",
@@ -321,8 +350,13 @@ pub fn run_termux_raw(
         }
     };
 
-    let stdout = collect_pipe(stdout_handle);
-    let stderr = collect_pipe(stderr_handle);
+    // The child is gone, so its stdin read end is closed: the writer thread
+    // can now finish even if it was still blocked on a full pipe.
+    join_writer(writer_handle.take());
+
+    let (stdout, stdout_truncated) = collect_pipe(stdout_handle);
+    let (stderr, stderr_truncated) = collect_pipe(stderr_handle);
+    let truncated = stdout_truncated || stderr_truncated;
     let exit_code = status.code().unwrap_or(-1);
 
     // A refused permission is printed as JSON on stdout with exit code 0 by
@@ -353,6 +387,7 @@ pub fn run_termux_raw(
             "exit_code": exit_code,
             "stdout": stdout,
             "stderr": stderr,
+            "truncated": truncated,
             "fix": permission_fix_for(cmd, &combined),
             "message": detail,
         });
@@ -371,6 +406,7 @@ pub fn run_termux_raw(
             "exit_code": exit_code,
             "stdout": stdout,
             "stderr": stderr,
+            "truncated": truncated,
             "message": message,
         });
     }
@@ -380,12 +416,24 @@ pub fn run_termux_raw(
         "stdout": stdout,
         "stderr": stderr,
         "exit_code": 0,
+        "truncated": truncated,
     })
 }
 
 /// Run a command and return its trimmed stdout as `value` on success.
 pub fn run_termux_text(cmd: &str, args: &[&str], timeout_ms: u64) -> Value {
-    let raw = run_termux_raw(cmd, args, None, timeout_ms);
+    run_termux_text_with_stdin(cmd, args, None, timeout_ms)
+}
+
+/// Run a command with optional stdin data and return its trimmed stdout as
+/// `value` on success.
+pub fn run_termux_text_with_stdin(
+    cmd: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    timeout_ms: u64,
+) -> Value {
+    let raw = run_termux_raw(cmd, args, stdin_data, timeout_ms);
     if raw.get("ok").and_then(Value::as_bool) == Some(true) {
         let value = raw
             .get("stdout")
@@ -393,14 +441,25 @@ pub fn run_termux_text(cmd: &str, args: &[&str], timeout_ms: u64) -> Value {
             .unwrap_or("")
             .trim()
             .to_string();
-        return json!({ "ok": true, "value": value });
+        return mark_truncated(json!({ "ok": true, "value": value }), &raw);
     }
     raw
 }
 
 /// Run a command and parse its JSON stdout, tolerating plain-text answers.
 pub fn run_termux_json(cmd: &str, args: &[&str], timeout_ms: u64) -> Value {
-    let raw = run_termux_raw(cmd, args, None, timeout_ms);
+    run_termux_json_with_stdin(cmd, args, None, timeout_ms)
+}
+
+/// Run a command with optional stdin data and parse its JSON stdout, tolerating
+/// plain-text answers.
+pub fn run_termux_json_with_stdin(
+    cmd: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    timeout_ms: u64,
+) -> Value {
+    let raw = run_termux_raw(cmd, args, stdin_data, timeout_ms);
     if raw.get("ok").and_then(Value::as_bool) != Some(true) {
         return raw;
     }
@@ -409,13 +468,23 @@ pub fn run_termux_json(cmd: &str, args: &[&str], timeout_ms: u64) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    parse_termux_json_output(cmd, stdout)
+    mark_truncated(parse_termux_json_output(cmd, stdout), &raw)
+}
+
+/// Copy the raw runner's truncation marker onto a higher-level result object.
+fn mark_truncated(mut value: Value, raw: &Value) -> Value {
+    if raw.get("truncated").and_then(Value::as_bool) == Some(true) {
+        if let Value::Object(map) = &mut value {
+            map.insert("truncated".to_string(), Value::Bool(true));
+        }
+    }
+    value
 }
 
 /// Parse a successful command's stdout without turning a text answer into an
 /// error: several commands (`termux-open`, `termux-toast`) answer with a
 /// sentence or with nothing at all.
-fn parse_termux_json_output(cmd: &str, stdout: &str) -> Value {
+pub(crate) fn parse_termux_json_output(cmd: &str, stdout: &str) -> Value {
     if stdout.is_empty() {
         return json!({
             "ok": true,
@@ -472,23 +541,53 @@ fn parse_termux_json_output(cmd: &str, stdout: &str) -> Value {
     }
 }
 
-fn spawn_pipe_reader<R>(mut pipe: R) -> JoinHandle<Vec<u8>>
+/// The bounded result of reading one of a child's pipes.
+struct PipeOutput {
+    /// Retained bytes decoded lossily, never longer than [`MAX_OUTPUT_BYTES`].
+    text: String,
+    /// True when bytes past the cap were dropped.
+    truncated: bool,
+}
+
+fn spawn_pipe_reader<R>(mut pipe: R) -> JoinHandle<PipeOutput>
 where
     R: Read + Send + 'static,
 {
     thread::spawn(move || {
         let mut buffer = Vec::new();
-        let _ = pipe.read_to_end(&mut buffer);
-        buffer
+        // Stop one byte past the cap: that is enough to detect that more data
+        // exists without ever buffering the whole (unbounded) stream.
+        let _ = (&mut pipe)
+            .take((MAX_OUTPUT_BYTES + 1) as u64)
+            .read_to_end(&mut buffer);
+
+        let mut truncated = false;
+        if buffer.len() > MAX_OUTPUT_BYTES {
+            buffer.truncate(MAX_OUTPUT_BYTES);
+            truncated = true;
+            // Drain the rest to a sink. Leaving it unread would block the
+            // child on a full pipe once the reader stops consuming.
+            let _ = io::copy(&mut pipe, &mut io::sink());
+        }
+
+        PipeOutput {
+            text: String::from_utf8_lossy(&buffer).into_owned(),
+            truncated,
+        }
     })
 }
 
-fn collect_pipe(handle: Option<JoinHandle<Vec<u8>>>) -> String {
-    let bytes = handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    let text = String::from_utf8_lossy(&bytes);
-    normalize_newlines(&text)
+fn collect_pipe(handle: Option<JoinHandle<PipeOutput>>) -> (String, bool) {
+    match handle.and_then(|handle| handle.join().ok()) {
+        Some(output) => (normalize_newlines(&output.text), output.truncated),
+        None => (String::new(), false),
+    }
+}
+
+fn join_writer(handle: Option<JoinHandle<()>>) {
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
 }
 
 fn normalize_newlines(text: &str) -> String {
@@ -662,7 +761,59 @@ mod tests {
         assert_eq!(clamp_timeout_ms(500), 500);
         assert_eq!(clamp_timeout_ms(6_000), 6_000);
         assert_eq!(clamp_timeout_ms(60_000), 60_000);
-        assert_eq!(clamp_timeout_ms(999_999), 60_000);
+        assert_eq!(clamp_timeout_ms(999_999), 125_000);
+    }
+
+    #[test]
+    fn detect_termux_env_requires_a_termux_signal() {
+        // A native Android APK: on Android, but no Termux signal is present.
+        assert!(!detect_termux_env(None, None, false));
+        // Empty or whitespace-only version is not a signal.
+        assert!(!detect_termux_env(Some(""), None, false));
+        assert!(!detect_termux_env(Some("   \t"), None, false));
+        // A PREFIX from some other environment is not Termux.
+        assert!(!detect_termux_env(None, Some("/usr/local"), false));
+        // Each signal on its own is enough.
+        assert!(detect_termux_env(Some("0.118.0"), None, false));
+        assert!(detect_termux_env(
+            None,
+            Some("/data/data/com.termux/files/usr"),
+            false
+        ));
+        assert!(detect_termux_env(None, None, true));
+    }
+
+    #[test]
+    fn pipe_reader_keeps_the_exact_cap_without_truncating() {
+        let data = vec![b'a'; MAX_OUTPUT_BYTES];
+        let output = spawn_pipe_reader(std::io::Cursor::new(data))
+            .join()
+            .expect("pipe reader thread must finish");
+
+        assert!(!output.truncated);
+        assert_eq!(output.text.len(), MAX_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn pipe_reader_truncates_and_drains_output_over_the_cap() {
+        let data = vec![b'a'; MAX_OUTPUT_BYTES + 4096];
+        let output = spawn_pipe_reader(std::io::Cursor::new(data))
+            .join()
+            .expect("pipe reader thread must finish");
+
+        assert!(output.truncated);
+        assert_eq!(output.text.len(), MAX_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn truncation_marker_is_propagated_to_higher_level_results() {
+        let truncated_raw = json!({ "ok": true, "stdout": "{}", "truncated": true });
+        let value = mark_truncated(json!({ "ok": true, "value": "" }), &truncated_raw);
+        assert_eq!(value.get("truncated").and_then(Value::as_bool), Some(true));
+
+        let complete_raw = json!({ "ok": true, "stdout": "{}", "truncated": false });
+        let value = mark_truncated(json!({ "ok": true, "parsed": true }), &complete_raw);
+        assert!(value.get("truncated").is_none());
     }
 
     #[test]
