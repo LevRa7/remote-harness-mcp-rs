@@ -33,6 +33,7 @@ jobs:
             os: windows-latest
             tsnet: true
             msys2_system: ""
+            msys2_subdir: ""
             msys2_pkg: ""
             cc: ""
           - arch: x86
@@ -40,6 +41,7 @@ jobs:
             os: windows-latest
             tsnet: true
             msys2_system: MINGW32
+            msys2_subdir: mingw32
             msys2_pkg: mingw-w64-i686-gcc
             cc: gcc
           - arch: arm64
@@ -47,6 +49,7 @@ jobs:
             os: windows-11-arm
             tsnet: true
             msys2_system: CLANGARM64
+            msys2_subdir: clangarm64
             msys2_pkg: mingw-w64-clang-aarch64-clang
             cc: clang
 
@@ -62,12 +65,14 @@ jobs:
           cache-dependency-path: go/go.sum
 
       - name: Set up MSYS2 CGO toolchain (${{ matrix.msys2_system }})
+        id: msys2
         if: matrix.tsnet && matrix.msys2_system != ''
         uses: msys2/setup-msys2@v2
         with:
           msystem: ${{ matrix.msys2_system }}
           update: false
           install: ${{ matrix.msys2_pkg }}
+          suppress-deprecation-warnings: msystem-mingw32
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -82,7 +87,15 @@ jobs:
       - name: Build Windows installer bundle (${{ matrix.arch }})
         shell: pwsh
         run: |
-          if ("${{ matrix.cc }}" -ne "") {
+          $msysRoot = "${{ steps.msys2.outputs.msys2-location }}"
+          $msysSubdir = "${{ matrix.msys2_subdir }}"
+          if ($msysRoot -ne "" -and $msysSubdir -ne "") {
+            $msysBin = Join-Path $msysRoot "$msysSubdir\bin"
+            $env:PATH = "$msysBin;$env:PATH"
+            if ("${{ matrix.cc }}" -ne "") {
+              $env:CC = Join-Path $msysBin "${{ matrix.cc }}.exe"
+            }
+          } elseif ("${{ matrix.cc }}" -ne "") {
             $env:CC = "${{ matrix.cc }}"
           }
           $buildParams = @{
