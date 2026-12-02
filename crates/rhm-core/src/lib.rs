@@ -11,4 +11,5 @@ pub mod protocol;
 pub mod shares;
 pub mod shell_tools;
 pub mod tools;
+pub mod updater;
 pub mod win_places;

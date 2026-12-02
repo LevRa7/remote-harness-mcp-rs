@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset_name: rhm-node-linux-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_name: rhm-node-windows-x86_64.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_name: rhm-node-macos-aarch64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset_name: rhm-node-macos-x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure macOS x86_64 cross-compilation
+        if: matrix.target == 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          echo "GOOS=darwin" >> "$GITHUB_ENV"
+          echo "GOARCH=amd64" >> "$GITHUB_ENV"
+          echo "CGO_ENABLED=1" >> "$GITHUB_ENV"
+          echo "CC=clang -arch x86_64" >> "$GITHUB_ENV"
+          echo "CGO_CFLAGS=-arch x86_64" >> "$GITHUB_ENV"
+          echo "CGO_LDFLAGS=-arch x86_64" >> "$GITHUB_ENV"
+
+      - name: Build rhm-node
+        run: cargo build --release --package rhm-node --target ${{ matrix.target }}
+
+      - name: Stage Unix binary
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/rhm-node" "dist/${{ matrix.asset_name }}"
+          chmod +x "dist/${{ matrix.asset_name }}"
+
+      - name: Stage Windows binary and bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist, package | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/rhm-node.exe" "dist/${{ matrix.asset_name }}"
+          Copy-Item "target/${{ matrix.target }}/release/rhm-node.exe" "package/rhm-node.exe"
+          Copy-Item "target/${{ matrix.target }}/release/tsfunnel.dll" "package/tsfunnel.dll"
+          Compress-Archive -Path "package/rhm-node.exe", "package/tsfunnel.dll" -DestinationPath "dist/rhm-node-windows-x86_64.zip" -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: sha256sum rhm-node-* > SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+
+      - name: Upload release bundle on workflow_dispatch
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rhm-node-release-dist
+          path: dist/*
+          if-no-files-found: error
