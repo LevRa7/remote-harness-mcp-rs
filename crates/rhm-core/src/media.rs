@@ -142,7 +142,7 @@ pub fn has_graphical_display() -> bool {
     let available = true;
 
     #[cfg(target_os = "android")]
-    let available = false;
+    let available = crate::device_bridge::is_registered();
 
     #[cfg(target_os = "linux")]
     let available = linux_graphical_display();
@@ -197,99 +197,167 @@ pub fn screen_capture(policy: &NodePolicy, args: &Value) -> Result<Value, String
     let started = Instant::now();
     let request = parse_capture_request(args)?;
 
-    let target = match &request.path {
-        Some(raw) => policy.resolve_path(raw),
-        None => default_capture_path(request.format),
-    };
-    if let Err(error) = policy.check_write(&target, request.path.as_deref()) {
-        return Ok(error_answer(error, started));
-    }
-
-    if !has_graphical_display() {
-        return Ok(unavailable_answer(
-            "no graphical display: screen capture needs a desktop session \
-             (Linux requires DISPLAY or WAYLAND_DISPLAY)",
-            started,
-        ));
-    }
-
-    #[cfg(windows)]
-    let captured = capture_primary_screen();
-    #[cfg(target_os = "linux")]
-    let captured = capture_primary_screen();
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let captured: Result<DynamicImage, String> =
-        Err("screen capture is not implemented on this platform".to_string());
-
-    let source = match captured {
-        Ok(image) => image,
-        Err(reason) => return Ok(unavailable_answer(reason, started)),
-    };
-
-    let source_width = source.width();
-    let source_height = source.height();
-    if source_width == 0 || source_height == 0 {
-        return Ok(unavailable_answer(
-            "the captured screen has zero pixels",
-            started,
-        ));
-    }
-
-    let (target_width, target_height) = fit_within(source_width, source_height, request.max_side);
-    let output = if target_width == source_width && target_height == source_height {
-        source
-    } else {
-        source.resize_exact(target_width, target_height, FilterType::Triangle)
-    };
-
-    let encoded = match request.format {
-        "jpeg" => encode_jpeg(&output, request.quality),
-        _ => encode_png(&output),
-    };
-    let encoded = match encoded {
-        Ok(data) => data,
-        Err(error) => return Ok(error_answer(error, started)),
-    };
-
-    if let Some(parent) = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
+    #[cfg(target_os = "android")]
     {
-        if let Err(error) = fs::create_dir_all(parent) {
+        screen_capture_via_device_bridge(policy, &request, started)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let target = match &request.path {
+            Some(raw) => policy.resolve_path(raw),
+            None => default_capture_path(request.format),
+        };
+        if let Err(error) = policy.check_write(&target, request.path.as_deref()) {
+            return Ok(error_answer(error, started));
+        }
+
+        if !has_graphical_display() {
+            return Ok(unavailable_answer(
+                "no graphical display: screen capture needs a desktop session \
+                 (Linux requires DISPLAY or WAYLAND_DISPLAY)",
+                started,
+            ));
+        }
+
+        #[cfg(windows)]
+        let captured = capture_primary_screen();
+        #[cfg(target_os = "linux")]
+        let captured = capture_primary_screen();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let captured: Result<DynamicImage, String> =
+            Err("screen capture is not implemented on this platform".to_string());
+
+        let source = match captured {
+            Ok(image) => image,
+            Err(reason) => return Ok(unavailable_answer(reason, started)),
+        };
+
+        let source_width = source.width();
+        let source_height = source.height();
+        if source_width == 0 || source_height == 0 {
+            return Ok(unavailable_answer(
+                "the captured screen has zero pixels",
+                started,
+            ));
+        }
+
+        let (target_width, target_height) =
+            fit_within(source_width, source_height, request.max_side);
+        let output = if target_width == source_width && target_height == source_height {
+            source
+        } else {
+            source.resize_exact(target_width, target_height, FilterType::Triangle)
+        };
+
+        let encoded = match request.format {
+            "jpeg" => encode_jpeg(&output, request.quality),
+            _ => encode_png(&output),
+        };
+        let encoded = match encoded {
+            Ok(data) => data,
+            Err(error) => return Ok(error_answer(error, started)),
+        };
+
+        if let Some(parent) = target
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            if let Err(error) = fs::create_dir_all(parent) {
+                return Ok(error_answer(
+                    format!(
+                        "cannot create the screenshot directory {}: {error}",
+                        parent.display()
+                    ),
+                    started,
+                ));
+            }
+        }
+        if let Err(error) = fs::write(&target, &encoded) {
             return Ok(error_answer(
                 format!(
-                    "cannot create the screenshot directory {}: {error}",
-                    parent.display()
+                    "cannot save the screenshot to {}: {error}",
+                    target.display()
                 ),
                 started,
             ));
         }
+
+        let mime = if request.format == "jpeg" {
+            "image/jpeg"
+        } else {
+            "image/png"
+        };
+        Ok(json!({
+            "ok": true,
+            "path": target.to_string_lossy(),
+            "format": request.format,
+            "mime": mime,
+            "width": output.width(),
+            "height": output.height(),
+            "bytes": encoded.len(),
+            "elapsed_ms": elapsed_ms(started),
+        }))
     }
-    if let Err(error) = fs::write(&target, &encoded) {
-        return Ok(error_answer(
-            format!(
-                "cannot save the screenshot to {}: {error}",
-                target.display()
-            ),
+}
+
+#[cfg(any(target_os = "android", test))]
+fn screen_capture_via_device_bridge(
+    policy: &NodePolicy,
+    request: &CaptureRequest,
+    started: Instant,
+) -> Result<Value, String> {
+    let target_path_str = match &request.path {
+        Some(raw) => {
+            let resolved = policy.resolve_path(raw);
+            if let Err(error) = policy.check_write(&resolved, Some(raw)) {
+                return Ok(error_answer(error, started));
+            }
+            resolved.to_string_lossy().into_owned()
+        }
+        None => {
+            if policy.read_only {
+                return Ok(error_answer("server is in read-only mode", started));
+            }
+            String::new()
+        }
+    };
+
+    if !crate::device_bridge::is_registered() {
+        return Ok(unavailable_answer(
+            "no graphical display: native device bridge is not registered",
             started,
         ));
     }
 
-    let mime = if request.format == "jpeg" {
-        "image/jpeg"
-    } else {
-        "image/png"
-    };
-    Ok(json!({
-        "ok": true,
-        "path": target.to_string_lossy(),
+    let bridge_args = json!({
+        "action": "screen_capture",
+        "path": target_path_str,
         "format": request.format,
-        "mime": mime,
-        "width": output.width(),
-        "height": output.height(),
-        "bytes": encoded.len(),
-        "elapsed_ms": elapsed_ms(started),
-    }))
+        "quality": request.quality,
+        "max_side": request.max_side,
+    });
+
+    let mut response = match crate::device_bridge::dispatch_device_tool(
+        policy.read_only,
+        "device_capture",
+        &bridge_args,
+    ) {
+        Some(Ok(value)) => value,
+        Some(Err(error)) => return Ok(error_answer(error, started)),
+        None => {
+            return Ok(unavailable_answer(
+                "device_capture bridge tool is unavailable",
+                started,
+            ));
+        }
+    };
+
+    if let Some(obj) = response.as_object_mut() {
+        obj.entry("elapsed_ms".to_string())
+            .or_insert_with(|| json!(elapsed_ms(started)));
+    }
+    Ok(response)
 }
 
 struct CaptureRequest {
@@ -360,6 +428,7 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+#[cfg(not(target_os = "android"))]
 fn default_capture_path(format: &str) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1641,5 +1710,74 @@ mod tests {
             format_x11_get_image_error(Some(9), "BadDrawable"),
             "X11 GetImage failed: BadDrawable"
         );
+    }
+
+    #[test]
+    fn screen_capture_via_device_bridge_dispatches_and_sets_elapsed_ms() {
+        use std::sync::Arc;
+
+        struct StubBridge;
+        impl crate::device_bridge::DeviceBridge for StubBridge {
+            fn device_info(&self, _args: &Value) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn device_control(&self, _args: &Value) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn device_capture(&self, args: &Value) -> Result<Value, String> {
+                Ok(json!({
+                    "ok": true,
+                    "echo_action": args["action"],
+                    "echo_path": args["path"],
+                    "echo_format": args["format"],
+                    "echo_quality": args["quality"],
+                    "echo_max_side": args["max_side"],
+                }))
+            }
+            fn device_messages(&self, _args: &Value) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+        }
+
+        let _guard = crate::device_bridge::bridge_test_guard();
+        crate::device_bridge::clear_device_bridge();
+        let dir = TestDir::new();
+        let policy = dir.policy();
+        let request = parse_capture_request(&json!({
+            "format": "jpeg",
+            "quality": 75,
+            "max_side": 1024,
+        }))
+        .expect("parse capture request");
+
+        let unreg = screen_capture_via_device_bridge(&policy, &request, Instant::now())
+            .expect("unregistered bridge returns unavailable JSON");
+        assert_eq!(unreg["available"], false);
+        assert!(unreg["elapsed_ms"].as_u64().is_some());
+
+        crate::device_bridge::register_device_bridge(Arc::new(StubBridge));
+        let res = screen_capture_via_device_bridge(&policy, &request, Instant::now())
+            .expect("registered bridge succeeds");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["echo_action"], "screen_capture");
+        assert_eq!(res["echo_path"], "");
+        assert_eq!(res["echo_format"], "jpeg");
+        assert_eq!(res["echo_quality"], 75);
+        assert_eq!(res["echo_max_side"], 1024);
+        assert!(res["elapsed_ms"].as_u64().is_some());
+
+        let with_path = parse_capture_request(&json!({
+            "path": "shot.png",
+            "format": "png",
+        }))
+        .expect("parse path request");
+        let res_path = screen_capture_via_device_bridge(&policy, &with_path, Instant::now())
+            .expect("registered bridge with path succeeds");
+        assert_eq!(
+            res_path["echo_path"],
+            policy.resolve_path("shot.png").to_string_lossy().as_ref()
+        );
+
+        crate::device_bridge::clear_device_bridge();
     }
 }

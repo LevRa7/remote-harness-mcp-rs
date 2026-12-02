@@ -27,6 +27,8 @@ jobs:
       ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      RHM_GDRIVE_CLIENT_ID: ${{ secrets.RHM_GDRIVE_CLIENT_ID }}
+      RHM_GDRIVE_CLIENT_SECRET: ${{ secrets.RHM_GDRIVE_CLIENT_SECRET }}
 
     steps:
       - name: Checkout repository

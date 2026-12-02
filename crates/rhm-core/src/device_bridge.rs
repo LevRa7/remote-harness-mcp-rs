@@ -76,6 +76,11 @@ pub fn clear_device_bridge() {
     *active = None;
 }
 
+/// Return true when a native device bridge is currently registered.
+pub fn is_registered() -> bool {
+    active_device_bridge().is_some()
+}
+
 /// Return the currently registered native device bridge, if any.
 pub fn active_device_bridge() -> Option<Arc<dyn DeviceBridge>> {
     registry()

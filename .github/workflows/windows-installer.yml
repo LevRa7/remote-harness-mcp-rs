@@ -24,6 +24,9 @@ jobs:
     name: Build Windows ${{ matrix.arch }} (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      RHM_GDRIVE_CLIENT_ID: ${{ secrets.RHM_GDRIVE_CLIENT_ID }}
+      RHM_GDRIVE_CLIENT_SECRET: ${{ secrets.RHM_GDRIVE_CLIENT_SECRET }}
     strategy:
       fail-fast: false
       matrix:

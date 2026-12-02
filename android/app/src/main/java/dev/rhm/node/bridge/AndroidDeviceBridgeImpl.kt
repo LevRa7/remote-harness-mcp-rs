@@ -48,6 +48,7 @@ import android.speech.tts.TextToSpeech
 import android.telephony.SmsManager
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import dev.rhm.node.service.RhmAccessibilityService
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -863,12 +864,37 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
                 "mic_record_stop" -> micRecordStopAction()
                 "mic_record_status" -> micRecordStatusAction()
                 "location" -> locationSection()
+                "screen_capture", "screenshot" -> screenCaptureAction(args)
                 else -> unavailable("capture action not available in this build: $action")
             }
             result.toString()
         } catch (error: Exception) {
             errorResult(error)
         }
+    }
+
+    private fun screenCaptureAction(args: JSONObject): JSONObject {
+        val service = RhmAccessibilityService.instance
+            ?: return unavailable(
+                "Screen capture requires Accessibility Service: open the app -> Access tab -> enable 'Screen Capture (Accessibility)'",
+            )
+        val rawFormat = args.optString("format", "jpeg").trim().lowercase(Locale.US)
+        val format = if (rawFormat == "png") "png" else "jpeg"
+        val ext = if (format == "png") "png" else "jpg"
+        val quality = args.optInt("quality", 80).coerceIn(1, 100)
+        val maxSide = args.optInt("max_side", 1600).coerceAtLeast(0)
+        val requestedPath = args.optString("path", "").trim()
+        val outputFile = if (requestedPath.isNotEmpty()) {
+            File(requestedPath)
+        } else {
+            File(appContext.cacheDir, "rhm_screen_${System.currentTimeMillis()}.$ext")
+        }
+        return service.captureScreenshot(
+            outputFile = outputFile,
+            format = format,
+            quality = quality,
+            maxSide = maxSide,
+        )
     }
 
     private fun cameraPhotoAction(args: JSONObject): JSONObject {

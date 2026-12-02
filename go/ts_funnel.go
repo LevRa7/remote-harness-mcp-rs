@@ -319,13 +319,13 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	proxy.FlushInterval = -1
 
 	// Middleware to check Authorization header or ?token= query param.
-	// Public health endpoints (/ and /health) remain accessible for liveness checks.
+	// Public health endpoints (/ and /health) and public shares (/share/) remain accessible.
 	authMiddleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/local/") {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
-		if goExpectedToken != "" && r.URL.Path != "/health" && r.URL.Path != "/" {
+		if goExpectedToken != "" && r.URL.Path != "/health" && r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/share/") {
 			authHeader := r.Header.Get("Authorization")
 			expectedHeader := "Bearer " + goExpectedToken
 			queryToken := r.URL.Query().Get("token")

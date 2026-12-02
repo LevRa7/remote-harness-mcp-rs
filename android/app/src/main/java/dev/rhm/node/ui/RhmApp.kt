@@ -104,6 +104,7 @@ import dev.rhm.node.bridge.NodeStatus
 import dev.rhm.node.bridge.NodeUiState
 import dev.rhm.node.bridge.RhmEngineBridge
 import dev.rhm.node.bridge.TunnelMode
+import dev.rhm.node.service.RhmAccessibilityService
 import dev.rhm.node.service.RhmForegroundService
 import kotlinx.coroutines.launch
 
@@ -559,6 +560,9 @@ private fun AccessScreen(state: NodeUiState) {
     val installPackagesGranted = remember(permissionTick) {
         context.packageManager.canRequestPackageInstalls()
     }
+    val accessibilityEnabled = remember(permissionTick) {
+        RhmAccessibilityService.isEnabled(context)
+    }
 
     fun isGranted(perm: String): Boolean =
         ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
@@ -641,6 +645,14 @@ private fun AccessScreen(state: NodeUiState) {
                         data = Uri.parse("package:${context.packageName}")
                     }
                 )
+            },
+        ),
+        SpecialPermissionItem(
+            title = "Screen Capture (Accessibility)",
+            description = "Allows capturing the device screen via AccessibilityService.takeScreenshot() (Android 11+).",
+            granted = accessibilityEnabled,
+            onGrant = {
+                openSettingsSafely(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             },
         ),
     )

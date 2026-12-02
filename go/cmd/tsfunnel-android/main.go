@@ -438,7 +438,7 @@ func main() {
 	proxy.FlushInterval = -1
 
 	authMiddleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if goExpectedToken != "" && r.URL.Path != "/health" && r.URL.Path != "/" {
+		if goExpectedToken != "" && r.URL.Path != "/health" && r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/share/") {
 			authHeader := r.Header.Get("Authorization")
 			expectedHeader := "Bearer " + goExpectedToken
 			queryToken := r.URL.Query().Get("token")

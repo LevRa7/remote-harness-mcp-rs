@@ -41,10 +41,13 @@ const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const DRIVE_FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const TRANSFER_FOLDER_NAME: &str = "_remote_harness_transfer";
 
-// Users configure OAuth client credentials via RHM_GDRIVE_CLIENT_ID /
-// RHM_GDRIVE_CLIENT_SECRET or a gdrive_client.json in the node config directory.
-const DEFAULT_CLIENT_ID: &str = "";
-const DEFAULT_CLIENT_SECRET: &str = "";
+// Optional compile-time OAuth 2.0 client for "TVs and Limited Input devices"
+// (non-sensitive drive.file scope only), injected via RHM_GDRIVE_CLIENT_ID /
+// RHM_GDRIVE_CLIENT_SECRET at build time (CI secrets or local env).
+// Users can override at runtime via RHM_GDRIVE_CLIENT_ID / RHM_GDRIVE_CLIENT_SECRET
+// or by placing their own gdrive_client.json in the node's config directory.
+const BUILTIN_GDRIVE_CLIENT_ID: Option<&str> = option_env!("RHM_GDRIVE_CLIENT_ID");
+const BUILTIN_GDRIVE_CLIENT_SECRET: Option<&str> = option_env!("RHM_GDRIVE_CLIENT_SECRET");
 
 pub static SHARE_REGISTRY: OnceLock<Mutex<ShareRegistry>> = OnceLock::new();
 static PUBLIC_BASE_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -2077,10 +2080,19 @@ fn load_client_credentials() -> Result<(String, String), String> {
         }
     }
 
-    Ok((
-        DEFAULT_CLIENT_ID.to_string(),
-        DEFAULT_CLIENT_SECRET.to_string(),
-    ))
+    if let (Some(id), Some(secret)) = (BUILTIN_GDRIVE_CLIENT_ID, BUILTIN_GDRIVE_CLIENT_SECRET) {
+        let id = id.trim();
+        let secret = secret.trim();
+        if !id.is_empty() && !secret.is_empty() {
+            return Ok((id.to_string(), secret.to_string()));
+        }
+    }
+
+    Err(
+        "Google Drive OAuth client is not configured. Set RHM_GDRIVE_CLIENT_ID and \
+         RHM_GDRIVE_CLIENT_SECRET or place gdrive_client.json in the config directory."
+            .to_string(),
+    )
 }
 
 fn get_or_create_transfer_folder(
