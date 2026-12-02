@@ -1,0 +1,122 @@
+name: Windows Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "go/**"
+      - "scripts/build-win-installer.ps1"
+      - ".github/workflows/windows-installer.yml"
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows ${{ matrix.arch }} (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            os: windows-latest
+            tsnet: true
+            msys2_system: ""
+            msys2_pkg: ""
+            cc: ""
+          - arch: x86
+            target: i686-pc-windows-msvc
+            os: windows-latest
+            tsnet: true
+            msys2_system: MINGW32
+            msys2_pkg: mingw-w64-i686-gcc
+            cc: gcc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            tsnet: true
+            msys2_system: CLANGARM64
+            msys2_pkg: mingw-w64-clang-aarch64-clang
+            cc: clang
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        if: matrix.tsnet
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Set up MSYS2 CGO toolchain (${{ matrix.msys2_system }})
+        if: matrix.tsnet && matrix.msys2_system != ''
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.msys2_system }}
+          update: false
+          install: ${{ matrix.msys2_pkg }}
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-installer-${{ matrix.arch }}
+
+      - name: Build Windows installer bundle (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          if ("${{ matrix.cc }}" -ne "") {
+            $env:CC = "${{ matrix.cc }}"
+          }
+          $argsList = @(
+            "-Target", "${{ matrix.target }}",
+            "-ArchLabel", "${{ matrix.arch }}"
+          )
+          if ("${{ matrix.tsnet }}" -ne "true") {
+            $argsList += "-NoTsnet"
+          }
+          & .\scripts\build-win-installer.ps1 @argsList
+
+      - name: Verify staged artifacts
+        shell: pwsh
+        run: |
+          $dir = "dist/windows/${{ matrix.arch }}"
+          $required = @(
+            "$dir/rhm-installer-windows-${{ matrix.arch }}.exe",
+            "$dir/RemoteHarnessMCP-Windows-${{ matrix.arch }}.zip",
+            "$dir/SHA256SUMS-windows-${{ matrix.arch }}.txt"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) {
+              throw "Missing required artifact: $f"
+            }
+          }
+          Get-Content "$dir/SHA256SUMS-windows-${{ matrix.arch }}.txt"
+
+      - name: Upload Windows ${{ matrix.arch }} installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rhm-windows-${{ matrix.arch }}-installer
+          path: |
+            dist/windows/${{ matrix.arch }}/rhm-installer-windows-${{ matrix.arch }}.exe
+            dist/windows/${{ matrix.arch }}/RemoteHarnessMCP-Windows-${{ matrix.arch }}.zip
+            dist/windows/${{ matrix.arch }}/SHA256SUMS-windows-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 30

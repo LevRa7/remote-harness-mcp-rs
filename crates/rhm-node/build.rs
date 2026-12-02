@@ -35,6 +35,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
     // Skip Go/CGO tsnet build when the `tsnet` feature is disabled or when
     // targeting Android/Termux (where Go c-archive + bionic is unavailable).
@@ -52,15 +53,29 @@ fn main() {
 
     let mut new_path = env::var("PATH").unwrap_or_default();
     if target_os == "windows" {
-        new_path = format!("C:\\msys64\\mingw64\\bin;{new_path}");
+        let msys_bin = match target_arch.as_str() {
+            "x86" => r"C:\msys64\mingw32\bin",
+            "aarch64" => r"C:\msys64\clangarm64\bin",
+            _ => r"C:\msys64\mingw64\bin",
+        };
+        if Path::new(msys_bin).is_dir() {
+            new_path = format!("{msys_bin};{new_path}");
+        }
     }
 
     let go_bin = resolve_go_bin(&target_os);
 
     if target_os == "windows" {
-        // On Windows with x86_64-pc-windows-msvc, static linking a MinGW c-archive
-        // skips GCC's .ctors section so the Go runtime never initializes and CGO calls deadlock.
-        // Building a c-shared DLL ensures MinGW's DllMain initializes the Go runtime cleanly.
+        let go_arch = match target_arch.as_str() {
+            "x86_64" => "amd64",
+            "x86" => "386",
+            "aarch64" => "arm64",
+            other => other,
+        };
+
+        // On Windows with MSVC, static linking a MinGW c-archive skips GCC's .ctors
+        // section so the Go runtime never initializes and CGO calls deadlock.
+        // Building a c-shared DLL ensures DllMain initializes the Go runtime cleanly.
         let dll_path = out_dir.join("tsfunnel.dll");
         let status = Command::new(go_bin)
             .current_dir(&go_dir)
@@ -70,6 +85,8 @@ fn main() {
             .env("TMP", &out_dir)
             .env("TEMP", &out_dir)
             .env("PATH", new_path)
+            .env("GOOS", "windows")
+            .env("GOARCH", go_arch)
             .env("CGO_ENABLED", "1")
             .args([
                 "build",

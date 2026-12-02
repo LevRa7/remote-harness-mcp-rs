@@ -3,10 +3,15 @@
     Builds and packages the Remote Harness MCP Windows GUI Installer bundle.
 .DESCRIPTION
     Builds rhm-node, rhm-desktop (if present in crates/), and rhm-installer in release mode,
-    stages the resulting binaries (plus tsfunnel.dll if built) into dist/windows/,
-    and produces a distributable ZIP archive with SHA256 checksums.
+    stages the resulting binaries (plus tsfunnel.dll if built) into dist/windows/ (or
+    dist/windows/<ArchLabel>/ when -Target or -ArchLabel is specified), and produces a
+    distributable ZIP archive with SHA256 checksums.
 #>
 param(
+    [string]$Target = "",
+    [ValidateSet("", "x64", "x86", "arm64")]
+    [string]$ArchLabel = "",
+    [switch]$NoTsnet,
     [switch]$SkipNodeBuild,
     [switch]$NoZip
 )
@@ -22,38 +27,71 @@ try {
         $env:PATH = "$cargoBin;$env:PATH"
     }
 
+    $isArchScoped = (-not [string]::IsNullOrWhiteSpace($Target)) -or (-not [string]::IsNullOrWhiteSpace($ArchLabel))
+
+    if ([string]::IsNullOrWhiteSpace($ArchLabel)) {
+        switch ($Target) {
+            "i686-pc-windows-msvc"    { $ArchLabel = "x86" }
+            "aarch64-pc-windows-msvc" { $ArchLabel = "arm64" }
+            default                   { $ArchLabel = "x64" }
+        }
+    }
+
     $localTmp = Join-Path $repoRoot "target\tmp"
     New-Item -ItemType Directory -Force -Path $localTmp | Out-Null
     $env:TMP = $localTmp
     $env:TEMP = $localTmp
 
-    $distDir = Join-Path $repoRoot "dist\windows"
+    $distDir = if ($isArchScoped) {
+        Join-Path $repoRoot "dist\windows\$ArchLabel"
+    } else {
+        Join-Path $repoRoot "dist\windows"
+    }
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
+    $targetArgs = @()
+    if (-not [string]::IsNullOrWhiteSpace($Target)) {
+        $targetArgs = @("--target", $Target)
+    }
+
+    $featureArgs = @()
+    if ($NoTsnet) {
+        $featureArgs = @("--no-default-features")
+    }
+
     if (-not $SkipNodeBuild) {
-        Write-Host "[BUILD] Building rhm-node (release)..." -ForegroundColor Cyan
-        cargo build --release -p rhm-node
+        Write-Host "[BUILD] Building rhm-node (release, arch=$ArchLabel, tsnet=$(-not $NoTsnet))..." -ForegroundColor Cyan
+        & cargo build --release -p rhm-node @targetArgs @featureArgs
         if ($LASTEXITCODE -ne 0) { throw "rhm-node release build failed" }
     }
 
     $desktopCrate = Join-Path $repoRoot "crates\rhm-desktop\Cargo.toml"
     $hasDesktop = Test-Path $desktopCrate
     if ($hasDesktop) {
-        Write-Host "[BUILD] Building rhm-desktop (release)..." -ForegroundColor Cyan
-        cargo build --release -p rhm-desktop
+        Write-Host "[BUILD] Building rhm-desktop (release, arch=$ArchLabel, tsnet=$(-not $NoTsnet))..." -ForegroundColor Cyan
+        & cargo build --release -p rhm-desktop @targetArgs @featureArgs
         if ($LASTEXITCODE -ne 0) { throw "rhm-desktop release build failed" }
     } else {
         Write-Host "[INFO] crates/rhm-desktop not present; skipping rhm-desktop build." -ForegroundColor DarkGray
     }
 
-    Write-Host "[BUILD] Building rhm-installer (release)..." -ForegroundColor Cyan
-    cargo build --release -p rhm-installer
+    Write-Host "[BUILD] Building rhm-installer (release, arch=$ArchLabel)..." -ForegroundColor Cyan
+    & cargo build --release -p rhm-installer @targetArgs
     if ($LASTEXITCODE -ne 0) { throw "rhm-installer release build failed" }
 
-    $releaseDir = Join-Path $repoRoot "target\release"
-    $staged = New-Object System.Collections.Generic.List[string]
+    $releaseDir = if (-not [string]::IsNullOrWhiteSpace($Target)) {
+        Join-Path $repoRoot "target\$Target\release"
+    } else {
+        Join-Path $repoRoot "target\release"
+    }
 
-    foreach ($bin in @("rhm-installer.exe", "rhm-node.exe", "rhm-desktop.exe", "tsfunnel.dll")) {
+    $staged = New-Object System.Collections.Generic.List[string]
+    $bins = @("rhm-installer.exe", "rhm-node.exe", "rhm-desktop.exe")
+    if (-not $NoTsnet) {
+        $bins += "tsfunnel.dll"
+    }
+
+    foreach ($bin in $bins) {
         $src = Join-Path $releaseDir $bin
         if (Test-Path $src) {
             $dst = Join-Path $distDir $bin
@@ -63,8 +101,8 @@ try {
         }
     }
 
-    # Check go/ directory for prebuilt tsfunnel.dll if not in target/release
-    if (-not (Test-Path (Join-Path $distDir "tsfunnel.dll"))) {
+    # Check go/ directory for prebuilt tsfunnel.dll only for default local x64 builds with tsnet enabled
+    if (-not $NoTsnet -and -not $isArchScoped -and -not (Test-Path (Join-Path $distDir "tsfunnel.dll"))) {
         $goDll = Get-ChildItem -Path (Join-Path $repoRoot "go") -Filter "tsfunnel.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($goDll) {
             $dst = Join-Path $distDir "tsfunnel.dll"
@@ -74,19 +112,58 @@ try {
         }
     }
 
+    if ($isArchScoped) {
+        $installerSrc = Join-Path $distDir "rhm-installer.exe"
+        if (-not (Test-Path $installerSrc)) {
+            throw "Expected staged installer at $installerSrc"
+        }
+        $namedInstaller = Join-Path $distDir "rhm-installer-windows-$ArchLabel.exe"
+        Copy-Item -Force $installerSrc $namedInstaller
+        Write-Host "[STAGE] Created $namedInstaller" -ForegroundColor Green
+    }
+
+    $zipName = if ($isArchScoped) {
+        "RemoteHarnessMCP-Windows-$ArchLabel.zip"
+    } else {
+        "RemoteHarnessMCP-Windows-Setup.zip"
+    }
+
     if (-not $NoZip -and $staged.Count -gt 0) {
-        $zipPath = Join-Path $distDir "RemoteHarnessMCP-Windows-Setup.zip"
+        $zipPath = Join-Path $distDir $zipName
         if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
         Compress-Archive -Path $staged.ToArray() -DestinationPath $zipPath -CompressionLevel Optimal
         Write-Host "[PACK] Created $zipPath" -ForegroundColor Green
     }
 
+    if ($isArchScoped) {
+        $checksumName = "SHA256SUMS-windows-$ArchLabel.txt"
+        $checksumPath = Join-Path $distDir $checksumName
+        $checksumTargets = @(
+            "rhm-installer-windows-$ArchLabel.exe",
+            $zipName,
+            "rhm-installer.exe",
+            "rhm-node.exe",
+            "rhm-desktop.exe",
+            "tsfunnel.dll"
+        )
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($name in $checksumTargets) {
+            $itemPath = Join-Path $distDir $name
+            if (Test-Path $itemPath) {
+                $fullHash = (Get-FileHash -Algorithm SHA256 $itemPath).Hash.ToLowerInvariant()
+                $lines.Add("$fullHash  $name")
+            }
+        }
+        Set-Content -Path $checksumPath -Value $lines -Encoding ASCII
+        Write-Host "[HASH] Created $checksumPath" -ForegroundColor Green
+    }
+
     Write-Host ""
-    Write-Host "=== dist/windows/ Artifacts ===" -ForegroundColor Cyan
+    Write-Host "=== $distDir Artifacts ===" -ForegroundColor Cyan
     Get-ChildItem -Path $distDir | ForEach-Object {
         $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.Substring(0, 16)
         $kb = [math]::Round($_.Length / 1KB, 1)
-        Write-Host ("  {0,-36} {1,8} KB   sha256:{2}..." -f $_.Name, $kb, $hash)
+        Write-Host ("  {0,-40} {1,8} KB   sha256:{2}..." -f $_.Name, $kb, $hash)
     }
 } finally {
     Pop-Location

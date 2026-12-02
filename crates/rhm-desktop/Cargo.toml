@@ -6,11 +6,15 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["tsnet"]
+tsnet = ["rhm-node/tsnet"]
+
 [dependencies]
 anyhow.workspace = true
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rhm-core = { path = "../rhm-core" }
-rhm-node = { path = "../rhm-node" }
+rhm-node = { path = "../rhm-node", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
