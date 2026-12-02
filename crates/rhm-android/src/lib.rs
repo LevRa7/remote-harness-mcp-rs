@@ -66,15 +66,18 @@ pub enum AndroidNodeEvent {
 }
 
 /// Errors returned across the UniFFI boundary.
+///
+/// Field is named `reason` (not `message`) so UniFFI Kotlin bindings do not
+/// collide with `Throwable.message`.
 #[derive(Debug, uniffi::Error)]
 pub enum AndroidNodeError {
-    Failed { message: String },
+    Failed { reason: String },
 }
 
 impl AndroidNodeError {
-    fn new(message: impl Into<String>) -> Self {
+    fn new(reason: impl Into<String>) -> Self {
         Self::Failed {
-            message: message.into(),
+            reason: reason.into(),
         }
     }
 }
@@ -82,7 +85,7 @@ impl AndroidNodeError {
 impl std::fmt::Display for AndroidNodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Failed { message } => f.write_str(message),
+            Self::Failed { reason } => f.write_str(reason),
         }
     }
 }
