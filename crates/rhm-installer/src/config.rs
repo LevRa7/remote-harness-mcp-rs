@@ -12,6 +12,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "LevRa7/remote-harness-mcp-rs";
 pub const MANIFEST_FILENAME: &str = ".rhm-install-manifest.json";
 pub const UNINSTALLER_FILENAME: &str = "rhm-uninstall.exe";
+pub const CLI_SHIM_FILENAME: &str = "rhm.cmd";
 
 /// Binaries managed by the installer. `rhm-node.exe` is required; the rest are optional companions.
 pub const PRIMARY_BINARY: &str = "rhm-node.exe";

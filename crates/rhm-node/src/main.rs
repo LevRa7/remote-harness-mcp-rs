@@ -2,24 +2,29 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Parser;
+use rhm_node::cli_control::{resolve_target, run_control_command, Commands, DEFAULT_NODE_PORT};
 use rhm_node::server::{start_node, EventCallback, NodeConfig, NodeEvent};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "rhm-node",
+    name = "rhm",
     version,
-    about = "Remote Harness MCP standalone node"
+    about = "Remote Harness MCP standalone node & CLI"
 )]
 struct Cli {
-    #[arg(long, default_value = "127.0.0.1")]
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    #[arg(long, global = true, default_value = "127.0.0.1")]
     host: String,
-    #[arg(long, default_value_t = 18096)]
+    #[arg(long, global = true, default_value_t = DEFAULT_NODE_PORT)]
     port: u16,
-    #[arg(long, env = "MESH_WORKSPACE")]
+    #[arg(long, global = true, env = "MESH_WORKSPACE")]
     workspace: Option<PathBuf>,
     #[arg(
         long,
+        global = true,
         env = "MESH_READ_ONLY",
         default_value_t = false,
         action = clap::ArgAction::Set,
@@ -29,10 +34,16 @@ struct Cli {
     )]
     read_only: bool,
     /// Restrict mutating filesystem tools to these roots (repeatable).
-    #[arg(long = "write-root", env = "MESH_WRITE_ROOTS", value_delimiter = ',')]
+    #[arg(
+        long = "write-root",
+        global = true,
+        env = "MESH_WRITE_ROOTS",
+        value_delimiter = ','
+    )]
     write_roots: Vec<PathBuf>,
     #[arg(
         long,
+        global = true,
         env = "MESH_NO_SHELL",
         default_value_t = false,
         action = clap::ArgAction::Set,
@@ -41,11 +52,12 @@ struct Cli {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     no_shell: bool,
-    #[arg(long, env = "MESH_TOKEN")]
+    #[arg(long, global = true, env = "MESH_TOKEN")]
     token: Option<String>,
     /// Explicitly allow unauthenticated requests (Cloudflare Tunnel / local).
     #[arg(
         long,
+        global = true,
         env = "MESH_NO_AUTH",
         default_value_t = false,
         action = clap::ArgAction::Set,
@@ -54,27 +66,41 @@ struct Cli {
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     no_auth: bool,
-    #[arg(long, env = "MESH_SERVER_NAME")]
+    #[arg(long, global = true, env = "MESH_SERVER_NAME")]
     server_name: Option<String>,
-    #[arg(long, default_value_t = false)]
+    #[arg(long, global = true, default_value_t = false)]
     funnel: bool,
     /// Expose the local node via an in-process Cloudflare Quick Tunnel (*.trycloudflare.com).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, global = true, default_value_t = false)]
     cloudflare: bool,
-    #[arg(long, default_value = "./.mcp_token")]
+    #[arg(long, global = true, default_value = "./.mcp_token")]
     token_file: PathBuf,
     /// Directory where embedded tsnet persists its Tailscale node state.
-    #[arg(long, env = "MESH_STATE_DIR")]
+    #[arg(long, global = true, env = "MESH_STATE_DIR")]
     state_dir: Option<PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+
+    if let Some(ref cmd) = cli.command {
+        if !matches!(cmd, Commands::Start) {
+            let target = resolve_target(
+                &cli.host,
+                cli.port,
+                cli.token.as_deref(),
+                cli.no_auth,
+                &cli.token_file,
+            );
+            return run_control_command(cmd, &target).await;
+        }
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse()?))
         .init();
 
-    let cli = Cli::parse();
     let print_funnel_token = cli.funnel;
     let config = NodeConfig {
         host: cli.host,
@@ -190,5 +216,87 @@ mod tests {
         let cli = Cli::try_parse_from(["rhm-node", "--cloudflare"]).expect("parse --cloudflare");
         assert!(cli.cloudflare);
         assert!(!cli.funnel);
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn cli_parses_control_subcommands() {
+        use rhm_node::cli_control::{AccessModeArg, IsolationArg, ToggleArg};
+
+        let status = Cli::try_parse_from(["rhm", "status", "--json"]).expect("parse status");
+        assert_eq!(status.command, Some(Commands::Status { json: true }));
+
+        let status_plain =
+            Cli::try_parse_from(["rhm", "--port", "19000", "status"]).expect("parse status plain");
+        assert_eq!(status_plain.port, 19000);
+        assert_eq!(status_plain.command, Some(Commands::Status { json: false }));
+
+        let mode_ro = Cli::try_parse_from(["rhm", "mode", "read_only"]).expect("parse mode ro");
+        assert_eq!(
+            mode_ro.command,
+            Some(Commands::Mode {
+                mode: AccessModeArg::ReadOnly
+            })
+        );
+
+        let mode_full = Cli::try_parse_from(["rhm", "mode", "full"]).expect("parse mode full");
+        assert_eq!(
+            mode_full.command,
+            Some(Commands::Mode {
+                mode: AccessModeArg::Full
+            })
+        );
+
+        let cd = Cli::try_parse_from(["rhm", "cd", r"D:\MyProjects"]).expect("parse cd");
+        assert_eq!(
+            cd.command,
+            Some(Commands::Cd {
+                path: r"D:\MyProjects".to_string()
+            })
+        );
+
+        for (raw, expected) in [
+            ("off", IsolationArg::Off),
+            ("strict", IsolationArg::Strict),
+            ("with_network", IsolationArg::WithNetwork),
+            ("on", IsolationArg::On),
+        ] {
+            let iso =
+                Cli::try_parse_from(["rhm", "isolation", raw]).expect("parse isolation variant");
+            assert_eq!(iso.command, Some(Commands::Isolation { mode: expected }));
+        }
+
+        let rc_on =
+            Cli::try_parse_from(["rhm", "remote-control", "on"]).expect("parse remote-control on");
+        assert_eq!(
+            rc_on.command,
+            Some(Commands::RemoteControl {
+                state: ToggleArg::On
+            })
+        );
+
+        let rc_off = Cli::try_parse_from(["rhm", "remote-control", "off"])
+            .expect("parse remote-control off");
+        assert_eq!(
+            rc_off.command,
+            Some(Commands::RemoteControl {
+                state: ToggleArg::Off
+            })
+        );
+
+        let pause = Cli::try_parse_from(["rhm", "pause"]).expect("parse pause");
+        assert_eq!(pause.command, Some(Commands::Pause));
+
+        let resume = Cli::try_parse_from(["rhm", "resume"]).expect("parse resume");
+        assert_eq!(resume.command, Some(Commands::Resume));
+
+        let endpoint = Cli::try_parse_from(["rhm", "endpoint"]).expect("parse endpoint");
+        assert_eq!(endpoint.command, Some(Commands::Endpoint { json: false }));
+
+        let start = Cli::try_parse_from(["rhm", "start", "--port", "18100", "--cloudflare"])
+            .expect("start");
+        assert_eq!(start.command, Some(Commands::Start));
+        assert_eq!(start.port, 18100);
+        assert!(start.cloudflare);
     }
 }

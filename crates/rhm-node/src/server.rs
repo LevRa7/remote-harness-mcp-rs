@@ -1279,6 +1279,62 @@ fn mcp_call_tool_result(result: Result<Value, String>) -> Value {
 // Router / tunnel helpers
 // ---------------------------------------------------------------------------
 
+fn is_direct_loopback_request(headers: &HeaderMap) -> bool {
+    for forbidden in [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "cf-connecting-ip",
+        "tailscale-user-login",
+        "forwarded",
+    ] {
+        if headers.contains_key(forbidden) {
+            return false;
+        }
+    }
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == "127.0.0.1"
+        || lower.starts_with("127.0.0.1:")
+        || lower == "localhost"
+        || lower.starts_with("localhost:")
+        || lower == "[::1]"
+        || lower.starts_with("[::1]:")
+}
+
+async fn local_control(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut args): Json<Value>,
+) -> Response {
+    if !is_direct_loopback_request(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "local control requires direct loopback access"
+            })),
+        )
+            .into_response();
+    }
+    if let Some(obj) = args.as_object_mut() {
+        obj.insert("_origin".to_string(), json!("local"));
+    }
+    match node_tools::node_control(&state.policy, &args) {
+        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(root_handler))
@@ -1286,6 +1342,7 @@ fn build_router(state: AppState) -> Router {
         .route("/sse", get(sse_messages))
         .route("/messages", post(mcp_rpc))
         .route("/mcp", get(sse_mcp).post(mcp_rpc).delete(delete_session))
+        .route("/local/control", post(local_control))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,

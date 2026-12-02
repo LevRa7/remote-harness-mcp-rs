@@ -1,3 +1,4 @@
+pub mod cli_control;
 pub mod landing;
 pub mod server;
 pub mod setup;

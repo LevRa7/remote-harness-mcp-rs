@@ -1,0 +1,810 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Remote Harness MCP — Standalone Linux / WSL / macOS / Termux Installer
+# Repository: https://github.com/LevRa7/remote-harness-mcp-rs
+
+REPO="LevRa7/remote-harness-mcp-rs"
+GITHUB_API_LATEST="https://api.github.com/repos/${REPO}/releases/latest"
+PATH_MARKER="# remote-harness-mcp"
+SERVICE_NAME="rhm-node.service"
+
+# ---------------------------------------------------------------------------
+# Defaults & CLI state
+# ---------------------------------------------------------------------------
+LANG_CODE=""
+BINARY_PATH=""
+FROM_SOURCE=0
+INSTALL_DIR=""
+PORT="18096"
+MODE=""
+NO_SERVICE=0
+ASSUME_YES=0
+UNINSTALL=0
+SHOW_HELP=0
+
+# Resolve directory containing this script (handles stdin / curl | bash safely)
+SCRIPT_DIR=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+
+# Bash 3.2-safe lowercase helper (for macOS stock bash compatibility)
+to_lower() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# ---------------------------------------------------------------------------
+# Language detection (RHM_LANG -> LC_ALL -> LANG)
+# ---------------------------------------------------------------------------
+detect_lang() {
+  local raw
+  raw="$(to_lower "${RHM_LANG:-${LC_ALL:-${LANG:-en}}}")"
+  if [[ "$raw" == ru* ]]; then
+    LANG_CODE="ru"
+  else
+    LANG_CODE="en"
+  fi
+}
+
+# Pre-scan --lang so --help and argument errors use the requested language
+prescan_lang() {
+  local prev=""
+  local arg
+  for arg in "$@"; do
+    if [[ "$prev" == "--lang" ]]; then
+      LANG_CODE="$(to_lower "$arg")"
+      prev=""
+      continue
+    fi
+    case "$arg" in
+      --lang=*)
+        LANG_CODE="$(to_lower "${arg#--lang=}")"
+        ;;
+      --lang)
+        prev="--lang"
+        ;;
+    esac
+  done
+  if [[ -z "$LANG_CODE" ]]; then
+    detect_lang
+  fi
+  if [[ "$LANG_CODE" != "en" && "$LANG_CODE" != "ru" ]]; then
+    LANG_CODE="en"
+  fi
+}
+
+msg() {
+  local en="$1"
+  local ru="$2"
+  if [[ "$LANG_CODE" == "ru" ]]; then
+    printf '%s' "$ru"
+  else
+    printf '%s' "$en"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Color & logging helpers
+# ---------------------------------------------------------------------------
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_BLUE=$'\033[34m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET=""
+  C_BOLD=""
+  C_BLUE=""
+  C_GREEN=""
+  C_YELLOW=""
+  C_RED=""
+  C_CYAN=""
+fi
+
+info() { printf '%s[INFO]%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+ok()   { printf '%s[ OK ]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+err()  { printf '%s[ERR ]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Usage / Help
+# ---------------------------------------------------------------------------
+print_help() {
+  if [[ "$LANG_CODE" == "ru" ]]; then
+    cat <<'EOF'
+Remote Harness MCP — Установщик для Linux / WSL / macOS / Termux
+
+Использование:
+  ./install.sh [ПАРАМЕТРЫ]
+
+Параметры:
+  --binary <путь>                 Установить из локального бинарника rhm-node
+  --from-source                   Собрать из исходников (cargo build --release -p rhm-node)
+  --install-dir <каталог>         Целевой каталог установки (по умолчанию: ~/.local/bin или $PREFIX/bin в Termux)
+  --port <порт>                   Порт узла (по умолчанию: 18096)
+  --mode <funnel|cloudflare|localhost>
+                                  Режим туннеля (в режиме --yes по умолчанию: localhost)
+  --no-service                    Не создавать пользовательский юнит systemd
+  -y, --yes                       Неинтерактивный режим без запросов ввода
+  --uninstall                     Удалить rhm-node, симлинк rhm и сервис systemd
+  --lang <en|ru>                  Язык интерфейса (en или ru)
+  -h, --help                      Показать эту справку
+
+Примеры:
+  ./install.sh --yes
+  ./install.sh --from-source --mode funnel --yes
+  ./install.sh --binary ./target/release/rhm-node --port 18096 --yes
+  ./install.sh --uninstall --yes
+EOF
+  else
+    cat <<'EOF'
+Remote Harness MCP — Installer for Linux / WSL / macOS / Termux
+
+Usage:
+  ./install.sh [OPTIONS]
+
+Options:
+  --binary <path>                 Install from an existing local rhm-node binary
+  --from-source                   Build from source (cargo build --release -p rhm-node)
+  --install-dir <dir>             Target bin directory (default: ~/.local/bin, or $PREFIX/bin on Termux)
+  --port <port>                   Node listen port (default: 18096)
+  --mode <funnel|cloudflare|localhost>
+                                  Tunnel exposure mode (default in --yes mode: localhost)
+  --no-service                    Skip creating the systemd user service unit
+  -y, --yes                       Non-interactive mode (no stdin prompts)
+  --uninstall                     Stop systemd service, remove rhm symlink and rhm-node binary
+  --lang <en|ru>                  Output language (en or ru)
+  -h, --help                      Show this help message
+
+Examples:
+  ./install.sh --yes
+  ./install.sh --from-source --mode funnel --yes
+  ./install.sh --binary ./target/release/rhm-node --port 18096 --yes
+  ./install.sh --uninstall --yes
+EOF
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --binary)
+        [[ $# -ge 2 ]] || die "$(msg "Missing value for --binary" "Не указано значение для --binary")"
+        BINARY_PATH="$2"
+        shift 2
+        ;;
+      --binary=*)
+        BINARY_PATH="${1#--binary=}"
+        shift
+        ;;
+      --from-source)
+        FROM_SOURCE=1
+        shift
+        ;;
+      --install-dir)
+        [[ $# -ge 2 ]] || die "$(msg "Missing value for --install-dir" "Не указано значение для --install-dir")"
+        INSTALL_DIR="$2"
+        shift 2
+        ;;
+      --install-dir=*)
+        INSTALL_DIR="${1#--install-dir=}"
+        shift
+        ;;
+      --port)
+        [[ $# -ge 2 ]] || die "$(msg "Missing value for --port" "Не указано значение для --port")"
+        PORT="$2"
+        shift 2
+        ;;
+      --port=*)
+        PORT="${1#--port=}"
+        shift
+        ;;
+      --mode)
+        [[ $# -ge 2 ]] || die "$(msg "Missing value for --mode" "Не указано значение для --mode")"
+        MODE="$(to_lower "$2")"
+        shift 2
+        ;;
+      --mode=*)
+        MODE="$(to_lower "${1#--mode=}")"
+        shift
+        ;;
+      --no-service)
+        NO_SERVICE=1
+        shift
+        ;;
+      -y|--yes)
+        ASSUME_YES=1
+        shift
+        ;;
+      --uninstall)
+        UNINSTALL=1
+        shift
+        ;;
+      --lang)
+        [[ $# -ge 2 ]] || die "$(msg "Missing value for --lang" "Не указано значение для --lang")"
+        LANG_CODE="$(to_lower "$2")"
+        [[ "$LANG_CODE" == "en" || "$LANG_CODE" == "ru" ]] || \
+          die "$(msg "Invalid --lang value: $2 (expected en or ru)" "Недопустимое значение --lang: $2 (ожидается en или ru)")"
+        shift 2
+        ;;
+      --lang=*)
+        LANG_CODE="$(to_lower "${1#--lang=}")"
+        [[ "$LANG_CODE" == "en" || "$LANG_CODE" == "ru" ]] || \
+          die "$(msg "Invalid --lang value: $LANG_CODE (expected en or ru)" "Недопустимое значение --lang: $LANG_CODE (ожидается en или ru)")"
+        shift
+        ;;
+      -h|--help)
+        SHOW_HELP=1
+        shift
+        ;;
+      *)
+        die "$(msg "Unknown option: $1 (use --help for usage)" "Неизвестный параметр: $1 (используйте --help для справки)")"
+        ;;
+    esac
+  done
+}
+
+validate_args() {
+  if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+    die "$(msg "Invalid port: $PORT (expected 1-65535)" "Недопустимый порт: $PORT (ожидается 1-65535)")"
+  fi
+
+  if [[ -n "$MODE" ]]; then
+    case "$MODE" in
+      funnel|cloudflare|localhost) ;;
+      *)
+        die "$(msg "Invalid --mode value: $MODE (expected funnel, cloudflare, or localhost)" "Недопустимое значение --mode: $MODE (ожидается funnel, cloudflare или localhost)")"
+        ;;
+    esac
+  fi
+
+  if [[ -n "$BINARY_PATH" && "$FROM_SOURCE" -eq 1 ]]; then
+    die "$(msg "Cannot combine --binary and --from-source" "Нельзя одновременно указывать --binary и --from-source")"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Platform detection
+# ---------------------------------------------------------------------------
+OS_TYPE=""
+ARCH_TYPE=""
+IS_WSL=0
+IS_TERMUX=0
+
+detect_platform() {
+  local raw_os raw_arch
+  raw_os="$(to_lower "$(uname -s 2>/dev/null || echo unknown)")"
+  raw_arch="$(uname -m 2>/dev/null || echo unknown)"
+
+  case "$raw_os" in
+    linux*)  OS_TYPE="linux" ;;
+    darwin*) OS_TYPE="darwin" ;;
+    *)
+      die "$(msg "Unsupported OS: $raw_os (supported: Linux, macOS, WSL, Termux)" "Неподдерживаемая ОС: $raw_os (поддерживаются: Linux, macOS, WSL, Termux)")"
+      ;;
+  esac
+
+  case "$raw_arch" in
+    x86_64|amd64)   ARCH_TYPE="x86_64" ;;
+    aarch64|arm64)  ARCH_TYPE="aarch64" ;;
+    *)
+      die "$(msg "Unsupported architecture: $raw_arch (supported: x86_64, aarch64)" "Неподдерживаемая архитектура: $raw_arch (поддерживаются: x86_64, aarch64)")"
+      ;;
+  esac
+
+  if [[ -r /proc/version ]] && grep -qi microsoft /proc/version 2>/dev/null; then
+    IS_WSL=1
+  fi
+
+  if [[ -n "${TERMUX_VERSION:-}" ]] || [[ "${PREFIX:-}" == *"com.termux"* ]]; then
+    IS_TERMUX=1
+  fi
+
+  if [[ -z "$INSTALL_DIR" ]]; then
+    if [[ "$IS_TERMUX" -eq 1 && -n "${PREFIX:-}" ]]; then
+      INSTALL_DIR="${PREFIX}/bin"
+    else
+      INSTALL_DIR="${HOME}/.local/bin"
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Interactive helpers
+# ---------------------------------------------------------------------------
+prompt_yes_no() {
+  local prompt_text="$1"
+  local default_yes="${2:-1}"
+  if [[ "$ASSUME_YES" -eq 1 || ! -t 0 ]]; then
+    return $(( default_yes == 1 ? 0 : 1 ))
+  fi
+
+  local hint="[Y/n]"
+  [[ "$default_yes" -eq 0 ]] && hint="[y/N]"
+
+  local reply=""
+  read -r -p "${prompt_text} ${hint}: " reply || true
+  reply="$(to_lower "$reply")"
+  if [[ -z "$reply" ]]; then
+    return $(( default_yes == 1 ? 0 : 1 ))
+  fi
+  case "$reply" in
+    y|yes|д|да) return 0 ;;
+    *)          return 1 ;;
+  esac
+}
+
+choose_mode() {
+  if [[ -n "$MODE" ]]; then
+    return 0
+  fi
+  if [[ "$ASSUME_YES" -eq 1 || ! -t 0 ]]; then
+    MODE="localhost"
+    return 0
+  fi
+
+  printf '\n%s\n' "$(msg "Select tunnel exposure mode:" "Выберите режим доступа / туннеля:")"
+  printf '  1) localhost   — %s\n' "$(msg "Local machine only (default)" "Только локально (по умолчанию)")"
+  printf '  2) funnel      — %s\n' "$(msg "Tailscale Funnel (stable HTTPS URL)" "Tailscale Funnel (постоянный HTTPS URL)")"
+  printf '  3) cloudflare  — %s\n' "$(msg "Cloudflare Quick Tunnel (*.trycloudflare.com)" "Cloudflare Quick Tunnel (*.trycloudflare.com)")"
+
+  local choice=""
+  read -r -p "$(msg "Choice [1-3, default 1]: " "Выбор [1-3, по умолчанию 1]: ")" choice || true
+  choice="$(to_lower "$choice")"
+  case "$choice" in
+    2|funnel)       MODE="funnel" ;;
+    3|cloudflare)   MODE="cloudflare" ;;
+    ""|1|localhost) MODE="localhost" ;;
+    *)
+      warn "$(msg "Unrecognized choice '$choice', defaulting to localhost." "Нераспознанный выбор '$choice', используется localhost.")"
+      MODE="localhost"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Systemd detection
+# ---------------------------------------------------------------------------
+has_systemd_user() {
+  if [[ "$OS_TYPE" != "linux" || "$IS_TERMUX" -eq 1 ]]; then
+    return 1
+  fi
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 1
+  fi
+  if systemctl --user show-environment >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Uninstall flow
+# ---------------------------------------------------------------------------
+do_uninstall() {
+  local removed_any=0
+  local unit_file="${HOME}/.config/systemd/user/${SERVICE_NAME}"
+  local bin_file="${INSTALL_DIR}/rhm-node"
+  local link_file="${INSTALL_DIR}/rhm"
+
+  info "$(msg "Uninstalling Remote Harness MCP..." "Удаление Remote Harness MCP...")"
+
+  if has_systemd_user; then
+    if systemctl --user list-unit-files "$SERVICE_NAME" >/dev/null 2>&1; then
+      systemctl --user stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+      systemctl --user disable "$SERVICE_NAME" >/dev/null 2>&1 || true
+      ok "$(msg "Stopped and disabled systemd user service: $SERVICE_NAME" "Остановлен и отключён пользовательский сервис systemd: $SERVICE_NAME")"
+      removed_any=1
+    fi
+  fi
+
+  if [[ -f "$unit_file" ]]; then
+    rm -f "$unit_file"
+    ok "$(msg "Removed systemd unit: $unit_file" "Удалён юнит systemd: $unit_file")"
+    if has_systemd_user; then
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+    removed_any=1
+  fi
+
+  if [[ -L "$link_file" || -f "$link_file" ]]; then
+    rm -f "$link_file"
+    ok "$(msg "Removed symlink: $link_file" "Удалён симлинк: $link_file")"
+    removed_any=1
+  fi
+
+  if [[ -f "$bin_file" ]]; then
+    rm -f "$bin_file"
+    ok "$(msg "Removed binary: $bin_file" "Удалён бинарник: $bin_file")"
+    removed_any=1
+  fi
+
+  printf '\n'
+  if [[ "$removed_any" -eq 1 ]]; then
+    ok "$(msg "Remote Harness MCP has been uninstalled." "Remote Harness MCP успешно удалён.")"
+  else
+    warn "$(msg "Nothing to remove in ${INSTALL_DIR} (no installed binary, symlink, or systemd unit found)." "Нечего удалять в ${INSTALL_DIR} (бинарник, симлинк и юнит systemd не найдены).")"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Binary acquisition (local binary / source build / local build / GitHub release)
+# ---------------------------------------------------------------------------
+TMP_DIR=""
+cleanup() {
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT
+
+find_repo_dir() {
+  if [[ -n "$SCRIPT_DIR" && -f "${SCRIPT_DIR}/Cargo.toml" ]]; then
+    printf '%s' "$SCRIPT_DIR"
+    return 0
+  fi
+  if [[ -f "${PWD}/Cargo.toml" ]]; then
+    printf '%s' "$PWD"
+    return 0
+  fi
+  return 1
+}
+
+http_get() {
+  local url="$1"
+  local out_file="${2:-}"
+  if command -v curl >/dev/null 2>&1; then
+    if [[ -n "$out_file" ]]; then
+      curl -fsSL --retry 2 --connect-timeout 15 -o "$out_file" "$url"
+    else
+      curl -fsSL --retry 2 --connect-timeout 15 "$url"
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if [[ -n "$out_file" ]]; then
+      wget -q --timeout=15 -O "$out_file" "$url"
+    else
+      wget -q --timeout=15 -O - "$url"
+    fi
+  else
+    die "$(msg "Neither curl nor wget is installed. Please install one or use --binary / --from-source." "Не найден ни curl, ни wget. Установите один из них или используйте --binary / --from-source.")"
+  fi
+}
+
+release_asset_name() {
+  local os_label="$OS_TYPE"
+  [[ "$os_label" == "darwin" ]] && os_label="macos"
+  printf 'rhm-node-%s-%s' "$os_label" "$ARCH_TYPE"
+}
+
+verify_sha256_if_available() {
+  local bin_file="$1"
+  local sums_url="$2"
+  local asset_name="$3"
+
+  [[ -n "$sums_url" ]] || return 0
+
+  local sha_cmd=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha_cmd="sha256sum"
+  elif command -v shasum >/dev/null 2>&1; then
+    sha_cmd="shasum -a 256"
+  else
+    return 0
+  fi
+
+  local sums_file="${TMP_DIR}/SHA256SUMS"
+  if ! http_get "$sums_url" "$sums_file" 2>/dev/null; then
+    return 0
+  fi
+
+  local expected actual
+  expected="$(awk -v name="$asset_name" '$2 == name || $2 == ("*" name) { print $1; exit }' "$sums_file" || true)"
+  [[ -n "$expected" ]] || return 0
+
+  actual="$($sha_cmd "$bin_file" | awk '{print $1}')"
+  if [[ "$actual" != "$expected" ]]; then
+    die "$(msg "SHA256 checksum mismatch for ${asset_name} (expected ${expected}, got ${actual})" "Несовпадение контрольной суммы SHA256 для ${asset_name} (ожидалось ${expected}, получено ${actual})")"
+  fi
+  ok "$(msg "Verified SHA256 checksum for ${asset_name}" "Контрольная сумма SHA256 для ${asset_name} подтверждена")"
+}
+
+acquire_binary() {
+  local out_var="$1"
+  local resolved=""
+
+  # 1. Explicit --binary <path>
+  if [[ -n "$BINARY_PATH" ]]; then
+    [[ -f "$BINARY_PATH" && -r "$BINARY_PATH" ]] || \
+      die "$(msg "Binary not found or not readable: $BINARY_PATH" "Бинарник не найден или недоступен для чтения: $BINARY_PATH")"
+    info "$(msg "Using local binary: $BINARY_PATH" "Используется локальный бинарник: $BINARY_PATH")"
+    resolved="$BINARY_PATH"
+    printf -v "$out_var" '%s' "$resolved"
+    return 0
+  fi
+
+  # 2. Explicit --from-source
+  if [[ "$FROM_SOURCE" -eq 1 ]]; then
+    local repo_dir=""
+    repo_dir="$(find_repo_dir)" || \
+      die "$(msg "Could not find Cargo.toml next to install.sh or in the current directory." "Не найден Cargo.toml рядом с install.sh или в текущем каталоге.")"
+    command -v cargo >/dev/null 2>&1 || \
+      die "$(msg "cargo is not installed. Install Rust via https://rustup.rs first." "cargo не установлен. Сначала установите Rust через https://rustup.rs.")"
+
+    info "$(msg "Building rhm-node from source in ${repo_dir}..." "Сборка rhm-node из исходников в ${repo_dir}...")"
+    (cd "$repo_dir" && cargo build --release -p rhm-node)
+    resolved="${repo_dir}/target/release/rhm-node"
+    [[ -f "$resolved" ]] || \
+      die "$(msg "Build succeeded, but binary not found at ${resolved}" "Сборка завершилась, но бинарник не найден по пути ${resolved}")"
+    ok "$(msg "Built binary: ${resolved}" "Собран бинарник: ${resolved}")"
+    printf -v "$out_var" '%s' "$resolved"
+    return 0
+  fi
+
+  # 3. Pre-built ./target/release/rhm-node next to install.sh (or in current dir)
+  local local_candidate=""
+  if [[ -n "$SCRIPT_DIR" && -f "${SCRIPT_DIR}/target/release/rhm-node" ]]; then
+    local_candidate="${SCRIPT_DIR}/target/release/rhm-node"
+  elif [[ -f "${PWD}/target/release/rhm-node" ]]; then
+    local_candidate="${PWD}/target/release/rhm-node"
+  fi
+
+  if [[ -n "$local_candidate" ]]; then
+    if prompt_yes_no "$(msg "Found local build at ${local_candidate}. Use it?" "Найден локально собранный бинарник ${local_candidate}. Использовать его?")" 1; then
+      info "$(msg "Using local build: ${local_candidate}" "Используется локальная сборка: ${local_candidate}")"
+      printf -v "$out_var" '%s' "$local_candidate"
+      return 0
+    fi
+  fi
+
+  # 4. Download latest GitHub Release asset
+  local asset_name
+  asset_name="$(release_asset_name)"
+  info "$(msg "Fetching latest release metadata from GitHub (${REPO})..." "Получение информации о последнем релизе с GitHub (${REPO})...")"
+
+  local release_json=""
+  if ! release_json="$(http_get "$GITHUB_API_LATEST" 2>/dev/null)"; then
+    die "$(msg "No published GitHub release found for ${REPO} (or GitHub API unreachable). Use --from-source to build locally, or --binary <path> to install an existing binary." "Опубликованный релиз GitHub для ${REPO} не найден (или GitHub API недоступен). Используйте --from-source для локальной сборки или --binary <путь> для установки готового бинарника.")"
+  fi
+
+  local download_url=""
+  download_url="$(printf '%s\n' "$release_json" \
+    | grep -Eo '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' \
+    | sed -E 's/.*"([^"]+)"$/\1/' \
+    | grep -E "/${asset_name}$" \
+    | head -n 1 || true)"
+
+  if [[ -z "$download_url" ]]; then
+    die "$(msg "No release asset named '${asset_name}' found in the latest GitHub release of ${REPO}. Use --from-source to build locally, or --binary <path>." "В последнем релизе ${REPO} на GitHub не найден файл '${asset_name}'. Используйте --from-source для локальной сборки или --binary <путь>.")"
+  fi
+
+  local sums_url=""
+  sums_url="$(printf '%s\n' "$release_json" \
+    | grep -Eo '"browser_download_url"[[:space:]]*:[[:space:]]*"[^"]+"' \
+    | sed -E 's/.*"([^"]+)"$/\1/' \
+    | grep -E '/SHA256SUMS$' \
+    | head -n 1 || true)"
+
+  TMP_DIR="$(mktemp -d)"
+  local downloaded="${TMP_DIR}/${asset_name}"
+  info "$(msg "Downloading ${asset_name}..." "Загрузка ${asset_name}...")"
+  http_get "$download_url" "$downloaded" || \
+    die "$(msg "Failed to download ${download_url}" "Не удалось загрузить ${download_url}")"
+
+  verify_sha256_if_available "$downloaded" "$sums_url" "$asset_name"
+  printf -v "$out_var" '%s' "$downloaded"
+}
+
+# ---------------------------------------------------------------------------
+# Install binary & symlink
+# ---------------------------------------------------------------------------
+install_binary() {
+  local src_bin="$1"
+  local target_bin="${INSTALL_DIR}/rhm-node"
+  local target_link="${INSTALL_DIR}/rhm"
+
+  mkdir -p "$INSTALL_DIR"
+
+  local same_file=0
+  if [[ -e "$target_bin" && "$src_bin" -ef "$target_bin" ]]; then
+    same_file=1
+  fi
+
+  if [[ "$same_file" -eq 0 ]]; then
+    local staged="${target_bin}.tmp.$$"
+    cp "$src_bin" "$staged"
+    chmod 0755 "$staged"
+    mv -f "$staged" "$target_bin"
+  else
+    chmod 0755 "$target_bin"
+  fi
+
+  ln -sfn "rhm-node" "$target_link"
+  ok "$(msg "Installed binary: ${target_bin}" "Установлен бинарник: ${target_bin}")"
+  ok "$(msg "Created symlink:  ${target_link} -> rhm-node" "Создан симлинк:   ${target_link} -> rhm-node")"
+}
+
+# ---------------------------------------------------------------------------
+# Idempotent PATH configuration
+# ---------------------------------------------------------------------------
+PATH_UPDATED_FILES=()
+
+ensure_path() {
+  # On Termux, $PREFIX/bin is already in PATH by default
+  if [[ "$IS_TERMUX" -eq 1 && "$INSTALL_DIR" == "${PREFIX:-}/bin" ]]; then
+    return 0
+  fi
+
+  local export_line="export PATH=\"${INSTALL_DIR}:\$PATH\" ${PATH_MARKER}"
+  local rc_files=("${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile")
+  local any_existing=0
+  local rc
+
+  for rc in "${rc_files[@]}"; do
+    if [[ -f "$rc" ]]; then
+      any_existing=1
+      if ! grep -Fq "$PATH_MARKER" "$rc" 2>/dev/null; then
+        printf '\n%s\n' "$export_line" >> "$rc"
+        PATH_UPDATED_FILES+=("$rc")
+      fi
+    fi
+  done
+
+  if [[ "$any_existing" -eq 0 ]]; then
+    printf '%s\n' "$export_line" >> "${HOME}/.profile"
+    PATH_UPDATED_FILES+=("${HOME}/.profile")
+  fi
+
+  if [[ "${#PATH_UPDATED_FILES[@]}" -gt 0 ]]; then
+    ok "$(msg "Added ${INSTALL_DIR} to PATH in: ${PATH_UPDATED_FILES[*]}" "Добавлен ${INSTALL_DIR} в PATH в файлах: ${PATH_UPDATED_FILES[*]}")"
+  else
+    info "$(msg "PATH entry already configured (${PATH_MARKER})." "Запись PATH уже настроена (${PATH_MARKER}).")"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Optional systemd user unit
+# ---------------------------------------------------------------------------
+SERVICE_CREATED=""
+
+setup_systemd_service() {
+  if [[ "$NO_SERVICE" -eq 1 ]]; then
+    info "$(msg "Skipping systemd user service (--no-service)." "Создание сервиса systemd пропущено (--no-service).")"
+    return 0
+  fi
+
+  if ! has_systemd_user; then
+    if [[ "$IS_WSL" -eq 1 ]]; then
+      info "$(msg "WSL without active systemd user session detected; skipping systemd unit." "Обнаружен WSL без активного systemd --user; создание юнита пропущено.")"
+    elif [[ "$OS_TYPE" == "darwin" ]]; then
+      info "$(msg "macOS detected; skipping systemd user service." "Обнаружена macOS; создание сервиса systemd пропущено.")"
+    elif [[ "$IS_TERMUX" -eq 1 ]]; then
+      info "$(msg "Termux detected; skipping systemd user service." "Обнаружен Termux; создание сервиса systemd пропущено.")"
+    else
+      info "$(msg "systemd user session unavailable; skipping service creation." "Пользовательская сессия systemd недоступна; создание сервиса пропущено.")"
+    fi
+    return 0
+  fi
+
+  if ! prompt_yes_no "$(msg "Create systemd user service (~/.config/systemd/user/${SERVICE_NAME})?" "Создать пользовательский сервис systemd (~/.config/systemd/user/${SERVICE_NAME})?")" 1; then
+    info "$(msg "Skipped systemd user service." "Создание сервиса systemd пропущено.")"
+    return 0
+  fi
+
+  local unit_dir="${HOME}/.config/systemd/user"
+  local unit_file="${unit_dir}/${SERVICE_NAME}"
+  mkdir -p "$unit_dir"
+
+  local mode_flag=""
+  case "$MODE" in
+    funnel)     mode_flag=" --funnel" ;;
+    cloudflare) mode_flag=" --cloudflare" ;;
+    localhost)  mode_flag="" ;;
+  esac
+
+  cat > "$unit_file" <<EOF
+[Unit]
+Description=Remote Harness MCP Node (${MODE})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${INSTALL_DIR}/rhm-node --port ${PORT}${mode_flag}
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target
+EOF
+
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  SERVICE_CREATED="$unit_file"
+  ok "$(msg "Created systemd user service: ${unit_file}" "Создан пользовательский сервис systemd: ${unit_file}")"
+}
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+print_summary() {
+  local version_out=""
+  if [[ -x "${INSTALL_DIR}/rhm" ]]; then
+    version_out="$("${INSTALL_DIR}/rhm" --version 2>/dev/null || true)"
+  fi
+  if [[ -z "$version_out" ]]; then
+    version_out="$(msg "unknown" "неизвестно")"
+  fi
+
+  printf '\n%s============================================================%s\n' "$C_CYAN" "$C_RESET"
+  printf '%s%s%s\n' "$C_BOLD" "$(msg "Remote Harness MCP — Installation Complete" "Remote Harness MCP — Установка завершена")" "$C_RESET"
+  printf '%s============================================================%s\n' "$C_CYAN" "$C_RESET"
+  printf '  %-16s %s\n' "$(msg "Version:" "Версия:")" "$version_out"
+  printf '  %-16s %s\n' "$(msg "Binary:" "Бинарник:")" "${INSTALL_DIR}/rhm-node"
+  printf '  %-16s %s\n' "$(msg "Symlink:" "Симлинк:")" "${INSTALL_DIR}/rhm"
+  printf '  %-16s %s (%s %s)\n' "$(msg "Config:" "Конфигурация:")" "$MODE" "$(msg "port" "порт")" "$PORT"
+  if [[ -n "$SERVICE_CREATED" ]]; then
+    printf '  %-16s %s\n' "$(msg "Service:" "Сервис:")" "$SERVICE_CREATED"
+  fi
+
+  printf '\n%s%s%s\n' "$C_BOLD" "$(msg "Quickstart commands:" "Команды быстрого старта:")" "$C_RESET"
+  printf '  rhm start --funnel\n'
+  printf '  rhm start --cloudflare\n'
+  printf '  rhm status\n'
+
+  if [[ -n "$SERVICE_CREATED" ]]; then
+    printf '\n%s%s%s\n' "$C_BOLD" "$(msg "Systemd user service:" "Сервис systemd:")" "$C_RESET"
+    printf '  systemctl --user enable --now %s\n' "$SERVICE_NAME"
+    printf '  systemctl --user status %s\n' "$SERVICE_NAME"
+  fi
+
+  if [[ ":${PATH}:" != *":${INSTALL_DIR}:"* ]]; then
+    printf '\n'
+    warn "$(msg "${INSTALL_DIR} is not in your current shell PATH yet. Run: export PATH=\"${INSTALL_DIR}:\$PATH\"" "${INSTALL_DIR} ещё не добавлен в текущий PATH оболочки. Выполните: export PATH=\"${INSTALL_DIR}:\$PATH\"")"
+  fi
+  printf '\n'
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+main() {
+  prescan_lang "$@"
+  parse_args "$@"
+
+  if [[ "$SHOW_HELP" -eq 1 ]]; then
+    print_help
+    exit 0
+  fi
+
+  validate_args
+  detect_platform
+
+  local env_tags="${OS_TYPE}/${ARCH_TYPE}"
+  [[ "$IS_WSL" -eq 1 ]] && env_tags="${env_tags} (WSL)"
+  [[ "$IS_TERMUX" -eq 1 ]] && env_tags="${env_tags} (Termux)"
+  info "$(msg "Detected environment: ${env_tags}" "Определена среда: ${env_tags}")"
+
+  if [[ "$UNINSTALL" -eq 1 ]]; then
+    do_uninstall
+    exit 0
+  fi
+
+  choose_mode
+
+  local src_binary=""
+  acquire_binary src_binary
+  install_binary "$src_binary"
+  ensure_path
+  setup_systemd_service
+  print_summary
+}
+
+main "$@"

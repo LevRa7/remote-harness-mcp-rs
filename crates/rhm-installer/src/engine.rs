@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     build_install_plan, build_uninstall_plan, detect_existing_install, InstallManifest,
-    InstallOptions, APP_NAME, APP_VERSION, GITHUB_REPO, MANIFEST_FILENAME, OPTIONAL_BINARIES,
-    PRIMARY_BINARY, UNINSTALLER_FILENAME,
+    InstallOptions, APP_NAME, APP_VERSION, CLI_SHIM_FILENAME, GITHUB_REPO, MANIFEST_FILENAME,
+    OPTIONAL_BINARIES, PRIMARY_BINARY, UNINSTALLER_FILENAME,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +175,21 @@ where
         let _ = hooks.stop_running_processes();
     }
     let (mut installed_files, downloaded_from_release) = stage_binaries(options)?;
+
+    // Write Windows console shim (`rhm.cmd`) so `rhm <subcommand>` works in PATH
+    #[cfg(windows)]
+    {
+        let shim_dest = options.install_dir.join(CLI_SHIM_FILENAME);
+        let shim_content = "@echo off\r\n\"%~dp0rhm-node.exe\" %*\r\n";
+        fs::write(&shim_dest, shim_content)
+            .with_context(|| permission_hint(format!("Failed to write {}", shim_dest.display())))?;
+        if !installed_files
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(CLI_SHIM_FILENAME))
+        {
+            installed_files.push(CLI_SHIM_FILENAME.to_string());
+        }
+    }
 
     // Copy running installer binary as rhm-uninstall.exe when not already inside install_dir
     let uninstaller_dest = options.install_dir.join(UNINSTALLER_FILENAME);
@@ -427,6 +442,7 @@ where
 
     let mut candidates = vec![
         PRIMARY_BINARY.to_string(),
+        CLI_SHIM_FILENAME.to_string(),
         MANIFEST_FILENAME.to_string(),
         UNINSTALLER_FILENAME.to_string(),
     ];
@@ -834,6 +850,15 @@ mod tests {
         assert!(dst_dir.join("tsfunnel.dll").is_file());
         assert!(dst_dir.join("rhm-desktop.exe").is_file());
         assert!(dst_dir.join(MANIFEST_FILENAME).is_file());
+        #[cfg(windows)]
+        {
+            let shim = dst_dir.join(CLI_SHIM_FILENAME);
+            assert!(shim.is_file());
+            assert!(res.installed_files.iter().any(|f| f == CLI_SHIM_FILENAME));
+            let shim_text = fs::read_to_string(&shim).unwrap();
+            assert!(shim_text.contains("@echo off"));
+            assert!(shim_text.contains("\"%~dp0rhm-node.exe\" %*"));
+        }
         assert_eq!(events.last().unwrap().percent, 100);
         assert!(*hooks.shortcuts_created.lock().unwrap());
         assert!(*hooks.uninstaller_registered.lock().unwrap());
@@ -857,6 +882,11 @@ mod tests {
         assert!(!dst_dir.join("tsfunnel.dll").exists());
         assert!(!dst_dir.join("rhm-desktop.exe").exists());
         assert!(!dst_dir.join(MANIFEST_FILENAME).exists());
+        #[cfg(windows)]
+        {
+            assert!(!dst_dir.join(CLI_SHIM_FILENAME).exists());
+            assert!(un_res.removed_files.iter().any(|f| f == CLI_SHIM_FILENAME));
+        }
         assert!(detect_existing_install(&dst_dir).is_none());
         assert!(*hooks.shortcuts_removed.lock().unwrap());
         assert!(*hooks.uninstaller_removed.lock().unwrap());
@@ -884,5 +914,24 @@ mod tests {
         let hooks = MockHooks::default();
         let err = run_install(&opts, &hooks, |_| {}).unwrap_err();
         assert!(err.to_string().contains("rhm-node.exe"));
+    }
+
+    #[test]
+    fn uninstall_removes_legacy_rhm_cmd_without_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst_dir = tmp.path().join("legacy_install");
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(dst_dir.join(PRIMARY_BINARY), b"fake-node").unwrap();
+        fs::write(
+            dst_dir.join(CLI_SHIM_FILENAME),
+            "@echo off\r\n\"%~dp0rhm-node.exe\" %*\r\n",
+        )
+        .unwrap();
+
+        let hooks = MockHooks::default();
+        let un_res = run_uninstall(&dst_dir, &hooks, |_| {}).unwrap();
+        assert!(!dst_dir.join(CLI_SHIM_FILENAME).exists());
+        assert!(!dst_dir.join(PRIMARY_BINARY).exists());
+        assert!(un_res.removed_files.iter().any(|f| f == CLI_SHIM_FILENAME));
     }
 }
