@@ -336,6 +336,37 @@ fn select_dsh_default_model(discovered_models: &[String]) -> Option<String> {
     }
 }
 
+fn is_dsh_non_provider_key(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "config"
+            | "models"
+            | "model"
+            | "provider"
+            | "providers"
+            | "fork"
+            | "spawn"
+            | "disabled"
+            | "enabled"
+            | "name"
+            | "id"
+            | "type"
+            | "default"
+            | "options"
+            | "settings"
+            | "plugins"
+            | "env"
+            | "headers"
+            | "baseurl"
+            | "base_url"
+            | "base-url"
+            | "url"
+            | "endpoint"
+            | "timeout"
+            | "proxy"
+    )
+}
+
 fn normalize_dsh_provider(provider: &str) -> String {
     let trimmed = provider.trim();
     if trimmed.eq_ignore_ascii_case("deepseek-official") {
@@ -442,7 +473,7 @@ fn discover_dsh_providers_and_models(
             let (p_list, m_list) = parse_dsh_yaml_providers_models(&out);
             for p in p_list {
                 let normalized = normalize_dsh_provider(&p);
-                if !normalized.is_empty() {
+                if !normalized.is_empty() && !is_dsh_non_provider_key(&normalized) {
                     providers.insert(normalized);
                 }
             }
@@ -469,7 +500,7 @@ fn discover_dsh_providers_and_models(
                     let (p_list, m_list) = parse_dsh_yaml_providers_models(&raw);
                     for prov in p_list {
                         let normalized = normalize_dsh_provider(&prov);
-                        if !normalized.is_empty() {
+                        if !normalized.is_empty() && !is_dsh_non_provider_key(&normalized) {
                             providers.insert(normalized);
                         }
                     }
@@ -508,7 +539,7 @@ fn discover_dsh_providers_and_models(
                                 .get("provider")
                                 .and_then(Value::as_str)
                                 .map(normalize_dsh_provider)
-                                .filter(|s| !s.is_empty());
+                                .filter(|s| !s.is_empty() && !is_dsh_non_provider_key(s));
                             let mod_name = last
                                 .get("model")
                                 .and_then(Value::as_str)
@@ -549,7 +580,7 @@ fn discover_dsh_providers_and_models(
         if let Ok(raw) = fs::read_to_string(&auth_path) {
             for p in parse_opencode_auth_providers(&raw) {
                 let normalized = normalize_dsh_provider(&p);
-                if !normalized.is_empty() {
+                if !normalized.is_empty() && !is_dsh_non_provider_key(&normalized) {
                     providers.insert(normalized);
                 }
             }
@@ -558,9 +589,9 @@ fn discover_dsh_providers_and_models(
 
     // 5. Query DSH's own bundled `@earendil-works/pi-ai` provider catalog via its
     //    Node/Electron runtime for every discovered provider.
-    if let (Some(exe), Some(js)) = (bin, bin_js) {
+    if let Some(exe) = bin {
         let prov_list: Vec<String> = providers.iter().cloned().collect();
-        if let Some(catalog_models) = query_dsh_piai_catalog(exe, js, extra_env, &prov_list) {
+        if let Some(catalog_models) = query_dsh_piai_catalog(exe, bin_js, extra_env, &prov_list) {
             for m in catalog_models {
                 let normalized = normalize_dsh_model(&m);
                 if !normalized.is_empty() {
@@ -576,20 +607,72 @@ fn discover_dsh_providers_and_models(
     )
 }
 
+fn locate_dsh_piai_data_dir(bin_path: &Path) -> Option<PathBuf> {
+    let resolved = fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
+    for anc in resolved.ancestors() {
+        let candidates = [
+            anc.join("node_modules")
+                .join("@earendil-works")
+                .join("pi-ai")
+                .join("dist")
+                .join("providers")
+                .join("data"),
+            anc.join("@earendil-works")
+                .join("pi-ai")
+                .join("dist")
+                .join("providers")
+                .join("data"),
+            anc.join("node_modules")
+                .join("@deepseek-ai")
+                .join("dsh")
+                .join("node_modules")
+                .join("@earendil-works")
+                .join("pi-ai")
+                .join("dist")
+                .join("providers")
+                .join("data"),
+        ];
+        for candidate in candidates {
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 /// Query DSH's bundled `@earendil-works/pi-ai/dist/providers/data/<provider>.json`
-/// catalog directly via DSH's own Electron-as-Node runtime (reads `.asar` natively).
+/// catalog via either DSH's Electron-as-Node runtime (reads `.asar` natively on
+/// Windows) or native `node` for npm-installed `dsh` on Linux/macOS.
 fn query_dsh_piai_catalog(
     exe: &Path,
-    bin_js: &str,
+    bin_js: Option<&str>,
     extra_env: &[(&str, &str)],
     providers: &[String],
 ) -> Option<Vec<String>> {
     if providers.is_empty() {
         return None;
     }
-    let idx = bin_js.find("node_modules")?;
-    let node_modules = &bin_js[..idx + "node_modules".len()];
-    let data_dir = format!("{node_modules}\\@earendil-works\\pi-ai\\dist\\providers\\data");
+    let (runtime_exe, runtime_env, data_dir): (PathBuf, &[(&str, &str)], String) =
+        if let Some(js) = bin_js {
+            let idx = js.find("node_modules")?;
+            let node_modules = &js[..idx + "node_modules".len()];
+            let data_dir = PathBuf::from(node_modules)
+                .join("@earendil-works")
+                .join("pi-ai")
+                .join("dist")
+                .join("providers")
+                .join("data")
+                .to_string_lossy()
+                .into_owned();
+            (exe.to_path_buf(), extra_env, data_dir)
+        } else {
+            let data_dir = locate_dsh_piai_data_dir(exe)?
+                .to_string_lossy()
+                .into_owned();
+            let node_bin = find_executable("node", &[])?;
+            (node_bin, &[], data_dir)
+        };
     let prov_json = serde_json::to_string(providers).ok()?;
     let script = format!(
         "const fs=require('fs'),path=require('path');\
@@ -605,7 +688,12 @@ fn query_dsh_piai_catalog(
         dir_json = serde_json::to_string(&data_dir).ok()?,
         prov_json = prov_json,
     );
-    let raw = run_probe_command(exe, &["-e", &script], extra_env, CLI_PROBE_TIMEOUT)?;
+    let raw = run_probe_command(
+        &runtime_exe,
+        &["-e", &script],
+        runtime_env,
+        CLI_PROBE_TIMEOUT,
+    )?;
     serde_json::from_str::<Vec<String>>(raw.trim()).ok()
 }
 
@@ -654,6 +742,9 @@ pub(crate) fn parse_dsh_yaml_providers_models(raw: &str) -> (Vec<String>, Vec<St
     let mut in_providers = false;
     let mut providers_indent: usize = 0;
     let mut provider_entry_indent: Option<usize> = None;
+    let mut active_providers_entry: Option<String> = None;
+    let mut in_provider_models: Option<(usize, String)> = None;
+    let mut models_entry_indent: Option<usize> = None;
     let mut current_provider: Option<(usize, String)> = None;
     for line in raw.lines() {
         let no_comment = strip_yaml_comment(line);
@@ -668,14 +759,26 @@ pub(crate) fn parse_dsh_yaml_providers_models(raw: &str) -> (Vec<String>, Vec<St
                 current_provider = None;
             }
         }
-        if in_providers && (indent <= providers_indent || trimmed.starts_with("- id:")) {
+        if let Some((m_indent, _)) = &in_provider_models {
+            if indent <= *m_indent {
+                in_provider_models = None;
+                models_entry_indent = None;
+            }
+        }
+        if in_providers && indent <= providers_indent {
             in_providers = false;
             provider_entry_indent = None;
+            active_providers_entry = None;
+            in_provider_models = None;
+            models_entry_indent = None;
         }
-        if trimmed == "providers:" || trimmed.starts_with("providers:") {
+        if trimmed == "providers:" {
             in_providers = true;
             providers_indent = indent;
             provider_entry_indent = None;
+            active_providers_entry = None;
+            in_provider_models = None;
+            models_entry_indent = None;
             current_provider = None;
             continue;
         }
@@ -689,7 +792,13 @@ pub(crate) fn parse_dsh_yaml_providers_models(raw: &str) -> (Vec<String>, Vec<St
         if in_providers {
             let entry_indent = *provider_entry_indent.get_or_insert(indent);
             if indent == entry_indent {
-                let candidate = if let Some((k, _)) = split_yaml_kv(kv_source) {
+                active_providers_entry = None;
+                in_provider_models = None;
+                models_entry_indent = None;
+                let candidate = if is_list_item {
+                    split_yaml_kv(kv_source)
+                        .and_then(|(k, v)| matches!(k, "id" | "name" | "provider").then_some(v))
+                } else if let Some((k, _)) = split_yaml_kv(kv_source) {
                     Some(k)
                 } else if trimmed.ends_with(':') {
                     Some(
@@ -704,16 +813,70 @@ pub(crate) fn parse_dsh_yaml_providers_models(raw: &str) -> (Vec<String>, Vec<St
                     None
                 };
                 if let Some(name) = candidate {
-                    if !name.is_empty()
-                        && !is_secret_key(name)
-                        && !matches!(
-                            name,
-                            "config" | "models" | "fork" | "spawn" | "disabled" | "name"
-                        )
-                    {
+                    if !name.is_empty() && !is_secret_key(name) && !is_dsh_non_provider_key(name) {
                         let normalized = normalize_dsh_provider(name);
-                        if !normalized.is_empty() {
-                            providers.insert(normalized);
+                        if !normalized.is_empty() && !is_dsh_non_provider_key(&normalized) {
+                            providers.insert(normalized.clone());
+                            active_providers_entry = Some(normalized);
+                        }
+                    }
+                }
+            } else if indent > entry_indent {
+                if trimmed == "models:" {
+                    if let Some(prov) = &active_providers_entry {
+                        in_provider_models = Some((indent, prov.clone()));
+                        models_entry_indent = None;
+                        continue;
+                    }
+                } else if let Some((_, prov)) = &in_provider_models {
+                    if let Some((k, v)) = split_yaml_kv(kv_source) {
+                        if matches!(k, "id" | "model" | "name") && !is_secret_key(v) {
+                            let model = if v.contains('/') {
+                                normalize_dsh_model(v)
+                            } else {
+                                normalize_dsh_model(&format!("{prov}/{v}"))
+                            };
+                            if !model.is_empty() {
+                                models.insert(model);
+                            }
+                        }
+                    } else if is_list_item {
+                        let raw_item = kv_source.trim().trim_matches('"').trim_matches('\'').trim();
+                        if !raw_item.is_empty()
+                            && !raw_item.contains(':')
+                            && !is_secret_key(raw_item)
+                        {
+                            let model = if raw_item.contains('/') {
+                                normalize_dsh_model(raw_item)
+                            } else {
+                                normalize_dsh_model(&format!("{prov}/{raw_item}"))
+                            };
+                            if !model.is_empty() {
+                                models.insert(model);
+                            }
+                        }
+                    } else if trimmed.ends_with(':') {
+                        let m_entry = *models_entry_indent.get_or_insert(indent);
+                        if indent == m_entry {
+                            let m_key = trimmed
+                                .trim_end_matches(':')
+                                .trim()
+                                .trim_matches('"')
+                                .trim_matches('\'')
+                                .trim();
+                            if !m_key.is_empty()
+                                && !is_secret_key(m_key)
+                                && !is_dsh_non_provider_key(m_key)
+                            {
+                                let model = if m_key.contains('/') {
+                                    normalize_dsh_model(m_key)
+                                } else {
+                                    normalize_dsh_model(&format!("{prov}/{m_key}"))
+                                };
+                                if !model.is_empty() {
+                                    models.insert(model);
+                                }
+                            }
                         }
                     }
                 }
@@ -722,9 +885,11 @@ pub(crate) fn parse_dsh_yaml_providers_models(raw: &str) -> (Vec<String>, Vec<St
         if let Some((k, v)) = split_yaml_kv(kv_source) {
             if k == "provider" && !is_secret_key(v) {
                 let normalized = normalize_dsh_provider(v);
-                if !normalized.is_empty() {
+                if !normalized.is_empty() && !is_dsh_non_provider_key(&normalized) {
                     providers.insert(normalized.clone());
                     current_provider = Some((key_indent, normalized));
+                } else {
+                    current_provider = None;
                 }
             } else if k == "model" && !is_secret_key(v) {
                 let model = if v.contains('/') {
@@ -1766,8 +1931,45 @@ pub(crate) fn find_executable(name: &str, extra_paths: &[PathBuf]) -> Option<Pat
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_running_in_wsl() -> bool {
+    static IS_WSL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_WSL.get_or_init(|| {
+        if std::env::var_os("WSL_DISTRO_NAME").is_some() {
+            return true;
+        }
+        fs::read_to_string("/proc/version")
+            .map(|v| {
+                let lower = v.to_ascii_lowercase();
+                lower.contains("microsoft") || lower.contains("wsl")
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Returns true for WSL Windows drive-mount interop paths like `/mnt/c/...`
+/// or `/mnt/d` (single ASCII drive letter under `/mnt/`), while preserving
+/// non-drive mounts like `/mnt/wsl/...` or `/mnt/data/...`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_wsl_windows_mount_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let Some(rest) = raw.strip_prefix("/mnt/") else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    let Some(drive) = chars.next() else {
+        return false;
+    };
+    if !drive.is_ascii_alphabetic() {
+        return false;
+    }
+    matches!(chars.next(), None | Some('/'))
+}
+
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
+    #[cfg(target_os = "linux")]
+    let skip_wsl_mounts = is_running_in_wsl();
     #[cfg(windows)]
     let exts: Vec<String> = {
         let pathext =
@@ -1790,6 +1992,10 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 
     for dir in std::env::split_paths(&path_var) {
         if dir.as_os_str().is_empty() {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if skip_wsl_mounts && is_wsl_windows_mount_path(&dir) {
             continue;
         }
         #[cfg(windows)]
@@ -2088,5 +2294,60 @@ agents:
         assert!(opencode.args_template.is_empty());
         assert!(opencode.providers.is_empty());
         assert!(opencode.discovered_models.is_empty());
+    }
+
+    #[test]
+    fn parse_dsh_yaml_filters_fork_spawn_and_picks_up_cordis_models() {
+        let yaml = r#"
+plugins:
+  subagent:
+    providers:
+      fork:
+        enabled: true
+      spawn:
+        enabled: true
+    workers:
+      - name: child
+        provider: fork
+      - name: runner
+        provider: spawn
+  model:
+    providers:
+      deepseek-official:
+        models:
+          - id: deepseek-chat
+      openrouter:
+        models:
+          - id: anthropic/claude-3.7-sonnet
+"#;
+        let (providers, models) = parse_dsh_yaml_providers_models(yaml);
+        assert_eq!(
+            providers,
+            vec!["deepseek".to_string(), "openrouter".to_string()]
+        );
+        assert_eq!(
+            models,
+            vec![
+                "anthropic/claude-3.7-sonnet".to_string(),
+                "deepseek-chat".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn wsl_windows_mount_path_filter_matches_only_drive_mounts() {
+        assert!(is_wsl_windows_mount_path(Path::new(
+            "/mnt/c/Users/me/AppData/Roaming/npm"
+        )));
+        assert!(is_wsl_windows_mount_path(Path::new("/mnt/D/Programs/bin")));
+        assert!(is_wsl_windows_mount_path(Path::new("/mnt/c")));
+        assert!(is_wsl_windows_mount_path(Path::new("/mnt/c/")));
+
+        assert!(!is_wsl_windows_mount_path(Path::new("/mnt/wsl/bin")));
+        assert!(!is_wsl_windows_mount_path(Path::new("/mnt/wslg/bin")));
+        assert!(!is_wsl_windows_mount_path(Path::new("/mnt/data/bin")));
+        assert!(!is_wsl_windows_mount_path(Path::new("/mnt/1/bin")));
+        assert!(!is_wsl_windows_mount_path(Path::new("/mnt/")));
+        assert!(!is_wsl_windows_mount_path(Path::new("/usr/local/bin")));
     }
 }

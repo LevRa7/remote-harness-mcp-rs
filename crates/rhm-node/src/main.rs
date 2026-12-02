@@ -654,7 +654,56 @@ mod tests {
         assert_eq!(endpoint.command, Some(Commands::Endpoint { json: false }));
 
         let tui = Cli::try_parse_from(["rhm", "tui"]).expect("parse tui");
-        assert_eq!(tui.command, Some(Commands::Tui));
+        assert_eq!(tui.command, Some(Commands::Tui { lang: None }));
+
+        let tui_ru =
+            Cli::try_parse_from(["rhm", "tui", "--lang", "ru"]).expect("parse tui --lang ru");
+        assert_eq!(
+            tui_ru.command,
+            Some(Commands::Tui {
+                lang: Some(rhm_node::cli_control::LangArg::Ru)
+            })
+        );
+
+        let tui_en =
+            Cli::try_parse_from(["rhm", "tui", "--lang", "en"]).expect("parse tui --lang en");
+        assert_eq!(
+            tui_en.command,
+            Some(Commands::Tui {
+                lang: Some(rhm_node::cli_control::LangArg::En)
+            })
+        );
+
+        let orch_enable = Cli::try_parse_from(["rhm", "orchestrator", "enable"])
+            .expect("parse orchestrator enable");
+        assert_eq!(
+            orch_enable.command,
+            Some(Commands::Orchestrator {
+                action: rhm_node::cli_control::OrchestratorAction::On
+            })
+        );
+
+        let orch_disable = Cli::try_parse_from(["rhm", "orchestrator", "disable"])
+            .expect("parse orchestrator disable");
+        assert_eq!(
+            orch_disable.command,
+            Some(Commands::Orchestrator {
+                action: rhm_node::cli_control::OrchestratorAction::Off
+            })
+        );
+
+        let orch_harness =
+            Cli::try_parse_from(["rhm", "orchestrator", "harness", "opencode", "on"])
+                .expect("parse orchestrator harness opencode on");
+        assert_eq!(
+            orch_harness.command,
+            Some(Commands::Orchestrator {
+                action: rhm_node::cli_control::OrchestratorAction::Harness {
+                    id: "opencode".to_string(),
+                    state: ToggleArg::On,
+                }
+            })
+        );
 
         let start = Cli::try_parse_from(["rhm", "start", "--port", "18100", "--cloudflare"])
             .expect("start");

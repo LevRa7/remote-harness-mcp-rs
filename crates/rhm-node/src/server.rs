@@ -363,7 +363,7 @@ pub async fn start_node(
         None
     } else if explicit_token.is_some() {
         explicit_token
-    } else if funnel || cloudflare {
+    } else if !token_file.as_os_str().is_empty() {
         Some(load_or_create_token(&token_file)?)
     } else {
         None
@@ -2019,6 +2019,11 @@ async fn handle_local_orchestrator_control(
         .to_ascii_lowercase();
 
     match op.as_str() {
+        "get" => {
+            let snap = rhm_core::orchestrator::snapshot();
+            serde_json::to_value(&snap)
+                .map_err(|err| format!("failed to serialize orchestrator snapshot: {err}"))
+        }
         "status" => {
             let policy = lock_policy(&state.policy).clone();
             rhm_core::orchestrator::tool_orchestrator_status(&policy, &json!({}))
@@ -2040,26 +2045,90 @@ async fn handle_local_orchestrator_control(
                 "snapshot": snap,
             }))
         }
-        "set_settings" | "set_max_parallel" | "parallel" => {
-            let max_parallel = args
+        "set_settings" | "update_settings" | "set_max_parallel" | "parallel" => {
+            let max_parallel = match args
                 .get("max_parallel_runs")
                 .or_else(|| args.get("max_parallel"))
-                .and_then(Value::as_u64)
-                .ok_or_else(|| "missing positive integer 'max_parallel_runs' field".to_string())?;
-            if max_parallel == 0 {
-                return Err("'max_parallel_runs' must be at least 1".to_string());
+            {
+                None => None,
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| {
+                        "missing positive integer 'max_parallel_runs' field".to_string()
+                    })?;
+                    if n == 0 {
+                        return Err("'max_parallel_runs' must be at least 1".to_string());
+                    }
+                    let n = usize::try_from(n)
+                        .map_err(|_| "'max_parallel_runs' is out of range".to_string())?;
+                    Some(n)
+                }
+            };
+            let default_timeout_sec = match args.get("default_timeout_sec") {
+                None => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| {
+                    "'default_timeout_sec' must be a non-negative integer".to_string()
+                })?),
+            };
+            let custom_instructions = match args.get("custom_instructions") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => Some(Some(
+                    v.as_str()
+                        .ok_or_else(|| "'custom_instructions' must be a string or null".to_string())?
+                        .to_string(),
+                )),
+            };
+            if max_parallel.is_none()
+                && default_timeout_sec.is_none()
+                && custom_instructions.is_none()
+            {
+                return Err(
+                    "missing settings field: provide 'max_parallel_runs', 'default_timeout_sec', or 'custom_instructions'"
+                        .to_string(),
+                );
             }
-            let n = usize::try_from(max_parallel)
-                .map_err(|_| "'max_parallel_runs' is out of range".to_string())?;
-            let snap = rhm_core::orchestrator::update_settings(Some(n), None, None)?;
+            let snap = rhm_core::orchestrator::update_settings(
+                max_parallel,
+                default_timeout_sec,
+                custom_instructions,
+            )?;
             state.notify_tools_list_changed();
             Ok(json!({
                 "max_parallel_runs": snap.max_parallel_runs,
+                "default_timeout_sec": snap.default_timeout_sec,
                 "state_revision": snap.state_revision,
                 "message": format!(
-                    "Orchestrator max_parallel_runs set to {}",
-                    snap.max_parallel_runs
+                    "Orchestrator settings updated (max_parallel_runs={}, default_timeout_sec={})",
+                    snap.max_parallel_runs, snap.default_timeout_sec
                 ),
+                "snapshot": snap,
+            }))
+        }
+        "update_harness" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty 'id' field".to_string())?;
+            let mut patch: rhm_core::orchestrator::HarnessUpdate =
+                serde_json::from_value(args.clone())
+                    .map_err(|err| format!("invalid harness update fields: {err}"))?;
+            if matches!(args.get("default_model"), Some(Value::Null)) {
+                patch.default_model = Some(None);
+            }
+            let snap = rhm_core::orchestrator::update_harness(id, patch)?;
+            state.notify_tools_list_changed();
+            let updated = snap.cli_harnesses.iter().find(|h| h.id == id);
+            let status_label = updated
+                .map(|h| if h.enabled { "enabled" } else { "disabled" })
+                .unwrap_or("updated");
+            Ok(json!({
+                "id": id,
+                "enabled": updated.map(|h| h.enabled),
+                "harness": updated,
+                "state_revision": snap.state_revision,
+                "message": format!("Orchestrator harness '{id}' {status_label}"),
                 "snapshot": snap,
             }))
         }
@@ -2086,7 +2155,7 @@ async fn handle_local_orchestrator_control(
                 "api_endpoints": snap.api_endpoints,
             }))
         }
-        "tasks" => {
+        "tasks" | "list_runs" => {
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
@@ -2119,7 +2188,7 @@ async fn handle_local_orchestrator_control(
             }))
         }
         other => Err(format!(
-            "unknown orchestrator op '{other}'; expected status, set_enabled, set_settings, scan, list, tasks, or cancel"
+            "unknown orchestrator op '{other}'; expected get, status, set_enabled, set_settings, update_settings, update_harness, scan, list, tasks, list_runs, or cancel"
         )),
     }
 }
@@ -3397,5 +3466,109 @@ mod tests {
             }
             other => panic!("expected ToolCall second, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn start_node_enforces_token_file_auth_on_loopback_unless_no_auth() {
+        let dir = TestDir::new();
+        let token_path = dir.path().join("loopback.mcp_token");
+
+        let config = NodeConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            no_auth: false,
+            funnel: false,
+            cloudflare: false,
+            token: None,
+            token_file: token_path.clone(),
+            ..NodeConfig::default()
+        };
+        let handle = start_node(config, None)
+            .await
+            .expect("start loopback node with token_file");
+        assert_eq!(handle.auth_mode(), "bearer");
+        let token = handle
+            .bearer_token()
+            .expect("bearer token created from token_file")
+            .to_string();
+        assert!(!token.is_empty());
+        assert_eq!(
+            fs::read_to_string(&token_path)
+                .expect("read token_file")
+                .trim(),
+            token
+        );
+
+        let addr = handle.local_addr();
+        let client = reqwest::Client::new();
+        let mcp_url = format!("http://{addr}/mcp");
+        let ping = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "ping"
+        });
+
+        let unauth = client
+            .post(&mcp_url)
+            .json(&ping)
+            .send()
+            .await
+            .expect("unauthenticated POST /mcp");
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let authed = client
+            .post(&mcp_url)
+            .bearer_auth(&token)
+            .json(&ping)
+            .send()
+            .await
+            .expect("authenticated POST /mcp");
+        assert_eq!(authed.status(), StatusCode::OK);
+
+        handle.shutdown().await.expect("shutdown loopback node");
+    }
+
+    #[tokio::test]
+    async fn local_orchestrator_control_supports_get_list_runs_and_update_harness_validation() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+
+        let snap = handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "get" }),
+        )
+        .await
+        .expect("op=get succeeds");
+        assert!(snap.get("enabled").and_then(Value::as_bool).is_some());
+        assert!(snap
+            .get("cli_harnesses")
+            .and_then(Value::as_array)
+            .is_some());
+        assert!(snap
+            .get("api_endpoints")
+            .and_then(Value::as_array)
+            .is_some());
+
+        let runs = handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "list_runs" }),
+        )
+        .await
+        .expect("op=list_runs succeeds");
+        assert!(runs.get("runs").and_then(Value::as_array).is_some());
+        assert!(runs.get("count").and_then(Value::as_u64).is_some());
+
+        let missing_id = handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "update_harness", "enabled": true }),
+        )
+        .await;
+        assert!(missing_id.is_err());
+
+        let empty_settings = handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "update_settings" }),
+        )
+        .await;
+        assert!(empty_settings.is_err());
     }
 }

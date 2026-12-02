@@ -61,7 +61,11 @@ pub enum Commands {
         json: bool,
     },
     /// Open the interactive console TUI attached to the running local node.
-    Tui,
+    Tui {
+        /// UI language override (`en` or `ru`).
+        #[arg(long, value_enum)]
+        lang: Option<LangArg>,
+    },
     /// Manage Orchestrator Mode on the running local node.
     Orchestrator {
         #[command(subcommand)]
@@ -81,9 +85,19 @@ pub enum OrchestratorAction {
         json: bool,
     },
     /// Enable Orchestrator Mode on the running local node.
+    #[command(alias = "enable")]
     On,
     /// Disable Orchestrator Mode on the running local node.
+    #[command(alias = "disable")]
     Off,
+    /// Enable or disable a specific CLI harness by ID.
+    Harness {
+        /// Harness ID (e.g. `opencode`, `codex`, `claude`).
+        id: String,
+        /// Desired harness state (`on`/`off`, `enable`/`disable`, `true`/`false`).
+        #[arg(value_enum)]
+        state: ToggleArg,
+    },
     /// Scan for installed CLI harnesses on the local node.
     Scan {
         /// Output machine-readable JSON instead of human-readable text.
@@ -155,15 +169,32 @@ impl IsolationArg {
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum ToggleArg {
-    #[value(name = "on")]
+    #[value(name = "on", aliases = ["enable", "true"])]
     On,
-    #[value(name = "off")]
+    #[value(name = "off", aliases = ["disable", "false"])]
     Off,
 }
 
 impl ToggleArg {
     pub fn is_enabled(self) -> bool {
         matches!(self, Self::On)
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum LangArg {
+    #[value(name = "en")]
+    En,
+    #[value(name = "ru")]
+    Ru,
+}
+
+impl LangArg {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Ru => "ru",
+        }
     }
 }
 
@@ -432,7 +463,12 @@ pub async fn run_control_command(cmd: &Commands, target: &ControlTarget) -> Resu
             print_endpoint(target, *json)?;
             Ok(())
         }
-        Commands::Tui => crate::tui::run_tui(target).await,
+        Commands::Tui { lang } => {
+            if let Some(lang) = lang {
+                std::env::set_var("RHM_LANG", lang.as_str());
+            }
+            crate::tui::run_tui(target).await
+        }
         Commands::Orchestrator { action } => run_orchestrator_command(action, target).await,
         Commands::Start => {
             bail!("`rhm start` must be handled by the server entrypoint")
@@ -510,6 +546,20 @@ async fn run_orchestrator_command(
                     "action": "orchestrator",
                     "op": "set_enabled",
                     "enabled": false,
+                }),
+            )
+            .await?;
+            print_control_result(&result);
+            Ok(())
+        }
+        OrchestratorAction::Harness { id, state } => {
+            let result = call_node_control(
+                target,
+                json!({
+                    "action": "orchestrator",
+                    "op": "update_harness",
+                    "id": id,
+                    "enabled": state.is_enabled(),
                 }),
             )
             .await?;
@@ -1054,7 +1104,57 @@ mod tests {
                 OrchestratorAction::Status { json: true },
             ),
             (vec!["rhm", "orchestrator", "on"], OrchestratorAction::On),
+            (
+                vec!["rhm", "orchestrator", "enable"],
+                OrchestratorAction::On,
+            ),
             (vec!["rhm", "orchestrator", "off"], OrchestratorAction::Off),
+            (
+                vec!["rhm", "orchestrator", "disable"],
+                OrchestratorAction::Off,
+            ),
+            (
+                vec!["rhm", "orchestrator", "harness", "opencode", "on"],
+                OrchestratorAction::Harness {
+                    id: "opencode".to_string(),
+                    state: ToggleArg::On,
+                },
+            ),
+            (
+                vec!["rhm", "orchestrator", "harness", "opencode", "enable"],
+                OrchestratorAction::Harness {
+                    id: "opencode".to_string(),
+                    state: ToggleArg::On,
+                },
+            ),
+            (
+                vec!["rhm", "orchestrator", "harness", "opencode", "true"],
+                OrchestratorAction::Harness {
+                    id: "opencode".to_string(),
+                    state: ToggleArg::On,
+                },
+            ),
+            (
+                vec!["rhm", "orchestrator", "harness", "opencode", "off"],
+                OrchestratorAction::Harness {
+                    id: "opencode".to_string(),
+                    state: ToggleArg::Off,
+                },
+            ),
+            (
+                vec!["rhm", "orchestrator", "harness", "opencode", "disable"],
+                OrchestratorAction::Harness {
+                    id: "opencode".to_string(),
+                    state: ToggleArg::Off,
+                },
+            ),
+            (
+                vec!["rhm", "orchestrator", "harness", "opencode", "false"],
+                OrchestratorAction::Harness {
+                    id: "opencode".to_string(),
+                    state: ToggleArg::Off,
+                },
+            ),
             (
                 vec!["rhm", "orchestrator", "scan"],
                 OrchestratorAction::Scan { json: false },
@@ -1100,5 +1200,26 @@ mod tests {
                 "mismatch for {argv:?}"
             );
         }
+
+        let tui_default = TestCli::try_parse_from(["rhm", "tui"]).expect("parse tui");
+        assert_eq!(tui_default.cmd, Commands::Tui { lang: None });
+
+        let tui_ru =
+            TestCli::try_parse_from(["rhm", "tui", "--lang", "ru"]).expect("parse tui --lang ru");
+        assert_eq!(
+            tui_ru.cmd,
+            Commands::Tui {
+                lang: Some(LangArg::Ru)
+            }
+        );
+
+        let tui_en =
+            TestCli::try_parse_from(["rhm", "tui", "--lang", "en"]).expect("parse tui --lang en");
+        assert_eq!(
+            tui_en.cmd,
+            Commands::Tui {
+                lang: Some(LangArg::En)
+            }
+        );
     }
 }
