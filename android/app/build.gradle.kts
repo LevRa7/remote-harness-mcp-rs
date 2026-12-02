@@ -20,6 +20,18 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val sharedDebugKeystore = file("debug.keystore")
+            if (sharedDebugKeystore.exists()) {
+                storeFile = sharedDebugKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true

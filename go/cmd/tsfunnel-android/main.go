@@ -239,11 +239,61 @@ func main() {
 	}()
 
 	// ListenFunnel internally brings tsnet Up, waits for login if needed,
-	// provisions TLS certs, and enables Tailscale Funnel on :443.
-	ln, err := s.ListenFunnel("tcp", ":443")
-	if err != nil {
-		close(stopPoll)
+	// and enables Tailscale Funnel on :443. On brand-new Tailscale accounts
+	// HTTPS Certificates and/or Funnel are disabled by default — instead of
+	// aborting with a red error, guide the user straight to the Tailscale
+	// admin page and keep polling until they click Enable.
+	var ln net.Listener
+	lastActionURL := ""
+	for {
+		var err error
+		ln, err = s.ListenFunnel("tcp", ":443")
+		if err == nil {
+			break
+		}
 		errMsg := err.Error()
+		lower := strings.ToLower(errMsg)
+		fmt.Fprintf(os.Stderr, "[tsnet] ListenFunnel error: %s\n", errMsg)
+
+		isHTTPSMissing := strings.Contains(lower, "https must be enabled") ||
+			strings.Contains(lower, "tailscale.com/s/https") ||
+			strings.Contains(lower, "https is not enabled")
+		isFunnelMissing := strings.Contains(lower, "funnel not available") ||
+			strings.Contains(lower, "funnel is not enabled") ||
+			strings.Contains(lower, "node does not have the funnel") ||
+			strings.Contains(lower, "enable funnel")
+
+		if isHTTPSMissing || isFunnelMissing {
+			actionURL := strings.TrimRight(urlRe.FindString(errMsg), ".,;)")
+			if isHTTPSMissing {
+				emit("state", "NeedsHTTPS")
+				if actionURL == "" {
+					actionURL = "https://login.tailscale.com/admin/dns"
+				}
+			} else {
+				emit("state", "NeedsFunnel")
+				if actionURL == "" {
+					if lc, lcErr := s.LocalClient(); lcErr == nil {
+						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						if st, stErr := lc.StatusWithoutPeers(ctx); stErr == nil && st.Self != nil && st.Self.ID != "" {
+							actionURL = "https://login.tailscale.com/f/funnel?node=" + string(st.Self.ID)
+						}
+						cancel()
+					}
+				}
+				if actionURL == "" {
+					actionURL = "https://login.tailscale.com/admin/acls"
+				}
+			}
+			if actionURL != "" && actionURL != lastActionURL {
+				lastActionURL = actionURL
+				emit("auth_url", actionURL)
+			}
+			time.Sleep(3 * time.Second)
+			continue
+		}
+
+		close(stopPoll)
 		if u := urlRe.FindString(errMsg); u != "" {
 			emit("auth_url", strings.TrimRight(u, ".,;)"))
 		}

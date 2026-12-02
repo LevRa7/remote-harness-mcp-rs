@@ -379,6 +379,38 @@ object RhmEngineBridge {
         }
     }
 
+    fun resetTailscaleAccount(context: Context, onCleared: (() -> Unit)? = null) {
+        val appContext = context.applicationContext ?: context
+        appendLog("INFO", "Resetting Tailscale account state...")
+        _state.update {
+            it.copy(
+                status = NodeStatus.STOPPED,
+                localUrl = null,
+                publicUrl = null,
+                mcpEndpoint = null,
+                tailscaleAuthUrl = null,
+                tailscaleState = null,
+                lastError = null,
+            )
+        }
+        engineScope.launch {
+            try {
+                if (runtime?.isRunning() == true) {
+                    runtime?.stop()
+                }
+                val stateDir = File(appContext.filesDir, "tsnet-state")
+                if (stateDir.exists()) {
+                    stateDir.deleteRecursively()
+                }
+                stateDir.mkdirs()
+                appendLog("INFO", "Tailscale account cleared — ready to sign in with a new account")
+                onCleared?.invoke()
+            } catch (error: Throwable) {
+                appendLog("WARN", "Failed to clear Tailscale state: ${error.message}")
+            }
+        }
+    }
+
     fun stop() {
         val currentStatus = _state.value.status
         if (currentStatus == NodeStatus.STOPPED && runtime?.isRunning() != true) return

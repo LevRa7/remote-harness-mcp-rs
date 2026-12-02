@@ -48,6 +48,7 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.QrCode2
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material.icons.outlined.SwitchAccount
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -277,6 +278,8 @@ private fun DashboardScreen(
                                 NodeStatus.STARTING -> if (state.tunnelMode == TunnelMode.TAILSCALE) {
                                     when (state.tailscaleState) {
                                         "NeedsLogin" -> "Tailscale Login..."
+                                        "NeedsHTTPS" -> "Enable HTTPS in Tailscale..."
+                                        "NeedsFunnel" -> "Enable Funnel in Tailscale..."
                                         null, "" -> "Starting Tailscale..."
                                         else -> "Tailscale: ${state.tailscaleState}"
                                     }
@@ -326,13 +329,32 @@ private fun DashboardScreen(
                 }
 
                 AnimatedVisibility(visible = state.tailscaleAuthUrl != null) {
-                    FilledTonalButton(
-                        onClick = { state.tailscaleAuthUrl?.let(onOpenAuthUrl) },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Outlined.OpenInBrowser, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("Approve Tailscale Login")
+                    val actionLabel = when (state.tailscaleState) {
+                        "NeedsHTTPS" -> "Enable HTTPS in Tailscale"
+                        "NeedsFunnel" -> "Enable Funnel in Tailscale"
+                        else -> "Approve Tailscale Login"
+                    }
+                    val actionHint = when (state.tailscaleState) {
+                        "NeedsHTTPS" -> "One-time setup: enable HTTPS Certificates on the DNS page, then return here — connection resumes automatically."
+                        "NeedsFunnel" -> "One-time setup: approve Funnel for this device, then return here — connection resumes automatically."
+                        else -> null
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilledTonalButton(
+                            onClick = { state.tailscaleAuthUrl?.let(onOpenAuthUrl) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Outlined.OpenInBrowser, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(actionLabel)
+                        }
+                        if (actionHint != null) {
+                            Text(
+                                text = actionHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
 
@@ -404,6 +426,20 @@ private fun DashboardScreen(
                     shape = SegmentedButtonDefaults.itemShape(idx, TunnelMode.entries.size),
                     label = { Text(mode.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 )
+            }
+        }
+
+        AnimatedVisibility(visible = state.tunnelMode == TunnelMode.TAILSCALE) {
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            OutlinedButton(
+                onClick = {
+                    RhmEngineBridge.resetTailscaleAccount(ctx) { onStart() }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Outlined.SwitchAccount, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Switch Tailscale Account")
             }
         }
 
