@@ -95,7 +95,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist, package | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/rhm-node.exe" "dist/${{ matrix.asset_name }}"
           Copy-Item "target/${{ matrix.target }}/release/rhm-node.exe" "package/rhm-node.exe"
-          Copy-Item "target/${{ matrix.target }}/release/tsfunnel.dll" "package/tsfunnel.dll"
+          $dll = Get-ChildItem -Path "target" -Filter "tsfunnel.dll" -Recurse | Select-Object -First 1
+          if (-not $dll) { throw "tsfunnel.dll not found under target/" }
+          Copy-Item $dll.FullName "package/tsfunnel.dll"
           Compress-Archive -Path "package/rhm-node.exe", "package/tsfunnel.dll" -DestinationPath "dist/rhm-node-windows-x86_64.zip" -Force
 
       - name: Upload build artifact

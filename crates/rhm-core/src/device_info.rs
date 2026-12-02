@@ -579,6 +579,7 @@ fn windows_battery_present() -> bool {
     false
 }
 
+#[cfg(any(windows, test))]
 fn windows_battery_from_status(
     ac_line_status: u8,
     battery_flag: u8,

@@ -1104,6 +1104,7 @@ fn empty_disk(mount: String) -> Value {
     })
 }
 
+#[cfg(any(windows, test))]
 fn format_utc_offset_minutes(offset_minutes: i32) -> String {
     let sign = if offset_minutes >= 0 { '+' } else { '-' };
     let abs = offset_minutes.unsigned_abs();
