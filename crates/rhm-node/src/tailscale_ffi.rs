@@ -4,9 +4,9 @@
 //! `libtsfunnel.a` archive, and Android `dlopen()`s `libtsfunnel.so` lazily so
 //! the APK can ship the library without linking it at build time.
 
-#[cfg(any(target_os = "android", feature = "tsnet"))]
+#[cfg(all(feature = "tsnet", not(target_os = "android")))]
 use std::ffi::CStr;
-#[cfg(any(target_os = "android", feature = "tsnet"))]
+#[cfg(all(feature = "tsnet", not(target_os = "android")))]
 use std::os::raw::c_char;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -54,7 +54,7 @@ fn emit_event(event: TailscaleEvent) {
 ///
 /// The Go helper only passes NUL-terminated strings and may pass NULL when no
 /// callback was requested.
-#[cfg(any(target_os = "android", feature = "tsnet"))]
+#[cfg(all(feature = "tsnet", not(target_os = "android")))]
 extern "C" fn ts_event_trampoline(kind: *const c_char, value: *const c_char) {
     if kind.is_null() || value.is_null() {
         return;
@@ -95,6 +95,13 @@ pub fn spawn_funnel_ex(
 /// Backwards-compatible entry point without a custom state directory or events.
 pub fn spawn_funnel(hostname: &str, auth_key: &str, mcp_port: u16, auth_token: &str) {
     spawn_funnel_ex(hostname, auth_key, None, mcp_port, auth_token, None);
+}
+
+/// Stop any active Tailscale Funnel helper subprocess (Android) and clear the
+/// event callback.
+pub fn stop_funnel() {
+    set_event_callback(None);
+    imp::stop_funnel();
 }
 
 #[cfg(all(feature = "tsnet", target_os = "windows"))]
@@ -234,6 +241,8 @@ mod imp {
             );
         });
     }
+
+    pub fn stop_funnel() {}
 }
 
 #[cfg(all(
@@ -287,33 +296,33 @@ mod imp {
             );
         });
     }
+
+    pub fn stop_funnel() {}
 }
 
 #[cfg(target_os = "android")]
 mod imp {
-    use std::ffi::{c_void, CString};
-    use std::os::raw::{c_char, c_int};
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
 
     use super::{emit_event, TailscaleEvent, TailscaleEventCallback};
 
-    /// `RTLD_NOW` from `<dlfcn.h>` (bionic value on Android).
-    const RTLD_NOW: c_int = 2;
+    static ACTIVE_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 
-    type EventCb = Option<extern "C" fn(*const c_char, *const c_char)>;
+    fn child_slot() -> &'static Mutex<Option<Child>> {
+        ACTIVE_CHILD.get_or_init(|| Mutex::new(None))
+    }
 
-    type StartFunnelExFn = unsafe extern "C" fn(
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        i32,
-        *const c_char,
-        EventCb,
-    );
-
-    extern "C" {
-        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    pub fn stop_funnel() {
+        let mut slot = child_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(mut child) = slot.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     pub fn spawn_funnel_ex(
@@ -322,47 +331,135 @@ mod imp {
         state_dir: Option<&str>,
         mcp_port: u16,
         auth_token: &str,
-        on_event: Option<TailscaleEventCallback>,
+        _on_event: Option<TailscaleEventCallback>,
     ) {
-        let c_hostname = CString::new(hostname).expect("Failed to create CString for hostname");
-        let c_auth_key = CString::new(auth_key).expect("Failed to create CString for auth_key");
-        let c_state_dir = CString::new(state_dir.unwrap_or_default())
-            .expect("Failed to create CString for state_dir");
-        let c_auth_token =
-            CString::new(auth_token).expect("Failed to create CString for auth_token");
-        let event_cb: Option<extern "C" fn(*const c_char, *const c_char)> =
-            on_event.as_ref().map(|_| super::ts_event_trampoline as _);
+        stop_funnel();
 
-        thread::spawn(move || unsafe {
-            let handle = dlopen(b"libtsfunnel.so\0".as_ptr() as *const c_char, RTLD_NOW);
-            if handle.is_null() {
-                let message = "failed to dlopen libtsfunnel.so".to_string();
-                eprintln!("[tsnet] {message}");
-                emit_event(TailscaleEvent::Error(message));
-                return;
-            }
-
-            let symbol = dlsym(
-                handle,
-                b"StartTailscaleFunnelEx\0".as_ptr() as *const c_char,
-            );
-            if symbol.is_null() {
+        let bin_path = match std::env::var("RHM_TSFUNNEL_BIN") {
+            Ok(path) if !path.trim().is_empty() => path,
+            _ => {
                 let message =
-                    "StartTailscaleFunnelEx symbol not found in libtsfunnel.so".to_string();
+                    "RHM_TSFUNNEL_BIN is not set; cannot launch libtsfunnel.so".to_string();
                 eprintln!("[tsnet] {message}");
                 emit_event(TailscaleEvent::Error(message));
                 return;
             }
+        };
 
-            let func: StartFunnelExFn = std::mem::transmute(symbol);
-            func(
-                c_hostname.as_ptr(),
-                c_auth_key.as_ptr(),
-                c_state_dir.as_ptr(),
-                mcp_port as i32,
-                c_auth_token.as_ptr(),
-                event_cb,
-            );
+        let hostname = hostname.to_string();
+        let auth_key = auth_key.to_string();
+        let state_dir = state_dir.unwrap_or("./.tsnet-state").to_string();
+        let auth_token = auth_token.to_string();
+
+        thread::spawn(move || {
+            let mut cmd = Command::new(&bin_path);
+            cmd.arg("--hostname")
+                .arg(&hostname)
+                .arg("--state-dir")
+                .arg(&state_dir)
+                .arg("--port")
+                .arg(mcp_port.to_string())
+                .env("RHM_TS_TOKEN", &auth_token)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if !auth_key.is_empty() {
+                cmd.arg("--auth-key").arg(&auth_key);
+            }
+
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(error) => {
+                    let message = format!("failed to launch {bin_path}: {error}");
+                    eprintln!("[tsnet] {message}");
+                    emit_event(TailscaleEvent::Error(message));
+                    return;
+                }
+            };
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let child_pid = child.id();
+
+            {
+                let mut slot = child_slot()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *slot = Some(child);
+            }
+
+            let last_stderr = Arc::new(Mutex::new(String::new()));
+            let stderr_capture = Arc::clone(&last_stderr);
+            let stderr_thread = thread::spawn(move || {
+                if let Some(stderr) = stderr {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        eprintln!("[tsnet-proc] {line}");
+                        let mut guard = stderr_capture
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *guard = line;
+                    }
+                }
+            });
+
+            let mut emitted_error = false;
+            if let Some(stdout) = stdout {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                        let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        let value = val
+                            .get("value")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        match kind {
+                            "state" => emit_event(TailscaleEvent::State(value)),
+                            "auth_url" => emit_event(TailscaleEvent::AuthUrl(value)),
+                            "funnel_ready" => emit_event(TailscaleEvent::FunnelReady(value)),
+                            "error" => {
+                                emitted_error = true;
+                                emit_event(TailscaleEvent::Error(value));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            let _ = stderr_thread.join();
+
+            // Reap the child only if it is still the active child (not killed by stop_funnel).
+            let exit_status = {
+                let mut slot = child_slot()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if slot.as_ref().is_some_and(|c| c.id() == child_pid) {
+                    slot.take().and_then(|mut c| c.wait().ok())
+                } else {
+                    None
+                }
+            };
+
+            if let Some(status) = exit_status {
+                if !status.success() && !emitted_error {
+                    let detail = last_stderr
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    let message = if detail.is_empty() {
+                        format!("Tailscale helper exited unexpectedly ({status})")
+                    } else {
+                        format!("Tailscale helper exited ({status}): {detail}")
+                    };
+                    emit_event(TailscaleEvent::Error(message));
+                }
+            }
         });
     }
 }
@@ -385,4 +482,6 @@ mod imp {
              `tailscale funnel` externally."
         );
     }
+
+    pub fn stop_funnel() {}
 }

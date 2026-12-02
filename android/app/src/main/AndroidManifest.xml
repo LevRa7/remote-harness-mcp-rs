@@ -36,6 +36,7 @@
 
     <application
         android:allowBackup="false"
+        android:extractNativeLibs="true"
         android:label="Remote Harness MCP"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">

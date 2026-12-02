@@ -1,5 +1,6 @@
 package dev.rhm.node
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -23,9 +24,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openInCustomTab(url: String) {
-        val intent = CustomTabsIntent.Builder()
-            .setShowTitle(true)
-            .build()
-        intent.launchUrl(this, Uri.parse(url))
+        val uri = Uri.parse(url)
+        try {
+            val intent = CustomTabsIntent.Builder()
+                .setShowTitle(true)
+                .build()
+            intent.launchUrl(this, uri)
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, uri))
+            } catch (_: Throwable) {
+                RhmEngineBridge.appendLog("WARN", "No browser available to open: $url")
+            }
+        }
     }
 }

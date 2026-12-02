@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import android.os.Environment
+import android.system.Os
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -279,6 +280,12 @@ object RhmEngineBridge {
         val appContext = context.applicationContext ?: context
         val stateDir = File(appContext.filesDir, "tsnet-state").apply { mkdirs() }
         val tokenFile = File(appContext.filesDir, ".mcp_token")
+        val tsFunnelBin = File(appContext.applicationInfo.nativeLibraryDir, "libtsfunnel.so")
+        try {
+            Os.setenv("RHM_TSFUNNEL_BIN", tsFunnelBin.absolutePath, true)
+        } catch (error: Throwable) {
+            appendLog("WARN", "Failed to set RHM_TSFUNNEL_BIN: ${error.message}")
+        }
         val workspaceDir = Environment.getExternalStorageDirectory()?.absolutePath
             ?: appContext.filesDir.absolutePath
         val isCloudflare = current.tunnelMode == TunnelMode.CLOUDFLARE

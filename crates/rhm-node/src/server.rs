@@ -452,6 +452,10 @@ pub async fn start_node(
             })
             .await;
 
+        if funnel {
+            crate::tailscale_ffi::stop_funnel();
+        }
+
         if let Some(handle) = cloudflare_handle {
             if let Err(error) = handle.shutdown().await {
                 tracing::warn!(%error, "failed to shut down Cloudflare Quick Tunnel");

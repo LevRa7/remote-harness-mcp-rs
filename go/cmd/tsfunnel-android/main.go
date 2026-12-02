@@ -1,0 +1,239 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	_ "tailscale.com/feature/androidbin"
+	"tailscale.com/tsnet"
+)
+
+type eventMsg struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
+
+var (
+	emitMu  sync.Mutex
+	urlRe   = regexp.MustCompile(`https://login\.tailscale\.com/\S+`)
+)
+
+func emit(kind, value string) {
+	emitMu.Lock()
+	defer emitMu.Unlock()
+	enc := json.NewEncoder(os.Stdout)
+	_ = enc.Encode(eventMsg{Kind: kind, Value: value})
+	_ = os.Stdout.Sync()
+}
+
+func sanitizeHostname(raw string) string {
+	raw = strings.TrimSpace(strings.ToLower(raw))
+	if raw == "" {
+		raw = "rhm-android"
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range raw {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		if isAlnum {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+		if b.Len() >= 63 {
+			break
+		}
+	}
+	res := strings.Trim(b.String(), "-")
+	if res == "" {
+		return "rhm-node"
+	}
+	return res
+}
+
+func main() {
+	hostnameFlag := flag.String("hostname", "rhm-android", "Tailscale hostname")
+	authKeyFlag := flag.String("auth-key", "", "Optional Tailscale auth key")
+	stateDirFlag := flag.String("state-dir", "./.tsnet-state", "tsnet state directory")
+	portFlag := flag.Int("port", 18096, "Local MCP server port")
+	flag.Parse()
+
+	goHostname := sanitizeHostname(*hostnameFlag)
+	goAuthKey := strings.TrimSpace(*authKeyFlag)
+	goExpectedToken := strings.TrimSpace(os.Getenv("RHM_TS_TOKEN"))
+	port := *portFlag
+
+	absStateDir, err := filepath.Abs(strings.TrimSpace(*stateDirFlag))
+	if err != nil {
+		absStateDir = *stateDirFlag
+	}
+	if err := os.MkdirAll(absStateDir, 0700); err != nil {
+		emit("error", fmt.Sprintf("failed to create state dir %s: %v", absStateDir, err))
+		os.Exit(1)
+	}
+
+	s := &tsnet.Server{
+		Hostname:  goHostname,
+		AuthKey:   goAuthKey,
+		Ephemeral: false,
+		Dir:       absStateDir,
+		UserLogf: func(format string, args ...any) {
+			msg := fmt.Sprintf(format, args...)
+			fmt.Fprintf(os.Stderr, "[tsnet] %s\n", msg)
+			if u := urlRe.FindString(msg); u != "" {
+				emit("auth_url", strings.TrimRight(u, ".,;)"))
+			}
+		},
+		Logf: func(format string, args ...any) {
+			msg := fmt.Sprintf(format, args...)
+			if strings.Contains(msg, "login.tailscale.com") ||
+				strings.Contains(msg, "AuthURL") ||
+				strings.Contains(msg, "NeedsLogin") ||
+				strings.Contains(msg, "error") ||
+				strings.Contains(msg, "Error") ||
+				strings.Contains(msg, "fail") {
+				fmt.Fprintf(os.Stderr, "[tsnet-debug] %s\n", msg)
+			}
+		},
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sigCh
+		_ = s.Close()
+		os.Exit(0)
+	}()
+	defer s.Close()
+
+	emit("state", "Starting")
+	if err := s.Start(); err != nil {
+		emit("error", err.Error())
+		os.Exit(1)
+	}
+
+	// Poll LocalClient status rapidly so the Tailscale AuthURL opens right away.
+	stopPoll := make(chan struct{})
+	var dnsMu sync.Mutex
+	var resolvedDNS string
+
+	go func() {
+		lc, err := s.LocalClient()
+		if err != nil {
+			emit("error", err.Error())
+			return
+		}
+		lastAuthURL := ""
+		lastState := ""
+		for i := 0; ; i++ {
+			select {
+			case <-stopPoll:
+				return
+			default:
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			st, err := lc.StatusWithoutPeers(ctx)
+			cancel()
+			if err == nil {
+				if st.BackendState != "" && st.BackendState != lastState {
+					lastState = st.BackendState
+					emit("state", st.BackendState)
+				}
+				if st.AuthURL != "" && st.AuthURL != lastAuthURL {
+					lastAuthURL = st.AuthURL
+					emit("auth_url", st.AuthURL)
+				}
+				if st.Self != nil && st.Self.DNSName != "" {
+					dns := strings.TrimSuffix(st.Self.DNSName, ".")
+					dnsMu.Lock()
+					resolvedDNS = dns
+					dnsMu.Unlock()
+				}
+			}
+			if i < 40 {
+				time.Sleep(300 * time.Millisecond)
+			} else {
+				time.Sleep(2 * time.Second)
+			}
+		}
+	}()
+
+	// ListenFunnel internally brings tsnet Up, waits for login if needed,
+	// provisions TLS certs, and enables Tailscale Funnel on :443.
+	ln, err := s.ListenFunnel("tcp", ":443")
+	if err != nil {
+		close(stopPoll)
+		errMsg := err.Error()
+		if u := urlRe.FindString(errMsg); u != "" {
+			emit("auth_url", strings.TrimRight(u, ".,;)"))
+		}
+		emit("error", errMsg)
+		os.Exit(1)
+	}
+
+	// Ensure we know our MagicDNS hostname before reporting funnel_ready.
+	dns := ""
+	dnsMu.Lock()
+	dns = resolvedDNS
+	dnsMu.Unlock()
+	if dns == "" {
+		if lc, lcErr := s.LocalClient(); lcErr == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if st, stErr := lc.StatusWithoutPeers(ctx); stErr == nil && st.Self != nil {
+				dns = strings.TrimSuffix(st.Self.DNSName, ".")
+			}
+			cancel()
+		}
+	}
+	close(stopPoll)
+	if dns != "" {
+		emit("funnel_ready", "https://"+dns)
+	} else {
+		emit("error", "Tailscale Funnel active but DNSName unavailable")
+		os.Exit(1)
+	}
+
+	target := &url.URL{
+		Scheme: "http",
+		Host:   fmt.Sprintf("127.0.0.1:%d", port),
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.FlushInterval = -1
+
+	authMiddleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if goExpectedToken != "" && r.URL.Path != "/health" && r.URL.Path != "/" {
+			authHeader := r.Header.Get("Authorization")
+			expectedHeader := "Bearer " + goExpectedToken
+			queryToken := r.URL.Query().Get("token")
+
+			headerMatch := subtle.ConstantTimeCompare([]byte(authHeader), []byte(expectedHeader)) == 1
+			queryMatch := subtle.ConstantTimeCompare([]byte(queryToken), []byte(goExpectedToken)) == 1
+			if !headerMatch && !queryMatch {
+				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+				return
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	})
+
+	if err := http.Serve(ln, authMiddleware); err != nil {
+		emit("error", err.Error())
+		os.Exit(1)
+	}
+}

@@ -274,7 +274,15 @@ private fun DashboardScreen(
                         Text(
                             text = when (state.status) {
                                 NodeStatus.RUNNING -> "Node Online"
-                                NodeStatus.STARTING -> "Connecting..."
+                                NodeStatus.STARTING -> if (state.tunnelMode == TunnelMode.TAILSCALE) {
+                                    when (state.tailscaleState) {
+                                        "NeedsLogin" -> "Tailscale Login..."
+                                        null, "" -> "Starting Tailscale..."
+                                        else -> "Tailscale: ${state.tailscaleState}"
+                                    }
+                                } else {
+                                    "Connecting..."
+                                }
                                 NodeStatus.ERROR -> "Error"
                                 NodeStatus.STOPPED -> "Node Offline"
                             },
