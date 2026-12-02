@@ -4,6 +4,7 @@ members = [
     "crates/rhm-core",
     "crates/rhm-node",
     "crates/rhm-android",
+    "crates/rhm-installer",
 ]
 
 [workspace.package]

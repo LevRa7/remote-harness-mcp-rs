@@ -1,0 +1,1400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Remote Harness MCP Setup</title>
+<style>
+  :root {
+    --bg: #0E1414;
+    --surface: #141C1C;
+    --surface-variant: #1E2929;
+    --surface-card: rgba(30, 41, 41, 0.60);
+    --primary: #80CBC4;
+    --on-primary: #003733;
+    --primary-container: #00504A;
+    --on-primary-container: #A7F3EB;
+    --secondary: #B1CCC8;
+    --error: #FFB4AB;
+    --error-container: #690005;
+    --on-error-container: #FFDAD6;
+    --green: #22C55E;
+    --amber: #F59E0B;
+    --text: #E4ECEB;
+    --text-muted: #93ABA8;
+    --outline: rgba(177, 204, 200, 0.16);
+    --outline-strong: rgba(128, 203, 196, 0.34);
+    --divider: rgba(177, 204, 200, 0.10);
+    --font-sans: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    --font-mono: 'Cascadia Mono', 'Consolas', 'Courier New', monospace;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  html, body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .app-shell {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    background:
+      radial-gradient(520px 260px at 88% -8%, rgba(0, 80, 74, 0.30), transparent 70%),
+      radial-gradient(420px 220px at 8% 105%, rgba(128, 203, 196, 0.08), transparent 70%),
+      var(--bg);
+    border: 1px solid var(--outline);
+  }
+
+  /* Custom Titlebar */
+  .titlebar {
+    height: 42px;
+    padding: 0 8px 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--divider);
+    background: rgba(20, 28, 28, 0.85);
+    flex-shrink: 0;
+  }
+
+  .titlebar-drag {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1;
+    height: 100%;
+    cursor: default;
+  }
+
+  .status-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 8px rgba(34, 197, 94, 0.45);
+    flex-shrink: 0;
+  }
+
+  .titlebar-title {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--text);
+  }
+
+  .titlebar-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+    letter-spacing: 0.02em;
+  }
+
+  .window-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .win-btn {
+    width: 30px;
+    height: 28px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease;
+  }
+
+  .win-btn:hover {
+    background: var(--surface-variant);
+    color: var(--text);
+  }
+
+  .win-btn.close:hover {
+    background: var(--error-container);
+    color: var(--on-error-container);
+  }
+
+  /* Step Indicator Pill Bar */
+  .stepper-bar {
+    padding: 12px 24px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .step-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 12px 5px 7px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted);
+    background: var(--surface);
+    border: 1px solid var(--divider);
+    transition: all 200ms ease;
+  }
+
+  .step-pill .num {
+    width: 19px;
+    height: 19px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--surface-variant);
+    color: var(--secondary);
+  }
+
+  .step-pill.active {
+    background: var(--primary-container);
+    border-color: var(--outline-strong);
+    color: var(--on-primary-container);
+    font-weight: 600;
+  }
+
+  .step-pill.active .num {
+    background: var(--primary);
+    color: var(--on-primary);
+  }
+
+  .step-pill.done {
+    color: var(--secondary);
+    border-color: rgba(34, 197, 94, 0.25);
+  }
+
+  .step-pill.done .num {
+    background: rgba(34, 197, 94, 0.18);
+    color: var(--green);
+  }
+
+  .step-arrow {
+    color: rgba(177, 204, 200, 0.28);
+    font-size: 11px;
+  }
+
+  /* Main Stage */
+  .stage {
+    flex: 1;
+    position: relative;
+    padding: 6px 24px 12px;
+    overflow: hidden;
+  }
+
+  .screen {
+    position: absolute;
+    inset: 6px 24px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity 220ms cubic-bezier(0.2, 0, 0, 1), transform 220ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .screen.active {
+    opacity: 1;
+    transform: translateY(0);
+    pointer-events: auto;
+  }
+
+  /* Cards matching RhmApp.kt */
+  .hero-card {
+    background: var(--surface-card);
+    border: 1px solid var(--outline);
+    border-radius: 20px;
+    padding: 20px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .hero-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+  }
+
+  .hero-brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .hero-emblem {
+    width: 48px;
+    height: 48px;
+    border-radius: 15px;
+    background: var(--primary-container);
+    border: 1px solid var(--outline-strong);
+    color: var(--on-primary-container);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .hero-title {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: var(--text);
+  }
+
+  .hero-sub {
+    font-size: 12.5px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  .version-pill {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--outline);
+    color: var(--primary);
+    flex-shrink: 0;
+  }
+
+  .existing-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 14px;
+    background: rgba(0, 80, 74, 0.35);
+    border: 1px solid var(--outline-strong);
+  }
+
+  .existing-banner.visible {
+    display: flex;
+  }
+
+  .existing-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .existing-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--on-primary-container);
+  }
+
+  .existing-path {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* 3-Column Feature Grid */
+  .feature-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 11px;
+    flex: 1;
+  }
+
+  .feature-card {
+    background: var(--surface);
+    border: 1px solid var(--divider);
+    border-radius: 16px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .feature-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: var(--surface-variant);
+    color: var(--primary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .feature-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .feature-desc {
+    font-size: 11.8px;
+    color: var(--text-muted);
+    line-height: 1.42;
+  }
+
+  /* Step 2: Destination & Options */
+  .section-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--secondary);
+    letter-spacing: 0.02em;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .no-uac-tag {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--primary);
+  }
+
+  .path-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .path-input {
+    flex: 1;
+    height: 40px;
+    padding: 0 13px;
+    border-radius: 12px;
+    border: 1px solid var(--outline);
+    background: var(--surface);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    outline: none;
+    user-select: text;
+    -webkit-user-select: text;
+    transition: border-color 150ms ease, background 150ms ease;
+  }
+
+  .path-input:focus {
+    border-color: var(--primary);
+    background: #172121;
+  }
+
+  .options-card {
+    background: var(--surface);
+    border: 1px solid var(--outline);
+    border-radius: 16px;
+    padding: 4px 16px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 10px 0;
+    cursor: pointer;
+  }
+
+  .toggle-row + .toggle-row {
+    border-top: 1px solid var(--divider);
+  }
+
+  .toggle-text {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .toggle-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .toggle-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  /* Authentic Material 3 Switch */
+  .m3-switch {
+    position: relative;
+    width: 44px;
+    height: 26px;
+    flex-shrink: 0;
+  }
+
+  .m3-switch input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+    position: absolute;
+  }
+
+  .m3-track {
+    position: absolute;
+    inset: 0;
+    border-radius: 999px;
+    background: var(--surface-variant);
+    border: 2px solid #5D7471;
+    transition: background 180ms ease, border-color 180ms ease;
+  }
+
+  .m3-thumb {
+    position: absolute;
+    top: 5px;
+    left: 5px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #93ABA8;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 180ms cubic-bezier(0.2, 0, 0, 1), width 180ms ease, height 180ms ease, top 180ms ease, background 180ms ease;
+  }
+
+  .m3-thumb svg {
+    width: 11px;
+    height: 11px;
+    opacity: 0;
+    color: var(--primary);
+    transition: opacity 150ms ease;
+  }
+
+  .m3-switch input:checked + .m3-track {
+    background: var(--primary);
+    border-color: var(--primary);
+  }
+
+  .m3-switch input:checked + .m3-track .m3-thumb {
+    width: 20px;
+    height: 20px;
+    top: 1px;
+    transform: translateX(16px);
+    background: var(--on-primary);
+  }
+
+  .m3-switch input:checked + .m3-track .m3-thumb svg {
+    opacity: 1;
+  }
+
+  /* Step 3: Installing / Uninstalling Progress */
+  .progress-card {
+    background: var(--surface-card);
+    border: 1px solid var(--outline);
+    border-radius: 20px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .progress-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+  }
+
+  .progress-title {
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .progress-pct {
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--primary);
+  }
+
+  .progress-track {
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--primary-container);
+    overflow: hidden;
+  }
+
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #5BB5AD, var(--primary), #A7F3EB);
+    transition: width 260ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .checklist-card {
+    background: var(--surface);
+    border: 1px solid var(--outline);
+    border-radius: 16px;
+    padding: 8px 16px;
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    justify-content: center;
+  }
+
+  .check-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0;
+  }
+
+  .check-item + .check-item {
+    border-top: 1px solid var(--divider);
+  }
+
+  .check-left {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+  }
+
+  .check-icon {
+    width: 20px;
+    height: 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+
+  .check-item.running .check-icon { color: var(--primary); }
+  .check-item.done .check-icon { color: var(--green); }
+  .check-item.skipped .check-icon { color: var(--text-muted); }
+  .check-item.error .check-icon { color: var(--error); }
+
+  .check-label {
+    font-size: 12.8px;
+    color: var(--text-muted);
+  }
+
+  .check-item.running .check-label { color: var(--text); font-weight: 600; }
+  .check-item.done .check-label { color: var(--text); }
+  .check-item.error .check-label { color: var(--error); }
+
+  .check-detail {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    max-width: 210px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .error-box {
+    display: none;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: rgba(105, 0, 5, 0.55);
+    border: 1px solid rgba(255, 180, 171, 0.35);
+    color: var(--error);
+    font-size: 12px;
+    font-family: var(--font-mono);
+    word-break: break-word;
+  }
+
+  .error-box.visible {
+    display: block;
+  }
+
+  /* Step 4: Ready / Complete */
+  .complete-card {
+    background: var(--surface-card);
+    border: 1px solid var(--outline);
+    border-radius: 20px;
+    padding: 26px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 12px;
+    flex: 1;
+    justify-content: center;
+  }
+
+  .complete-emblem {
+    width: 58px;
+    height: 58px;
+    border-radius: 50%;
+    background: rgba(34, 197, 94, 0.16);
+    border: 1px solid rgba(34, 197, 94, 0.38);
+    color: var(--green);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .complete-title {
+    font-size: 21px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .complete-sub {
+    font-size: 13px;
+    color: var(--text-muted);
+    max-width: 460px;
+  }
+
+  .path-pill {
+    font-family: var(--font-mono);
+    font-size: 11.8px;
+    padding: 7px 14px;
+    border-radius: 10px;
+    background: var(--surface);
+    border: 1px solid var(--outline);
+    color: var(--on-primary-container);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .summary-chips {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
+  .chip {
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: var(--surface-variant);
+    border: 1px solid var(--outline);
+    color: var(--secondary);
+  }
+
+  /* Uninstall Confirm Card */
+  .uninstall-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
+  .uninstall-list li {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 12.5px;
+    color: var(--secondary);
+  }
+
+  /* Footer Action Bar */
+  .footer {
+    height: 62px;
+    padding: 0 24px;
+    border-top: 1px solid var(--divider);
+    background: rgba(20, 28, 28, 0.90);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+
+  .footer-left, .footer-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  /* Buttons matching RhmApp.kt Material 3 styles */
+  .btn {
+    height: 38px;
+    padding: 0 18px;
+    border-radius: 14px;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background 150ms ease, border-color 150ms ease, opacity 150ms ease, transform 90ms ease;
+  }
+
+  .btn:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  .btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .btn-primary {
+    background: var(--primary);
+    color: var(--on-primary);
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    background: #95D7D1;
+  }
+
+  .btn-tonal {
+    background: var(--primary-container);
+    color: var(--on-primary-container);
+    border-color: var(--outline-strong);
+  }
+
+  .btn-tonal:hover:not(:disabled) {
+    background: #00615A;
+  }
+
+  .btn-outlined {
+    background: transparent;
+    color: var(--secondary);
+    border-color: var(--outline);
+  }
+
+  .btn-outlined:hover:not(:disabled) {
+    background: var(--surface-variant);
+    color: var(--text);
+  }
+
+  .btn-danger {
+    background: var(--error-container);
+    color: var(--on-error-container);
+    border-color: rgba(255, 180, 171, 0.25);
+  }
+
+  .btn-danger:hover:not(:disabled) {
+    background: #84080E;
+  }
+
+  .btn-sm {
+    height: 32px;
+    padding: 0 13px;
+    border-radius: 10px;
+    font-size: 12px;
+  }
+
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+
+  .spin {
+    animation: spin 900ms linear infinite;
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <!-- Frameless Custom Titlebar -->
+  <header class="titlebar">
+    <div class="titlebar-drag" id="drag-region">
+      <span class="status-dot"></span>
+      <span class="titlebar-title">Remote Harness MCP</span>
+      <span class="titlebar-badge" id="mode-badge">Setup</span>
+    </div>
+    <div class="window-controls">
+      <button class="win-btn" id="btn-min" title="Minimize" aria-label="Minimize">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      </button>
+      <button class="win-btn close" id="btn-close" title="Close" aria-label="Close">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Step Indicator Pill Bar -->
+  <nav class="stepper-bar" id="stepper-bar"></nav>
+
+  <!-- Main Stage -->
+  <main class="stage">
+    <!-- STEP 1: Welcome -->
+    <section class="screen active" id="screen-welcome">
+      <div class="hero-card">
+        <div class="hero-top">
+          <div class="hero-brand">
+            <div class="hero-emblem">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3"/>
+                <circle cx="19" cy="5" r="2"/>
+                <circle cx="5" cy="19" r="2"/>
+                <circle cx="19" cy="19" r="2"/>
+                <circle cx="5" cy="5" r="2"/>
+                <line x1="14.2" y1="9.8" x2="17.5" y2="6.5"/>
+                <line x1="9.8" y1="14.2" x2="6.5" y2="17.5"/>
+                <line x1="14.2" y1="14.2" x2="17.5" y2="17.5"/>
+                <line x1="9.8" y1="9.8" x2="6.5" y2="6.5"/>
+              </svg>
+            </div>
+            <div>
+              <div class="hero-title">Remote Harness MCP for Windows</div>
+              <div class="hero-sub">Connect AI agents securely to your Windows workstation with zero admin prompts.</div>
+            </div>
+          </div>
+          <span class="version-pill" id="version-badge">v0.1.0</span>
+        </div>
+
+        <div class="existing-banner" id="existing-banner">
+          <div class="existing-info">
+            <div class="existing-title" id="existing-title">Already installed</div>
+            <div class="existing-path" id="existing-path"></div>
+          </div>
+          <button class="btn btn-danger btn-sm" id="btn-welcome-uninstall">Uninstall</button>
+        </div>
+      </div>
+
+      <div class="feature-grid">
+        <div class="feature-card">
+          <div class="feature-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="18" height="12" rx="2"/>
+              <line x1="8" y1="20" x2="16" y2="20"/>
+              <line x1="12" y1="16" x2="12" y2="20"/>
+            </svg>
+          </div>
+          <div class="feature-title">Standalone MCP Node</div>
+          <div class="feature-desc">Fast native Rust server exposing files, shell, UI tree, and device telemetry over MCP.</div>
+        </div>
+        <div class="feature-card">
+          <div class="feature-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+            </svg>
+          </div>
+          <div class="feature-title">Embedded Tunnels</div>
+          <div class="feature-desc">Built-in Tailscale Funnel &amp; Cloudflare Quick Tunnel for instant HTTPS endpoints.</div>
+        </div>
+        <div class="feature-card">
+          <div class="feature-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            </svg>
+          </div>
+          <div class="feature-title">System Tray Control</div>
+          <div class="feature-desc">One-click Read-Only lock, pause switch, QR pairing, and quiet Windows autostart.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 2: Destination & Options -->
+    <section class="screen" id="screen-options">
+      <div class="section-label">
+        <span>Installation Folder</span>
+        <span class="no-uac-tag">Per-user install · No UAC prompt</span>
+      </div>
+      <div class="path-row">
+        <input type="text" class="path-input" id="input-install-dir" spellcheck="false" />
+        <button class="btn btn-tonal" id="btn-browse">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          </svg>
+          Browse
+        </button>
+      </div>
+
+      <div class="options-card">
+        <label class="toggle-row">
+          <div class="toggle-text">
+            <span class="toggle-title">Add rhm-node to User PATH</span>
+            <span class="toggle-sub">Run rhm-node directly from PowerShell, cmd, or Windows Terminal</span>
+          </div>
+          <span class="m3-switch">
+            <input type="checkbox" id="opt-path" checked />
+            <span class="m3-track"><span class="m3-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span></span>
+          </span>
+        </label>
+        <label class="toggle-row">
+          <div class="toggle-text">
+            <span class="toggle-title">Create Start Menu &amp; Desktop shortcuts</span>
+            <span class="toggle-sub">Adds launch and uninstall shortcuts for quick access</span>
+          </div>
+          <span class="m3-switch">
+            <input type="checkbox" id="opt-shortcuts" checked />
+            <span class="m3-track"><span class="m3-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span></span>
+          </span>
+        </label>
+        <label class="toggle-row">
+          <div class="toggle-text">
+            <span class="toggle-title">Start Remote Harness with Windows (Tray)</span>
+            <span class="toggle-sub">Registers HKCU\...\CurrentVersion\Run for automatic startup</span>
+          </div>
+          <span class="m3-switch">
+            <input type="checkbox" id="opt-autostart" checked />
+            <span class="m3-track"><span class="m3-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span></span>
+          </span>
+        </label>
+        <label class="toggle-row">
+          <div class="toggle-text">
+            <span class="toggle-title">Launch after installation</span>
+            <span class="toggle-sub">Start Remote Harness MCP immediately when setup completes</span>
+          </div>
+          <span class="m3-switch">
+            <input type="checkbox" id="opt-launch" checked />
+            <span class="m3-track"><span class="m3-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span></span>
+          </span>
+        </label>
+      </div>
+    </section>
+
+    <!-- STEP 3: Installing / Uninstalling -->
+    <section class="screen" id="screen-progress">
+      <div class="progress-card">
+        <div class="progress-header">
+          <span class="progress-title" id="progress-heading">Installing Remote Harness MCP...</span>
+          <span class="progress-pct" id="progress-pct">0%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+      </div>
+
+      <div class="checklist-card" id="checklist"></div>
+      <div class="error-box" id="error-box"></div>
+    </section>
+
+    <!-- STEP 4: Ready / Complete -->
+    <section class="screen" id="screen-complete">
+      <div class="complete-card">
+        <div class="complete-emblem">
+          <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12"/>
+          </svg>
+        </div>
+        <div class="complete-title" id="complete-title">Remote Harness MCP is ready</div>
+        <div class="complete-sub" id="complete-sub">Version 0.1.0 has been installed cleanly to your user profile.</div>
+        <div class="path-pill" id="complete-path"></div>
+        <div class="summary-chips" id="summary-chips"></div>
+      </div>
+    </section>
+
+    <!-- UNINSTALL CONFIRM -->
+    <section class="screen" id="screen-uninstall-confirm">
+      <div class="hero-card">
+        <div class="hero-top">
+          <div class="hero-brand">
+            <div class="hero-emblem" style="background: var(--error-container); color: var(--on-error-container); border-color: rgba(255,180,171,0.3);">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="3 6 5 6 21 6"/>
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                <path d="M10 11v6"/><path d="M14 11v6"/>
+              </svg>
+            </div>
+            <div>
+              <div class="hero-title">Uninstall Remote Harness MCP</div>
+              <div class="hero-sub">This will cleanly remove binaries, shortcuts, autostart, and PATH entries.</div>
+            </div>
+          </div>
+        </div>
+        <div class="path-pill" id="uninstall-target-path"></div>
+        <ul class="uninstall-list">
+          <li><span style="color: var(--error);">•</span> Stops any running rhm-node / rhm-desktop process</li>
+          <li><span style="color: var(--error);">•</span> Removes Start Menu &amp; Desktop shortcuts</li>
+          <li><span style="color: var(--error);">•</span> Cleans User PATH, Windows Run autostart, and Add/Remove Programs</li>
+          <li><span style="color: var(--error);">•</span> Deletes installed binaries from the installation folder</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <!-- Bottom Action Bar -->
+  <footer class="footer">
+    <div class="footer-left" id="footer-left"></div>
+    <div class="footer-right" id="footer-right"></div>
+  </footer>
+</div>
+
+<script>
+(function () {
+  const INSTALL_STEPS = [
+    { id: 'prepare', label: 'Preparing installation directory' },
+    { id: 'binaries', label: 'Copying rhm-node, tsfunnel & desktop binaries' },
+    { id: 'path', label: 'Updating User PATH' },
+    { id: 'shortcuts', label: 'Creating Start Menu & Desktop shortcuts' },
+    { id: 'register', label: 'Registering Uninstaller & Tray autostart' }
+  ];
+
+  const UNINSTALL_STEPS = [
+    { id: 'stop_processes', label: 'Stopping running Remote Harness processes' },
+    { id: 'shortcuts', label: 'Removing Start Menu & Desktop shortcuts' },
+    { id: 'registry', label: 'Removing autostart & Add/Remove Programs entries' },
+    { id: 'path', label: 'Cleaning User PATH environment variable' },
+    { id: 'files', label: 'Removing installed binaries and manifest' }
+  ];
+
+  const state = {
+    version: '0.1.0',
+    installDir: '',
+    existingInstalled: false,
+    existingVersion: null,
+    uninstallFlow: false,
+    step: 'welcome', // welcome | options | installing | complete | uninstall_confirm | uninstalling | uninstalled
+    lastError: null,
+    busy: false
+  };
+
+  function post(payload) {
+    if (window.ipc && typeof window.ipc.postMessage === 'function') {
+      window.ipc.postMessage(JSON.stringify(payload));
+    }
+  }
+
+  // Titlebar controls
+  document.getElementById('btn-min').addEventListener('click', () => post({ cmd: 'window_minimize' }));
+  document.getElementById('btn-close').addEventListener('click', () => {
+    if (!state.busy) post({ cmd: 'window_close' });
+  });
+  document.getElementById('drag-region').addEventListener('mousedown', (e) => {
+    if (e.button === 0) post({ cmd: 'window_drag' });
+  });
+
+  document.getElementById('btn-browse').addEventListener('click', () => {
+    const current = document.getElementById('input-install-dir').value.trim();
+    post({ cmd: 'browse_dir', current });
+  });
+
+  document.getElementById('btn-welcome-uninstall').addEventListener('click', () => {
+    state.uninstallFlow = true;
+    setStep('uninstall_confirm');
+  });
+
+  function renderStepper() {
+    const bar = document.getElementById('stepper-bar');
+    const pills = state.uninstallFlow
+      ? [
+          { key: 'uninstall_confirm', num: '1', label: 'Confirm' },
+          { key: 'uninstalling', num: '2', label: 'Removing' },
+          { key: 'uninstalled', num: '3', label: 'Done' }
+        ]
+      : [
+          { key: 'welcome', num: '1', label: 'Welcome' },
+          { key: 'options', num: '2', label: 'Options' },
+          { key: 'installing', num: '3', label: 'Installing' },
+          { key: 'complete', num: '4', label: 'Ready' }
+        ];
+
+    const activeIdx = pills.findIndex((p) => p.key === state.step);
+    bar.innerHTML = pills
+      .map((p, idx) => {
+        const cls = idx < activeIdx ? 'step-pill done' : idx === activeIdx ? 'step-pill active' : 'step-pill';
+        const numContent = idx < activeIdx ? '✓' : p.num;
+        const arrow = idx < pills.length - 1 ? '<span class="step-arrow">→</span>' : '';
+        return `<span class="${cls}"><span class="num">${numContent}</span>${p.label}</span>${arrow}`;
+      })
+      .join('');
+  }
+
+  function renderChecklist(steps) {
+    const list = document.getElementById('checklist');
+    list.innerHTML = steps
+      .map(
+        (s) => `
+        <div class="check-item pending" data-step="${s.id}">
+          <div class="check-left">
+            <span class="check-icon">${iconForStatus('pending')}</span>
+            <span class="check-label">${s.label}</span>
+          </div>
+          <span class="check-detail"></span>
+        </div>`
+      )
+      .join('');
+  }
+
+  function iconForStatus(status) {
+    if (status === 'running') {
+      return '<svg class="spin" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 2a10 10 0 0 1 10 10" stroke-linecap="round"/></svg>';
+    }
+    if (status === 'done') {
+      return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+    }
+    if (status === 'skipped') {
+      return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"/></svg>';
+    }
+    if (status === 'error') {
+      return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>';
+    }
+    return '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8" opacity="0.4"/></svg>';
+  }
+
+  function setStep(step) {
+    state.step = step;
+    document.querySelectorAll('.screen').forEach((el) => el.classList.remove('active'));
+
+    const screenId =
+      step === 'welcome'
+        ? 'screen-welcome'
+        : step === 'options'
+        ? 'screen-options'
+        : step === 'installing' || step === 'uninstalling'
+        ? 'screen-progress'
+        : step === 'complete' || step === 'uninstalled'
+        ? 'screen-complete'
+        : 'screen-uninstall-confirm';
+
+    document.getElementById(screenId).classList.add('active');
+    document.getElementById('mode-badge').textContent = state.uninstallFlow ? 'Uninstall' : 'Setup';
+
+    if (step === 'uninstall_confirm') {
+      document.getElementById('uninstall-target-path').textContent = state.installDir;
+    }
+
+    renderStepper();
+    renderFooter();
+  }
+
+  function renderFooter() {
+    const left = document.getElementById('footer-left');
+    const right = document.getElementById('footer-right');
+    left.innerHTML = '';
+    right.innerHTML = '';
+
+    if (state.step === 'welcome') {
+      left.innerHTML = `<button class="btn btn-outlined" id="f-cancel">Cancel</button>`;
+      const cta = state.existingInstalled ? 'Repair / Reinstall' : 'Install';
+      right.innerHTML = `<button class="btn btn-primary" id="f-next">${cta}</button>`;
+      document.getElementById('f-cancel').onclick = () => post({ cmd: 'window_close' });
+      document.getElementById('f-next').onclick = () => setStep('options');
+    } else if (state.step === 'options') {
+      left.innerHTML = `<button class="btn btn-outlined" id="f-back">Back</button>`;
+      const cta = state.existingInstalled ? 'Repair Now' : 'Install Now';
+      right.innerHTML = `<button class="btn btn-primary" id="f-install">${cta}</button>`;
+      document.getElementById('f-back').onclick = () => setStep('welcome');
+      document.getElementById('f-install').onclick = beginInstall;
+    } else if (state.step === 'installing' || state.step === 'uninstalling') {
+      if (state.lastError) {
+        left.innerHTML = `<button class="btn btn-outlined" id="f-back-err">Back</button>`;
+        right.innerHTML = `<button class="btn btn-primary" id="f-close-err">Close</button>`;
+        document.getElementById('f-back-err').onclick = () => {
+          state.lastError = null;
+          setStep(state.uninstallFlow ? 'uninstall_confirm' : 'options');
+        };
+        document.getElementById('f-close-err').onclick = () => post({ cmd: 'window_close' });
+      } else {
+        right.innerHTML = `<button class="btn btn-outlined" disabled>Working...</button>`;
+      }
+    } else if (state.step === 'complete') {
+      left.innerHTML = `<button class="btn btn-outlined" id="f-close">Close</button>`;
+      right.innerHTML = `
+        <button class="btn btn-primary" id="f-launch">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          Launch Remote Harness
+        </button>`;
+      document.getElementById('f-close').onclick = () => post({ cmd: 'window_close' });
+      document.getElementById('f-launch').onclick = () =>
+        post({ cmd: 'launch_app', install_dir: state.installDir });
+    } else if (state.step === 'uninstall_confirm') {
+      if (state.existingInstalled) {
+        left.innerHTML = `<button class="btn btn-outlined" id="f-un-back">Back</button>`;
+        document.getElementById('f-un-back').onclick = () => {
+          state.uninstallFlow = false;
+          setStep('welcome');
+        };
+      } else {
+        left.innerHTML = `<button class="btn btn-outlined" id="f-un-cancel">Cancel</button>`;
+        document.getElementById('f-un-cancel').onclick = () => post({ cmd: 'window_close' });
+      }
+      right.innerHTML = `<button class="btn btn-danger" id="f-un-go">Uninstall</button>`;
+      document.getElementById('f-un-go').onclick = beginUninstall;
+    } else if (state.step === 'uninstalled') {
+      right.innerHTML = `<button class="btn btn-primary" id="f-done-close">Close</button>`;
+      document.getElementById('f-done-close').onclick = () => post({ cmd: 'window_close' });
+    }
+  }
+
+  function beginInstall() {
+    const dir = document.getElementById('input-install-dir').value.trim();
+    if (!dir) return;
+    state.installDir = dir;
+    state.lastError = null;
+    state.busy = true;
+
+    document.getElementById('progress-heading').textContent = 'Installing Remote Harness MCP...';
+    document.getElementById('progress-pct').textContent = '0%';
+    document.getElementById('progress-fill').style.width = '0%';
+    document.getElementById('error-box').classList.remove('visible');
+    renderChecklist(INSTALL_STEPS);
+    setStep('installing');
+
+    post({
+      cmd: 'start_install',
+      install_dir: dir,
+      add_to_path: document.getElementById('opt-path').checked,
+      create_shortcuts: document.getElementById('opt-shortcuts').checked,
+      autostart_tray: document.getElementById('opt-autostart').checked,
+      launch_after: document.getElementById('opt-launch').checked
+    });
+  }
+
+  function beginUninstall() {
+    state.lastError = null;
+    state.busy = true;
+
+    document.getElementById('progress-heading').textContent = 'Uninstalling Remote Harness MCP...';
+    document.getElementById('progress-pct').textContent = '0%';
+    document.getElementById('progress-fill').style.width = '0%';
+    document.getElementById('error-box').classList.remove('visible');
+    renderChecklist(UNINSTALL_STEPS);
+    setStep('uninstalling');
+
+    post({
+      cmd: 'start_uninstall',
+      install_dir: state.installDir
+    });
+  }
+
+  // Callbacks invoked from Rust
+  window.__rhmInit = function (cfg) {
+    state.version = cfg.version || '0.1.0';
+    state.installDir = cfg.existing_dir || cfg.default_dir || '';
+    state.existingInstalled = !!cfg.existing_installed;
+    state.existingVersion = cfg.existing_version || null;
+    state.uninstallFlow = !!cfg.uninstall_mode;
+
+    document.getElementById('version-badge').textContent = 'v' + state.version;
+    document.getElementById('input-install-dir').value = state.installDir;
+    document.getElementById('opt-path').checked = cfg.add_to_path !== false;
+    document.getElementById('opt-shortcuts').checked = cfg.create_shortcuts !== false;
+    document.getElementById('opt-autostart').checked = cfg.autostart_tray !== false;
+    document.getElementById('opt-launch').checked = cfg.launch_after !== false;
+
+    const banner = document.getElementById('existing-banner');
+    if (state.existingInstalled) {
+      banner.classList.add('visible');
+      document.getElementById('existing-title').textContent =
+        'Installed copy detected (v' + (state.existingVersion || 'unknown') + ')';
+      document.getElementById('existing-path').textContent = state.installDir;
+    } else {
+      banner.classList.remove('visible');
+    }
+
+    setStep(state.uninstallFlow ? 'uninstall_confirm' : 'welcome');
+  };
+
+  window.__rhmSetInstallDir = function (picked) {
+    if (picked) {
+      state.installDir = picked;
+      document.getElementById('input-install-dir').value = picked;
+    }
+  };
+
+  window.__rhmOnProgress = function (ev) {
+    document.getElementById('progress-pct').textContent = ev.percent + '%';
+    document.getElementById('progress-fill').style.width = ev.percent + '%';
+    const row = document.querySelector(`.check-item[data-step="${ev.step_id}"]`);
+    if (row) {
+      row.className = 'check-item ' + ev.status;
+      row.querySelector('.check-icon').innerHTML = iconForStatus(ev.status);
+      if (ev.detail) {
+        row.querySelector('.check-detail').textContent = ev.detail;
+      }
+    }
+  };
+
+  window.__rhmOnInstallComplete = function (res) {
+    state.busy = false;
+    if (!res.ok) {
+      state.lastError = res.error || 'Installation failed.';
+      const box = document.getElementById('error-box');
+      box.textContent = state.lastError;
+      box.classList.add('visible');
+      renderFooter();
+      return;
+    }
+
+    const data = res.data;
+    state.installDir = data.install_dir;
+    document.getElementById('complete-title').textContent = 'Remote Harness MCP is ready';
+    document.getElementById('complete-sub').textContent =
+      `Version v${data.version} installed cleanly with ${data.installed_files.length} file(s).`;
+    document.getElementById('complete-path').textContent = data.install_dir;
+
+    const chips = [];
+    if (data.added_to_path) chips.push('User PATH Updated');
+    if (data.created_shortcuts) chips.push('Shortcuts Created');
+    if (data.registered_autostart) chips.push('Windows Tray Autostart');
+    chips.push('Add/Remove Programs Registered');
+    document.getElementById('summary-chips').innerHTML = chips
+      .map((c) => `<span class="chip">${c}</span>`)
+      .join('');
+
+    setStep('complete');
+
+    if (document.getElementById('opt-launch').checked) {
+      // Allow user to see confirmation briefly or click Launch manually;
+      // keep window open on Ready screen so Launch & Close are explicit.
+    }
+  };
+
+  window.__rhmOnUninstallComplete = function (res) {
+    state.busy = false;
+    if (!res.ok) {
+      state.lastError = res.error || 'Uninstallation failed.';
+      const box = document.getElementById('error-box');
+      box.textContent = state.lastError;
+      box.classList.add('visible');
+      renderFooter();
+      return;
+    }
+
+    document.getElementById('complete-title').textContent = 'Remote Harness MCP removed';
+    document.getElementById('complete-sub').textContent =
+      'All binaries, shortcuts, autostart keys, and User PATH entries have been cleaned up.';
+    document.getElementById('complete-path').textContent = res.data.install_dir;
+    document.getElementById('summary-chips').innerHTML =
+      '<span class="chip">Shortcuts Removed</span><span class="chip">PATH Cleaned</span><span class="chip">Registry Cleaned</span>';
+    setStep('uninstalled');
+  };
+
+  // Boot
+  renderStepper();
+  renderFooter();
+  post({ cmd: 'init' });
+})();
+</script>
+</body>
+</html>
