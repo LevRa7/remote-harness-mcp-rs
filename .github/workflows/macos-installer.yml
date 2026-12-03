@@ -1,0 +1,83 @@
+name: macOS Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "go/**"
+      - ".github/workflows/macos-installer.yml"
+    tags:
+      - "v*"
+
+jobs:
+  build-macos:
+    name: Build macOS Universal DMG
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin, aarch64-apple-darwin
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build binaries
+        run: |
+          cargo build --release --target x86_64-apple-darwin
+          cargo build --release --target aarch64-apple-darwin
+
+      - name: Create App Bundle & DMG
+        run: |
+          APP_DIR="dist/RemoteHarnessMCP.app"
+          mkdir -p "$APP_DIR/Contents/MacOS"
+          mkdir -p "$APP_DIR/Contents/Resources"
+          
+          if [ -f "assets/icons/rhm-app.icns" ]; then
+            cp "assets/icons/rhm-app.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+          fi
+          
+          lipo -create -output "$APP_DIR/Contents/MacOS/rhm" \
+            target/x86_64-apple-darwin/release/rhm \
+            target/aarch64-apple-darwin/release/rhm
+          
+          cat <<'PLIST' > "$APP_DIR/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleExecutable</key>
+              <string>rhm</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
+              <key>CFBundleIdentifier</key>
+              <string>io.github.LevRa7.rhm</string>
+              <key>CFBundleName</key>
+              <string>Remote Harness MCP</string>
+              <key>CFBundleVersion</key>
+              <string>0.1.0</string>
+          </dict>
+          </plist>
+          PLIST
+          
+          hdiutil create -volname "RemoteHarnessMCP" -srcfolder "$APP_DIR" -ov -format UDZO "dist/RemoteHarnessMCP-macOS-Universal.dmg"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rhm-macos-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 30
