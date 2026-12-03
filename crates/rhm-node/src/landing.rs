@@ -1339,6 +1339,240 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
   .login-actions { display: flex; gap: 8px; align-items: center; }
   .login-actions .btn-primary { flex: 1; }
 
+  /* Logs Tab */
+  .logs-shell {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    display: flex;
+    flex-direction: column;
+    height: calc(100vh - 130px);
+    min-height: 260px;
+    overflow: hidden;
+  }
+
+  .logs-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .logs-header .field-label { margin-bottom: 0; }
+
+  .logs-header .btn {
+    border-radius: 10px;
+    padding: 6px 11px;
+    font-size: 12px;
+  }
+
+  .btn-outlined {
+    background: transparent;
+    color: var(--text);
+    border-color: var(--border-strong);
+  }
+  .btn-outlined:hover:not(:disabled) {
+    background: rgba(128, 203, 196, 0.08);
+    border-color: var(--primary);
+  }
+
+  .logs-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 16px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  @keyframes logRunPulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.75); }
+  }
+
+  .logs-running-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: 8px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    color: #2DD4BF;
+    background: rgba(45, 212, 191, 0.14);
+    border: 1px solid rgba(45, 212, 191, 0.35);
+    vertical-align: middle;
+  }
+
+  .log-run-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #2DD4BF;
+    box-shadow: 0 0 6px rgba(45, 212, 191, 0.8);
+    animation: logRunPulse 1.2s ease-in-out infinite;
+    flex-shrink: 0;
+  }
+
+  .log-line {
+    display: flex;
+    flex-direction: column;
+    padding: 5px 8px;
+    margin: 0 -8px;
+    border-radius: 6px;
+    border-bottom: 1px solid rgba(128, 203, 196, 0.06);
+    cursor: pointer;
+    transition: background 0.12s ease;
+  }
+
+  .log-line.running {
+    background: rgba(45, 212, 191, 0.06);
+    border-left: 2px solid #2DD4BF;
+    padding-left: 6px;
+  }
+
+  .log-line:hover {
+    background: rgba(128, 203, 196, 0.08);
+  }
+
+  .log-line.expanded {
+    background: rgba(128, 203, 196, 0.10);
+  }
+
+  .log-row-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .log-chevron {
+    flex-shrink: 0;
+    width: 12px;
+    color: var(--text-muted);
+    font-size: 10px;
+    line-height: 18px;
+    text-align: center;
+    opacity: 0.7;
+    transition: transform 0.14s ease, color 0.12s ease, opacity 0.12s ease;
+  }
+
+  .log-chevron.empty {
+    opacity: 0;
+  }
+
+  .log-line.expanded .log-chevron {
+    transform: rotate(90deg);
+    color: var(--primary);
+    opacity: 1;
+  }
+
+  .log-ts { color: var(--text-muted); flex-shrink: 0; line-height: 18px; }
+  .log-lvl { font-weight: 700; flex-shrink: 0; line-height: 18px; }
+  .log-lvl.INFO { color: var(--primary); }
+  .log-lvl.WARN { color: var(--warn); }
+  .log-lvl.ERROR { color: var(--error); }
+  .log-lvl.DEBUG { color: var(--text-muted); }
+  .log-lvl.MCP { color: #34D399; }
+  .log-lvl.ORCH { color: #818CF8; }
+  .log-lvl.RUN {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 6px;
+    border-radius: 4px;
+    color: #2DD4BF;
+    background: rgba(45, 212, 191, 0.14);
+    border: 1px solid rgba(45, 212, 191, 0.35);
+    font-size: 11px;
+    line-height: 16px;
+  }
+
+  .log-msg {
+    color: var(--text);
+    flex: 1;
+    min-width: 0;
+    line-height: 18px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .log-line.expanded .log-msg {
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .log-details {
+    display: none;
+    margin: 6px 0 2px 20px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.28);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-x: auto;
+    -webkit-user-select: text;
+    user-select: text;
+    cursor: text;
+  }
+
+  .log-line.expanded .log-details {
+    display: block;
+  }
+
+  .log-copy-btn {
+    flex-shrink: 0;
+    margin-left: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 20px;
+    padding: 0;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-variant);
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+    opacity: 0.45;
+    transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .log-line:hover .log-copy-btn,
+  .log-line.expanded .log-copy-btn,
+  .log-copy-btn:focus-visible,
+  .log-copy-btn.copied {
+    opacity: 1;
+  }
+
+  .log-copy-btn:hover {
+    background: var(--surface-elevated);
+    color: var(--primary);
+    border-color: var(--border-strong);
+  }
+
+  .log-copy-btn.copied {
+    color: var(--online);
+    border-color: rgba(34, 197, 94, 0.45);
+    background: rgba(34, 197, 94, 0.12);
+  }
+
   @media (max-width: 760px) {
     .grid-2 { grid-template-columns: 1fr; }
     .api-form-grid { grid-template-columns: 1fr; }
@@ -1409,7 +1643,10 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
           <span data-i18n="tabOrchestrator">Orchestrator</span>
           <span id="orchTabBadge" class="tab-badge">OFF</span>
         </button>
-        <button type="button" class="nav-tab" data-tab="logs" onclick="switchTab('logs')" data-i18n="tabLogs">Logs</button>
+        <button type="button" class="nav-tab" data-tab="logs" onclick="switchTab('logs')">
+          <span data-i18n="tabLogs">Logs</span>
+          <span id="logCountBadge" class="tab-badge">0</span>
+        </button>
       </nav>
     </div>
 
@@ -1653,14 +1890,15 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
 
     <!-- Tab 3: Logs -->
     <section id="tab-logs" class="stack hidden">
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <div class="card-title" data-i18n="logsTitle">Recent MCP Tool Calls</div>
-            <div class="card-sub" data-i18n="logsSub">Live audit trail of tool invocations on this node</div>
+      <div class="logs-shell">
+        <div class="logs-header">
+          <span id="logsSummary" class="field-label">0 events</span>
+          <div class="input-row">
+            <button type="button" class="btn btn-outlined btn-sm" data-i18n="copyLogs" onclick="copyAllLogs()">Copy Logs</button>
+            <button type="button" class="btn btn-outlined btn-sm" data-i18n="clear" onclick="clearLogs()">Clear</button>
           </div>
         </div>
-        <div id="logsList" class="stack"></div>
+        <div id="logsList" class="logs-list"></div>
       </div>
     </section>
   </main>
@@ -1919,6 +2157,10 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       toastTestOk: "Endpoint connection OK",
       logsTitle: "Recent MCP Tool Calls",
       logsSub: "Live audit trail of tool invocations on this node",
+      copyLogs: "Copy Logs",
+      clear: "Clear",
+      labelLogs: "Logs",
+      toastCopiedSuffix: " copied",
       connectModalTitle: "Connect MCP Client",
       connectModalSub: "Copy the endpoint URL or JSON config into your AI assistant",
       connect2faTitle: "2FA Password Protection is active",
@@ -2066,6 +2308,10 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       toastTestOk: "Подключение к эндпоинту успешно",
       logsTitle: "Недавние вызовы MCP-инструментов",
       logsSub: "Журнал вызовов инструментов на этом узле",
+      copyLogs: "Копировать логи",
+      clear: "Очистить",
+      labelLogs: "Логи",
+      toastCopiedSuffix: " — скопировано",
       connectModalTitle: "Подключить MCP-клиент",
       connectModalSub: "Скопируйте ссылку или JSON-конфиг в вашего ИИ-ассистента",
       connect2faTitle: "Включена защита паролем 2FA",
@@ -2173,10 +2419,35 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
   let testingEndpointId = "";
   const expandedRuns = new Set();
   const expandedLogs = new Set();
+  const copiedLogTimers = new Map();
+  let renderedLogEntries = [];
 
   function t(key) {
     const dict = I18N[currentLang] || I18N.en;
     return dict[key] !== undefined ? dict[key] : (I18N.en[key] || key);
+  }
+
+  function ruPlural(n, one, few, many) {
+    const mod100 = Math.abs(n) % 100;
+    const mod10 = mod100 % 10;
+    if (mod100 > 10 && mod100 < 20) return many;
+    if (mod10 === 1) return one;
+    if (mod10 >= 2 && mod10 <= 4) return few;
+    return many;
+  }
+
+  function formatEventsCount(n) {
+    if (currentLang === "ru") {
+      return n + " " + ruPlural(n, "событие", "события", "событий");
+    }
+    return n + (n === 1 ? " event" : " events");
+  }
+
+  function formatRunningCount(n) {
+    if (currentLang === "ru") {
+      return n + " " + (n === 1 ? "выполняется" : "выполняются");
+    }
+    return n + " running";
   }
 
   function escHtml(s) {

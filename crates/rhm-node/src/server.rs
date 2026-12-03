@@ -2973,6 +2973,14 @@ async fn dispatch_control_action(state: &AppState, mut args: Value) -> Response 
             )
                 .into_response()
         }
+        Some("clear_logs") => {
+            lock_recent_logs(&state.recent_logs).clear();
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "result": { "cleared": true } })),
+            )
+                .into_response()
+        }
         _ => {
             if let Some(obj) = args.as_object_mut() {
                 obj.insert("_origin".to_string(), json!("local"));
@@ -4547,6 +4555,32 @@ mod tests {
         assert_eq!(authed.status(), StatusCode::OK);
 
         handle.shutdown().await.expect("shutdown loopback node");
+    }
+
+    #[tokio::test]
+    async fn clear_logs_control_action_empties_recent_logs() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        lock_recent_logs(&state.recent_logs).push_back(json!({
+            "call_id": 1,
+            "tool": "read_file",
+            "ok": true,
+        }));
+        assert_eq!(lock_recent_logs(&state.recent_logs).len(), 1);
+
+        let resp = dispatch_control_action(&state, json!({ "action": "clear_logs" })).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("read body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["result"]["cleared"], json!(true));
+        assert!(lock_recent_logs(&state.recent_logs).is_empty());
+
+        // Clearing an already-empty log is still a successful no-op.
+        let resp = dispatch_control_action(&state, json!({ "action": "clear_logs" })).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(lock_recent_logs(&state.recent_logs).is_empty());
     }
 
     #[tokio::test]
