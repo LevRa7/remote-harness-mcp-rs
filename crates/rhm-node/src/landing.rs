@@ -413,9 +413,10 @@ pub fn render_web_app(ctx: &WebAppPageContext<'_>) -> String {
     let two_factor_badge = if ctx.two_factor_enabled { "ON" } else { "OFF" };
     let two_factor_badge_class = if ctx.two_factor_enabled { "on" } else { "off" };
 
-    // Replace structural/boolean placeholders first, then user-supplied values
-    // last so user input can never trigger secondary placeholder expansion.
-    WEB_APP_TEMPLATE
+    // Expand shared UI fragments first, then structural/boolean placeholders,
+    // and user-supplied values last so user input can never trigger secondary
+    // placeholder expansion.
+    rhm_core::ui::inject_shared_ui(WEB_APP_TEMPLATE)
         .replace("__HTML_LANG__", lang)
         .replace("__LOGIN_HIDDEN__", login_hidden)
         .replace("__DASH_HIDDEN__", dash_hidden)
@@ -476,1112 +477,7 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
 <meta name="referrer" content="no-referrer">
 <title>__SERVER_NAME_HTML__ — Remote Harness MCP</title>
 <style>
-  :root {
-    color-scheme: dark;
-    --bg: #0E1414;
-    --surface: #141C1C;
-    --surface-variant: #1E2929;
-    --surface-elevated: #233030;
-    --primary: #80CBC4;
-    --on-primary: #003733;
-    --primary-container: #00504A;
-    --on-primary-container: #A7F3EB;
-    --secondary: #B1CCC8;
-    --text: #E2ECEA;
-    --text-muted: #8FA8A4;
-    --error: #FFB4AB;
-    --error-container: #6E1A18;
-    --on-error-container: #FFDAD6;
-    --online: #22C55E;
-    --warn: #F59E0B;
-    --offline: #647474;
-    --border: rgba(128, 203, 196, 0.14);
-    --border-strong: rgba(128, 203, 196, 0.28);
-    --radius-lg: 20px;
-    --radius-md: 16px;
-    --radius-sm: 12px;
-    --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
-    --font-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, Consolas, monospace;
-  }
-
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-
-  html, body {
-    min-height: 100%;
-    background: var(--bg);
-    color: var(--text);
-    font-family: var(--font-sans);
-    font-size: 14px;
-    line-height: 1.45;
-    -webkit-font-smoothing: antialiased;
-  }
-
-  .hidden { display: none !important; }
-
-  a { color: var(--primary); text-decoration: none; }
-  a:hover { text-decoration: underline; }
-
-  /* Login / 2FA Gate */
-  .gate-wrap {
-    min-height: 100vh;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-    background:
-      radial-gradient(circle at 20% 15%, rgba(0, 80, 74, 0.28), transparent 45%),
-      radial-gradient(circle at 80% 85%, rgba(128, 203, 196, 0.10), transparent 50%),
-      var(--bg);
-  }
-
-  .gate-card {
-    width: 100%;
-    max-width: 440px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 26px;
-    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.45);
-  }
-
-  .gate-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    margin-bottom: 18px;
-  }
-
-  .gate-brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-
-  .gate-logo {
-    width: 34px;
-    height: 34px;
-    border-radius: 10px;
-    background: var(--primary-container);
-    color: var(--on-primary-container);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-weight: 700;
-    font-size: 13px;
-    letter-spacing: 0.03em;
-    flex-shrink: 0;
-  }
-
-  .gate-title { font-size: 19px; font-weight: 650; margin-bottom: 6px; }
-  .gate-sub { color: var(--text-muted); font-size: 13.5px; margin-bottom: 18px; }
-
-  /* App Shell */
-  .app {
-    display: flex;
-    flex-direction: column;
-    min-height: 100vh;
-  }
-
-  .topbar {
-    position: sticky;
-    top: 0;
-    z-index: 30;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 10px;
-    padding: 10px 18px;
-    background: rgba(20, 28, 28, 0.94);
-    backdrop-filter: blur(10px);
-    border-bottom: 1px solid var(--border);
-  }
-
-  .topbar-left, .topbar-right {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-  }
-
-  .status-dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 999px;
-    background: var(--offline);
-    flex-shrink: 0;
-    transition: background 0.2s ease, box-shadow 0.2s ease;
-  }
-  .status-dot.online {
-    background: var(--online);
-    box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18);
-  }
-  .status-dot.paused {
-    background: var(--warn);
-    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.18);
-  }
-
-  .brand-title {
-    font-size: 15px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
-    max-width: 220px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .version-pill {
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: var(--surface-variant);
-    color: var(--text-muted);
-    border: 1px solid var(--border);
-  }
-
-  /* Navigation Tabs */
-  .nav-tabs {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 3px;
-    border-radius: 999px;
-    background: var(--surface-variant);
-    border: 1px solid var(--border);
-  }
-
-  .nav-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    font-family: var(--font-sans);
-    font-size: 13px;
-    font-weight: 550;
-    padding: 6px 13px;
-    border-radius: 999px;
-    cursor: pointer;
-    transition: background 0.15s ease, color 0.15s ease;
-  }
-  .nav-tab:hover { color: var(--text); }
-  .nav-tab.active {
-    background: var(--primary-container);
-    color: var(--on-primary-container);
-  }
-
-  .tab-badge {
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    font-weight: 700;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: rgba(14, 20, 20, 0.55);
-    color: var(--text-muted);
-  }
-  .tab-badge.on {
-    background: rgba(34, 197, 94, 0.18);
-    color: #86EFAC;
-  }
-
-  /* Language Toggle */
-  .lang-seg {
-    display: inline-flex;
-    background: var(--surface-variant);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    padding: 2px;
-  }
-  .lang-btn {
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11.5px;
-    font-weight: 650;
-    padding: 4px 9px;
-    border-radius: 999px;
-    cursor: pointer;
-  }
-  .lang-btn.active {
-    background: var(--primary);
-    color: var(--on-primary);
-  }
-
-  /* Main Container */
-  .main {
-    width: 100%;
-    max-width: 1080px;
-    margin: 0 auto;
-    padding: 18px 18px 40px;
-    flex: 1;
-  }
-
-  .grid-2 {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 14px;
-  }
-
-  .stack {
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    padding: 18px;
-  }
-
-  .card-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 12px;
-    flex-wrap: wrap;
-  }
-
-  .card-title {
-    font-size: 15px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
-  }
-
-  .card-sub {
-    color: var(--text-muted);
-    font-size: 12.5px;
-    margin-top: 2px;
-  }
-
-  /* Hero Metrics */
-  .hero-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    flex-wrap: wrap;
-  }
-
-  .hero-metrics {
-    display: flex;
-    align-items: center;
-    gap: 18px;
-    flex-wrap: wrap;
-    margin-top: 12px;
-  }
-
-  .metric {
-    background: var(--surface-variant);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 10px 14px;
-    min-width: 132px;
-  }
-  .metric-label { font-size: 11.5px; color: var(--text-muted); }
-  .metric-val {
-    font-family: var(--font-mono);
-    font-size: 19px;
-    font-weight: 700;
-    color: var(--text);
-    margin-top: 2px;
-  }
-
-  /* Status Pills */
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    font-weight: 700;
-    padding: 3px 10px;
-    border-radius: 999px;
-    letter-spacing: 0.03em;
-  }
-  .pill.online, .pill.on, .pill.succeeded {
-    background: rgba(34, 197, 94, 0.16);
-    color: #86EFAC;
-    border: 1px solid rgba(34, 197, 94, 0.32);
-  }
-  .pill.paused, .pill.running, .pill.warn {
-    background: rgba(245, 158, 11, 0.16);
-    color: #FCD34D;
-    border: 1px solid rgba(245, 158, 11, 0.34);
-  }
-  .pill.off, .pill.neutral, .pill.cancelled {
-    background: var(--surface-variant);
-    color: var(--text-muted);
-    border: 1px solid var(--border);
-  }
-  .pill.failed, .pill.timed_out, .pill.error {
-    background: rgba(110, 26, 24, 0.55);
-    color: var(--on-error-container);
-    border: 1px solid rgba(255, 180, 171, 0.35);
-  }
-
-  /* Buttons */
-  .btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 7px;
-    border-radius: 999px;
-    border: 1px solid var(--border-strong);
-    background: var(--surface-variant);
-    color: var(--text);
-    font-family: var(--font-sans);
-    font-size: 13px;
-    font-weight: 600;
-    padding: 8px 15px;
-    cursor: pointer;
-    transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
-    white-space: nowrap;
-  }
-  .btn:hover:not(:disabled) { background: var(--surface-elevated); }
-  .btn:disabled { opacity: 0.52; cursor: not-allowed; }
-
-  .btn-primary {
-    background: var(--primary);
-    color: var(--on-primary);
-    border-color: transparent;
-  }
-  .btn-primary:hover:not(:disabled) { background: #96D7D1; }
-
-  .btn-tonal {
-    background: var(--primary-container);
-    color: var(--on-primary-container);
-    border-color: rgba(128, 203, 196, 0.32);
-  }
-  .btn-tonal:hover:not(:disabled) { background: #00665F; }
-
-  .btn-danger {
-    background: var(--error-container);
-    color: var(--on-error-container);
-    border-color: rgba(255, 180, 171, 0.32);
-  }
-  .btn-danger:hover:not(:disabled) { background: #84201E; }
-
-  .btn-sm { padding: 5px 11px; font-size: 12px; }
-  .btn-block { width: 100%; }
-
-  /* Form Controls */
-  .field { margin-bottom: 13px; }
-  .field-label {
-    display: block;
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--secondary);
-    margin-bottom: 6px;
-  }
-
-  .input, .select-input {
-    width: 100%;
-    padding: 9px 12px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-strong);
-    background: var(--surface-variant);
-    color: var(--text);
-    font-family: var(--font-sans);
-    font-size: 13.5px;
-    outline: none;
-    color-scheme: dark;
-  }
-  .input:focus, .select-input:focus {
-    border-color: var(--primary);
-    box-shadow: 0 0 0 2px rgba(128, 203, 196, 0.22);
-  }
-  .input-mono { font-family: var(--font-mono); font-size: 12.5px; }
-
-  .select-input {
-    appearance: none;
-    -webkit-appearance: none;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%238FA8A4' d='M2.5 4.25L6 7.75l3.5-3.5'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 10px center;
-    padding-right: 30px;
-    cursor: pointer;
-  }
-  .select-input option {
-    background: #141C1C;
-    color: #E2ECEA;
-  }
-
-  .input-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .input-row .input { flex: 1; min-width: 0; }
-
-  /* Segmented Control */
-  .seg-group {
-    display: inline-flex;
-    background: var(--surface-variant);
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    padding: 3px;
-    gap: 3px;
-  }
-  .seg-btn {
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    font-family: var(--font-sans);
-    font-size: 12.5px;
-    font-weight: 600;
-    padding: 6px 13px;
-    border-radius: 999px;
-    cursor: pointer;
-  }
-  .seg-btn.active {
-    background: var(--primary-container);
-    color: var(--on-primary-container);
-  }
-
-  /* Toggle Row & Material Switch */
-  .control-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 11px 0;
-    border-top: 1px solid var(--border);
-  }
-  .control-row:first-of-type { border-top: none; padding-top: 4px; }
-  .control-row-title { font-size: 13.5px; font-weight: 600; }
-  .control-row-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
-
-  .switch {
-    position: relative;
-    display: inline-block;
-    width: 44px;
-    height: 24px;
-    flex-shrink: 0;
-  }
-  .switch input { opacity: 0; width: 0; height: 0; }
-  .slider {
-    position: absolute;
-    inset: 0;
-    cursor: pointer;
-    background: var(--surface-elevated);
-    border: 1px solid var(--border-strong);
-    border-radius: 999px;
-    transition: background 0.18s ease, border-color 0.18s ease;
-  }
-  .slider::before {
-    content: "";
-    position: absolute;
-    width: 16px;
-    height: 16px;
-    left: 3px;
-    top: 3px;
-    border-radius: 999px;
-    background: var(--text-muted);
-    transition: transform 0.18s ease, background 0.18s ease;
-  }
-  .switch input:checked + .slider {
-    background: var(--primary-container);
-    border-color: var(--primary);
-  }
-  .switch input:checked + .slider::before {
-    transform: translateX(20px);
-    background: var(--primary);
-  }
-
-  /* Alerts & Banners */
-  .banner {
-    border-radius: var(--radius-sm);
-    padding: 10px 13px;
-    font-size: 13px;
-    margin-bottom: 12px;
-    border: 1px solid var(--border);
-    background: var(--surface-variant);
-  }
-  .banner-error {
-    background: rgba(110, 26, 24, 0.45);
-    border-color: rgba(255, 180, 171, 0.4);
-    color: var(--on-error-container);
-  }
-  .banner-warn {
-    background: rgba(245, 158, 11, 0.12);
-    border-color: rgba(245, 158, 11, 0.36);
-    color: #FDE68A;
-  }
-  .banner-ok {
-    background: rgba(34, 197, 94, 0.12);
-    border-color: rgba(34, 197, 94, 0.32);
-    color: #BBF7D0;
-  }
-
-  /* Harnesses, Runs & Logs Lists */
-  .item-card {
-    background: var(--surface-variant);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 13px 14px;
-  }
-
-  .item-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-
-  .item-meta {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    flex-wrap: wrap;
-    margin-top: 6px;
-  }
-
-  .chip {
-    display: inline-flex;
-    align-items: center;
-    font-family: var(--font-mono);
-    font-size: 11px;
-    padding: 2px 7px;
-    border-radius: 6px;
-    background: rgba(14, 20, 20, 0.6);
-    color: var(--secondary);
-    border: 1px solid var(--border);
-  }
-
-  .harness-controls {
-    display: grid;
-    grid-template-columns: 160px minmax(0, 1fr);
-    gap: 10px;
-    margin-top: 10px;
-  }
-
-  .expand-btn {
-    border: none;
-    background: transparent;
-    color: var(--primary);
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    padding: 4px 0;
-  }
-  .expand-btn:hover { text-decoration: underline; }
-
-  .code-block {
-    margin-top: 8px;
-    padding: 10px 12px;
-    border-radius: 10px;
-    background: #0B1010;
-    border: 1px solid var(--border);
-    font-family: var(--font-mono);
-    font-size: 12px;
-    line-height: 1.45;
-    color: var(--text);
-    white-space: pre-wrap;
-    word-break: break-word;
-    overflow-x: auto;
-    max-height: 320px;
-  }
-
-  .empty-state {
-    text-align: center;
-    padding: 26px 14px;
-    color: var(--text-muted);
-    font-size: 13px;
-  }
-
-  /* Modal Popup */
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 60;
-    background: rgba(5, 9, 9, 0.76);
-    backdrop-filter: blur(4px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 18px;
-  }
-
-  .modal {
-    width: 100%;
-    max-width: 720px;
-    max-height: 90vh;
-    overflow-y: auto;
-    background: var(--surface);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
-    padding: 22px;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
-  }
-
-  .modal-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 14px;
-  }
-
-  .modal-close {
-    width: 34px;
-    height: 34px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface-variant);
-    color: var(--text);
-    font-size: 18px;
-    line-height: 1;
-    cursor: pointer;
-  }
-  .modal-close:hover { background: var(--surface-elevated); }
-
-  .client-tabs {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 14px;
-  }
-
-  .client-tab {
-    border: 1px solid var(--border);
-    background: var(--surface-variant);
-    color: var(--text-muted);
-    border-radius: 999px;
-    padding: 6px 13px;
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .client-tab.active {
-    background: var(--primary-container);
-    color: var(--on-primary-container);
-    border-color: var(--primary);
-  }
-
-  .copy-box {
-    background: var(--surface-variant);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 12px;
-    margin-bottom: 12px;
-  }
-  .copy-box-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 6px;
-  }
-  .copy-box-label { font-size: 12px; font-weight: 600; color: var(--secondary); }
-
-  .steps { padding-left: 20px; margin: 10px 0 12px; }
-  .steps li { margin: 6px 0; color: var(--text); font-size: 13px; }
-
-  /* Toast */
-  .toast {
-    position: fixed;
-    right: 18px;
-    bottom: 18px;
-    z-index: 80;
-    background: var(--surface-elevated);
-    border: 1px solid var(--border-strong);
-    color: var(--text);
-    padding: 10px 15px;
-    border-radius: var(--radius-sm);
-    font-size: 13px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
-  }
-
-  /* Orchestrator Parity UI */
-  .orch-stack { display: flex; flex-direction: column; gap: 14px; }
-  .orch-hero-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-  .orch-master-toggle {
-    display: inline-flex; align-items: center; gap: 10px;
-    padding: 5px 12px; background: var(--bg);
-    border: 1px solid var(--border-strong); border-radius: 999px;
-  }
-  .orch-master-label {
-    font-family: var(--font-mono); font-size: 11.5px; font-weight: 700;
-    letter-spacing: 0.04em; color: var(--text-muted);
-  }
-  .orch-master-label.on { color: #4ADE80; }
-  .orch-toggle-chip {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 10px; border-radius: 999px;
-    border: 1px solid var(--border); background: var(--surface-variant);
-    color: var(--text-muted); font-size: 12px; cursor: pointer; user-select: none;
-  }
-  .orch-toggle-chip:hover { border-color: var(--border-strong); color: var(--text); }
-  .orch-toggle-chip input { accent-color: var(--primary); cursor: pointer; margin: 0; }
-  .brand-tag {
-    display: inline-flex; align-items: center;
-    font-family: var(--font-mono); font-size: 11px; font-weight: 600;
-    padding: 2px 8px; border-radius: 999px;
-    background: var(--surface-variant); color: var(--text-muted);
-    border: 1px solid var(--border);
-  }
-  .brand-tag.online {
-    background: rgba(34, 197, 94, 0.16); color: #86EFAC;
-    border-color: rgba(34, 197, 94, 0.32);
-  }
-  .accordion-list { display: flex; flex-direction: column; gap: 8px; }
-  .acc-item {
-    background: var(--bg); border: 1px solid var(--border);
-    border-radius: var(--radius-sm); overflow: hidden;
-    transition: border-color 0.15s ease;
-  }
-  .acc-item.enabled { border-color: var(--border-strong); }
-  .acc-item.undetected { opacity: 0.68; }
-  .acc-head {
-    display: flex; align-items: center; justify-content: space-between;
-    gap: 10px; padding: 10px 12px; cursor: pointer;
-    transition: background 0.15s ease;
-  }
-  .acc-head:hover { background: rgba(128, 203, 196, 0.05); }
-  .acc-head-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
-  .acc-chevron {
-    font-size: 11px; color: var(--text-muted); width: 14px; text-align: center;
-    flex-shrink: 0; transition: transform 0.15s ease;
-  }
-  .acc-item.open .acc-chevron { transform: rotate(90deg); color: var(--primary); }
-  .acc-title-wrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
-  .acc-title-line { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-  .acc-name { font-size: 13.5px; font-weight: 600; color: var(--text); }
-  .acc-sub {
-    font-family: var(--font-mono); font-size: 11px; color: var(--text-muted);
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .acc-head-right {
-    display: flex; align-items: center; justify-content: flex-end;
-    gap: 8px; flex-wrap: wrap; flex-shrink: 0;
-  }
-  .acc-body {
-    display: none; padding: 12px;
-    border-top: 1px solid var(--border); background: rgba(20, 28, 28, 0.55);
-  }
-  .acc-item.open .acc-body { display: block; }
-  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-  .provider-chip {
-    font-family: var(--font-mono); font-size: 10.5px;
-    padding: 2px 8px; border-radius: 999px;
-    background: rgba(128, 203, 196, 0.1); border: 1px solid var(--border);
-    color: var(--secondary);
-  }
-  .provider-chip.provider-toggle { cursor: pointer; user-select: none; }
-  .provider-chip.provider-toggle.active {
-    background: rgba(0, 150, 136, 0.24); border-color: var(--primary);
-    color: var(--on-primary-container);
-  }
-  .provider-chip.provider-toggle.inactive {
-    background: transparent; border-color: var(--border);
-    color: var(--text-muted); opacity: 0.48;
-  }
-  .model-toolbar {
-    display: flex; align-items: center; justify-content: space-between;
-    gap: 8px; margin-bottom: 8px; flex-wrap: wrap;
-  }
-  .model-filter { flex: 1; min-width: 140px; max-width: 240px; padding: 5px 9px; font-size: 12px; }
-  .model-chips-box {
-    display: flex; flex-wrap: wrap; gap: 6px; max-height: 168px; overflow-y: auto;
-    padding: 8px; background: var(--bg); border: 1px solid var(--border);
-    border-radius: 10px;
-  }
-  .model-chip {
-    display: inline-flex; align-items: center; gap: 5px;
-    padding: 4px 9px; border-radius: 999px;
-    border: 1px solid var(--border); background: var(--surface);
-    color: var(--text-muted); font-family: var(--font-mono); font-size: 11px;
-    cursor: pointer; user-select: none;
-  }
-  .model-chip:hover { border-color: var(--border-strong); color: var(--text); }
-  .model-chip.checked {
-    background: var(--primary-container); border-color: var(--primary);
-    color: var(--on-primary-container);
-  }
-  .model-chip input { accent-color: var(--primary); cursor: pointer; margin: 0; }
-  .api-form {
-    background: var(--bg); border: 1px solid var(--border);
-    border-radius: var(--radius-sm); padding: 12px 14px; margin-bottom: 12px;
-  }
-  .api-form-grid { display: grid; grid-template-columns: 1fr 1.6fr; gap: 10px; }
-  .run-list { display: flex; flex-direction: column; gap: 8px; }
-  .run-card {
-    background: var(--bg); border: 1px solid var(--border);
-    border-radius: var(--radius-sm); padding: 11px 13px;
-  }
-  .run-top {
-    display: flex; align-items: center; justify-content: space-between;
-    gap: 8px; flex-wrap: wrap;
-  }
-  .run-meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-  .run-prompt { margin-top: 6px; font-size: 12.5px; color: var(--secondary); }
-  .run-error {
-    margin-top: 6px; padding: 7px 10px; border-radius: 8px;
-    background: rgba(110, 26, 24, 0.45); border: 1px solid rgba(255, 180, 171, 0.35);
-    color: var(--on-error-container); font-family: var(--font-mono); font-size: 11.5px;
-  }
-  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-  .login-actions { display: flex; gap: 8px; align-items: center; }
-  .login-actions .btn-primary { flex: 1; }
-
-  /* Logs Tab */
-  .logs-shell {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    display: flex;
-    flex-direction: column;
-    height: calc(100vh - 130px);
-    min-height: 260px;
-    overflow: hidden;
-  }
-
-  .logs-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 10px 16px;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .logs-header .field-label { margin-bottom: 0; }
-
-  .logs-header .btn {
-    border-radius: 10px;
-    padding: 6px 11px;
-    font-size: 12px;
-  }
-
-  .btn-outlined {
-    background: transparent;
-    color: var(--text);
-    border-color: var(--border-strong);
-  }
-  .btn-outlined:hover:not(:disabled) {
-    background: rgba(128, 203, 196, 0.08);
-    border-color: var(--primary);
-  }
-
-  .logs-list {
-    flex: 1;
-    overflow-y: auto;
-    padding: 12px 16px;
-    font-family: var(--font-mono);
-    font-size: 12px;
-    -webkit-user-select: text;
-    user-select: text;
-  }
-
-  @keyframes logRunPulse {
-    0%, 100% { opacity: 1; transform: scale(1); }
-    50% { opacity: 0.35; transform: scale(0.75); }
-  }
-
-  .logs-running-indicator {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    margin-left: 8px;
-    padding: 1px 7px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 700;
-    color: #2DD4BF;
-    background: rgba(45, 212, 191, 0.14);
-    border: 1px solid rgba(45, 212, 191, 0.35);
-    vertical-align: middle;
-  }
-
-  .log-run-dot {
-    display: inline-block;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: #2DD4BF;
-    box-shadow: 0 0 6px rgba(45, 212, 191, 0.8);
-    animation: logRunPulse 1.2s ease-in-out infinite;
-    flex-shrink: 0;
-  }
-
-  .log-line {
-    display: flex;
-    flex-direction: column;
-    padding: 5px 8px;
-    margin: 0 -8px;
-    border-radius: 6px;
-    border-bottom: 1px solid rgba(128, 203, 196, 0.06);
-    cursor: pointer;
-    transition: background 0.12s ease;
-  }
-
-  .log-line.running {
-    background: rgba(45, 212, 191, 0.06);
-    border-left: 2px solid #2DD4BF;
-    padding-left: 6px;
-  }
-
-  .log-line:hover {
-    background: rgba(128, 203, 196, 0.08);
-  }
-
-  .log-line.expanded {
-    background: rgba(128, 203, 196, 0.10);
-  }
-
-  .log-row-main {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    min-width: 0;
-  }
-
-  .log-chevron {
-    flex-shrink: 0;
-    width: 12px;
-    color: var(--text-muted);
-    font-size: 10px;
-    line-height: 18px;
-    text-align: center;
-    opacity: 0.7;
-    transition: transform 0.14s ease, color 0.12s ease, opacity 0.12s ease;
-  }
-
-  .log-chevron.empty {
-    opacity: 0;
-  }
-
-  .log-line.expanded .log-chevron {
-    transform: rotate(90deg);
-    color: var(--primary);
-    opacity: 1;
-  }
-
-  .log-ts { color: var(--text-muted); flex-shrink: 0; line-height: 18px; }
-  .log-lvl { font-weight: 700; flex-shrink: 0; line-height: 18px; }
-  .log-lvl.INFO { color: var(--primary); }
-  .log-lvl.WARN { color: var(--warn); }
-  .log-lvl.ERROR { color: var(--error); }
-  .log-lvl.DEBUG { color: var(--text-muted); }
-  .log-lvl.MCP { color: #34D399; }
-  .log-lvl.ORCH { color: #818CF8; }
-  .log-lvl.RUN {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 0 6px;
-    border-radius: 4px;
-    color: #2DD4BF;
-    background: rgba(45, 212, 191, 0.14);
-    border: 1px solid rgba(45, 212, 191, 0.35);
-    font-size: 11px;
-    line-height: 16px;
-  }
-
-  .log-msg {
-    color: var(--text);
-    flex: 1;
-    min-width: 0;
-    line-height: 18px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .log-line.expanded .log-msg {
-    white-space: pre-wrap;
-    word-break: break-word;
-    overflow: visible;
-    text-overflow: clip;
-  }
-
-  .log-details {
-    display: none;
-    margin: 6px 0 2px 20px;
-    padding: 10px 12px;
-    border-radius: 6px;
-    background: rgba(0, 0, 0, 0.28);
-    border: 1px solid var(--border);
-    color: var(--text);
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    line-height: 1.5;
-    white-space: pre-wrap;
-    word-break: break-word;
-    overflow-x: auto;
-    -webkit-user-select: text;
-    user-select: text;
-    cursor: text;
-  }
-
-  .log-line.expanded .log-details {
-    display: block;
-  }
-
-  .log-copy-btn {
-    flex-shrink: 0;
-    margin-left: 4px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 26px;
-    height: 20px;
-    padding: 0;
-    border-radius: 4px;
-    border: 1px solid var(--border);
-    background: var(--surface-variant);
-    color: var(--text-muted);
-    font-family: var(--font-sans);
-    font-size: 12px;
-    font-weight: 700;
-    line-height: 1;
-    cursor: pointer;
-    opacity: 0.45;
-    transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
-  }
-
-  .log-line:hover .log-copy-btn,
-  .log-line.expanded .log-copy-btn,
-  .log-copy-btn:focus-visible,
-  .log-copy-btn.copied {
-    opacity: 1;
-  }
-
-  .log-copy-btn:hover {
-    background: var(--surface-elevated);
-    color: var(--primary);
-    border-color: var(--border-strong);
-  }
-
-  .log-copy-btn.copied {
-    color: var(--online);
-    border-color: rgba(34, 197, 94, 0.45);
-    background: rgba(34, 197, 94, 0.12);
-  }
-
-  @media (max-width: 760px) {
-    .grid-2 { grid-template-columns: 1fr; }
-    .api-form-grid { grid-template-columns: 1fr; }
-    .harness-controls { grid-template-columns: 1fr; }
-    .topbar { padding: 10px 12px; }
-    .main { padding: 14px 12px 32px; }
-    .modal { padding: 16px; }
-    .brand-title { max-width: 150px; }
-  }
+__SHARED_CSS__
 </style>
 </head>
 <body>
@@ -1758,148 +654,13 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     </section>
 
     <!-- Tab 2: Orchestrator -->
-    <section id="tab-orchestrator" class="orch-stack hidden">
-      <!-- 1. Master Hero Card -->
-      <div class="card">
-        <div class="card-head" style="margin-bottom:0;">
-          <div>
-            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <span id="orchStatusPill" class="pill off">OFF</span>
-              <span class="card-title" data-i18n="orchTitle">Orchestrator Mode</span>
-            </div>
-            <div id="orchHeroSummary" class="card-sub hidden">0 harnesses · 0 APIs · 0 models</div>
-          </div>
-          <div class="orch-hero-right">
-            <div class="orch-master-toggle">
-              <span id="orchMasterLabel" class="orch-master-label">OFF</span>
-              <label class="switch" title="Orchestrator Mode">
-                <input id="chkOrchEnabled" type="checkbox" onchange="toggleOrchEnabled(this.checked)">
-                <span class="slider"></span>
-              </label>
-            </div>
-            <button type="button" id="btnScanMachine" class="btn btn-tonal hidden" onclick="scanHarnesses()" data-i18n="btnScanMachine">Scan Machine</button>
-          </div>
-        </div>
-
-        <div id="orchMaxParallelRow" class="control-row hidden" style="margin-top:12px;">
-          <div>
-            <div class="control-row-title" data-i18n="labelMaxParallel">Max Parallel Runs</div>
-            <div class="control-row-sub" data-i18n="subMaxParallel">Concurrent subagent runs allowed (1–8, applies immediately)</div>
-          </div>
-          <select id="selOrchMaxParallel" class="select-input input-mono" style="width:auto;min-width:78px;" aria-label="Max Parallel Runs" onchange="setMaxParallel(this.value)">
-            <option value="1">1</option>
-            <option value="2">2</option>
-            <option value="3">3</option>
-            <option value="4">4</option>
-            <option value="5">5</option>
-            <option value="6">6</option>
-            <option value="7">7</option>
-            <option value="8">8</option>
-          </select>
-        </div>
-
-        <div id="orchZeroModelsBanner" class="banner banner-warn hidden" style="margin-top:12px;margin-bottom:0;">
-          <span data-i18n="orchZeroModelsWarn">Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.</span>
-        </div>
-      </div>
-
-      <!-- 2-4. Orchestrator Body (hidden while Orchestrator Mode is OFF) -->
-      <div id="orchEnabledBody" class="orch-stack hidden">
-        <!-- 2. Installed CLI Harnesses Accordion Card -->
-        <div class="card">
-          <div class="card-head">
-            <span class="card-title" data-i18n="orchCliTitle">Installed CLI Harnesses</span>
-            <div class="input-row" style="flex-wrap:wrap;">
-              <label class="orch-toggle-chip">
-                <input id="chkShowUndetected" type="checkbox" onchange="toggleShowUndetected(this.checked)">
-                <span data-i18n="labelShowUndetected">Show undetected</span>
-              </label>
-              <span id="orchCliCountBadge" class="brand-tag">0</span>
-              <button type="button" class="btn btn-sm" onclick="openCustomCliModal()" data-i18n="orchAddCustomCli">+ Add Custom CLI</button>
-            </div>
-          </div>
-          <div id="orchHarnessesList" class="accordion-list"></div>
-        </div>
-
-        <!-- 3. Custom API Endpoints Card -->
-        <div class="card">
-          <div class="card-head">
-            <span class="card-title" data-i18n="orchApiTitle">Custom API Endpoints</span>
-            <span id="orchApiCountBadge" class="brand-tag">0</span>
-          </div>
-
-          <div class="api-form">
-            <div class="card-head" style="margin-bottom:8px;">
-              <span id="apiFormHeading" class="field-label" style="margin-bottom:0;color:var(--text);" data-i18n="orchAddEndpointTitle">Add OpenAI-Compatible Endpoint</span>
-              <button id="btnApiFormReset" type="button" class="btn btn-sm hidden" onclick="resetApiForm()" data-i18n="orchCancelEdit">Cancel Edit</button>
-            </div>
-            <input id="apiEditId" type="hidden" value="">
-            <div class="api-form-grid">
-              <div class="field" style="margin-bottom:10px;">
-                <label class="field-label" for="apiName" data-i18n="orchNameLabel">Name</label>
-                <input id="apiName" class="input" type="text" placeholder="Local Ollama / OpenRouter">
-              </div>
-              <div class="field" style="margin-bottom:10px;">
-                <label class="field-label" for="apiBaseUrl" data-i18n="orchBaseUrlLabel">Base URL</label>
-                <input id="apiBaseUrl" class="input input-mono" type="text" placeholder="https://api.openai.com/v1 or http://127.0.0.1:11434/v1">
-              </div>
-            </div>
-
-            <div class="field" style="margin-bottom:10px;">
-              <label class="field-label" for="apiKey" data-i18n="orchApiKeyLabel">API Key (optional for localhost)</label>
-              <div class="input-row">
-                <input id="apiKey" class="input input-mono" type="password" placeholder="sk-..." autocomplete="off">
-                <button id="btnToggleApiKey" type="button" class="btn btn-sm" onclick="toggleApiKeyVis()" data-i18n="btnReveal">Reveal</button>
-              </div>
-            </div>
-
-            <div id="apiFetchedModelsWrap" class="field hidden" style="margin-bottom:10px;">
-              <div class="model-toolbar">
-                <span class="field-label" style="margin-bottom:0;" data-i18n="orchAllowedModelsLabel">Allowed Models</span>
-                <div class="input-row">
-                  <button type="button" class="btn btn-sm" onclick="setFormModelsAll(true)" data-i18n="orchSelectAll">Select All</button>
-                  <button type="button" class="btn btn-sm" onclick="setFormModelsAll(false)" data-i18n="orchClearSel">Clear</button>
-                </div>
-              </div>
-              <div id="apiFormModelsBox" class="model-chips-box"></div>
-            </div>
-
-            <div class="input-row" style="margin-top:10px;flex-wrap:wrap;">
-              <button id="btnFetchFormModels" type="button" class="btn btn-sm" onclick="fetchFormEndpointModels()" data-i18n="orchFetchModels">Fetch Models (GET /models)</button>
-              <button id="btnTestFormEndpoint" type="button" class="btn btn-sm hidden" onclick="testEditedEndpoint()" data-i18n="orchTestEndpoint">Test</button>
-              <button type="button" class="btn btn-primary btn-sm" onclick="saveApiEndpointForm()" data-i18n="orchSaveEndpoint">Save</button>
-            </div>
-          </div>
-
-          <div id="orchEndpointsList" class="accordion-list"></div>
-        </div>
-
-        <!-- 4. Live Subagent Monitor Card -->
-        <div class="card">
-          <div class="card-head">
-            <span class="card-title" data-i18n="orchRunsTitle">Live Subagent Monitor</span>
-            <div class="input-row">
-              <span id="orchRunsCountBadge" class="brand-tag">0</span>
-              <button id="btnClearFinishedRuns" type="button" class="btn btn-sm" onclick="clearFinishedRuns()" data-i18n="orchClearFinished">Clear Finished</button>
-            </div>
-          </div>
-          <div id="orchRunsList" class="run-list"></div>
-        </div>
-      </div>
+    <section id="tab-orchestrator" class="hidden">
+__ORCHESTRATOR_HTML__
     </section>
 
     <!-- Tab 3: Logs -->
     <section id="tab-logs" class="stack hidden">
-      <div class="logs-shell">
-        <div class="logs-header">
-          <span id="logsSummary" class="field-label">0 events</span>
-          <div class="input-row">
-            <button type="button" class="btn btn-outlined btn-sm" data-i18n="copyLogs" onclick="copyAllLogs()">Copy Logs</button>
-            <button type="button" class="btn btn-outlined btn-sm" data-i18n="clear" onclick="clearLogs()">Clear</button>
-          </div>
-        </div>
-        <div id="logsList" class="logs-list"></div>
-      </div>
+__LOGS_HTML__
     </section>
   </main>
 </div>
@@ -2000,50 +761,7 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
 </div>
 
 <!-- Custom CLI Modal Dialog -->
-<div id="customCliModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeCustomCliModal()" role="dialog" aria-modal="true" aria-labelledby="customCliModalTitle">
-  <div class="modal" style="max-width:520px;" onclick="event.stopPropagation()">
-    <div class="modal-head">
-      <h2 id="customCliModalTitle" class="card-title" style="font-size:17px;" data-i18n="orchCustomCliModalTitle">Add Custom CLI Harness</h2>
-      <button type="button" class="modal-close" onclick="closeCustomCliModal()" aria-label="Close">&times;</button>
-    </div>
-
-    <div class="field">
-      <label class="field-label" for="cliName" data-i18n="orchNameLabel">Name</label>
-      <input id="cliName" class="input" type="text" placeholder="My Agent CLI">
-    </div>
-
-    <div class="field">
-      <label class="field-label" for="cliCommand" data-i18n="orchCommandLabel">Executable / Path</label>
-      <input id="cliCommand" class="input input-mono" type="text" placeholder="my-agent or /usr/local/bin/agent">
-    </div>
-
-    <div class="field">
-      <label class="field-label" for="cliArgs" data-i18n="orchArgsLabel">Args Template (space-separated, supports {prompt} &amp; {model})</label>
-      <input id="cliArgs" class="input input-mono" type="text" placeholder="--model {model} --prompt {prompt}">
-    </div>
-
-    <div class="field">
-      <label class="field-label" for="cliModels" data-i18n="orchModelsCsvLabel">Models (comma-separated, optional)</label>
-      <input id="cliModels" class="input input-mono" type="text" placeholder="model-a, model-b">
-    </div>
-
-    <div class="control-row" style="border-top:none;padding-top:0;">
-      <div>
-        <div class="control-row-title" data-i18n="orchStdinTitle">Pass prompt via STDIN</div>
-        <div class="control-row-sub" data-i18n="orchStdinSub">Pipe the prompt to stdin instead of {prompt} argument</div>
-      </div>
-      <label class="switch">
-        <input id="cliStdin" type="checkbox">
-        <span class="slider"></span>
-      </label>
-    </div>
-
-    <div class="modal-actions">
-      <button type="button" class="btn btn-sm" onclick="closeCustomCliModal()" data-i18n="btnClose">Close</button>
-      <button type="button" class="btn btn-primary btn-sm" onclick="submitCustomCli()" data-i18n="orchAddBtn">Add</button>
-    </div>
-  </div>
-</div>
+__CUSTOM_CLI_MODAL_HTML__
 
 <div id="toast" class="toast hidden"></div>
 
@@ -2077,8 +795,14 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       btnClose: "Close",
       btnReveal: "Reveal",
       btnHide: "Hide",
+      reveal: "Reveal",
+      hide: "Hide",
+      close: "Close",
+      copy: "Copy",
       btnScanMachine: "Scan Machine",
       btnScanning: "Scanning…",
+      orchScanMachine: "Scan Machine",
+      orchScanning: "Scanning…",
       btnSet2fa: "Set 2FA Password",
       btnUpdate2fa: "Update 2FA Password",
       btnDisable2fa: "Disable 2FA",
@@ -2104,9 +828,12 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       orchOff: "OFF",
       labelMaxParallel: "Max Parallel Runs",
       subMaxParallel: "Concurrent subagent runs allowed (1–8, applies immediately)",
+      orchMaxParallelTitle: "Max Parallel Runs",
+      orchMaxParallelSub: "Concurrent subagent runs allowed (1–8, applies immediately)",
       orchZeroModelsWarn: "Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.",
       orchCliTitle: "Installed CLI Harnesses",
       labelShowUndetected: "Show undetected",
+      orchShowUndetected: "Show undetected",
       orchAddCustomCli: "+ Add Custom CLI",
       orchCustomCliModalTitle: "Add Custom CLI Harness",
       orchCommandLabel: "Executable / Path",
@@ -2150,7 +877,15 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       orchClearFinished: "Clear Finished",
       orchNoRuns: "No subagent runs yet. Dispatch tasks via MCP orchestrator_dispatch.",
       orchCancelRun: "Cancel",
+      orchOutputShow: "Show output",
+      orchOutputHide: "Hide output",
       orchNoOutputYet: "(no output yet)",
+      run_queued: "QUEUED",
+      run_running: "RUNNING",
+      run_succeeded: "SUCCEEDED",
+      run_failed: "FAILED",
+      run_timed_out: "TIMED OUT",
+      run_cancelled: "CANCELLED",
       toastCliRequired: "Name and executable command are required.",
       toastApiRequired: "Name and Base URL are required.",
       toastModelsFetched: "Models fetched:",
@@ -2228,8 +963,14 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       btnClose: "Закрыть",
       btnReveal: "Показать",
       btnHide: "Скрыть",
+      reveal: "Показать",
+      hide: "Скрыть",
+      close: "Закрыть",
+      copy: "Копировать",
       btnScanMachine: "Сканировать ПК",
       btnScanning: "Сканирование…",
+      orchScanMachine: "Сканировать ПК",
+      orchScanning: "Сканирование…",
       btnSet2fa: "Включить 2FA пароль",
       btnUpdate2fa: "Обновить 2FA пароль",
       btnDisable2fa: "Отключить 2FA",
@@ -2255,9 +996,12 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       orchOff: "ВЫКЛ",
       labelMaxParallel: "Макс. параллельных запусков",
       subMaxParallel: "Одновременных субагентов (1–8, применяется сразу)",
+      orchMaxParallelTitle: "Макс. параллельных запусков",
+      orchMaxParallelSub: "Одновременных субагентов (1–8, применяется сразу)",
       orchZeroModelsWarn: "Оркестратор включён, но выбрано 0 моделей. Включите хотя бы один CLI-агент или API-эндпоинт с моделями ниже.",
       orchCliTitle: "Установленные CLI-агенты",
       labelShowUndetected: "Показать ненайденные",
+      orchShowUndetected: "Показать ненайденные",
       orchAddCustomCli: "+ Добавить CLI",
       orchCustomCliModalTitle: "Добавить свой CLI-агент",
       orchCommandLabel: "Команда / путь к файлу",
@@ -2301,7 +1045,15 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       orchClearFinished: "Очистить завершённые",
       orchNoRuns: "Запусков субагентов пока нет. Отправляйте задачи через MCP orchestrator_dispatch.",
       orchCancelRun: "Отменить",
+      orchOutputShow: "Показать вывод",
+      orchOutputHide: "Скрыть вывод",
       orchNoOutputYet: "(вывода пока нет)",
+      run_queued: "В ОЧЕРЕДИ",
+      run_running: "ВЫПОЛНЯЕТСЯ",
+      run_succeeded: "ГОТОВО",
+      run_failed: "ОШИБКА",
+      run_timed_out: "ТАЙМАУТ",
+      run_cancelled: "ОТМЕНЁН",
       toastCliRequired: "Укажите название и исполняемую команду.",
       toastApiRequired: "Укажите название и Base URL.",
       toastModelsFetched: "Загружено моделей:",
@@ -2651,6 +1403,10 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       const sec = document.getElementById("tab-" + name);
       if (sec) sec.classList.toggle("hidden", name !== tab);
     });
+    if (tab === "logs") {
+      const list = document.getElementById("logsList");
+      if (list) list.scrollTop = list.scrollHeight;
+    }
   }
   window.switchTab = switchTab;
 
@@ -2671,6 +1427,7 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     }
     return data;
   }
+  const sendControl = postControl;
 
   async function togglePauseResume() {
     try {
@@ -2813,7 +1570,7 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
 
   async function toggleOrchEnabled(enabled) {
     try {
-      await postControl({ action: "orchestrator", op: "set_enabled", enabled: Boolean(enabled) });
+      await sendControl({ action: "orchestrator", op: "set_enabled", enabled: Boolean(enabled) });
       await fetchState(true);
     } catch (e) {
       showToast(e.message);
@@ -2822,24 +1579,36 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
   }
   window.toggleOrchEnabled = toggleOrchEnabled;
 
+  function onOrchEnabledChange(enabled) {
+    return toggleOrchEnabled(enabled);
+  }
+  window.onOrchEnabledChange = onOrchEnabledChange;
+
   async function setMaxParallel(val) {
     const n = parseInt(val, 10);
     if (!n || n < 1 || n > 8) return;
     try {
-      await postControl({ action: "orchestrator", op: "update_settings", max_parallel_runs: n });
+      await sendControl({ action: "orchestrator", op: "update_settings", max_parallel_runs: n });
       await fetchState(true);
     } catch (e) { showToast(e.message); }
   }
   window.setMaxParallel = setMaxParallel;
 
+  function commitOrchMaxParallel() {
+    const sel = document.getElementById("selOrchMaxParallel");
+    if (!sel) return;
+    return setMaxParallel(sel.value);
+  }
+  window.commitOrchMaxParallel = commitOrchMaxParallel;
+
   async function scanHarnesses() {
     const btn = document.getElementById("btnScanMachine");
     if (btn) {
       btn.disabled = true;
-      btn.textContent = t("btnScanning");
+      btn.textContent = t("orchScanning");
     }
     try {
-      await postControl({ action: "orchestrator", op: "scan" });
+      await sendControl({ action: "orchestrator", op: "scan" });
       showToast(t("msgScanComplete"));
       await fetchState(true);
     } catch (e) {
@@ -2847,11 +1616,16 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     } finally {
       if (btn) {
         btn.disabled = false;
-        btn.textContent = t("btnScanMachine");
+        btn.textContent = t("orchScanMachine");
       }
     }
   }
   window.scanHarnesses = scanHarnesses;
+
+  function onScanHarnesses() {
+    return scanHarnesses();
+  }
+  window.onScanHarnesses = onScanHarnesses;
 
   async function sendHarnessUpdate(h, overrides) {
     if (!h) return;
@@ -3042,7 +1816,7 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     const inp = document.getElementById("apiKey");
     const btn = document.getElementById("btnToggleApiKey");
     if (inp) inp.type = apiKeyVisible ? "text" : "password";
-    if (btn) btn.textContent = apiKeyVisible ? t("btnHide") : t("btnReveal");
+    if (btn) btn.textContent = apiKeyVisible ? t("hide") : t("reveal");
   }
   window.toggleApiKeyVis = toggleApiKeyVis;
 
@@ -3327,11 +2101,16 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
 
   async function clearFinishedRuns() {
     try {
-      await postControl({ action: "orchestrator", op: "clear_finished" });
+      await sendControl({ action: "orchestrator", op: "clear_finished" });
       await fetchState(true);
     } catch (e) { showToast(e.message); }
   }
   window.clearFinishedRuns = clearFinishedRuns;
+
+  function onClearFinishedRuns() {
+    return clearFinishedRuns();
+  }
+  window.onClearFinishedRuns = onClearFinishedRuns;
 
   function copyRunOutput(event, runId) {
     if (event) event.stopPropagation();
@@ -3493,7 +2272,7 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
 
       const disabledProvs = harnessDisabledProviders[h.id] || new Set();
       const providersHtml = providers.length
-        ? '<div class="field" style="margin-bottom:10px;">' +
+        ? '<div class="field-group" style="margin-top:0;margin-bottom:10px;">' +
             '<span class="field-label">' + escHtml(t("orchProvidersLabel")) + "</span>" +
             '<div class="chip-row">' + providers.map(function (p) {
               const isActive = !disabledProvs.has(p);
@@ -3506,8 +2285,8 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
             '<span class="field-label" style="margin-bottom:0;">' + escHtml(t("orchAllowedModelsLabel")) + " (" + allowedSet.size + "/" + models.length + ")</span>" +
             '<div class="input-row">' +
               '<input class="input model-filter" type="text" value="' + escHtml(filterVal) + '" placeholder="' + escHtml(t("orchFilterModelsPlaceholder")) + '" oninput="onHarnessFilterInput(' + idJson + ', this.value)">' +
-              '<button type="button" class="btn btn-sm" onclick="setHarnessModelsAll(' + idJson + ', true)">' + escHtml(t("orchSelectAll")) + "</button>" +
-              '<button type="button" class="btn btn-sm" onclick="setHarnessModelsAll(' + idJson + ', false)">' + escHtml(t("orchClearSel")) + "</button>" +
+              '<button type="button" class="btn btn-outlined btn-sm" onclick="setHarnessModelsAll(' + idJson + ', true)">' + escHtml(t("orchSelectAll")) + "</button>" +
+              '<button type="button" class="btn btn-outlined btn-sm" onclick="setHarnessModelsAll(' + idJson + ', false)">' + escHtml(t("orchClearSel")) + "</button>" +
             "</div></div>" +
           '<div id="h-models-' + encodeURIComponent(h.id) + '" class="model-chips-box">' +
             models.map(function (m) {
@@ -3518,10 +2297,10 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
                 '<span>' + escHtml(m) + "</span></label>";
             }).join("") +
           "</div>"
-        : '<div class="control-row-sub">' + escHtml(t("orchNoModels")) + "</div>";
+        : '<div class="toggle-sub">' + escHtml(t("orchNoModels")) + "</div>";
 
       const controlsHtml =
-        '<div class="field" style="margin-top:10px;margin-bottom:0;">' +
+        '<div class="field-group" style="margin-top:10px;">' +
           '<span class="field-label">' + escHtml(t("orchDefaultModelLabel")) + "</span>" +
           '<select class="select-input input-mono" onchange="setHarnessDefaultModel(' + idJson + ', this.value)">' + defaultModelOptionsHtml + "</select>" +
         "</div>";
@@ -3600,15 +2379,15 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
         const ms = ep.last_test_latency_ms != null ? (" · " + ep.last_test_latency_ms + "ms") : "";
         statusPill = '<span class="brand-tag online">OK' + escHtml(ms) + "</span>";
       } else if (ep.last_test_ok === false) {
-        statusPill = '<span class="pill error" title="' + escHtml(ep.last_error || "") + '">' + escHtml(t("orchTestFail")) + "</span>";
+        statusPill = '<span class="status-pill error" title="' + escHtml(ep.last_error || "") + '">' + escHtml(t("orchTestFail")) + "</span>";
       }
 
       const modelsHtml = models.length
         ? '<div class="model-toolbar">' +
             '<span class="field-label" style="margin-bottom:0;">' + escHtml(t("orchAllowedModelsLabel")) + " (" + allowedSet.size + "/" + models.length + ")</span>" +
             '<div class="input-row">' +
-              '<button type="button" class="btn btn-sm" onclick="setEndpointModelsAll(' + idJson + ', true)">' + escHtml(t("orchSelectAll")) + "</button>" +
-              '<button type="button" class="btn btn-sm" onclick="setEndpointModelsAll(' + idJson + ', false)">' + escHtml(t("orchClearSel")) + "</button>" +
+              '<button type="button" class="btn btn-outlined btn-sm" onclick="setEndpointModelsAll(' + idJson + ', true)">' + escHtml(t("orchSelectAll")) + "</button>" +
+              '<button type="button" class="btn btn-outlined btn-sm" onclick="setEndpointModelsAll(' + idJson + ', false)">' + escHtml(t("orchClearSel")) + "</button>" +
             "</div></div>" +
           '<div class="model-chips-box">' +
             models.map(function (m) {
@@ -3618,10 +2397,10 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
                 '<span>' + escHtml(m) + "</span></label>";
             }).join("") +
           "</div>"
-        : '<div class="control-row-sub">' + escHtml(t("orchNoModels")) + "</div>";
+        : '<div class="toggle-sub">' + escHtml(t("orchNoModels")) + "</div>";
 
       const controlsHtml =
-        '<div class="field" style="margin-top:10px;margin-bottom:0;">' +
+        '<div class="field-group" style="margin-top:10px;">' +
           '<span class="field-label">' + escHtml(t("orchDefaultModelLabel")) + "</span>" +
           '<select class="select-input input-mono" onchange="setEndpointDefaultModel(' + idJson + ', this.value)">' + defaultModelOptionsHtml + "</select>" +
         "</div>";
@@ -3644,8 +2423,8 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
             "</div>" +
           "</div>" +
           '<div class="acc-head-right" onclick="event.stopPropagation()">' +
-            '<button type="button" class="btn btn-sm"' + (isTesting ? " disabled" : "") + ' onclick="testSavedEndpoint(' + idJson + ')">' + escHtml(isTesting ? t("orchTesting") : t("orchTestEndpoint")) + "</button>" +
-            '<button type="button" class="btn btn-sm" onclick="editApiEndpoint(' + idJson + ')">' + escHtml(t("orchEdit")) + "</button>" +
+            '<button type="button" class="btn btn-outlined btn-sm"' + (isTesting ? " disabled" : "") + ' onclick="testSavedEndpoint(' + idJson + ')">' + escHtml(isTesting ? t("orchTesting") : t("orchTestEndpoint")) + "</button>" +
+            '<button type="button" class="btn btn-outlined btn-sm" onclick="editApiEndpoint(' + idJson + ')">' + escHtml(t("orchEdit")) + "</button>" +
             '<button type="button" class="btn btn-danger btn-sm" onclick="removeSavedEndpoint(' + idJson + ')">' + escHtml(t("orchDelete")) + "</button>" +
             '<label class="switch">' +
               '<input type="checkbox"' + (ep.enabled ? " checked" : "") + ' onchange="toggleEndpointEnabled(' + idJson + ', this.checked)">' +
@@ -3656,7 +2435,7 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
         '<div class="acc-body">' +
           errHtml +
           '<div class="input-row" style="margin-bottom:10px;flex-wrap:wrap;">' +
-            '<button type="button" class="btn btn-sm"' + (fetchingModels ? " disabled" : "") + ' onclick="fetchSavedEndpointModels(' + idJson + ')">' + escHtml(fetchingModels ? t("orchFetching") : t("orchFetchModels")) + "</button>" +
+            '<button type="button" class="btn btn-outlined btn-sm"' + (fetchingModels ? " disabled" : "") + ' onclick="fetchSavedEndpointModels(' + idJson + ')">' + escHtml(fetchingModels ? t("orchFetching") : t("orchFetchModels")) + "</button>" +
           "</div>" +
           modelsHtml + controlsHtml +
         "</div>" +
@@ -3689,7 +2468,7 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     const statusPill = document.getElementById("orchStatusPill");
     if (statusPill) {
       statusPill.textContent = enabled ? t("orchOn") : t("orchOff");
-      statusPill.className = "pill " + (enabled ? "on" : "off");
+      statusPill.className = "status-pill " + (enabled ? "online" : "stopped");
     }
 
     const masterLabel = document.getElementById("orchMasterLabel");
@@ -3776,75 +2555,226 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       const isActive = status === "running" || status === "queued";
       const expanded = expandedRuns.has(rid);
       const targetModel = r.model ? (r.target_id + " / " + r.model) : (r.target_id || "subagent");
+      const statusLabel = t("run_" + status) || status.toUpperCase();
       const fullOut = r.full_output || r.output || r.output_preview || "";
       return (
         '<div class="run-card">' +
           '<div class="run-top">' +
             '<div class="run-meta">' +
-              '<span class="pill ' + escHtml(status) + '">' + escHtml(status.toUpperCase()) + "</span>" +
+              '<span class="status-pill ' + escHtml(status) + '">' + escHtml(statusLabel) + "</span>" +
               '<span class="brand-tag">' + escHtml(targetModel) + "</span>" +
               '<span class="provider-chip">' + escHtml(formatDuration(r.elapsed_ms)) + "</span>" +
             "</div>" +
             '<div class="input-row">' +
-              (expanded && fullOut ? '<button type="button" class="btn btn-sm" onclick="copyRunOutput(event, ' + idJson + ')">' + escHtml(t("btnCopy")) + "</button>" : "") +
-              '<button type="button" class="btn btn-sm" onclick="toggleRunExpand(' + idJson + ')">' + escHtml(expanded ? t("hideOutput") : t("showOutput")) + "</button>" +
+              (expanded && fullOut ? '<button type="button" class="btn btn-outlined btn-sm" onclick="copyRunOutput(event, ' + idJson + ')">' + escHtml(t("copy")) + "</button>" : "") +
+              '<button type="button" class="btn btn-outlined btn-sm" onclick="toggleRunExpand(' + idJson + ')">' + escHtml(expanded ? t("orchOutputHide") : t("orchOutputShow")) + "</button>" +
               (isActive ? '<button type="button" class="btn btn-danger btn-sm" onclick="cancelSubagentRun(' + idJson + ')">' + escHtml(t("orchCancelRun")) + "</button>" : "") +
             "</div>" +
           "</div>" +
           '<div class="run-prompt">' + escHtml(r.prompt_summary || rid) + "</div>" +
           (r.error ? '<div class="run-error">' + escHtml(r.error) + "</div>" : "") +
-          (expanded ? '<pre class="code-block">' + escHtml(fullOut || t("orchNoOutputYet")) + "</pre>" : "") +
+          (expanded ? '<div class="run-output">' + escHtml(fullOut || t("orchNoOutputYet")) + "</div>" : "") +
         "</div>"
       );
     }).join("");
   }
 
+  const LOG_COPY_ICON_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+
+  function copyTextWeb(text) {
+    const fallbackCopy = function () {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch (_) {}
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).catch(fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+  }
+
+  function formatLogTimestamp(entry) {
+    if (entry.timestamp) return String(entry.timestamp);
+    if (entry.ts_ms) {
+      try {
+        const d = new Date(Number(entry.ts_ms));
+        return d.toLocaleTimeString([], { hour12: false });
+      } catch (_) {}
+    }
+    return "";
+  }
+
+  function toggleLogRow(idx) {
+    const sel = window.getSelection && window.getSelection();
+    if (sel && sel.toString().length > 0) return;
+    const entry = renderedLogEntries[idx];
+    if (!entry) return;
+    const row = document.querySelector('#logsList .log-line[data-log-idx="' + idx + '"]');
+    if (expandedLogs.has(entry.key)) {
+      expandedLogs.delete(entry.key);
+      if (row) {
+        row.classList.remove("expanded");
+        row.setAttribute("aria-expanded", "false");
+      }
+    } else {
+      expandedLogs.add(entry.key);
+      if (row) {
+        row.classList.add("expanded");
+        row.setAttribute("aria-expanded", "true");
+      }
+    }
+  }
+  window.toggleLogRow = toggleLogRow;
+
+  function copyLogRow(event, idx) {
+    if (event) event.stopPropagation();
+    const entry = renderedLogEntries[idx];
+    if (!entry) return;
+    copyTextWeb(entry.fullText);
+    const prevTimer = copiedLogTimers.get(entry.key);
+    if (prevTimer) clearTimeout(prevTimer);
+    const btn = event && event.currentTarget;
+    if (btn) {
+      btn.classList.add("copied");
+      btn.textContent = "✓";
+    }
+    const timerId = setTimeout(function () {
+      copiedLogTimers.delete(entry.key);
+      const curIdx = renderedLogEntries.findIndex(function (e) { return e.key === entry.key; });
+      if (curIdx !== -1) {
+        const curBtn = document.querySelector('#logsList .log-line[data-log-idx="' + curIdx + '"] .log-copy-btn');
+        if (curBtn) {
+          curBtn.classList.remove("copied");
+          curBtn.innerHTML = LOG_COPY_ICON_SVG;
+        }
+      }
+    }, 1200);
+    copiedLogTimers.set(entry.key, timerId);
+  }
+  window.copyLogRow = copyLogRow;
+
+  function copyLogs() {
+    if (!renderedLogEntries.length) return;
+    const dump = renderedLogEntries.map(function (e) { return e.fullText; }).join("\n");
+    copyTextWeb(dump);
+    showToast(t("labelLogs") + t("toastCopiedSuffix"));
+  }
+  window.copyLogs = copyLogs;
+
+  async function onClearLogs() {
+    try {
+      await sendControl({ action: "clear_logs" });
+      expandedLogs.clear();
+      sigLogs = "";
+      await fetchState(true);
+    } catch (e) { showToast(e.message); }
+  }
+  window.onClearLogs = onClearLogs;
+
   function renderLogs() {
     const logs = Array.isArray(appState.recentLogs) ? appState.recentLogs : [];
-    const nextSig = JSON.stringify(logs) + "|" + Array.from(expandedLogs).join(",");
+    const countBadge = document.getElementById("logCountBadge");
+    if (countBadge) countBadge.textContent = String(logs.length);
+    const summaryEl = document.getElementById("logsSummary");
+    const runningCount = logs.filter(function (l) { return Boolean(l.running); }).length;
+    if (summaryEl) {
+      if (runningCount > 0) {
+        summaryEl.innerHTML =
+          escHtml(formatEventsCount(logs.length)) +
+          '<span class="logs-running-indicator"><span class="log-run-dot"></span>' + escHtml(formatRunningCount(runningCount)) + "</span>";
+      } else {
+        summaryEl.textContent = formatEventsCount(logs.length);
+      }
+    }
+
+    const nextEntries = logs.map(function (entry, idx) {
+      const key = String(entry.id || entry.call_id || entry.seq || ((entry.timestamp || entry.ts_ms || "") + "-" + idx));
+      const ts = formatLogTimestamp(entry);
+      const ok = entry.ok !== false && !entry.error;
+      const lvl = entry.level || (ok ? "MCP" : "ERROR");
+      const toolName = entry.tool || entry.name || entry.method || "";
+      const argsSummary = entry.args_summary || "";
+      const resSummary = entry.result_summary || entry.error || "";
+      const elapsed = entry.elapsed_ms != null ? entry.elapsed_ms : entry.duration_ms;
+      const msg = entry.message || (
+        (toolName || "tool") +
+        (argsSummary ? (" " + argsSummary) : "") +
+        (elapsed != null ? (" (" + formatDuration(elapsed) + ")") : "") +
+        (resSummary ? (" → " + resSummary) : "")
+      );
+      const argsFull = entry.args_full !== undefined
+        ? entry.args_full
+        : (entry.arguments !== undefined
+          ? (typeof entry.arguments === "string" ? entry.arguments : JSON.stringify(entry.arguments, null, 2))
+          : (entry.args_preview || ""));
+      const resFull = entry.result_full !== undefined
+        ? entry.result_full
+        : (entry.result !== undefined
+          ? (typeof entry.result === "string" ? entry.result : JSON.stringify(entry.result, null, 2))
+          : (entry.result_preview || entry.error || ""));
+      const details = entry.details || [
+        argsFull ? (t("argsLabel") + ":\n" + argsFull) : "",
+        resFull ? (t("resultLabel") + ":\n" + resFull) : ""
+      ].filter(Boolean).join("\n\n");
+      const head = (ts ? ("[" + ts + "] ") : "") + "[" + lvl + "] " + msg;
+      const fullText = details ? (head + "\n" + details) : head;
+      return { key: key, ts: ts, lvl: lvl, msg: msg, details: details, running: Boolean(entry.running), fullText: fullText };
+    });
+
+    const nextSig = nextEntries.map(function (e) {
+      return e.key + "|" + e.lvl + "|" + (e.running ? 1 : 0) + "|" + e.msg + "|" + e.details;
+    }).join("\n") + "|" + currentLang;
+    renderedLogEntries = nextEntries;
     if (nextSig === sigLogs) return;
     sigLogs = nextSig;
 
     const listEl = document.getElementById("logsList");
-    if (!logs.length) {
+    if (!listEl) return;
+    if (!nextEntries.length) {
       listEl.innerHTML = '<div class="empty-state">' + escHtml(t("emptyLogs")) + "</div>";
       return;
     }
 
-    listEl.innerHTML = logs.map(function (entry, idx) {
-      const key = String(entry.id || entry.seq || (entry.timestamp + "-" + idx));
-      const expanded = expandedLogs.has(key);
-      const toolName = entry.tool || entry.name || entry.method || "tool";
-      const ok = entry.ok !== false && !entry.error;
-      const argsPreview = entry.arguments !== undefined
-        ? (typeof entry.arguments === "string" ? entry.arguments : JSON.stringify(entry.arguments, null, 2))
-        : (entry.args_preview || "");
-      const resPreview = entry.result !== undefined
-        ? (typeof entry.result === "string" ? entry.result : JSON.stringify(entry.result, null, 2))
-        : (entry.result_preview || entry.error || entry.message || "");
-      const hasDetails = Boolean(argsPreview || resPreview);
+    const atBottom = listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight < 40;
+    const prevScrollTop = listEl.scrollTop;
+    const copyTitle = escHtml(t("copy"));
+    listEl.innerHTML = nextEntries.map(function (item, idx) {
+      const isExpanded = expandedLogs.has(item.key);
+      const isCopied = copiedLogTimers.has(item.key);
+      const hasDetails = Boolean(item.details && item.details.length > 0);
+      const isExpandable = hasDetails || (item.msg && item.msg.length > 85);
+      const lvlHtml = item.lvl === "RUN"
+        ? '<span class="log-lvl RUN"><span class="log-run-dot"></span>RUN</span>'
+        : '<span class="log-lvl ' + escHtml(item.lvl) + '">[' + escHtml(item.lvl) + "]</span>";
       return (
-        '<div class="item-card">' +
-          '<div class="item-top">' +
-            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-              '<span class="pill ' + (ok ? "online" : "error") + '">' + (ok ? "OK" : "ERR") + "</span>" +
-              '<strong class="input-mono">' + escHtml(toolName) + "</strong>" +
-              (entry.duration_ms != null ? '<span class="chip">' + escHtml(formatDuration(entry.duration_ms)) + "</span>" : "") +
-              (entry.timestamp ? '<span class="chip">' + escHtml(entry.timestamp) + "</span>" : "") +
-            "</div>" +
-            (hasDetails
-              ? '<button type="button" class="expand-btn" onclick="toggleLogExpand(\'' + escHtml(key) + '\')">' + escHtml(expanded ? t("hideDetails") : t("showDetails")) + "</button>"
-              : "") +
+        '<div class="log-line' + (isExpanded ? " expanded" : "") + (item.running ? " running" : "") + '" data-log-idx="' + idx + '" ' +
+        'role="button" tabindex="0" aria-expanded="' + (isExpanded ? "true" : "false") + '" ' +
+        'onclick="toggleLogRow(' + idx + ')" ' +
+        'onkeydown="if(event.target===this&&(event.key===\'Enter\'||event.key===\' \')){event.preventDefault();toggleLogRow(' + idx + ');}">' +
+          '<div class="log-row-main">' +
+            '<span class="log-chevron' + (isExpandable ? "" : " empty") + '" aria-hidden="true">▸</span>' +
+            (item.ts ? '<span class="log-ts">' + escHtml(item.ts) + "</span>" : "") +
+            lvlHtml +
+            '<span class="log-msg">' + escHtml(item.msg) + "</span>" +
+            '<button type="button" class="log-copy-btn' + (isCopied ? " copied" : "") + '" ' +
+            'title="' + copyTitle + '" aria-label="' + copyTitle + '" ' +
+            'onclick="copyLogRow(event, ' + idx + ')">' + (isCopied ? "✓" : LOG_COPY_ICON_SVG) + "</button>" +
           "</div>" +
-          (expanded && argsPreview
-            ? '<div class="metric-label" style="margin-top:8px;">' + escHtml(t("argsLabel")) + '</div><pre class="code-block">' + escHtml(argsPreview) + "</pre>"
-            : "") +
-          (expanded && resPreview
-            ? '<div class="metric-label" style="margin-top:8px;">' + escHtml(t("resultLabel")) + '</div><pre class="code-block">' + escHtml(resPreview) + "</pre>"
-            : "") +
+          (hasDetails ? '<pre class="log-details" onclick="event.stopPropagation()">' + escHtml(item.details) + "</pre>" : "") +
         "</div>"
       );
     }).join("");
+    if (atBottom) listEl.scrollTop = listEl.scrollHeight;
+    else listEl.scrollTop = prevScrollTop;
   }
 
   function renderAllDashboard() {
@@ -4259,6 +3189,27 @@ mod tests {
         }
         assert!(!html.contains("role-badge"));
         assert!(!html.contains("id=\"cliRole\""));
+        for placeholder in [
+            "__SHARED_CSS__",
+            "__ORCHESTRATOR_HTML__",
+            "__CUSTOM_CLI_MODAL_HTML__",
+            "__LOGS_HTML__",
+        ] {
+            assert!(
+                !html.contains(placeholder),
+                "leftover shared placeholder {placeholder}"
+            );
+        }
+        for handler in [
+            "onOrchEnabledChange",
+            "onScanHarnesses",
+            "onClearFinishedRuns",
+            "commitOrchMaxParallel",
+            "copyLogs",
+            "onClearLogs",
+        ] {
+            assert!(html.contains(handler), "missing shared handler {handler}");
+        }
     }
 
     #[test]

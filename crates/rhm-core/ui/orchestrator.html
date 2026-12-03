@@ -1,0 +1,131 @@
+      <div class="orch-stack">
+        <!-- 1. Master Hero Card -->
+        <div class="card-hero">
+          <div class="hero-top">
+            <div class="hero-meta">
+              <div class="hero-title-line">
+                <span id="orchStatusPill" class="status-pill stopped">OFF</span>
+                <span class="node-name" data-i18n="orchTitle">Orchestrator Mode</span>
+              </div>
+              <div class="hero-sub">
+                <span id="orchHeroSummary" class="hidden">0 harnesses · 0 APIs · 0 models</span>
+              </div>
+            </div>
+            <div class="orch-hero-right">
+              <div class="orch-master-toggle">
+                <span id="orchMasterLabel" class="orch-master-label">OFF</span>
+                <label class="switch" title="Orchestrator Mode">
+                  <input id="chkOrchEnabled" type="checkbox" onchange="onOrchEnabledChange(this.checked)" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <button type="button" id="btnScanMachine" class="btn btn-tonal hidden" data-i18n="orchScanMachine" onclick="onScanHarnesses()">Scan Machine</button>
+            </div>
+          </div>
+
+          <div id="orchMaxParallelRow" class="toggle-row hidden">
+            <div>
+              <div class="toggle-title" data-i18n="orchMaxParallelTitle">Max Parallel Runs</div>
+              <div class="toggle-sub" data-i18n="orchMaxParallelSub">Concurrent subagent runs allowed (1–8, applies immediately)</div>
+            </div>
+            <select id="selOrchMaxParallel" class="select-input input-mono" style="width: auto; min-width: 72px;" aria-label="Max Parallel Runs" onchange="commitOrchMaxParallel()">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3">3</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+              <option value="6">6</option>
+              <option value="7">7</option>
+              <option value="8">8</option>
+            </select>
+          </div>
+
+          <div id="orchZeroModelsBanner" class="banner banner-warn hidden">
+            <span data-i18n="orchZeroModelsWarn">Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.</span>
+          </div>
+        </div>
+
+        <!-- 2-4. Orchestrator Body (hidden while Orchestrator Mode is OFF) -->
+        <div id="orchEnabledBody" class="orch-stack hidden">
+          <!-- 2. Installed CLI Harnesses Accordion Card -->
+          <div class="card">
+            <div class="card-title-row">
+              <span class="card-title" data-i18n="orchCliTitle">Installed CLI Harnesses</span>
+              <div class="input-row" style="flex-wrap: wrap;">
+                <label class="orch-toggle-chip">
+                  <input id="chkShowUndetected" type="checkbox" onchange="toggleShowUndetected(this.checked)" />
+                  <span data-i18n="orchShowUndetected">Show undetected</span>
+                </label>
+                <span id="orchCliCountBadge" class="brand-tag">0</span>
+                <button type="button" class="btn btn-outlined btn-sm" data-i18n="orchAddCustomCli" onclick="openCustomCliModal()">+ Add Custom CLI</button>
+              </div>
+            </div>
+            <div id="orchHarnessesList" class="accordion-list"></div>
+          </div>
+
+          <!-- 3. Custom API Endpoints Card -->
+          <div class="card">
+            <div class="card-title-row">
+              <span class="card-title" data-i18n="orchApiTitle">Custom API Endpoints</span>
+              <span id="orchApiCountBadge" class="brand-tag">0</span>
+            </div>
+
+            <div class="api-form">
+              <div class="card-title-row" style="margin-bottom: 8px;">
+                <span id="apiFormHeading" class="field-label" style="font-weight: 600; color: var(--text);" data-i18n="orchAddEndpointTitle">Add OpenAI-Compatible Endpoint</span>
+                <button type="button" id="btnApiFormReset" class="btn btn-icon btn-sm hidden" data-i18n="orchCancelEdit" onclick="resetApiForm()">Cancel Edit</button>
+              </div>
+              <input id="apiEditId" type="hidden" value="" />
+              <div class="api-form-grid">
+                <div class="field-group" style="margin-top: 0;">
+                  <label class="field-label" for="apiName" data-i18n="orchNameLabel">Name</label>
+                  <input id="apiName" class="input" type="text" placeholder="Local Ollama / OpenRouter" />
+                </div>
+                <div class="field-group" style="margin-top: 0;">
+                  <label class="field-label" for="apiBaseUrl" data-i18n="orchBaseUrlLabel">Base URL</label>
+                  <input id="apiBaseUrl" class="input input-mono" type="text" placeholder="https://api.openai.com/v1 or http://127.0.0.1:11434/v1" />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="apiKey" data-i18n="orchApiKeyLabel">API Key (optional for localhost)</label>
+                <div class="input-row">
+                  <input id="apiKey" class="input input-mono" type="password" placeholder="sk-..." autocomplete="off" />
+                  <button id="btnToggleApiKey" class="btn btn-outlined btn-sm" type="button" onclick="toggleApiKeyVis()" data-i18n="reveal">Reveal</button>
+                </div>
+              </div>
+
+              <div id="apiFetchedModelsWrap" class="field-group hidden">
+                <div class="model-toolbar">
+                  <span class="field-label" data-i18n="orchAllowedModelsLabel">Allowed Models</span>
+                  <div class="input-row">
+                    <button type="button" class="btn btn-outlined btn-sm" data-i18n="orchSelectAll" onclick="setFormModelsAll(true)">Select All</button>
+                    <button type="button" class="btn btn-outlined btn-sm" data-i18n="orchClearSel" onclick="setFormModelsAll(false)">Clear</button>
+                  </div>
+                </div>
+                <div id="apiFormModelsBox" class="model-chips-box"></div>
+              </div>
+
+              <div class="input-row" style="margin-top: 12px; flex-wrap: wrap;">
+                <button id="btnFetchFormModels" type="button" class="btn btn-outlined btn-sm" data-i18n="orchFetchModels" onclick="fetchFormEndpointModels()">Fetch Models (GET /models)</button>
+                <button id="btnTestFormEndpoint" type="button" class="btn btn-outlined btn-sm hidden" data-i18n="orchTestEndpoint" onclick="testEditedEndpoint()">Test</button>
+                <button type="button" class="btn btn-primary btn-sm" data-i18n="orchSaveEndpoint" onclick="saveApiEndpointForm()">Save</button>
+              </div>
+            </div>
+
+            <div id="orchEndpointsList" class="accordion-list"></div>
+          </div>
+
+          <!-- 4. Live Subagent Monitor Card -->
+          <div class="card">
+            <div class="card-title-row">
+              <span class="card-title" data-i18n="orchRunsTitle">Live Subagent Monitor</span>
+              <div class="input-row">
+                <span id="orchRunsCountBadge" class="brand-tag">0</span>
+                <button type="button" id="btnClearFinishedRuns" class="btn btn-outlined btn-sm" data-i18n="orchClearFinished" onclick="onClearFinishedRuns()">Clear Finished</button>
+              </div>
+            </div>
+            <div id="orchRunsList" class="run-list"></div>
+          </div>
+        </div>
+      </div>

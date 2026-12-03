@@ -15,5 +15,6 @@ pub mod shares;
 pub mod shell_tools;
 pub mod termux_api;
 pub mod tools;
+pub mod ui;
 pub mod updater;
 pub mod win_places;

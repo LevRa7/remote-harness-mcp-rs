@@ -1,0 +1,44 @@
+<div id="customCliModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeCustomCliModal()">
+  <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="customCliModalTitle" onclick="event.stopPropagation()">
+    <div class="modal-head">
+      <div id="customCliModalTitle" class="modal-title" data-i18n="orchCustomCliModalTitle">Add Custom CLI Harness</div>
+      <button type="button" class="modal-close" onclick="closeCustomCliModal()" aria-label="Close">&times;</button>
+    </div>
+
+    <div class="field-group" style="margin-top: 0;">
+      <label class="field-label" for="cliName" data-i18n="orchNameLabel">Name</label>
+      <input id="cliName" class="input" type="text" placeholder="My Agent CLI" />
+    </div>
+
+    <div class="field-group" style="margin-top: 0;">
+      <label class="field-label" for="cliCommand" data-i18n="orchCommandLabel">Executable / Path</label>
+      <input id="cliCommand" class="input input-mono" type="text" placeholder="my-agent or C:\Tools\agent.exe" />
+    </div>
+
+    <div class="field-group" style="margin-top: 0;">
+      <label class="field-label" for="cliArgs" data-i18n="orchArgsLabel">Args Template (space-separated, supports {prompt} &amp; {model})</label>
+      <input id="cliArgs" class="input input-mono" type="text" placeholder="--model {model} --prompt {prompt}" />
+    </div>
+
+    <div class="field-group" style="margin-top: 0;">
+      <label class="field-label" for="cliModels" data-i18n="orchModelsCsvLabel">Models (comma-separated, optional)</label>
+      <input id="cliModels" class="input input-mono" type="text" placeholder="model-a, model-b" />
+    </div>
+
+    <div class="toggle-row" style="margin-top: 0;">
+      <div>
+        <div class="toggle-title" data-i18n="orchStdinTitle">Pass prompt via STDIN</div>
+        <div class="toggle-sub" data-i18n="orchStdinSub">Pipe the prompt to stdin instead of {prompt} argument</div>
+      </div>
+      <label class="switch">
+        <input id="cliStdin" type="checkbox" />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="modal-actions">
+      <button type="button" class="btn btn-outlined btn-sm" data-i18n="close" onclick="closeCustomCliModal()">Close</button>
+      <button type="button" class="btn btn-primary btn-sm" data-i18n="orchAddBtn" onclick="submitCustomCli()">Add</button>
+    </div>
+  </div>
+</div>
