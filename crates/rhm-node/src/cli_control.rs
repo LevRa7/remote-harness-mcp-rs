@@ -71,8 +71,32 @@ pub enum Commands {
         #[command(subcommand)]
         action: OrchestratorAction,
     },
+    /// Manage optional 2FA password protection on the running local node.
+    Password {
+        #[command(subcommand)]
+        action: PasswordAction,
+    },
     /// Explicitly start the standalone MCP node server.
     Start,
+}
+
+/// Subcommands for `rhm password`.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum PasswordAction {
+    /// Show whether 2FA password protection is enabled or disabled.
+    Status {
+        /// Output machine-readable JSON instead of human-readable text.
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Set or update the 2FA password on the running local node.
+    Set {
+        /// New 2FA password.
+        password: String,
+    },
+    /// Disable 2FA password protection on the running local node.
+    #[command(aliases = ["off", "disable"])]
+    Clear,
 }
 
 /// Subcommands for `rhm orchestrator`.
@@ -317,10 +341,16 @@ pub fn resolve_target(
     let config_dir = default_config_dir();
     let config_path = config_dir.as_ref().map(|dir| dir.join("config.json"));
     let config_token_path = config_dir.as_ref().map(|dir| dir.join(".mcp_token"));
+    let explicit_file_token = if token.is_none() && token_file != Path::new("./.mcp_token") {
+        read_non_empty_file(token_file)
+    } else {
+        None
+    };
+    let effective_token = token.or(explicit_file_token.as_deref());
     resolve_target_with_paths(
         host,
         port,
-        token,
+        effective_token,
         no_auth,
         config_path.as_deref(),
         config_token_path.as_deref(),
@@ -470,8 +500,63 @@ pub async fn run_control_command(cmd: &Commands, target: &ControlTarget) -> Resu
             crate::tui::run_tui(target).await
         }
         Commands::Orchestrator { action } => run_orchestrator_command(action, target).await,
+        Commands::Password { action } => run_password_command(action, target).await,
         Commands::Start => {
             bail!("`rhm start` must be handled by the server entrypoint")
+        }
+    }
+}
+
+async fn run_password_command(action: &PasswordAction, target: &ControlTarget) -> Result<()> {
+    match action {
+        PasswordAction::Status { json } => {
+            let result = call_node_control(
+                target,
+                json!({
+                    "action": "two_factor",
+                    "op": "status",
+                }),
+            )
+            .await?;
+            if *json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                let enabled = result
+                    .get("enabled")
+                    .or_else(|| result.get("two_factor_enabled"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                println!(
+                    "2FA password protection: {}",
+                    if enabled { "enabled" } else { "disabled" }
+                );
+            }
+            Ok(())
+        }
+        PasswordAction::Set { password } => {
+            call_node_control(
+                target,
+                json!({
+                    "action": "two_factor",
+                    "op": "set",
+                    "password": password,
+                }),
+            )
+            .await?;
+            println!("2FA password protection enabled.");
+            Ok(())
+        }
+        PasswordAction::Clear => {
+            call_node_control(
+                target,
+                json!({
+                    "action": "two_factor",
+                    "op": "clear",
+                }),
+            )
+            .await?;
+            println!("2FA password protection disabled.");
+            Ok(())
         }
     }
 }
@@ -1221,5 +1306,46 @@ mod tests {
                 lang: Some(LangArg::En)
             }
         );
+    }
+
+    #[test]
+    fn password_cli_subcommands_parse_cleanly() {
+        use clap::Parser;
+
+        #[derive(Debug, Parser)]
+        struct TestCli {
+            #[command(subcommand)]
+            cmd: Commands,
+        }
+
+        let cases = [
+            (
+                vec!["rhm", "password", "status"],
+                PasswordAction::Status { json: false },
+            ),
+            (
+                vec!["rhm", "password", "status", "--json"],
+                PasswordAction::Status { json: true },
+            ),
+            (
+                vec!["rhm", "password", "set", "secret123"],
+                PasswordAction::Set {
+                    password: "secret123".to_string(),
+                },
+            ),
+            (vec!["rhm", "password", "clear"], PasswordAction::Clear),
+            (vec!["rhm", "password", "off"], PasswordAction::Clear),
+            (vec!["rhm", "password", "disable"], PasswordAction::Clear),
+        ];
+
+        for (argv, expected) in cases {
+            let parsed = TestCli::try_parse_from(&argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            assert_eq!(
+                parsed.cmd,
+                Commands::Password { action: expected },
+                "mismatch for {argv:?}"
+            );
+        }
     }
 }

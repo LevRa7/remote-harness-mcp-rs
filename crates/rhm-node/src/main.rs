@@ -85,6 +85,9 @@ struct Cli {
     /// Directory where embedded tsnet persists its Tailscale node state.
     #[arg(long, global = true, env = "MESH_STATE_DIR")]
     state_dir: Option<PathBuf>,
+    /// Optional 2FA password for protecting remote MCP access.
+    #[arg(long, global = true, env = "RHM_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
 }
 
 fn has_server_start_flags(cli: &Cli) -> bool {
@@ -96,6 +99,7 @@ fn has_server_start_flags(cli: &Cli) -> bool {
         || cli.no_shell
         || cli.server_name.is_some()
         || cli.state_dir.is_some()
+        || cli.password.is_some()
 }
 
 const TAILSCALE_HTTPS_ADMIN_URL: &str = "https://login.tailscale.com/admin/dns";
@@ -318,6 +322,10 @@ async fn main() -> anyhow::Result<()> {
     let no_auth_for_target = cli.no_auth;
     let token_file_for_target = cli.token_file.clone();
     let cli_token_for_target = cli.token.clone();
+
+    if let Some(ref pass) = cli.password {
+        std::env::set_var("RHM_PASSWORD", pass);
+    }
 
     let config = NodeConfig {
         host: cli.host,
@@ -762,5 +770,52 @@ mod tests {
         );
         assert!(funnel_en.contains("https://login.tailscale.com/f/funnel?node=n123"));
         assert!(funnel_en.contains("Enable Funnel"));
+    }
+
+    #[test]
+    fn cli_parses_password_subcommands_and_flag() {
+        use rhm_node::cli_control::PasswordAction;
+
+        let pw_status =
+            Cli::try_parse_from(["rhm", "password", "status"]).expect("parse password status");
+        assert_eq!(
+            pw_status.command,
+            Some(Commands::Password {
+                action: PasswordAction::Status { json: false }
+            })
+        );
+
+        let pw_set = Cli::try_parse_from(["rhm", "password", "set", "secret123"])
+            .expect("parse password set");
+        assert_eq!(
+            pw_set.command,
+            Some(Commands::Password {
+                action: PasswordAction::Set {
+                    password: "secret123".to_string()
+                }
+            })
+        );
+
+        for alias in ["clear", "off", "disable"] {
+            let pw_clear = Cli::try_parse_from(["rhm", "password", alias])
+                .expect("parse password clear alias");
+            assert_eq!(
+                pw_clear.command,
+                Some(Commands::Password {
+                    action: PasswordAction::Clear
+                })
+            );
+        }
+
+        let node_pw =
+            Cli::try_parse_from(["rhm-node", "--password", "secret123"]).expect("parse --password");
+        assert_eq!(node_pw.password.as_deref(), Some("secret123"));
+        assert!(node_pw.command.is_none());
+        assert!(has_server_start_flags(&node_pw));
+
+        let start_pw = Cli::try_parse_from(["rhm", "start", "--password", "secret123"])
+            .expect("parse start --password");
+        assert_eq!(start_pw.command, Some(Commands::Start));
+        assert_eq!(start_pw.password.as_deref(), Some("secret123"));
     }
 }

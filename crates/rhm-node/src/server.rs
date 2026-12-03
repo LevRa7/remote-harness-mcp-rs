@@ -4,14 +4,14 @@
 //! [`NodeHandle`] and [`start_node`]. Everything else in this module is an
 //! implementation detail of the HTTP/SSE transport.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
@@ -32,12 +32,17 @@ use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
+use crate::auth_2fa::{AuthRateLimiter, PasswordStore, WebSessionStore};
+
 const MCP_SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SESSION_CHANNEL_CAPACITY: usize = 64;
 const MAX_SESSIONS: usize = 256;
 const MAX_ACTIVE_SSE_STREAMS: usize = 64;
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_RECENT_LOGS: usize = 60;
+const WEB_SESSION_COOKIE_NAME: &str = "rhm_web_session";
+const WEB_SESSION_MAX_AGE_SECS: u64 = 12 * 3600;
 
 /// Configuration for one embedded MCP server instance.
 #[derive(Debug, Clone)]
@@ -415,7 +420,9 @@ pub async fn start_node(
         None
     };
 
-    let mut state = AppState::new(policy, effective_token.clone(), no_auth);
+    let password_store = Arc::new(PasswordStore::load(&token_file));
+    let mut state =
+        AppState::with_password_store(policy, effective_token.clone(), no_auth, password_store);
     state.on_event = on_event.clone();
     let auth_mode = if state.no_auth {
         "no-auth"
@@ -673,6 +680,10 @@ struct AppState {
     bound_port: Arc<AtomicU16>,
     public_url: Arc<Mutex<Option<String>>>,
     on_event: Option<EventCallback>,
+    password_store: Arc<PasswordStore>,
+    web_sessions: Arc<WebSessionStore>,
+    auth_rate_limiter: Arc<AuthRateLimiter>,
+    recent_logs: Arc<Mutex<VecDeque<Value>>>,
 }
 
 fn initial_landing_lang() -> String {
@@ -681,7 +692,17 @@ fn initial_landing_lang() -> String {
 }
 
 impl AppState {
+    #[cfg(test)]
     fn new(policy: NodePolicy, token: Option<String>, no_auth: bool) -> Self {
+        Self::with_password_store(policy, token, no_auth, Arc::new(PasswordStore::in_memory()))
+    }
+
+    fn with_password_store(
+        policy: NodePolicy,
+        token: Option<String>,
+        no_auth: bool,
+        password_store: Arc<PasswordStore>,
+    ) -> Self {
         let token = token
             .map(|token| token.trim().to_string())
             .filter(|token| !token.is_empty())
@@ -697,6 +718,10 @@ impl AppState {
             bound_port: Arc::new(AtomicU16::new(0)),
             public_url: Arc::new(Mutex::new(None)),
             on_event: None,
+            password_store,
+            web_sessions: Arc::new(WebSessionStore::new()),
+            auth_rate_limiter: Arc::new(AuthRateLimiter::new()),
+            recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOGS))),
         }
     }
 
@@ -744,6 +769,10 @@ fn lock_lang(lang: &Mutex<String>) -> MutexGuard<'_, String> {
 
 fn lock_public_url(url: &Mutex<Option<String>>) -> MutexGuard<'_, Option<String>> {
     url.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn lock_recent_logs(logs: &Mutex<VecDeque<Value>>) -> MutexGuard<'_, VecDeque<Value>> {
+    logs.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn first_header_token(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -801,6 +830,68 @@ fn landing_response(
         .into_response()
 }
 
+fn web_app_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+) -> Response {
+    let public_base = public_base_from_headers(headers, state.bound_port.load(Ordering::Relaxed));
+    let lang = lock_lang(&state.landing_lang).clone();
+    let server_name = lock_policy(&state.policy).server_name.clone();
+    let two_factor_enabled = state.password_store.is_enabled();
+
+    let has_valid_cookie = extract_cookie(headers, WEB_SESSION_COOKIE_NAME)
+        .is_some_and(|sid| state.web_sessions.validate(&sid));
+
+    let (authenticated, token_verified, minted_session) = if has_valid_cookie {
+        (true, true, None)
+    } else {
+        let token_ok = if state.no_auth {
+            true
+        } else if let Some(expected) = state.token.as_deref().filter(|t| !t.is_empty()) {
+            params
+                .get("token")
+                .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+        } else {
+            true
+        };
+
+        if token_ok && !two_factor_enabled {
+            let sid = state.web_sessions.create();
+            (true, true, Some(sid))
+        } else if token_ok && two_factor_enabled {
+            (false, true, None)
+        } else {
+            (false, false, None)
+        }
+    };
+
+    let ctx = crate::landing::WebAppPageContext {
+        server_name: &server_name,
+        version: env!("CARGO_PKG_VERSION"),
+        base_url: &public_base,
+        lang: &lang,
+        authenticated,
+        token_verified,
+        two_factor_enabled,
+        no_auth: state.no_auth,
+    };
+    let html = crate::landing::render_web_app(&ctx);
+
+    let mut response = (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response();
+    if let Some(sid) = minted_session {
+        if let Ok(cookie) = set_session_cookie_header(&sid) {
+            response.headers_mut().insert(header::SET_COOKIE, cookie);
+        }
+    }
+    response
+}
+
 // ---------------------------------------------------------------------------
 // Health / Root
 // ---------------------------------------------------------------------------
@@ -811,7 +902,7 @@ async fn root_handler(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if crate::landing::is_browser(&headers) {
-        return landing_response(&state, &headers, &params);
+        return web_app_response(&state, &headers, &params);
     }
     Json(health_payload(&state)).into_response()
 }
@@ -919,6 +1010,7 @@ fn health_payload(state: &AppState) -> Value {
         "usage_today": usage_today,
         "public_url": public_url,
         "language": language,
+        "two_factor_enabled": state.password_store.is_enabled(),
         "orchestrator_enabled": orchestrator_enabled,
         "orchestrator_harnesses": orchestrator_harnesses,
         "orchestrator_endpoints": orchestrator_endpoints,
@@ -1039,19 +1131,48 @@ fn request_is_authorized(
     false
 }
 
-async fn auth_middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    if request.method() == Method::OPTIONS
-        || is_public_request(request.method(), request.uri().path())
-        || request_is_authorized(
-            state.token.as_deref(),
-            state.no_auth,
-            request.headers(),
-            request.uri().query(),
-        )
-    {
-        return next.run(request).await;
-    }
+fn is_web_api_route(path: &str) -> bool {
+    path.starts_with("/api/web/")
+}
 
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let Some((k, v)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if k.trim() == name {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn set_session_cookie_header(session_id: &str) -> Result<HeaderValue, header::InvalidHeaderValue> {
+    HeaderValue::from_str(&format!(
+        "{WEB_SESSION_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={WEB_SESSION_MAX_AGE_SECS}"
+    ))
+}
+
+fn clear_session_cookie_header() -> HeaderValue {
+    HeaderValue::from_static("rhm_web_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+}
+
+fn client_rate_limit_key(headers: &HeaderMap) -> String {
+    first_header_token(headers, "cf-connecting-ip")
+        .or_else(|| first_header_token(headers, "x-forwarded-for"))
+        .or_else(|| first_header_token(headers, "tailscale-user-login"))
+        .unwrap_or_else(|| "direct".to_string())
+}
+
+fn unauthorized_bearer_response() -> Response {
     let mut response = (
         StatusCode::UNAUTHORIZED,
         Json(json!({
@@ -1064,6 +1185,151 @@ async fn auth_middleware(State(state): State<AppState>, request: Request, next: 
         .headers_mut()
         .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     response
+}
+
+fn rate_limited_response(retry_after_secs: u64, two_factor_required: bool) -> Response {
+    let mut response = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({
+            "ok": false,
+            "error": "too many failed password attempts",
+            "retry_after_secs": retry_after_secs,
+            "two_factor_required": two_factor_required,
+        })),
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    response
+}
+
+fn two_factor_required_response(message: Option<&str>) -> Response {
+    let body = match message {
+        Some(msg) => json!({
+            "ok": false,
+            "error": "2FA password required",
+            "message": msg,
+            "two_factor_required": true,
+        }),
+        None => json!({
+            "ok": false,
+            "error": "2FA password required",
+            "two_factor_required": true,
+        }),
+    };
+    let mut response = (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+fn verify_token_and_optional_2fa(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    enforce_2fa: bool,
+) -> Result<(), Response> {
+    if !enforce_2fa {
+        return if request_is_authorized(state.token.as_deref(), state.no_auth, headers, query) {
+            Ok(())
+        } else {
+            Err(unauthorized_bearer_response())
+        };
+    }
+
+    let header_pass = headers
+        .get("x-rhm-password")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .filter(|v| !v.is_empty());
+    let query_pass = query_param(query, "pass").filter(|v| !v.is_empty());
+
+    let mut combined_pass: Option<String> = None;
+    let token_ok = if state.no_auth {
+        true
+    } else if let Some(expected) = state.token.as_deref().filter(|t| !t.is_empty()) {
+        let mut matched = false;
+        if let Some(provided) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(bearer_credential)
+        {
+            if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                matched = true;
+            } else if let Some((tok_part, pass_part)) = provided.split_once(':') {
+                if constant_time_eq(tok_part.as_bytes(), expected.as_bytes()) {
+                    matched = true;
+                    if !pass_part.is_empty() {
+                        combined_pass = Some(pass_part.to_string());
+                    }
+                }
+            }
+        }
+        if !matched {
+            if let Some(provided) = query_param(query, "token") {
+                if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+                    matched = true;
+                } else if let Some((tok_part, pass_part)) = provided.split_once(':') {
+                    if constant_time_eq(tok_part.as_bytes(), expected.as_bytes()) {
+                        matched = true;
+                        if !pass_part.is_empty() {
+                            combined_pass = Some(pass_part.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        matched
+    } else {
+        true
+    };
+
+    if !token_ok {
+        return Err(unauthorized_bearer_response());
+    }
+
+    let rl_key = client_rate_limit_key(headers);
+    if let Err(retry_after) = state.auth_rate_limiter.check(&rl_key) {
+        return Err(rate_limited_response(retry_after, true));
+    }
+
+    let password = header_pass.or(combined_pass).or(query_pass);
+    let Some(password) = password.filter(|p| !p.is_empty()) else {
+        return Err(two_factor_required_response(None));
+    };
+
+    if state.password_store.verify(&password) {
+        state.auth_rate_limiter.record_success(&rl_key);
+        Ok(())
+    } else if let Err(retry_after) = state.auth_rate_limiter.record_failure(&rl_key) {
+        Err(rate_limited_response(retry_after, true))
+    } else {
+        Err(two_factor_required_response(Some("invalid 2FA password")))
+    }
+}
+
+async fn auth_middleware(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if request.method() == Method::OPTIONS
+        || is_public_request(request.method(), path)
+        || is_web_api_route(path)
+    {
+        return next.run(request).await;
+    }
+
+    let enforce_2fa =
+        state.password_store.is_enabled() && matches!(path, "/mcp" | "/sse" | "/messages");
+    match verify_token_and_optional_2fa(
+        &state,
+        request.headers(),
+        request.uri().query(),
+        enforce_2fa,
+    ) {
+        Ok(()) => next.run(request).await,
+        Err(response) => response,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1408,6 +1674,27 @@ fn finish_tool_call(
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let (ok, result_summary) = summarize_tool_result(name, &result);
     let result_full = format_tool_result_full(&result);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    {
+        let mut logs = lock_recent_logs(&state.recent_logs);
+        while logs.len() >= MAX_RECENT_LOGS {
+            logs.pop_front();
+        }
+        logs.push_back(json!({
+            "call_id": call_id,
+            "tool": name,
+            "args_summary": redact_secret_patterns(&args_summary),
+            "args_full": args_full,
+            "result_summary": redact_secret_patterns(&result_summary),
+            "result_full": result_full,
+            "ok": ok,
+            "elapsed_ms": elapsed_ms,
+            "ts_ms": ts_ms,
+        }));
+    }
     tracing::info!(
         call_id,
         tool = %name,
@@ -2238,10 +2525,98 @@ async fn handle_local_orchestrator_control(
     }
 }
 
+fn handle_two_factor_control(state: &AppState, args: &Value) -> Result<Value, String> {
+    let op = args
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("status")
+        .trim()
+        .to_ascii_lowercase();
+
+    match op.as_str() {
+        "status" => Ok(json!({
+            "enabled": state.password_store.is_enabled(),
+        })),
+        "set" => {
+            let password = args
+                .get("password")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing string 'password' field".to_string())?;
+            state.password_store.set_password(password)?;
+            state.web_sessions.clear_all();
+            Ok(json!({
+                "enabled": true,
+                "message": "2FA password enabled; active web sessions cleared",
+            }))
+        }
+        "clear" => {
+            state.password_store.clear_password()?;
+            state.web_sessions.clear_all();
+            Ok(json!({
+                "enabled": false,
+                "message": "2FA password disabled; active web sessions cleared",
+            }))
+        }
+        other => Err(format!(
+            "unknown two_factor op '{other}'; expected status, set, or clear"
+        )),
+    }
+}
+
+async fn dispatch_control_action(state: &AppState, mut args: Value) -> Response {
+    match args.get("action").and_then(Value::as_str) {
+        Some("orchestrator") => match handle_local_orchestrator_control(state, &args).await {
+            Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response(),
+        },
+        Some("two_factor") => match handle_two_factor_control(state, &args) {
+            Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response(),
+        },
+        Some("language") => {
+            let lang = args
+                .get("language")
+                .or_else(|| args.get("lang"))
+                .and_then(Value::as_str)
+                .unwrap_or("en");
+            let normalized = crate::landing::normalize_lang(lang);
+            *lock_lang(&state.landing_lang) = normalized.to_string();
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "result": { "language": normalized } })),
+            )
+                .into_response()
+        }
+        _ => {
+            if let Some(obj) = args.as_object_mut() {
+                obj.insert("_origin".to_string(), json!("local"));
+            }
+            match node_tools::node_control(&state.policy, &args) {
+                Ok(val) => {
+                    (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response()
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                )
+                    .into_response(),
+            }
+        }
+    }
+}
+
 async fn local_control(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(mut args): Json<Value>,
+    Json(args): Json<Value>,
 ) -> Response {
     if !is_direct_loopback_request(&headers) {
         return (
@@ -2253,27 +2628,194 @@ async fn local_control(
         )
             .into_response();
     }
-    if args.get("action").and_then(Value::as_str) == Some("orchestrator") {
-        return match handle_local_orchestrator_control(&state, &args).await {
-            Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
-            Err(err) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": err })),
+    dispatch_control_action(&state, args).await
+}
+
+fn authenticate_web_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Result<(), Response> {
+    if extract_cookie(headers, WEB_SESSION_COOKIE_NAME)
+        .is_some_and(|sid| state.web_sessions.validate(&sid))
+    {
+        return Ok(());
+    }
+    verify_token_and_optional_2fa(state, headers, query, state.password_store.is_enabled())
+}
+
+async fn web_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let rl_key = client_rate_limit_key(&headers);
+    let two_factor_enabled = state.password_store.is_enabled();
+    if let Err(retry_after) = state.auth_rate_limiter.check(&rl_key) {
+        return rate_limited_response(retry_after, two_factor_enabled);
+    }
+
+    let raw_token = payload
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let raw_password = payload
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let mut effective_password = raw_password;
+    let token_ok = if state.no_auth {
+        true
+    } else if let Some(expected) = state.token.as_deref().filter(|t| !t.is_empty()) {
+        if constant_time_eq(raw_token.as_bytes(), expected.as_bytes()) {
+            true
+        } else if raw_password.is_empty() {
+            if let Some((tok_part, pass_part)) = raw_token.split_once(':') {
+                if constant_time_eq(tok_part.as_bytes(), expected.as_bytes()) {
+                    effective_password = pass_part;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        true
+    };
+
+    if !token_ok {
+        return match state.auth_rate_limiter.record_failure(&rl_key) {
+            Err(retry_after) => rate_limited_response(retry_after, two_factor_enabled),
+            Ok(()) => (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false,
+                    "error": "invalid token",
+                    "two_factor_required": two_factor_enabled,
+                })),
             )
                 .into_response(),
         };
     }
-    if let Some(obj) = args.as_object_mut() {
-        obj.insert("_origin".to_string(), json!("local"));
+
+    if two_factor_enabled {
+        if effective_password.is_empty() {
+            return two_factor_required_response(None);
+        }
+        if !state.password_store.verify(effective_password) {
+            return match state.auth_rate_limiter.record_failure(&rl_key) {
+                Err(retry_after) => rate_limited_response(retry_after, true),
+                Ok(()) => two_factor_required_response(Some("invalid 2FA password")),
+            };
+        }
     }
-    match node_tools::node_control(&state.policy, &args) {
-        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": err })),
+
+    state.auth_rate_limiter.record_success(&rl_key);
+    let session_id = state.web_sessions.create();
+    let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(cookie) = set_session_cookie_header(&session_id) {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+async fn web_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(sid) = extract_cookie(&headers, WEB_SESSION_COOKIE_NAME) {
+        state.web_sessions.remove(&sid);
+    }
+    let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, clear_session_cookie_header());
+    response
+}
+
+async fn web_state(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
+    if let Err(resp) = authenticate_web_request(&state, &headers, uri.query()) {
+        return resp;
+    }
+
+    let (server_name, read_only, workspace) = {
+        let policy = lock_policy(&state.policy);
+        (
+            policy.server_name.clone(),
+            policy.read_only,
+            policy.workspace.to_string_lossy().into_owned(),
         )
-            .into_response(),
+    };
+    let (paused, remote_control, sandbox_enabled, sandbox_network) = {
+        let rt = node_tools::node_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (sandbox_enabled, sandbox_network) = match &rt.sandbox {
+            Some(sb) => (sb.enabled, sb.network),
+            None => (false, false),
+        };
+        (
+            rt.paused,
+            rt.remote_control,
+            sandbox_enabled,
+            sandbox_network,
+        )
+    };
+    let active_sse_sessions = lock_sessions(&state.sessions)
+        .values()
+        .filter(|session| session.streaming)
+        .count();
+    let tool_calls = state.tool_calls.load(Ordering::Relaxed);
+    let public_url = public_base_from_headers(&headers, state.bound_port.load(Ordering::Relaxed));
+    let mcp_url = format!("{public_url}/mcp");
+    let language = lock_lang(&state.landing_lang).clone();
+    let orchestrator = rhm_core::orchestrator::snapshot();
+    let recent_runs = rhm_core::orchestrator::list_runs(20, None);
+    let recent_logs: Vec<Value> = lock_recent_logs(&state.recent_logs)
+        .iter()
+        .cloned()
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "server_name": server_name,
+            "version": env!("CARGO_PKG_VERSION"),
+            "paused": paused,
+            "read_only": read_only,
+            "workspace": workspace,
+            "remote_control": remote_control,
+            "sandbox_enabled": sandbox_enabled,
+            "sandbox_network": sandbox_network,
+            "no_auth": state.no_auth,
+            "two_factor_enabled": state.password_store.is_enabled(),
+            "active_sse_sessions": active_sse_sessions,
+            "tool_calls": tool_calls,
+            "public_url": public_url,
+            "mcp_url": mcp_url,
+            "token": state.token.as_deref(),
+            "language": language,
+            "orchestrator": orchestrator,
+            "recent_runs": recent_runs,
+            "recent_logs": recent_logs,
+        })),
+    )
+        .into_response()
+}
+
+async fn web_control(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(args): Json<Value>,
+) -> Response {
+    if let Err(resp) = authenticate_web_request(&state, &headers, uri.query()) {
+        return resp;
     }
+    dispatch_control_action(&state, args).await
 }
 
 async fn share_root_handler(AxumPath(slug): AxumPath<String>, uri: Uri) -> Response {
@@ -2357,6 +2899,10 @@ fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(root_handler))
         .route("/health", get(health))
+        .route("/api/web/login", post(web_login))
+        .route("/api/web/logout", post(web_logout))
+        .route("/api/web/state", get(web_state))
+        .route("/api/web/control", post(web_control))
         .route("/share/{slug}", get(share_root_handler))
         .route("/share/{slug}/", get(share_root_handler))
         .route("/share/{slug}/{*rest}", get(share_subpath_handler))
@@ -3124,7 +3670,7 @@ mod tests {
             .await
             .expect("root html");
         assert!(root_html.contains("<html lang=\"ru\">"));
-        assert!(!root_html.contains("?token="));
+        assert!(!root_html.contains("tok-landing-42"));
 
         // Non-browser GET / still returns JSON status.
         let root_json: Value = client
