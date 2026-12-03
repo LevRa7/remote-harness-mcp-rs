@@ -1,9 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod desktop_app;
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use rhm_desktop::{config, controller, icon, ipc, qr, state};
 
 fn main() -> anyhow::Result<()> {
@@ -15,15 +15,15 @@ fn main() -> anyhow::Result<()> {
         .try_init()
         .ok();
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         desktop_app::run()
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         eprintln!(
-            "rhm-desktop is a native Windows & Linux GUI & system tray app. \
+            "rhm-desktop is a native Windows, Linux & macOS GUI & system tray app. \
              Use `rhm-node` CLI on this platform."
         );
         Ok(())

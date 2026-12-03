@@ -1,4 +1,4 @@
-//! Native Windows & Linux GUI & System Tray event loop (`tao` + `wry` WebView + `tray-icon`).
+//! Native Windows, Linux & macOS GUI & System Tray event loop (`tao` + `wry` WebView + `tray-icon`).
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -41,9 +41,10 @@ enum UserEvent {
 }
 
 pub fn run() -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        enrich_linux_path();
+        enrich_unix_path();
+        #[cfg(target_os = "linux")]
         if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
             && (std::env::var_os("WSL_DISTRO_NAME").is_some()
                 || std::env::var_os("RHM_SOFTWARE_RENDER").is_some())
@@ -107,7 +108,7 @@ pub fn run() -> anyhow::Result<()> {
         .with_window_icon(win_icon)
         .build(&event_loop)?;
 
-    // WebView (WebView2 on Windows, WebKitGTK on Linux)
+    // WebView (WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux)
     let (initial_html, initial_overridden) = load_ui_html(&app_data_dir);
     if initial_overridden {
         tracing::info!(
@@ -122,7 +123,7 @@ pub fn run() -> anyhow::Result<()> {
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::IpcMessage(req.into_body()));
         });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let webview = webview_builder.build(&window)?;
     #[cfg(target_os = "linux")]
     let webview = {
@@ -619,12 +620,16 @@ fn open_url_in_browser(url: &str) {
     {
         let _ = Command::new("xdg-open").arg(trimmed).spawn();
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("open").arg(trimmed).spawn();
+    }
 }
 
 /// Ensure standard user bin directories are present in `PATH` when launched from a
-/// Linux desktop menu (`.desktop` entry) where shell login profiles aren't sourced.
-#[cfg(target_os = "linux")]
-fn enrich_linux_path() {
+/// Linux desktop menu (`.desktop` entry) or macOS `.app`/menu where shell login profiles aren't sourced.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn enrich_unix_path() {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         candidates.push(home.join(".local/bin"));
@@ -633,6 +638,8 @@ fn enrich_linux_path() {
         candidates.push(home.join(".bun/bin"));
         candidates.push(home.join(".cargo/bin"));
     }
+    #[cfg(target_os = "macos")]
+    candidates.push(PathBuf::from("/opt/homebrew/bin"));
     candidates.push(PathBuf::from("/usr/local/bin"));
 
     let existing: Vec<PathBuf> = std::env::var_os("PATH")
@@ -656,8 +663,8 @@ fn enrich_linux_path() {
     }
 }
 
-/// Open a native folder picker via `rfd` on Windows.
-#[cfg(windows)]
+/// Open a native folder picker via `rfd` on Windows and macOS.
+#[cfg(any(windows, target_os = "macos"))]
 fn pick_folder_native(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new().set_title(title);
     if let Some(dir) = initial_dir {
