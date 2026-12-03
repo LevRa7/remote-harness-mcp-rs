@@ -1273,18 +1273,6 @@
     width: 100%;
     height: 100%;
     display: block;
-    transition: filter 0.2s ease, transform 0.2s ease;
-  }
-
-  .qr-blurred .qr-svg-wrap svg {
-    filter: blur(11px);
-    transform: scale(0.98);
-    transition: filter 0.2s ease, transform 0.2s ease;
-  }
-
-  #inlineQrBox.qr-blurred:hover .qr-svg-wrap svg {
-    filter: none;
-    transform: scale(1);
   }
 
   .qr-blur-overlay {
@@ -1296,8 +1284,11 @@
     padding: 8px;
     pointer-events: none;
     z-index: 2;
+    background: rgba(15, 22, 22, 0.94);
+    border-radius: 13px;
     opacity: 0;
-    transition: opacity 0.2s ease;
+    will-change: opacity;
+    transition: opacity 0.14s ease;
   }
 
   .qr-blurred .qr-blur-overlay {
