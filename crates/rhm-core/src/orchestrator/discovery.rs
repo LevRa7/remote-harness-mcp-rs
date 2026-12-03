@@ -21,6 +21,7 @@ use crate::shell_tools::{kill_process_tree, sanitize_output};
 
 pub const CLI_PROBE_TIMEOUT: Duration = Duration::from_millis(3_500);
 pub const CLI_MODELS_TIMEOUT: Duration = Duration::from_millis(8_000);
+pub const SHIM_VALIDATE_TIMEOUT: Duration = Duration::from_millis(2_500);
 pub const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 pub const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_CAPTURE_CAP: usize = 256 * 1024;
@@ -1911,7 +1912,7 @@ pub(crate) fn find_executable(name: &str, extra_paths: &[PathBuf]) -> Option<Pat
     {
         // Prefer explicit native .exe paths over npm shims in PATH.
         for candidate in extra_paths {
-            if is_executable_file(candidate) {
+            if is_valid_executable_candidate(candidate) {
                 return Some(candidate.clone());
             }
         }
@@ -1923,12 +1924,82 @@ pub(crate) fn find_executable(name: &str, extra_paths: &[PathBuf]) -> Option<Pat
             return Some(found);
         }
         for candidate in extra_paths {
-            if is_executable_file(candidate) {
+            if is_valid_executable_candidate(candidate) {
                 return Some(candidate.clone());
             }
         }
         None
     }
+}
+
+/// Returns true if `path` resides inside a version-manager or package-manager
+/// shim/wrapper directory that may contain auto-installing stubs for
+/// uninstalled tools.
+pub(crate) fn is_shim_path(path: &Path) -> bool {
+    const SHIM_DIR_MARKERS: [&str; 8] = [
+        "mise/shims",
+        "mise/command-wrappers",
+        "asdf/shims",
+        "volta/bin",
+        "pyenv/shims",
+        "rbenv/shims",
+        "nodenv/shims",
+        "scoop/shims",
+    ];
+    let normalized = format!(
+        "/{}/",
+        path.to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .trim_matches('/')
+    );
+    SHIM_DIR_MARKERS.iter().any(|marker| {
+        normalized.contains(&format!("/{marker}/")) || normalized.contains(&format!("/.{marker}/"))
+    })
+}
+
+/// Returns true when command output looks like a shim-manager error or
+/// auto-install prompt rather than output from an installed CLI binary.
+pub(crate) fn looks_like_uninstalled_shim_output(text: &str) -> bool {
+    const SHIM_ERROR_PATTERNS: [&str; 7] = [
+        "mise error",
+        "mise by @jdx",
+        "installing 1 tool",
+        "no version is set for shim",
+        "not installed",
+        "no preset version installed",
+        "command not found",
+    ];
+    let lower = text.to_ascii_lowercase();
+    SHIM_ERROR_PATTERNS.iter().any(|pat| lower.contains(pat))
+}
+
+fn is_valid_executable_candidate(path: &Path) -> bool {
+    if !is_executable_file(path) {
+        return false;
+    }
+    if is_shim_path(path) {
+        return validate_shim_executable(path);
+    }
+    true
+}
+
+fn validate_shim_executable(path: &Path) -> bool {
+    let Some((exited_ok, stdout, stderr)) =
+        run_probe_command_capture(path, &["--version"], &[], SHIM_VALIDATE_TIMEOUT, true)
+    else {
+        return false;
+    };
+    if !exited_ok {
+        return false;
+    }
+    let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+        (true, true) => return false,
+        (false, true) => stdout,
+        (true, false) => stderr,
+        (false, false) => format!("{stdout}\n{stderr}"),
+    };
+    !looks_like_uninstalled_shim_output(&combined)
 }
 
 #[cfg(target_os = "linux")]
@@ -2004,14 +2075,14 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
             // before `.exe`/`.cmd`/`.bat` executables.
             for ext in &exts {
                 let with_ext = dir.join(format!("{name}{ext}"));
-                if is_executable_file(&with_ext) {
+                if is_valid_executable_candidate(&with_ext) {
                     return Some(with_ext);
                 }
             }
             let has_ext = Path::new(name).extension().is_some();
             if has_ext {
                 let exact = dir.join(name);
-                if is_executable_file(&exact) {
+                if is_valid_executable_candidate(&exact) {
                     return Some(exact);
                 }
             }
@@ -2019,7 +2090,7 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         #[cfg(not(windows))]
         {
             let exact = dir.join(name);
-            if is_executable_file(&exact) {
+            if is_valid_executable_candidate(&exact) {
                 return Some(exact);
             }
         }
@@ -2044,6 +2115,9 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn probe_version(program: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<String> {
     let out = run_probe_command(program, args, env, CLI_PROBE_TIMEOUT)?;
+    if looks_like_uninstalled_shim_output(&out) {
+        return None;
+    }
     out.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
@@ -2059,11 +2133,32 @@ fn run_probe_command(
     env: &[(&str, &str)],
     timeout: Duration,
 ) -> Option<String> {
+    let (exited_ok, stdout, _) = run_probe_command_capture(program, args, env, timeout, false)?;
+    if !exited_ok || stdout.trim().is_empty() {
+        None
+    } else {
+        Some(stdout)
+    }
+}
+
+fn run_probe_command_capture(
+    program: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    capture_stderr: bool,
+) -> Option<(bool, String, String)> {
     let mut cmd = Command::new(program);
     cmd.args(args)
+        .env("MISE_AUTO_INSTALL", "0")
+        .env("MISE_NOT_FOUND_AUTO_INSTALL", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -2082,15 +2177,15 @@ fn run_probe_command(
     let pid = child.id();
     let mut stdout = child.stdout.take()?;
 
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let buf_clone = Arc::clone(&buf);
-    let reader = thread::spawn(move || {
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let out_buf_clone = Arc::clone(&out_buf);
+    let out_reader = thread::spawn(move || {
         let mut chunk = [0u8; 4096];
         loop {
             match stdout.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let mut guard = buf_clone
+                    let mut guard = out_buf_clone
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let remaining = PROBE_CAPTURE_CAP.saturating_sub(guard.len());
@@ -2103,6 +2198,31 @@ fn run_probe_command(
                 Err(_) => break,
             }
         }
+    });
+
+    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let err_reader = child.stderr.take().map(|mut stderr| {
+        let err_buf_clone = Arc::clone(&err_buf);
+        thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut guard = err_buf_clone
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let remaining = PROBE_CAPTURE_CAP.saturating_sub(guard.len());
+                        if remaining == 0 {
+                            break;
+                        }
+                        guard.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
     });
 
     let started = Instant::now();
@@ -2127,17 +2247,19 @@ fn run_probe_command(
         }
     };
 
-    let _ = reader.join();
-    if !exited_ok {
-        return None;
+    let _ = out_reader.join();
+    if let Some(reader) = err_reader {
+        let _ = reader.join();
     }
-    let bytes = buf.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let text = sanitize_output(&String::from_utf8_lossy(&bytes));
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    let out_bytes = out_buf
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let err_bytes = err_buf
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let stdout_text = sanitize_output(&String::from_utf8_lossy(&out_bytes));
+    let stderr_text = sanitize_output(&String::from_utf8_lossy(&err_bytes));
+    Some((exited_ok, stdout_text, stderr_text))
 }
 
 #[cfg(test)]
@@ -2349,5 +2471,59 @@ plugins:
         assert!(!is_wsl_windows_mount_path(Path::new("/mnt/1/bin")));
         assert!(!is_wsl_windows_mount_path(Path::new("/mnt/")));
         assert!(!is_wsl_windows_mount_path(Path::new("/usr/local/bin")));
+    }
+
+    #[test]
+    fn is_shim_path_matches_known_shim_wrapper_directories() {
+        assert!(is_shim_path(Path::new(
+            "/home/lev/.local/share/mise/shims/dsh"
+        )));
+        assert!(is_shim_path(Path::new(
+            "/home/lev/.local/share/mise/command-wrappers/bin/codex"
+        )));
+        assert!(is_shim_path(Path::new("/home/lev/.asdf/shims/claude")));
+        assert!(is_shim_path(Path::new("/home/lev/.volta/bin/codex")));
+        assert!(is_shim_path(Path::new("/home/lev/.pyenv/shims/kimi")));
+        assert!(is_shim_path(Path::new("/home/lev/.rbenv/shims/tool")));
+        assert!(is_shim_path(Path::new("/home/lev/.nodenv/shims/omp")));
+        assert!(is_shim_path(Path::new(
+            r"C:\Users\lev\scoop\shims\copilot.exe"
+        )));
+
+        assert!(!is_shim_path(Path::new("/usr/local/bin/codex")));
+        assert!(!is_shim_path(Path::new("/home/lev/.local/bin/agy")));
+        assert!(!is_shim_path(Path::new("/home/lev/.opencode/bin/opencode")));
+        assert!(!is_shim_path(Path::new("/opt/promise/shims/tool")));
+        assert!(!is_shim_path(Path::new(
+            r"C:\Program Files\Opencode\opencode.exe"
+        )));
+    }
+
+    #[test]
+    fn looks_like_uninstalled_shim_output_detects_shim_errors() {
+        assert!(looks_like_uninstalled_shim_output(
+            "mise ERROR No version is set for shim: dsh"
+        ));
+        assert!(looks_like_uninstalled_shim_output(
+            "mise by @jdx – installing 1 tool"
+        ));
+        assert!(looks_like_uninstalled_shim_output(
+            "installing 1 tool (codex@latest)"
+        ));
+        assert!(looks_like_uninstalled_shim_output(
+            "no version is set for shim `claude`"
+        ));
+        assert!(looks_like_uninstalled_shim_output("codex is not installed"));
+        assert!(looks_like_uninstalled_shim_output(
+            "No preset version installed for command copilot"
+        ));
+        assert!(looks_like_uninstalled_shim_output(
+            "bash: kimi: command not found"
+        ));
+
+        assert!(!looks_like_uninstalled_shim_output("opencode v2.4.4"));
+        assert!(!looks_like_uninstalled_shim_output("codex-cli 0.116.0"));
+        assert!(!looks_like_uninstalled_shim_output("1.0.51 (Claude Code)"));
+        assert!(!looks_like_uninstalled_shim_output(""));
     }
 }

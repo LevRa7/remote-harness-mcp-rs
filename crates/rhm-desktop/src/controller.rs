@@ -523,7 +523,9 @@ impl NodeController {
                 {
                     let mut view = lock(&self.runtime);
                     view.tailscale_state = Some(state.clone());
-                    if state == "Verified" {
+                    if state == "Running" || state == "Verifying" {
+                        view.tailscale_auth_url = None;
+                    } else if state == "Verified" {
                         view.tunnel_verified = true;
                         view.tailscale_auth_url = None;
                         if !matches!(
@@ -537,11 +539,16 @@ impl NodeController {
                 self.push_log("DEBUG", format!("Tailscale state: {state}"));
             }
             NodeEvent::TailscaleAuthUrl { url } => {
-                {
+                if url.trim().is_empty() {
                     let mut view = lock(&self.runtime);
-                    view.tailscale_auth_url = Some(url.clone());
+                    view.tailscale_auth_url = None;
+                } else {
+                    {
+                        let mut view = lock(&self.runtime);
+                        view.tailscale_auth_url = Some(url.clone());
+                    }
+                    self.push_log("WARN", format!("Tailscale login required: {url}"));
                 }
-                self.push_log("WARN", format!("Tailscale login required: {url}"));
             }
             NodeEvent::TailscaleReady { url, .. } => {
                 {

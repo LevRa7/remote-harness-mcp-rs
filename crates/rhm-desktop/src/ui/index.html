@@ -6,6 +6,7 @@
 <title>Remote Harness MCP</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #0E1414;
     --surface: #141C1C;
     --surface-variant: #1E2929;
@@ -980,12 +981,18 @@
     transition: filter 0.2s ease, transform 0.2s ease;
   }
 
+  #inlineQrBox.qr-blurred:hover .qr-svg-wrap svg {
+    filter: none;
+    transform: scale(1);
+  }
+
   .qr-blur-overlay {
     position: absolute;
     inset: 0;
     display: flex;
     align-items: center;
     justify-content: center;
+    padding: 8px;
     pointer-events: none;
     z-index: 2;
     opacity: 0;
@@ -996,18 +1003,26 @@
     opacity: 1;
   }
 
+  #inlineQrBox.qr-blurred:hover .qr-blur-overlay {
+    opacity: 0;
+  }
+
   .qr-blur-pill {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 5px;
-    padding: 6px 11px;
-    border-radius: 999px;
-    background: rgba(14, 20, 20, 0.8);
+    max-width: 100%;
+    padding: 6px 10px;
+    border-radius: 14px;
+    background: rgba(14, 20, 20, 0.82);
     color: #f0f5f5;
-    font-size: 11.5px;
+    font-size: 10.5px;
     font-weight: 600;
     letter-spacing: 0.01em;
-    white-space: nowrap;
+    line-height: 1.25;
+    text-align: center;
+    white-space: normal;
     backdrop-filter: blur(4px);
     -webkit-backdrop-filter: blur(4px);
     border: 1px solid rgba(255, 255, 255, 0.14);
@@ -1519,17 +1534,35 @@
     margin: 0;
   }
 
+  select,
+  .select-input {
+    appearance: none;
+    -webkit-appearance: none;
+    background-color: var(--bg-input, #121b1b);
+    color: var(--text, #e2ecec);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.5L6 8L9.5 4.5' stroke='%238FA8A4' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    background-size: 12px 12px;
+    padding-right: 30px;
+    cursor: pointer;
+  }
+  select option,
+  select optgroup {
+    background-color: #121b1b;
+    color: #e2ecec;
+  }
+
   .select-input {
     width: 100%;
-    background: var(--bg);
-    color: var(--text);
     border: 1px solid var(--border-strong);
     border-radius: 10px;
-    padding: 7px 10px;
+    padding: 7px 30px 7px 10px;
     font-family: var(--font-sans);
     font-size: 12.5px;
     outline: none;
   }
+  select:focus,
   .select-input:focus {
     border-color: var(--primary);
   }
@@ -1702,17 +1735,24 @@
     color: var(--text);
   }
 
+  #qrModal .modal {
+    width: calc(min(500px, 72vmin) + 46px);
+    min-width: min(360px, calc(100vw - 32px));
+    max-width: calc(100vw - 32px);
+    max-height: calc(100vh - 32px);
+  }
+
   .modal-qr {
     position: relative;
     overflow: hidden;
-    cursor: pointer;
-    width: clamp(220px, 38vh, 280px);
-    height: clamp(220px, 38vh, 280px);
+    width: min(500px, 72vmin);
+    height: min(500px, 72vmin);
+    flex-shrink: 0;
     margin: 0 auto;
     background: var(--qr-bg);
     border: 1px solid color-mix(in srgb, var(--primary) 45%, transparent);
-    border-radius: 14px;
-    padding: 10px;
+    border-radius: 16px;
+    padding: 14px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2259,17 +2299,17 @@
           </div>
 
           <div class="qr-preview-wrap">
-            <div id="inlineQrBox" class="qr-box qr-blurred" title="Click to reveal" onclick="toggleInlineQrReveal()">
+            <div id="inlineQrBox" class="qr-box qr-blurred" data-i18n-title="qrHoverClickHint" title="Hover to preview · Click to enlarge" onclick="openQrModal()">
               <div id="inlineQrSvg" class="qr-svg-wrap"></div>
               <div class="qr-blur-overlay" aria-hidden="true">
                 <span class="qr-blur-pill">
                   <svg class="qr-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-                  <span data-i18n="qrClickToReveal">Click to reveal</span>
+                  <span data-i18n="qrHoverClickHint">Hover to preview · Click to enlarge</span>
                 </span>
               </div>
             </div>
             <div class="qr-actions-row">
-              <span id="inlineQrHint" class="qr-hint" data-i18n="qrClickToReveal">Click to reveal</span>
+              <span id="inlineQrHint" class="qr-hint" data-i18n="qrHoverClickHint">Hover to preview · Click to enlarge</span>
               <button type="button" class="qr-expand-btn" data-i18n="qrExpandShort" onclick="openQrModal()">Expand</button>
             </div>
           </div>
@@ -2436,14 +2476,8 @@
       <button id="qrModeUrl" class="seg-btn active" data-i18n="qrModeUrl" onclick="setQrMode('url')">MCP URL</button>
       <button id="qrModeJson" class="seg-btn" data-i18n="qrModeJson" onclick="setQrMode('json')">Client JSON</button>
     </div>
-    <div id="modalQrBox" class="modal-qr qr-blurred" title="Click to reveal" onclick="toggleModalQrReveal()">
+    <div id="modalQrBox" class="modal-qr">
       <div id="modalQrSvg" class="qr-svg-wrap"></div>
-      <div class="qr-blur-overlay" aria-hidden="true">
-        <span class="qr-blur-pill">
-          <svg class="qr-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-          <span data-i18n="qrClickToReveal">Click to reveal</span>
-        </span>
-      </div>
     </div>
     <div id="modalPayload" class="modal-payload"></div>
     <div class="modal-actions">
@@ -2572,10 +2606,7 @@
       copyClientJson: 'Copy Client JSON (Claude / Gemini / Cursor)',
       expandQr: 'Expand QR Code',
       qrExpandShort: 'Expand',
-      qrClickToReveal: 'Click to reveal',
-      qrClickToHide: 'Click to hide',
-      qrBoxTitle: 'Click to reveal QR code',
-      qrHint: 'Click to reveal',
+      qrHoverClickHint: 'Hover to preview · Click to enlarge',
       qrModalTitle: 'Connect MCP Client',
       qrModeUrl: 'MCP URL',
       qrModeJson: 'Client JSON',
@@ -2750,10 +2781,7 @@
       copyClientJson: 'Копировать JSON клиента (Claude / Gemini / Cursor)',
       expandQr: 'Увеличить QR-код',
       qrExpandShort: 'Увеличить',
-      qrClickToReveal: 'Показать QR',
-      qrClickToHide: 'Скрыть QR',
-      qrBoxTitle: 'Нажмите, чтобы показать QR-код',
-      qrHint: 'Показать QR',
+      qrHoverClickHint: 'Наведите — показать · Клик — увеличить',
       qrModalTitle: 'Подключение MCP-клиента',
       qrModeUrl: 'MCP URL',
       qrModeJson: 'JSON клиента',
@@ -2873,9 +2901,6 @@
   let lastAppliedLanguage = null;
   let lastInlineQrSvg = null;
   let lastModalQrSvg = null;
-  let lastQrToken = null;
-  let qrRevealed = false;
-  let modalQrRevealed = false;
   let revealToken = false;
   let qrMode = 'url';
   let toastTimer = null;
@@ -2951,7 +2976,6 @@
       const key = el.getAttribute('data-i18n-title');
       if (key) el.setAttribute('title', t(key));
     });
-    syncQrBlurUi();
   }
 
   function setLanguage(lang) {
@@ -3157,50 +3181,13 @@
     }
   }
 
-  function syncQrBlurUi() {
-    const inlineBox = document.getElementById('inlineQrBox');
-    if (inlineBox) {
-      inlineBox.classList.toggle('qr-blurred', !qrRevealed);
-      inlineBox.setAttribute('title', qrRevealed ? t('qrClickToHide') : t('qrClickToReveal'));
-    }
-    const inlineHint = document.getElementById('inlineQrHint');
-    if (inlineHint) {
-      inlineHint.textContent = qrRevealed ? t('qrClickToHide') : t('qrClickToReveal');
-    }
-    const modalBox = document.getElementById('modalQrBox');
-    if (modalBox) {
-      modalBox.classList.toggle('qr-blurred', !modalQrRevealed);
-      modalBox.setAttribute('title', modalQrRevealed ? t('qrClickToHide') : t('qrClickToReveal'));
-    }
-  }
-
-  function resetQrReveal() {
-    qrRevealed = false;
-    modalQrRevealed = false;
-    syncQrBlurUi();
-  }
-
-  function toggleInlineQrReveal() {
-    qrRevealed = !qrRevealed;
-    syncQrBlurUi();
-  }
-
-  function toggleModalQrReveal() {
-    modalQrRevealed = !modalQrRevealed;
-    syncQrBlurUi();
-  }
-
   function openQrModal() {
-    modalQrRevealed = false;
     document.getElementById('qrModal').classList.remove('hidden');
     renderQrModal();
-    syncQrBlurUi();
   }
 
   function closeQrModal() {
-    modalQrRevealed = false;
     document.getElementById('qrModal').classList.add('hidden');
-    syncQrBlurUi();
   }
 
   function setQrMode(mode) {
@@ -4372,13 +4359,7 @@
     // MCP & QR Card — strictly gated on credentials_ready
     const mcpCard = document.getElementById('mcpCredentialsCard');
     mcpCard.classList.toggle('hidden', !credsReady);
-    const nextToken = next.token || '';
-    if (lastQrToken !== null && nextToken !== lastQrToken) {
-      resetQrReveal();
-    }
-    lastQrToken = nextToken;
     if (!credsReady || next.status === 'stopped') {
-      resetQrReveal();
       closeQrModal();
     } else {
       document.getElementById('authModeBadge').textContent =
@@ -4394,7 +4375,6 @@
       if (!document.getElementById('qrModal').classList.contains('hidden')) {
         renderQrModal();
       }
-      syncQrBlurUi();
     }
 
     // Logs

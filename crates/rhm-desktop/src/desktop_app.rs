@@ -555,23 +555,47 @@ fn enrich_linux_path() {
     }
 }
 
-/// Open a native folder picker via `rfd`, falling back on Linux to `zenity` or `kdialog`
-/// only when `xdg-desktop-portal` is unavailable.
+/// Open a native folder picker via `rfd` on Windows.
+#[cfg(windows)]
 fn pick_folder_native(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new().set_title(title);
     if let Some(dir) = initial_dir {
         dialog = dialog.set_directory(dir);
     }
-    if let Some(folder) = dialog.pick_folder() {
-        return Some(folder);
-    }
+    dialog.pick_folder()
+}
 
-    #[cfg(target_os = "linux")]
+/// Open a native folder picker via `rfd::AsyncFileDialog` on a lightweight Tokio runtime,
+/// falling back on Linux to `zenity` or `kdialog` only when `xdg-desktop-portal` is unavailable.
+#[cfg(target_os = "linux")]
+fn pick_folder_native(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
     if !is_xdg_desktop_portal_available() {
+        tracing::warn!(
+            "xdg-desktop-portal is unavailable; falling back to zenity/kdialog folder picker"
+        );
         return pick_folder_linux_fallback(title, initial_dir);
     }
 
-    None
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Failed to build Tokio runtime for xdg-desktop-portal folder picker; falling back to zenity/kdialog"
+            );
+            return pick_folder_linux_fallback(title, initial_dir);
+        }
+    };
+
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(title);
+    if let Some(dir) = initial_dir {
+        dialog = dialog.set_directory(dir);
+    }
+    rt.block_on(dialog.pick_folder())
+        .map(|handle| handle.path().to_path_buf())
 }
 
 #[cfg(target_os = "linux")]

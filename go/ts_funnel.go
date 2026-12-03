@@ -236,7 +236,7 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 		}
 		lastAuthURL := ""
 		lastState := ""
-		for i := 0; ; i++ {
+		for {
 			select {
 			case <-stopPoll:
 				return
@@ -285,10 +285,7 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 				resolvedDNS = dns
 				dnsMu.Unlock()
 			}
-			sleepDur := 2 * time.Second
-			if i < 40 {
-				sleepDur = 300 * time.Millisecond
-			}
+			sleepDur := 400 * time.Millisecond
 			select {
 			case <-stopPoll:
 				return
@@ -299,8 +296,31 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 		}
 	}()
 
-	// ListenFunnel internally brings tsnet Up, waits for login if needed,
-	// and enables Tailscale Funnel on :443. On accounts where HTTPS Certificates
+	// Wait for Tailscale login/startup to finish, then immediately transition the UI
+	// to Step 2 (Verifying / Checking HTTPS & Funnel) before entering ListenFunnel.
+	upSt, upErr := s.Up(runCtx)
+	if upErr != nil {
+		if runCtx.Err() != nil {
+			return
+		}
+		closeStopPoll()
+		fmt.Fprintf(os.Stderr, "[tsnet] s.Up() failed: %v\n", upErr)
+		emitEvent(eventCb, "error", upErr.Error())
+		return
+	}
+	if upSt != nil && upSt.Self != nil && upSt.Self.DNSName != "" {
+		dns := strings.TrimSuffix(upSt.Self.DNSName, ".")
+		dnsMu.Lock()
+		resolvedDNS = dns
+		dnsMu.Unlock()
+	}
+	stateMu.Lock()
+	inFunnelCheck = true
+	emitEvent(eventCb, "auth_url", "")
+	emitEvent(eventCb, "state", "Verifying")
+	stateMu.Unlock()
+
+	// ListenFunnel enables Tailscale Funnel on :443. On accounts where HTTPS Certificates
 	// and/or Funnel are not yet enabled, guide the user to the Tailscale admin
 	// page and keep polling until they enable it.
 	var ln net.Listener
@@ -375,7 +395,7 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 			select {
 			case <-runCtx.Done():
 				return
-			case <-time.After(3 * time.Second):
+			case <-time.After(1500 * time.Millisecond):
 			}
 			continue
 		}
@@ -508,7 +528,7 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 			return
 		case <-runCtx.Done():
 			return
-		case <-time.After(1 * time.Second):
+		case <-time.After(300 * time.Millisecond):
 		}
 
 		probeURL := funnelURL + "/health"
@@ -545,12 +565,16 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 				}
 			}
 			if attempt < 120 {
+				probeSleep := 2500 * time.Millisecond
+				if attempt <= 10 {
+					probeSleep = 1 * time.Second
+				}
 				select {
 				case <-probeDone:
 					return
 				case <-runCtx.Done():
 					return
-				case <-time.After(5 * time.Second):
+				case <-time.After(probeSleep):
 				}
 			}
 		}
