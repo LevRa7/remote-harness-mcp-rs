@@ -4,7 +4,7 @@
 //! [`NodeHandle`] and [`start_node`]. Everything else in this module is an
 //! implementation detail of the HTTP/SSE transport.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
@@ -1186,19 +1186,13 @@ fn rate_limited_response(retry_after_secs: u64, two_factor_required: bool) -> Re
 }
 
 fn two_factor_required_response(message: Option<&str>) -> Response {
-    let body = match message {
-        Some(msg) => json!({
-            "ok": false,
-            "error": "2FA password required",
-            "message": msg,
-            "two_factor_required": true,
-        }),
-        None => json!({
-            "ok": false,
-            "error": "2FA password required",
-            "two_factor_required": true,
-        }),
-    };
+    let error = message.unwrap_or("2FA password required");
+    let body = json!({
+        "ok": false,
+        "error": error,
+        "two_factor_required": true,
+        "token_verified": true,
+    });
     let mut response = (StatusCode::UNAUTHORIZED, Json(body)).into_response();
     response
         .headers_mut()
@@ -2325,6 +2319,119 @@ fn is_direct_loopback_request(headers: &HeaderMap) -> bool {
         || lower.starts_with("[::1]:")
 }
 
+fn slugify_orchestrator_id(raw: &str, fallback: &str, existing: &[&str]) -> String {
+    let mut base = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            base.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !base.is_empty() {
+            base.push('-');
+            prev_dash = true;
+        }
+    }
+    let base = base.trim_matches('-');
+    let root = if base.is_empty() { fallback } else { base };
+    if !existing.contains(&root) {
+        return root.to_string();
+    }
+    for n in 2..1000 {
+        let candidate = format!("{root}-{n}");
+        if !existing.iter().any(|&e| e == candidate) {
+            return candidate;
+        }
+    }
+    format!("{root}-{}", Uuid::new_v4().simple())
+}
+
+fn parse_opt_str_field(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| format!("'{key}' must be a string")),
+    }
+}
+
+fn parse_opt_bool_field(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("'{key}' must be a boolean")),
+    }
+}
+
+fn parse_opt_str_vec_field(args: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| format!("'{key}' must be an array of strings"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("'{key}' entries must be strings"))?;
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+fn parse_opt_role_field(
+    args: &Value,
+    key: &str,
+) -> Result<Option<rhm_core::orchestrator::config::AgentRole>, String> {
+    use rhm_core::orchestrator::config::AgentRole;
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| format!("'{key}' must be a string"))?
+                .trim()
+                .to_ascii_lowercase();
+            match raw.as_str() {
+                "fast" => Ok(Some(AgentRole::Fast)),
+                "coding" => Ok(Some(AgentRole::Coding)),
+                "review" => Ok(Some(AgentRole::Review)),
+                "reasoning" => Ok(Some(AgentRole::Reasoning)),
+                other => Err(format!(
+                    "invalid '{key}' value '{other}'; expected fast, coding, review, or reasoning"
+                )),
+            }
+        }
+    }
+}
+
+fn parse_opt_string_map_field(
+    args: &Value,
+    key: &str,
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let obj = v
+                .as_object()
+                .ok_or_else(|| format!("'{key}' must be a JSON object of string values"))?;
+            let mut out = BTreeMap::new();
+            for (k, val) in obj {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| format!("'{key}.{k}' must be a string"))?;
+                out.insert(k.clone(), s.to_string());
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
 async fn handle_local_orchestrator_control(
     state: &AppState,
     args: &Value,
@@ -2450,6 +2557,291 @@ async fn handle_local_orchestrator_control(
                 "snapshot": snap,
             }))
         }
+        "add_custom_harness" => {
+            use rhm_core::orchestrator::config::{AgentRole, CliHarnessConfig, CliHarnessKind};
+            let command = parse_opt_str_field(args, "command")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty 'command' field".to_string())?;
+            let raw_name = parse_opt_str_field(args, "name")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let current = rhm_core::orchestrator::snapshot();
+            let id = match parse_opt_str_field(args, "id")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Some(explicit_id) => explicit_id,
+                None => {
+                    let existing_ids: Vec<&str> = current
+                        .cli_harnesses
+                        .iter()
+                        .map(|h| h.id.as_str())
+                        .collect();
+                    let seed = raw_name.as_deref().unwrap_or(command.as_str());
+                    slugify_orchestrator_id(seed, "custom-cli", &existing_ids)
+                }
+            };
+            let name = raw_name.unwrap_or_else(|| id.clone());
+            let args_template = parse_opt_str_vec_field(args, "args_template")?.unwrap_or_default();
+            let role = parse_opt_role_field(args, "role")?.unwrap_or(AgentRole::Coding);
+            let allowed_models: Vec<String> = if args.get("allowed_models").is_some() {
+                parse_opt_str_vec_field(args, "allowed_models")?.unwrap_or_default()
+            } else {
+                parse_opt_str_vec_field(args, "models")?.unwrap_or_default()
+            }
+            .into_iter()
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .collect();
+            let default_model = if args.get("default_model").is_some() {
+                parse_opt_str_field(args, "default_model")?
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+            } else {
+                allowed_models.first().cloned()
+            };
+            let prompt_via_stdin = parse_opt_bool_field(args, "prompt_via_stdin")?.unwrap_or(false);
+            let mutates_workspace =
+                parse_opt_bool_field(args, "mutates_workspace")?.unwrap_or(true);
+            let enabled = parse_opt_bool_field(args, "enabled")?.unwrap_or(true);
+
+            let cfg = CliHarnessConfig {
+                id: id.clone(),
+                name,
+                kind: CliHarnessKind::Custom,
+                enabled,
+                command,
+                version: None,
+                detected: true,
+                is_custom: true,
+                args_template,
+                prompt_via_stdin,
+                providers: Vec::new(),
+                discovered_models: allowed_models.clone(),
+                models_updated_at_unix_ms: None,
+                allowed_models,
+                default_model,
+                role,
+                mutates_workspace,
+            };
+            let snap = rhm_core::orchestrator::add_custom_harness(cfg)?;
+            state.notify_tools_list_changed();
+            Ok(json!({
+                "id": id,
+                "state_revision": snap.state_revision,
+                "snapshot": snap,
+                "message": format!("Added custom CLI harness '{id}'"),
+            }))
+        }
+        "remove_custom_harness" | "delete_custom_harness" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty 'id' field".to_string())?;
+            let snap = rhm_core::orchestrator::delete_custom_harness(id)?;
+            state.notify_tools_list_changed();
+            Ok(json!({
+                "id": id,
+                "state_revision": snap.state_revision,
+                "snapshot": snap,
+                "message": format!("Removed custom CLI harness '{id}'"),
+            }))
+        }
+        "upsert_api_endpoint" => {
+            use rhm_core::orchestrator::config::AgentRole;
+            use rhm_core::orchestrator::ApiEndpointUpsert;
+
+            let current = rhm_core::orchestrator::snapshot();
+            let raw_name = parse_opt_str_field(args, "name")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let raw_base_url = parse_opt_str_field(args, "base_url")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let resolved_id = match parse_opt_str_field(args, "id")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Some(explicit_id) => explicit_id,
+                None => {
+                    let existing_ids: Vec<&str> = current
+                        .api_endpoints
+                        .iter()
+                        .map(|e| e.id.as_str())
+                        .collect();
+                    let seed = raw_name
+                        .as_deref()
+                        .or(raw_base_url.as_deref())
+                        .unwrap_or("api-endpoint");
+                    slugify_orchestrator_id(seed, "api-endpoint", &existing_ids)
+                }
+            };
+            let existing = current
+                .api_endpoints
+                .iter()
+                .find(|e| e.id == resolved_id);
+
+            let name = raw_name
+                .or_else(|| existing.map(|e| e.name.clone()))
+                .unwrap_or_else(|| resolved_id.clone());
+            let base_url = raw_base_url
+                .or_else(|| existing.map(|e| e.base_url.clone()))
+                .ok_or_else(|| "missing non-empty 'base_url' field".to_string())?;
+            let api_key = parse_opt_str_field(args, "api_key")?;
+            let enabled = parse_opt_bool_field(args, "enabled")?
+                .or_else(|| existing.map(|e| e.enabled))
+                .unwrap_or(true);
+            let role = parse_opt_role_field(args, "role")?
+                .or_else(|| existing.map(|e| e.role))
+                .unwrap_or(AgentRole::Coding);
+            let discovered_models = parse_opt_str_vec_field(args, "discovered_models")?.map(|v| {
+                v.into_iter()
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+                    .collect()
+            });
+            let allowed_models = parse_opt_str_vec_field(args, "allowed_models")?
+                .or_else(|| existing.map(|e| e.allowed_models.clone()))
+                .unwrap_or_default();
+            let default_model = if args.get("default_model").is_some() {
+                parse_opt_str_field(args, "default_model")?
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+            } else {
+                existing.and_then(|e| e.default_model.clone())
+            };
+            let extra_headers = parse_opt_string_map_field(args, "extra_headers")?;
+
+            let mut snap = rhm_core::orchestrator::upsert_api_endpoint(ApiEndpointUpsert {
+                id: resolved_id.clone(),
+                name,
+                base_url,
+                api_key,
+                enabled,
+                discovered_models,
+                allowed_models,
+                default_model,
+                role,
+            })?;
+            if let Some(headers) = extra_headers {
+                snap = rhm_core::orchestrator::set_api_endpoint_extra_headers(
+                    &resolved_id,
+                    headers,
+                )?;
+            }
+            state.notify_tools_list_changed();
+            Ok(json!({
+                "id": resolved_id,
+                "state_revision": snap.state_revision,
+                "snapshot": snap,
+                "message": format!("Saved API endpoint '{resolved_id}'"),
+            }))
+        }
+        "remove_api_endpoint" | "delete_api_endpoint" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty 'id' field".to_string())?;
+            let snap = rhm_core::orchestrator::delete_api_endpoint(id)?;
+            state.notify_tools_list_changed();
+            Ok(json!({
+                "id": id,
+                "state_revision": snap.state_revision,
+                "snapshot": snap,
+                "message": format!("Removed API endpoint '{id}'"),
+            }))
+        }
+        "test_api_endpoint" => {
+            let id = parse_opt_str_field(args, "id")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let base_url = parse_opt_str_field(args, "base_url")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let api_key = parse_opt_str_field(args, "api_key")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if id.is_none() && base_url.is_none() {
+                return Err("missing non-empty 'id' or 'base_url' field".to_string());
+            }
+            let id_for_task = id.clone();
+            let (latency_ms, model_count) = tokio::task::spawn_blocking(move || {
+                if let Some(ep_id) = id_for_task.as_deref() {
+                    rhm_core::orchestrator::test_api_endpoint(ep_id)
+                } else {
+                    rhm_core::orchestrator::discovery::test_api_endpoint(
+                        base_url.as_deref().unwrap_or(""),
+                        api_key.as_deref(),
+                    )
+                }
+            })
+            .await
+            .map_err(|err| format!("orchestrator endpoint test task failed: {err}"))??;
+            let snap = rhm_core::orchestrator::snapshot();
+            let label = id.as_deref().unwrap_or("endpoint");
+            Ok(json!({
+                "ok": true,
+                "id": id,
+                "latency_ms": latency_ms,
+                "model_count": model_count,
+                "models": model_count,
+                "snapshot": snap,
+                "message": format!("API endpoint '{label}' OK ({latency_ms}ms, {model_count} models)"),
+            }))
+        }
+        "fetch_endpoint_models" => {
+            let id = parse_opt_str_field(args, "id")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let base_url = parse_opt_str_field(args, "base_url")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let api_key = parse_opt_str_field(args, "api_key")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if id.is_none() && base_url.is_none() {
+                return Err("missing non-empty 'base_url' or 'id' field".to_string());
+            }
+            let models = tokio::task::spawn_blocking(move || {
+                if let Some(ep_id) = id.as_deref() {
+                    if base_url.is_none() || api_key.is_none() {
+                        rhm_core::orchestrator::fetch_endpoint_models(ep_id)
+                    } else {
+                        rhm_core::orchestrator::discovery::fetch_endpoint_models(
+                            base_url.as_deref().unwrap_or(""),
+                            api_key.as_deref(),
+                        )
+                    }
+                } else {
+                    rhm_core::orchestrator::discovery::fetch_endpoint_models(
+                        base_url.as_deref().unwrap_or(""),
+                        api_key.as_deref(),
+                    )
+                }
+            })
+            .await
+            .map_err(|err| format!("orchestrator fetch models task failed: {err}"))??;
+            let count = models.len();
+            Ok(json!({
+                "models": models,
+                "count": count,
+                "message": format!("Fetched {count} model(s)"),
+            }))
+        }
+        "clear_finished" | "clear_finished_runs" => {
+            let cleared = rhm_core::orchestrator::clear_finished_runs();
+            let runs = rhm_core::orchestrator::list_runs(64, None);
+            Ok(json!({
+                "cleared": cleared,
+                "runs": runs,
+                "message": format!("Cleared {cleared} finished subagent run(s)"),
+            }))
+        }
         "scan" => {
             let snap = tokio::task::spawn_blocking(rhm_core::orchestrator::scan_harnesses)
                 .await
@@ -2506,7 +2898,7 @@ async fn handle_local_orchestrator_control(
             }))
         }
         other => Err(format!(
-            "unknown orchestrator op '{other}'; expected get, status, set_enabled, set_settings, update_settings, update_harness, scan, list, tasks, list_runs, or cancel"
+            "unknown orchestrator op '{other}'; expected get, status, set_enabled, set_settings, update_settings, update_harness, add_custom_harness, remove_custom_harness, upsert_api_endpoint, remove_api_endpoint, test_api_endpoint, fetch_endpoint_models, scan, list, tasks, list_runs, cancel, or clear_finished"
         )),
     }
 }
@@ -2684,6 +3076,7 @@ async fn web_login(
                     "ok": false,
                     "error": "invalid token",
                     "two_factor_required": two_factor_enabled,
+                    "token_verified": false,
                 })),
             )
                 .into_response(),
@@ -4198,6 +4591,148 @@ mod tests {
         )
         .await;
         assert!(empty_settings.is_err());
+
+        let cleared = handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "clear_finished" }),
+        )
+        .await
+        .expect("op=clear_finished succeeds");
+        assert!(cleared.get("cleared").and_then(Value::as_u64).is_some());
+        assert!(cleared.get("runs").and_then(Value::as_array).is_some());
+
+        assert!(handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "add_custom_harness" }),
+        )
+        .await
+        .is_err());
+        assert!(handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "remove_custom_harness" }),
+        )
+        .await
+        .is_err());
+        assert!(handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "upsert_api_endpoint" }),
+        )
+        .await
+        .is_err());
+        assert!(handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "remove_api_endpoint" }),
+        )
+        .await
+        .is_err());
+        assert!(handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "test_api_endpoint" }),
+        )
+        .await
+        .is_err());
+        assert!(handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "fetch_endpoint_models" }),
+        )
+        .await
+        .is_err());
+
+        let unknown_err = handle_local_orchestrator_control(
+            &state,
+            &json!({ "action": "orchestrator", "op": "nope" }),
+        )
+        .await
+        .expect_err("unknown op errors");
+        for expected in [
+            "add_custom_harness",
+            "remove_custom_harness",
+            "upsert_api_endpoint",
+            "remove_api_endpoint",
+            "test_api_endpoint",
+            "fetch_endpoint_models",
+            "clear_finished",
+        ] {
+            assert!(
+                unknown_err.contains(expected),
+                "unknown-op error missing '{expected}': {unknown_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn web_login_2fa_reports_token_verified_and_distinct_error_messages() {
+        let state = AppState::new(
+            NodePolicy::default(),
+            Some("secret-token".to_string()),
+            false,
+        );
+        state
+            .password_store
+            .set_password("my-2fa-pass")
+            .expect("enable 2FA");
+
+        let headers = HeaderMap::new();
+
+        // Invalid token -> token_verified: false
+        let resp = web_login(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({ "token": "wrong" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("read body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "invalid token");
+        assert_eq!(body["two_factor_required"], true);
+        assert_eq!(body["token_verified"], false);
+
+        // Valid token, empty password -> token_verified: true, "2FA password required"
+        let resp = web_login(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({ "token": "secret-token" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("read body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "2FA password required");
+        assert_eq!(body["two_factor_required"], true);
+        assert_eq!(body["token_verified"], true);
+
+        // Valid token, wrong password -> token_verified: true, "invalid 2FA password"
+        let resp = web_login(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({ "token": "secret-token", "password": "nope" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("read body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "invalid 2FA password");
+        assert_eq!(body["two_factor_required"], true);
+        assert_eq!(body["token_verified"], true);
+
+        // Valid token + valid password -> 200 OK
+        let resp = web_login(
+            State(state.clone()),
+            headers,
+            Json(json!({ "token": "secret-token", "password": "my-2fa-pass" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

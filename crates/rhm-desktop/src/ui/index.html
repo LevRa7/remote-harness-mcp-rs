@@ -2519,16 +2519,6 @@
       <input id="cliModels" class="input input-mono" type="text" placeholder="model-a, model-b" />
     </div>
 
-    <div class="field-group" style="margin-top: 0;">
-      <label class="field-label" for="cliRole" data-i18n="orchRoleLabel">Role</label>
-      <select id="cliRole" class="select-input">
-        <option value="fast" data-i18n="role_fast">Fast</option>
-        <option value="coding" selected data-i18n="role_coding">Coding</option>
-        <option value="review" data-i18n="role_review">Review</option>
-        <option value="reasoning" data-i18n="role_reasoning">Reasoning</option>
-      </select>
-    </div>
-
     <div class="toggle-row" style="margin-top: 0;">
       <div>
         <div class="toggle-title" data-i18n="orchStdinTitle">Pass prompt via STDIN</div>
@@ -3435,7 +3425,6 @@
     document.getElementById('cliCommand').value = '';
     document.getElementById('cliArgs').value = '';
     document.getElementById('cliModels').value = '';
-    document.getElementById('cliRole').value = 'coding';
     document.getElementById('cliStdin').checked = false;
     document.getElementById('customCliModal').classList.remove('hidden');
   }
@@ -3455,7 +3444,7 @@
     const args_template = argsRaw ? argsRaw.split(/\s+/).filter(Boolean) : [];
     const modelsRaw = document.getElementById('cliModels').value.trim();
     const models = modelsRaw ? modelsRaw.split(/[,\n]+/).map(s => s.trim()).filter(Boolean) : [];
-    const role = document.getElementById('cliRole').value || 'coding';
+    const role = 'coding';
     const prompt_via_stdin = !!document.getElementById('cliStdin').checked;
     send({
       cmd: 'add_custom_harness',
@@ -3815,15 +3804,9 @@
           </div>`
         : `<div class="toggle-sub">${escapeHtml(t('orchNoModels'))}</div>`;
 
-      const controlsHtml = `<div class="controls-grid">
-          <div class="field-group" style="margin-top:0;">
-            <span class="field-label">${escapeHtml(t('orchRoleLabel'))}</span>
-            <select class="select-input" onchange="setHarnessRole(${idJson}, this.value)">${roleOptionsHtml(roleVal)}</select>
-          </div>
-          <div class="field-group" style="margin-top:0;">
-            <span class="field-label">${escapeHtml(t('orchDefaultModelLabel'))}</span>
-            <select class="select-input input-mono" onchange="setHarnessDefaultModel(${idJson}, this.value)">${defaultModelOptionsHtml}</select>
-          </div>
+      const controlsHtml = `<div class="field-group" style="margin-top:10px;">
+          <span class="field-label">${escapeHtml(t('orchDefaultModelLabel'))}</span>
+          <select class="select-input input-mono" onchange="setHarnessDefaultModel(${idJson}, this.value)">${defaultModelOptionsHtml}</select>
         </div>`;
 
       return `<div class="acc-item ${isOpen ? 'open' : ''} ${h.enabled ? 'enabled' : ''} ${h.detected ? '' : 'undetected'}">
@@ -3834,7 +3817,6 @@
               <div class="acc-title-line">
                 <span class="acc-name">${escapeHtml(h.name || h.id)}</span>
                 <span class="${badgeClass}">${escapeHtml(badgeText)}</span>
-                <span class="role-badge">${escapeHtml(t('role_' + roleVal))}</span>
                 ${modelCountTag ? `<span class="provider-chip">${escapeHtml(modelCountTag)}</span>` : ''}
                 ${cacheAge ? `<span class="provider-chip" style="opacity:0.75">${escapeHtml(cacheAge)}</span>` : ''}
               </div>
@@ -3939,15 +3921,9 @@
           </div>`
         : `<div class="toggle-sub">${escapeHtml(t('orchNoModels'))}</div>`;
 
-      const controlsHtml = `<div class="controls-grid">
-          <div class="field-group" style="margin-top:0;">
-            <span class="field-label">${escapeHtml(t('orchRoleLabel'))}</span>
-            <select class="select-input" onchange="setEndpointRole(${idJson}, this.value)">${roleOptionsHtml(roleVal)}</select>
-          </div>
-          <div class="field-group" style="margin-top:0;">
-            <span class="field-label">${escapeHtml(t('orchDefaultModelLabel'))}</span>
-            <select class="select-input input-mono" onchange="setEndpointDefaultModel(${idJson}, this.value)">${defaultModelOptionsHtml}</select>
-          </div>
+      const controlsHtml = `<div class="field-group" style="margin-top:10px;">
+          <span class="field-label">${escapeHtml(t('orchDefaultModelLabel'))}</span>
+          <select class="select-input input-mono" onchange="setEndpointDefaultModel(${idJson}, this.value)">${defaultModelOptionsHtml}</select>
         </div>`;
 
       const errHtml = ep.last_error
@@ -3962,7 +3938,6 @@
               <div class="acc-title-line">
                 <span class="acc-name">${escapeHtml(ep.name || ep.id)}</span>
                 ${statusPill}
-                <span class="role-badge">${escapeHtml(t('role_' + roleVal))}</span>
                 ${ep.api_key_hint ? `<span class="provider-chip">${escapeHtml(ep.api_key_hint)}</span>` : ''}
               </div>
               <div class="acc-sub">${escapeHtml(ep.base_url)}</div>
@@ -4028,7 +4003,6 @@
           <div class="run-meta">
             <span class="status-pill ${escapeAttr(r.status)}">${escapeHtml(statusLabel)}</span>
             <span class="brand-tag">${escapeHtml(targetModel)}</span>
-            <span class="role-badge">${escapeHtml(t('role_' + (r.role || 'coding')))}</span>
             <span class="provider-chip">${escapeHtml(formatElapsedMs(r.elapsed_ms))}</span>
           </div>
           <div class="input-row">

@@ -346,12 +346,15 @@ pub fn render_web_app(ctx: &WebAppPageContext<'_>) -> String {
 
     let login_hidden = if ctx.authenticated { " hidden" } else { "" };
     let dash_hidden = if ctx.authenticated { "" } else { " hidden" };
-    let token_row_hidden = if (ctx.token_verified && ctx.two_factor_enabled) || ctx.no_auth {
+    let is_two_factor_step2 = ctx.token_verified && ctx.two_factor_enabled;
+    let token_row_hidden = if is_two_factor_step2 || ctx.no_auth {
         " hidden"
     } else {
         ""
     };
-    let pwd_row_hidden = if ctx.two_factor_enabled {
+    let pwd_row_hidden = if is_two_factor_step2 { "" } else { " hidden" };
+    let login_back_hidden = if is_two_factor_step2 { "" } else { " hidden" };
+    let clear_2fa_hidden = if ctx.two_factor_enabled {
         ""
     } else {
         " hidden"
@@ -418,6 +421,8 @@ pub fn render_web_app(ctx: &WebAppPageContext<'_>) -> String {
         .replace("__DASH_HIDDEN__", dash_hidden)
         .replace("__TOKEN_ROW_HIDDEN__", token_row_hidden)
         .replace("__PWD_ROW_HIDDEN__", pwd_row_hidden)
+        .replace("__LOGIN_BACK_HIDDEN__", login_back_hidden)
+        .replace("__CLEAR_2FA_HIDDEN__", clear_2fa_hidden)
         .replace("__LOGIN_HEADING__", login_heading)
         .replace("__LOGIN_SUBTITLE__", login_subtitle)
         .replace("__LOGIN_BTN_LABEL__", login_btn_label)
@@ -1202,8 +1207,141 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   }
 
+  /* Orchestrator Parity UI */
+  .orch-stack { display: flex; flex-direction: column; gap: 14px; }
+  .orch-hero-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .orch-master-toggle {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 5px 12px; background: var(--bg);
+    border: 1px solid var(--border-strong); border-radius: 999px;
+  }
+  .orch-master-label {
+    font-family: var(--font-mono); font-size: 11.5px; font-weight: 700;
+    letter-spacing: 0.04em; color: var(--text-muted);
+  }
+  .orch-master-label.on { color: #4ADE80; }
+  .orch-toggle-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface-variant);
+    color: var(--text-muted); font-size: 12px; cursor: pointer; user-select: none;
+  }
+  .orch-toggle-chip:hover { border-color: var(--border-strong); color: var(--text); }
+  .orch-toggle-chip input { accent-color: var(--primary); cursor: pointer; margin: 0; }
+  .brand-tag {
+    display: inline-flex; align-items: center;
+    font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+    padding: 2px 8px; border-radius: 999px;
+    background: var(--surface-variant); color: var(--text-muted);
+    border: 1px solid var(--border);
+  }
+  .brand-tag.online {
+    background: rgba(34, 197, 94, 0.16); color: #86EFAC;
+    border-color: rgba(34, 197, 94, 0.32);
+  }
+  .accordion-list { display: flex; flex-direction: column; gap: 8px; }
+  .acc-item {
+    background: var(--bg); border: 1px solid var(--border);
+    border-radius: var(--radius-sm); overflow: hidden;
+    transition: border-color 0.15s ease;
+  }
+  .acc-item.enabled { border-color: var(--border-strong); }
+  .acc-item.undetected { opacity: 0.68; }
+  .acc-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; padding: 10px 12px; cursor: pointer;
+    transition: background 0.15s ease;
+  }
+  .acc-head:hover { background: rgba(128, 203, 196, 0.05); }
+  .acc-head-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+  .acc-chevron {
+    font-size: 11px; color: var(--text-muted); width: 14px; text-align: center;
+    flex-shrink: 0; transition: transform 0.15s ease;
+  }
+  .acc-item.open .acc-chevron { transform: rotate(90deg); color: var(--primary); }
+  .acc-title-wrap { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+  .acc-title-line { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .acc-name { font-size: 13.5px; font-weight: 600; color: var(--text); }
+  .acc-sub {
+    font-family: var(--font-mono); font-size: 11px; color: var(--text-muted);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .acc-head-right {
+    display: flex; align-items: center; justify-content: flex-end;
+    gap: 8px; flex-wrap: wrap; flex-shrink: 0;
+  }
+  .acc-body {
+    display: none; padding: 12px;
+    border-top: 1px solid var(--border); background: rgba(20, 28, 28, 0.55);
+  }
+  .acc-item.open .acc-body { display: block; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .provider-chip {
+    font-family: var(--font-mono); font-size: 10.5px;
+    padding: 2px 8px; border-radius: 999px;
+    background: rgba(128, 203, 196, 0.1); border: 1px solid var(--border);
+    color: var(--secondary);
+  }
+  .provider-chip.provider-toggle { cursor: pointer; user-select: none; }
+  .provider-chip.provider-toggle.active {
+    background: rgba(0, 150, 136, 0.24); border-color: var(--primary);
+    color: var(--on-primary-container);
+  }
+  .provider-chip.provider-toggle.inactive {
+    background: transparent; border-color: var(--border);
+    color: var(--text-muted); opacity: 0.48;
+  }
+  .model-toolbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; margin-bottom: 8px; flex-wrap: wrap;
+  }
+  .model-filter { flex: 1; min-width: 140px; max-width: 240px; padding: 5px 9px; font-size: 12px; }
+  .model-chips-box {
+    display: flex; flex-wrap: wrap; gap: 6px; max-height: 168px; overflow-y: auto;
+    padding: 8px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .model-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 4px 9px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--surface);
+    color: var(--text-muted); font-family: var(--font-mono); font-size: 11px;
+    cursor: pointer; user-select: none;
+  }
+  .model-chip:hover { border-color: var(--border-strong); color: var(--text); }
+  .model-chip.checked {
+    background: var(--primary-container); border-color: var(--primary);
+    color: var(--on-primary-container);
+  }
+  .model-chip input { accent-color: var(--primary); cursor: pointer; margin: 0; }
+  .api-form {
+    background: var(--bg); border: 1px solid var(--border);
+    border-radius: var(--radius-sm); padding: 12px 14px; margin-bottom: 12px;
+  }
+  .api-form-grid { display: grid; grid-template-columns: 1fr 1.6fr; gap: 10px; }
+  .run-list { display: flex; flex-direction: column; gap: 8px; }
+  .run-card {
+    background: var(--bg); border: 1px solid var(--border);
+    border-radius: var(--radius-sm); padding: 11px 13px;
+  }
+  .run-top {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; flex-wrap: wrap;
+  }
+  .run-meta { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .run-prompt { margin-top: 6px; font-size: 12.5px; color: var(--secondary); }
+  .run-error {
+    margin-top: 6px; padding: 7px 10px; border-radius: 8px;
+    background: rgba(110, 26, 24, 0.45); border: 1px solid rgba(255, 180, 171, 0.35);
+    color: var(--on-error-container); font-family: var(--font-mono); font-size: 11.5px;
+  }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .login-actions { display: flex; gap: 8px; align-items: center; }
+  .login-actions .btn-primary { flex: 1; }
+
   @media (max-width: 760px) {
     .grid-2 { grid-template-columns: 1fr; }
+    .api-form-grid { grid-template-columns: 1fr; }
     .harness-controls { grid-template-columns: 1fr; }
     .topbar { padding: 10px 12px; }
     .main { padding: 14px 12px 32px; }
@@ -1247,7 +1385,10 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
         <input id="loginPassword" class="input" type="password" autocomplete="current-password" placeholder="••••••••">
       </div>
 
-      <button id="loginSubmitBtn" type="submit" class="btn btn-primary btn-block">__LOGIN_BTN_LABEL__</button>
+      <div class="login-actions">
+        <button id="btnLoginBack" type="button" class="btn__LOGIN_BACK_HIDDEN__" onclick="loginGoBack()" data-i18n="btnBack">Back</button>
+        <button id="loginSubmitBtn" type="submit" class="btn btn-primary btn-block">__LOGIN_BTN_LABEL__</button>
+      </div>
     </form>
   </div>
 </div>
@@ -1373,38 +1514,42 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
 
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button type="button" id="btnSet2fa" class="btn btn-primary" onclick="saveTwoFactor()" data-i18n="btnSet2fa">Set 2FA Password</button>
-            <button type="button" id="btnClear2fa" class="btn btn-danger__PWD_ROW_HIDDEN__" onclick="clearTwoFactor()" data-i18n="btnDisable2fa">Disable 2FA</button>
+            <button type="button" id="btnClear2fa" class="btn btn-danger__CLEAR_2FA_HIDDEN__" onclick="clearTwoFactor()" data-i18n="btnDisable2fa">Disable 2FA</button>
           </div>
         </div>
       </div>
     </section>
 
     <!-- Tab 2: Orchestrator -->
-    <section id="tab-orchestrator" class="stack hidden">
+    <section id="tab-orchestrator" class="orch-stack hidden">
+      <!-- 1. Master Hero Card -->
       <div class="card">
-        <div class="card-head">
+        <div class="card-head" style="margin-bottom:0;">
           <div>
-            <div style="display:flex;align-items:center;gap:10px;">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
               <span id="orchStatusPill" class="pill off">OFF</span>
               <span class="card-title" data-i18n="orchTitle">Orchestrator Mode</span>
             </div>
-            <div class="card-sub" data-i18n="orchSub">Dispatch parallel coding &amp; reasoning subagents across local CLI harnesses</div>
+            <div id="orchHeroSummary" class="card-sub hidden">0 harnesses · 0 APIs · 0 models</div>
           </div>
-          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-            <button type="button" id="btnScanMachine" class="btn btn-tonal" onclick="scanHarnesses()" data-i18n="btnScanMachine">Scan Machine</button>
-            <label class="switch" title="Orchestrator Mode">
-              <input id="chkOrchEnabled" type="checkbox" onchange="toggleOrchEnabled(this.checked)">
-              <span class="slider"></span>
-            </label>
+          <div class="orch-hero-right">
+            <div class="orch-master-toggle">
+              <span id="orchMasterLabel" class="orch-master-label">OFF</span>
+              <label class="switch" title="Orchestrator Mode">
+                <input id="chkOrchEnabled" type="checkbox" onchange="toggleOrchEnabled(this.checked)">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <button type="button" id="btnScanMachine" class="btn btn-tonal hidden" onclick="scanHarnesses()" data-i18n="btnScanMachine">Scan Machine</button>
           </div>
         </div>
 
-        <div class="control-row">
+        <div id="orchMaxParallelRow" class="control-row hidden" style="margin-top:12px;">
           <div>
             <div class="control-row-title" data-i18n="labelMaxParallel">Max Parallel Runs</div>
-            <div class="control-row-sub" data-i18n="subMaxParallel">Concurrent subagent runs allowed (1–8)</div>
+            <div class="control-row-sub" data-i18n="subMaxParallel">Concurrent subagent runs allowed (1–8, applies immediately)</div>
           </div>
-          <select id="selMaxParallel" class="select-input input-mono" style="width:auto;min-width:78px;" onchange="setMaxParallel(this.value)">
+          <select id="selOrchMaxParallel" class="select-input input-mono" style="width:auto;min-width:78px;" aria-label="Max Parallel Runs" onchange="setMaxParallel(this.value)">
             <option value="1">1</option>
             <option value="2">2</option>
             <option value="3">3</option>
@@ -1415,30 +1560,94 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
             <option value="8">8</option>
           </select>
         </div>
+
+        <div id="orchZeroModelsBanner" class="banner banner-warn hidden" style="margin-top:12px;margin-bottom:0;">
+          <span data-i18n="orchZeroModelsWarn">Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.</span>
+        </div>
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <div class="card-title" data-i18n="orchHarnessesTitle">CLI Harnesses</div>
-            <div class="card-sub" id="harnessesSummary">0 detected</div>
+      <!-- 2-4. Orchestrator Body (hidden while Orchestrator Mode is OFF) -->
+      <div id="orchEnabledBody" class="orch-stack hidden">
+        <!-- 2. Installed CLI Harnesses Accordion Card -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title" data-i18n="orchCliTitle">Installed CLI Harnesses</span>
+            <div class="input-row" style="flex-wrap:wrap;">
+              <label class="orch-toggle-chip">
+                <input id="chkShowUndetected" type="checkbox" onchange="toggleShowUndetected(this.checked)">
+                <span data-i18n="labelShowUndetected">Show undetected</span>
+              </label>
+              <span id="orchCliCountBadge" class="brand-tag">0</span>
+              <button type="button" class="btn btn-sm" onclick="openCustomCliModal()" data-i18n="orchAddCustomCli">+ Add Custom CLI</button>
+            </div>
           </div>
-          <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-muted);cursor:pointer;">
-            <input id="chkShowUndetected" type="checkbox" onchange="toggleShowUndetected(this.checked)">
-            <span data-i18n="labelShowUndetected">Show undetected</span>
-          </label>
+          <div id="orchHarnessesList" class="accordion-list"></div>
         </div>
-        <div id="harnessesList" class="stack"></div>
-      </div>
 
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <div class="card-title" data-i18n="orchRunsTitle">Live Subagent Runs</div>
-            <div class="card-sub" data-i18n="orchRunsSub">Recent delegated subagent executions and captured output</div>
+        <!-- 3. Custom API Endpoints Card -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title" data-i18n="orchApiTitle">Custom API Endpoints</span>
+            <span id="orchApiCountBadge" class="brand-tag">0</span>
           </div>
+
+          <div class="api-form">
+            <div class="card-head" style="margin-bottom:8px;">
+              <span id="apiFormHeading" class="field-label" style="margin-bottom:0;color:var(--text);" data-i18n="orchAddEndpointTitle">Add OpenAI-Compatible Endpoint</span>
+              <button id="btnApiFormReset" type="button" class="btn btn-sm hidden" onclick="resetApiForm()" data-i18n="orchCancelEdit">Cancel Edit</button>
+            </div>
+            <input id="apiEditId" type="hidden" value="">
+            <div class="api-form-grid">
+              <div class="field" style="margin-bottom:10px;">
+                <label class="field-label" for="apiName" data-i18n="orchNameLabel">Name</label>
+                <input id="apiName" class="input" type="text" placeholder="Local Ollama / OpenRouter">
+              </div>
+              <div class="field" style="margin-bottom:10px;">
+                <label class="field-label" for="apiBaseUrl" data-i18n="orchBaseUrlLabel">Base URL</label>
+                <input id="apiBaseUrl" class="input input-mono" type="text" placeholder="https://api.openai.com/v1 or http://127.0.0.1:11434/v1">
+              </div>
+            </div>
+
+            <div class="field" style="margin-bottom:10px;">
+              <label class="field-label" for="apiKey" data-i18n="orchApiKeyLabel">API Key (optional for localhost)</label>
+              <div class="input-row">
+                <input id="apiKey" class="input input-mono" type="password" placeholder="sk-..." autocomplete="off">
+                <button id="btnToggleApiKey" type="button" class="btn btn-sm" onclick="toggleApiKeyVis()" data-i18n="btnReveal">Reveal</button>
+              </div>
+            </div>
+
+            <div id="apiFetchedModelsWrap" class="field hidden" style="margin-bottom:10px;">
+              <div class="model-toolbar">
+                <span class="field-label" style="margin-bottom:0;" data-i18n="orchAllowedModelsLabel">Allowed Models</span>
+                <div class="input-row">
+                  <button type="button" class="btn btn-sm" onclick="setFormModelsAll(true)" data-i18n="orchSelectAll">Select All</button>
+                  <button type="button" class="btn btn-sm" onclick="setFormModelsAll(false)" data-i18n="orchClearSel">Clear</button>
+                </div>
+              </div>
+              <div id="apiFormModelsBox" class="model-chips-box"></div>
+            </div>
+
+            <div class="input-row" style="margin-top:10px;flex-wrap:wrap;">
+              <button id="btnFetchFormModels" type="button" class="btn btn-sm" onclick="fetchFormEndpointModels()" data-i18n="orchFetchModels">Fetch Models (GET /models)</button>
+              <button id="btnTestFormEndpoint" type="button" class="btn btn-sm hidden" onclick="testEditedEndpoint()" data-i18n="orchTestEndpoint">Test</button>
+              <button type="button" class="btn btn-primary btn-sm" onclick="saveApiEndpointForm()" data-i18n="orchSaveEndpoint">Save</button>
+            </div>
+          </div>
+
+          <div id="orchEndpointsList" class="accordion-list"></div>
         </div>
-        <div id="runsList" class="stack"></div>
+
+        <!-- 4. Live Subagent Monitor Card -->
+        <div class="card">
+          <div class="card-head">
+            <span class="card-title" data-i18n="orchRunsTitle">Live Subagent Monitor</span>
+            <div class="input-row">
+              <span id="orchRunsCountBadge" class="brand-tag">0</span>
+              <button id="btnClearFinishedRuns" type="button" class="btn btn-sm" onclick="clearFinishedRuns()" data-i18n="orchClearFinished">Clear Finished</button>
+            </div>
+          </div>
+          <div id="orchRunsList" class="run-list"></div>
+        </div>
       </div>
     </section>
 
@@ -1552,6 +1761,52 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
   </div>
 </div>
 
+<!-- Custom CLI Modal Dialog -->
+<div id="customCliModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeCustomCliModal()" role="dialog" aria-modal="true" aria-labelledby="customCliModalTitle">
+  <div class="modal" style="max-width:520px;" onclick="event.stopPropagation()">
+    <div class="modal-head">
+      <h2 id="customCliModalTitle" class="card-title" style="font-size:17px;" data-i18n="orchCustomCliModalTitle">Add Custom CLI Harness</h2>
+      <button type="button" class="modal-close" onclick="closeCustomCliModal()" aria-label="Close">&times;</button>
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="cliName" data-i18n="orchNameLabel">Name</label>
+      <input id="cliName" class="input" type="text" placeholder="My Agent CLI">
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="cliCommand" data-i18n="orchCommandLabel">Executable / Path</label>
+      <input id="cliCommand" class="input input-mono" type="text" placeholder="my-agent or /usr/local/bin/agent">
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="cliArgs" data-i18n="orchArgsLabel">Args Template (space-separated, supports {prompt} &amp; {model})</label>
+      <input id="cliArgs" class="input input-mono" type="text" placeholder="--model {model} --prompt {prompt}">
+    </div>
+
+    <div class="field">
+      <label class="field-label" for="cliModels" data-i18n="orchModelsCsvLabel">Models (comma-separated, optional)</label>
+      <input id="cliModels" class="input input-mono" type="text" placeholder="model-a, model-b">
+    </div>
+
+    <div class="control-row" style="border-top:none;padding-top:0;">
+      <div>
+        <div class="control-row-title" data-i18n="orchStdinTitle">Pass prompt via STDIN</div>
+        <div class="control-row-sub" data-i18n="orchStdinSub">Pipe the prompt to stdin instead of {prompt} argument</div>
+      </div>
+      <label class="switch">
+        <input id="cliStdin" type="checkbox">
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="modal-actions">
+      <button type="button" class="btn btn-sm" onclick="closeCustomCliModal()" data-i18n="btnClose">Close</button>
+      <button type="button" class="btn btn-primary btn-sm" onclick="submitCustomCli()" data-i18n="orchAddBtn">Add</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast hidden"></div>
 
 <script>
@@ -1580,6 +1835,10 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       btnSet: "Set",
       btnCopy: "Copy",
       btnCopied: "Copied!",
+      btnBack: "Back",
+      btnClose: "Close",
+      btnReveal: "Reveal",
+      btnHide: "Hide",
       btnScanMachine: "Scan Machine",
       btnScanning: "Scanning…",
       btnSet2fa: "Set 2FA Password",
@@ -1603,13 +1862,61 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       labelNew2faPwd: "New 2FA password",
       labelConfirm2faPwd: "Confirm password",
       orchTitle: "Orchestrator Mode",
-      orchSub: "Dispatch parallel coding & reasoning subagents across local CLI harnesses",
+      orchOn: "ON",
+      orchOff: "OFF",
       labelMaxParallel: "Max Parallel Runs",
-      subMaxParallel: "Concurrent subagent runs allowed (1–8)",
-      orchHarnessesTitle: "CLI Harnesses",
+      subMaxParallel: "Concurrent subagent runs allowed (1–8, applies immediately)",
+      orchZeroModelsWarn: "Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.",
+      orchCliTitle: "Installed CLI Harnesses",
       labelShowUndetected: "Show undetected",
-      orchRunsTitle: "Live Subagent Runs",
-      orchRunsSub: "Recent delegated subagent executions and captured output",
+      orchAddCustomCli: "+ Add Custom CLI",
+      orchCustomCliModalTitle: "Add Custom CLI Harness",
+      orchCommandLabel: "Executable / Path",
+      orchArgsLabel: "Args Template (space-separated, supports {prompt} & {model})",
+      orchModelsCsvLabel: "Models (comma-separated, optional)",
+      orchStdinTitle: "Pass prompt via STDIN",
+      orchStdinSub: "Pipe the prompt to stdin instead of {prompt} argument",
+      orchAddBtn: "Add",
+      orchNoHarnesses: "No CLI harnesses detected yet. Click \"Scan Machine\" to discover installed tools.",
+      orchDetected: "Detected",
+      orchNotFound: "Not found",
+      orchNotFoundInPath: "Not found in PATH",
+      orchCustomBadge: "Custom",
+      orchProvidersLabel: "Providers",
+      orchAllowedModelsLabel: "Allowed Models",
+      orchFilterModelsPlaceholder: "Filter models…",
+      orchSelectAll: "Select All",
+      orchClearSel: "Clear",
+      orchNoModels: "No models discovered yet",
+      orchDefaultModelLabel: "Default Model",
+      orchAutoModel: "Auto (first allowed)",
+      orchDelete: "Delete",
+      orchApiTitle: "Custom API Endpoints",
+      orchAddEndpointTitle: "Add OpenAI-Compatible Endpoint",
+      orchEditEndpointTitle: "Edit API Endpoint",
+      orchCancelEdit: "Cancel Edit",
+      orchNameLabel: "Name",
+      orchBaseUrlLabel: "Base URL",
+      orchApiKeyLabel: "API Key (optional for localhost)",
+      orchApiKeyKeepHint: "Leave blank to keep existing key",
+      orchFetchModels: "Fetch Models (GET /models)",
+      orchFetching: "Fetching…",
+      orchTestEndpoint: "Test",
+      orchTesting: "Testing…",
+      orchSaveEndpoint: "Save",
+      orchEdit: "Edit",
+      orchNoEndpoints: "No custom API endpoints configured yet.",
+      orchUntested: "Untested",
+      orchTestFail: "Failed",
+      orchRunsTitle: "Live Subagent Monitor",
+      orchClearFinished: "Clear Finished",
+      orchNoRuns: "No subagent runs yet. Dispatch tasks via MCP orchestrator_dispatch.",
+      orchCancelRun: "Cancel",
+      orchNoOutputYet: "(no output yet)",
+      toastCliRequired: "Name and executable command are required.",
+      toastApiRequired: "Name and Base URL are required.",
+      toastModelsFetched: "Models fetched:",
+      toastTestOk: "Endpoint connection OK",
       logsTitle: "Recent MCP Tool Calls",
       logsSub: "Live audit trail of tool invocations on this node",
       connectModalTitle: "Connect MCP Client",
@@ -1675,6 +1982,10 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       btnSet: "Задать",
       btnCopy: "Копировать",
       btnCopied: "Скопировано!",
+      btnBack: "Назад",
+      btnClose: "Закрыть",
+      btnReveal: "Показать",
+      btnHide: "Скрыть",
       btnScanMachine: "Сканировать ПК",
       btnScanning: "Сканирование…",
       btnSet2fa: "Включить 2FA пароль",
@@ -1698,13 +2009,61 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       labelNew2faPwd: "Новый пароль 2FA",
       labelConfirm2faPwd: "Подтвердите пароль",
       orchTitle: "Режим оркестратора",
-      orchSub: "Параллельный запуск субагентов через локальные CLI-харнессы",
+      orchOn: "ВКЛ",
+      orchOff: "ВЫКЛ",
       labelMaxParallel: "Макс. параллельных запусков",
-      subMaxParallel: "Одновременных субагентов (1–8)",
-      orchHarnessesTitle: "CLI-харнессы",
-      labelShowUndetected: "Показать не найденные",
-      orchRunsTitle: "Запуски субагентов",
-      orchRunsSub: "Последние делегированные задачи и их вывод",
+      subMaxParallel: "Одновременных субагентов (1–8, применяется сразу)",
+      orchZeroModelsWarn: "Оркестратор включён, но выбрано 0 моделей. Включите хотя бы один CLI-агент или API-эндпоинт с моделями ниже.",
+      orchCliTitle: "Установленные CLI-агенты",
+      labelShowUndetected: "Показать ненайденные",
+      orchAddCustomCli: "+ Добавить CLI",
+      orchCustomCliModalTitle: "Добавить свой CLI-агент",
+      orchCommandLabel: "Команда / путь к файлу",
+      orchArgsLabel: "Шаблон аргументов (через пробел, доступны {prompt} и {model})",
+      orchModelsCsvLabel: "Модели (через запятую, опционально)",
+      orchStdinTitle: "Передавать промпт через STDIN",
+      orchStdinSub: "Отправлять текст в stdin вместо аргумента {prompt}",
+      orchAddBtn: "Добавить",
+      orchNoHarnesses: "CLI-агенты пока не найдены. Нажмите «Сканировать ПК» для поиска установленных утилит.",
+      orchDetected: "Найден",
+      orchNotFound: "Не найден",
+      orchNotFoundInPath: "Не найден в PATH",
+      orchCustomBadge: "Свой",
+      orchProvidersLabel: "Провайдеры",
+      orchAllowedModelsLabel: "Разрешённые модели",
+      orchFilterModelsPlaceholder: "Фильтр моделей…",
+      orchSelectAll: "Выбрать все",
+      orchClearSel: "Сбросить",
+      orchNoModels: "Модели не обнаружены",
+      orchDefaultModelLabel: "Модель по умолчанию",
+      orchAutoModel: "Авто (первая из разрешённых)",
+      orchDelete: "Удалить",
+      orchApiTitle: "Пользовательские API-эндпоинты",
+      orchAddEndpointTitle: "Добавить OpenAI-совместимый API",
+      orchEditEndpointTitle: "Редактировать API-эндпоинт",
+      orchCancelEdit: "Отмена",
+      orchNameLabel: "Название",
+      orchBaseUrlLabel: "Base URL",
+      orchApiKeyLabel: "API-ключ (опционально для localhost)",
+      orchApiKeyKeepHint: "Оставьте пустым, чтобы сохранить текущий ключ",
+      orchFetchModels: "Загрузить модели (GET /models)",
+      orchFetching: "Загрузка…",
+      orchTestEndpoint: "Тест",
+      orchTesting: "Проверка…",
+      orchSaveEndpoint: "Сохранить",
+      orchEdit: "Изменить",
+      orchNoEndpoints: "Пользовательские API-эндпоинты ещё не добавлены.",
+      orchUntested: "Не проверен",
+      orchTestFail: "Ошибка",
+      orchRunsTitle: "Монитор субагентов",
+      orchClearFinished: "Очистить завершённые",
+      orchNoRuns: "Запусков субагентов пока нет. Отправляйте задачи через MCP orchestrator_dispatch.",
+      orchCancelRun: "Отменить",
+      orchNoOutputYet: "(вывода пока нет)",
+      toastCliRequired: "Укажите название и исполняемую команду.",
+      toastApiRequired: "Укажите название и Base URL.",
+      toastModelsFetched: "Загружено моделей:",
+      toastTestOk: "Подключение к эндпоинту успешно",
       logsTitle: "Недавние вызовы MCP-инструментов",
       logsSub: "Журнал вызовов инструментов на этом узле",
       connectModalTitle: "Подключить MCP-клиент",
@@ -1799,9 +2158,19 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
   let pollTimer = null;
   let pollInFlight = false;
   let sigNode = "";
-  let sigOrch = "";
+  let sigHarnesses = "";
+  let sigEndpoints = "";
   let sigRuns = "";
   let sigLogs = "";
+  const openHarnesses = new Set();
+  const openEndpoints = new Set();
+  const harnessFilters = {};
+  const harnessDisabledProviders = {};
+  let apiKeyVisible = false;
+  let formAvailableModels = [];
+  let formSelectedModels = new Set();
+  let fetchingModels = false;
+  let testingEndpointId = "";
   const expandedRuns = new Set();
   const expandedLogs = new Set();
 
@@ -1858,7 +2227,8 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     renderLoginGate();
     updateConnectModalContent();
     sigNode = "";
-    sigOrch = "";
+    sigHarnesses = "";
+    sigEndpoints = "";
     sigRuns = "";
     sigLogs = "";
     if (appState.authenticated) {
@@ -1888,22 +2258,36 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
   }
 
   function renderLoginGate() {
-    const is2faOnly = appState.tokenVerified && appState.twoFactorEnabled;
+    const isStep2 = Boolean(appState.tokenVerified && appState.twoFactorEnabled);
     const h = document.getElementById("loginHeading");
     const sub = document.getElementById("loginSubtitle");
     const btn = document.getElementById("loginSubmitBtn");
+    const backBtn = document.getElementById("btnLoginBack");
     const tokenRow = document.getElementById("loginTokenRow");
     const pwdRow = document.getElementById("loginPasswordRow");
-    if (h) h.textContent = is2faOnly ? t("loginHeading2fa") : t("loginHeadingDefault");
-    if (sub) sub.textContent = is2faOnly ? t("loginSub2fa") : t("loginSubDefault");
-    if (btn) btn.textContent = is2faOnly ? t("loginBtn2fa") : t("loginBtnDefault");
-    if (tokenRow) tokenRow.classList.toggle("hidden", is2faOnly || appState.noAuth);
-    if (pwdRow) pwdRow.classList.toggle("hidden", !appState.twoFactorEnabled);
+    if (h) h.textContent = isStep2 ? t("loginHeading2fa") : t("loginHeadingDefault");
+    if (sub) sub.textContent = isStep2 ? t("loginSub2fa") : t("loginSubDefault");
+    if (btn) btn.textContent = isStep2 ? t("loginBtn2fa") : t("loginBtnDefault");
+    if (tokenRow) tokenRow.classList.toggle("hidden", isStep2 || appState.noAuth);
+    if (pwdRow) pwdRow.classList.toggle("hidden", !isStep2);
+    if (backBtn) backBtn.classList.toggle("hidden", !isStep2);
     const tokenInput = document.getElementById("loginToken");
     if (tokenInput && capturedUrlToken && !tokenInput.value) {
       tokenInput.value = capturedUrlToken;
     }
   }
+
+  function loginGoBack() {
+    appState.tokenVerified = false;
+    const pwdInput = document.getElementById("loginPassword");
+    if (pwdInput) pwdInput.value = "";
+    const errEl = document.getElementById("loginError");
+    if (errEl) errEl.classList.add("hidden");
+    renderLoginGate();
+    const tokenInput = document.getElementById("loginToken");
+    if (tokenInput) tokenInput.focus();
+  }
+  window.loginGoBack = loginGoBack;
 
   function showView(authenticated) {
     appState.authenticated = authenticated;
@@ -1929,10 +2313,11 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     errEl.classList.add("hidden");
     const tokenInput = document.getElementById("loginToken");
     const pwdInput = document.getElementById("loginPassword");
-    const tokenVal = (appState.tokenVerified && appState.twoFactorEnabled)
+    const isStep2 = Boolean(appState.tokenVerified && appState.twoFactorEnabled);
+    const tokenVal = isStep2
       ? capturedUrlToken
       : (tokenInput ? tokenInput.value.trim() : "");
-    const pwdVal = pwdInput ? pwdInput.value : "";
+    const pwdVal = isStep2 ? (pwdInput ? pwdInput.value : "") : "";
 
     btn.disabled = true;
     try {
@@ -1944,6 +2329,18 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
       let body = null;
       try { body = await res.json(); } catch (_) {}
       if (!res.ok) {
+        if (!appState.tokenVerified && res.status === 401 && body && body.two_factor_required && body.token_verified) {
+          capturedUrlToken = tokenVal;
+          appState.twoFactorEnabled = true;
+          appState.tokenVerified = true;
+          renderLoginGate();
+          errEl.classList.add("hidden");
+          if (pwdInput) {
+            pwdInput.value = "";
+            pwdInput.focus();
+          }
+          return;
+        }
         let msg = (body && body.error) ? body.error : t("errLoginFailed");
         if (res.status === 429) {
           msg = (body && body.error) ? body.error : t("errRateLimit");
@@ -2089,6 +2486,60 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
   }
   window.clearTwoFactor = clearTwoFactor;
 
+  function unionModels(a, b) {
+    const out = [];
+    const seen = new Set();
+    (a || []).concat(b || []).forEach(function (m) {
+      if (m && !seen.has(m)) {
+        seen.add(m);
+        out.push(m);
+      }
+    });
+    return out;
+  }
+
+  function effectiveModelCount(item) {
+    if (!item) return 0;
+    const allowed = Array.isArray(item.allowed_models) ? item.allowed_models.length : 0;
+    if (allowed > 0) return allowed;
+    const disc = Array.isArray(item.discovered_models) ? item.discovered_models.length : 0;
+    if (disc > 0) return disc;
+    return item.default_model ? 1 : 0;
+  }
+
+  function formatOrchSummary(harnessesCount, apisCount, modelsCount) {
+    if (currentLang === "ru") {
+      return harnessesCount + " CLI · " + apisCount + " API · " + modelsCount + " мод.";
+    }
+    return harnessesCount + " harnesses · " + apisCount + " APIs · " + modelsCount + " models";
+  }
+
+  function formatCacheAge(tsMs) {
+    if (!tsMs) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+    if (diffSec < 60) return currentLang === "ru" ? "обновлено только что" : "updated just now";
+    const mins = Math.floor(diffSec / 60);
+    if (mins < 60) return currentLang === "ru" ? ("обновлено " + mins + "м назад") : ("updated " + mins + "m ago");
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 48) return currentLang === "ru" ? ("обновлено " + hrs + "ч назад") : ("updated " + hrs + "h ago");
+    const days = Math.floor(hrs / 24);
+    return currentLang === "ru" ? ("обновлено " + days + "д назад") : ("updated " + days + "d ago");
+  }
+
+  function findHarness(id) {
+    const list = appState.orchestrator && Array.isArray(appState.orchestrator.cli_harnesses)
+      ? appState.orchestrator.cli_harnesses
+      : [];
+    return list.find(function (h) { return h.id === id; }) || null;
+  }
+
+  function findEndpoint(id) {
+    const list = appState.orchestrator && Array.isArray(appState.orchestrator.api_endpoints)
+      ? appState.orchestrator.api_endpoints
+      : [];
+    return list.find(function (e) { return e.id === id; }) || null;
+  }
+
   async function toggleOrchEnabled(enabled) {
     try {
       await postControl({ action: "orchestrator", op: "set_enabled", enabled: Boolean(enabled) });
@@ -2104,7 +2555,7 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     const n = parseInt(val, 10);
     if (!n || n < 1 || n > 8) return;
     try {
-      await postControl({ action: "orchestrator", op: "set_settings", max_parallel_runs: n });
+      await postControl({ action: "orchestrator", op: "update_settings", max_parallel_runs: n });
       await fetchState(true);
     } catch (e) { showToast(e.message); }
   }
@@ -2131,23 +2582,461 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
   }
   window.scanHarnesses = scanHarnesses;
 
-  async function updateHarness(id, patch) {
+  async function sendHarnessUpdate(h, overrides) {
+    if (!h) return;
+    const payload = Object.assign({
+      action: "orchestrator",
+      op: "update_harness",
+      id: h.id,
+      enabled: Boolean(h.enabled),
+      allowed_models: (h.allowed_models || []).slice(),
+      default_model: h.default_model || null,
+      role: h.role || "coding"
+    }, overrides || {});
     try {
-      await postControl(Object.assign({ action: "orchestrator", op: "update_harness", id: id }, patch));
+      await postControl(payload);
       await fetchState(true);
     } catch (e) {
       showToast(e.message);
       await fetchState(true);
     }
   }
-  window.updateHarness = updateHarness;
 
   function toggleShowUndetected(checked) {
     showUndetected = Boolean(checked);
-    sigOrch = "";
-    renderOrchestrator();
+    sigHarnesses = "";
+    renderHarnessesList();
   }
   window.toggleShowUndetected = toggleShowUndetected;
+
+  function toggleHarnessOpen(id) {
+    if (openHarnesses.has(id)) openHarnesses.delete(id);
+    else openHarnesses.add(id);
+    sigHarnesses = "";
+    renderHarnessesList();
+  }
+  window.toggleHarnessOpen = toggleHarnessOpen;
+
+  function toggleHarnessEnabled(id, enabled) {
+    sendHarnessUpdate(findHarness(id), { enabled: Boolean(enabled) });
+  }
+  window.toggleHarnessEnabled = toggleHarnessEnabled;
+
+  function getModelProvider(h, model) {
+    const slash = model.indexOf("/");
+    if (slash > 0) return model.slice(0, slash);
+    const provs = (h && Array.isArray(h.providers)) ? h.providers : [];
+    if (provs.indexOf("deepseek") >= 0) return "deepseek";
+    if (provs.indexOf("github-copilot") >= 0) return "github-copilot";
+    return provs[0] || "";
+  }
+
+  function isModelVisibleForHarness(h, model) {
+    const q = (harnessFilters[h.id] || "").trim().toLowerCase();
+    if (q && model.toLowerCase().indexOf(q) === -1) return false;
+    const disabled = harnessDisabledProviders[h.id];
+    if (disabled && disabled.size > 0) {
+      const prov = getModelProvider(h, model);
+      if (prov && disabled.has(prov)) return false;
+    }
+    return true;
+  }
+
+  function toggleHarnessProvider(id, provider) {
+    if (!harnessDisabledProviders[id]) harnessDisabledProviders[id] = new Set();
+    const disabled = harnessDisabledProviders[id];
+    if (disabled.has(provider)) disabled.delete(provider);
+    else disabled.add(provider);
+    sigHarnesses = "";
+    renderHarnessesList();
+  }
+  window.toggleHarnessProvider = toggleHarnessProvider;
+
+  function toggleHarnessModel(id, model, checked) {
+    const h = findHarness(id);
+    if (!h) return;
+    const set = new Set(h.allowed_models || []);
+    if (checked) set.add(model);
+    else set.delete(model);
+    const allowed = Array.from(set);
+    let defModel = h.default_model || null;
+    if (defModel && allowed.length && !set.has(defModel)) {
+      defModel = allowed[0];
+    }
+    const patch = { allowed_models: allowed, default_model: defModel };
+    if (checked && allowed.length > 0 && !h.enabled) {
+      patch.enabled = true;
+    }
+    sendHarnessUpdate(h, patch);
+  }
+  window.toggleHarnessModel = toggleHarnessModel;
+
+  function setHarnessModelsAll(id, selectAll) {
+    const h = findHarness(id);
+    if (!h) return;
+    const all = unionModels(h.discovered_models, h.allowed_models);
+    const visible = all.filter(function (m) { return isModelVisibleForHarness(h, m); });
+    const set = new Set(h.allowed_models || []);
+    if (selectAll) {
+      visible.forEach(function (m) { set.add(m); });
+    } else {
+      visible.forEach(function (m) { set.delete(m); });
+    }
+    const allowed = Array.from(set);
+    const defModel = allowed.length
+      ? (h.default_model && set.has(h.default_model) ? h.default_model : allowed[0])
+      : null;
+    const patch = { allowed_models: allowed, default_model: defModel };
+    if (selectAll && allowed.length > 0 && !h.enabled) {
+      patch.enabled = true;
+    }
+    sendHarnessUpdate(h, patch);
+  }
+  window.setHarnessModelsAll = setHarnessModelsAll;
+
+  function onHarnessFilterInput(id, value) {
+    harnessFilters[id] = value || "";
+    const h = findHarness(id);
+    const box = document.getElementById("h-models-" + encodeURIComponent(id));
+    if (!box || !h) return;
+    box.querySelectorAll(".model-chip").forEach(function (chip) {
+      const m = chip.getAttribute("data-model") || "";
+      chip.classList.toggle("hidden", !isModelVisibleForHarness(h, m));
+    });
+  }
+  window.onHarnessFilterInput = onHarnessFilterInput;
+
+  function setHarnessDefaultModel(id, model) {
+    sendHarnessUpdate(findHarness(id), { default_model: model || null });
+  }
+  window.setHarnessDefaultModel = setHarnessDefaultModel;
+
+  async function removeCustomHarness(id) {
+    try {
+      await postControl({ action: "orchestrator", op: "remove_custom_harness", id: id });
+      await fetchState(true);
+    } catch (e) { showToast(e.message); }
+  }
+  window.removeCustomHarness = removeCustomHarness;
+
+  function openCustomCliModal() {
+    document.getElementById("cliName").value = "";
+    document.getElementById("cliCommand").value = "";
+    document.getElementById("cliArgs").value = "";
+    document.getElementById("cliModels").value = "";
+    document.getElementById("cliStdin").checked = false;
+    document.getElementById("customCliModal").classList.remove("hidden");
+  }
+  window.openCustomCliModal = openCustomCliModal;
+
+  function closeCustomCliModal() {
+    const el = document.getElementById("customCliModal");
+    if (el) el.classList.add("hidden");
+  }
+  window.closeCustomCliModal = closeCustomCliModal;
+
+  async function submitCustomCli() {
+    const name = document.getElementById("cliName").value.trim();
+    const command = document.getElementById("cliCommand").value.trim();
+    if (!name || !command) {
+      showToast(t("toastCliRequired"));
+      return;
+    }
+    const argsRaw = document.getElementById("cliArgs").value.trim();
+    const args_template = argsRaw ? argsRaw.split(/\s+/).filter(Boolean) : [];
+    const modelsRaw = document.getElementById("cliModels").value.trim();
+    const models = modelsRaw ? modelsRaw.split(/[,\n]+/).map(function (s) { return s.trim(); }).filter(Boolean) : [];
+    const prompt_via_stdin = Boolean(document.getElementById("cliStdin").checked);
+    try {
+      await postControl({
+        action: "orchestrator",
+        op: "add_custom_harness",
+        name: name,
+        command: command,
+        args_template: args_template,
+        models: models,
+        role: "coding",
+        prompt_via_stdin: prompt_via_stdin
+      });
+      closeCustomCliModal();
+      await fetchState(true);
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+  window.submitCustomCli = submitCustomCli;
+
+  function toggleApiKeyVis() {
+    apiKeyVisible = !apiKeyVisible;
+    const inp = document.getElementById("apiKey");
+    const btn = document.getElementById("btnToggleApiKey");
+    if (inp) inp.type = apiKeyVisible ? "text" : "password";
+    if (btn) btn.textContent = apiKeyVisible ? t("btnHide") : t("btnReveal");
+  }
+  window.toggleApiKeyVis = toggleApiKeyVis;
+
+  function renderFormModelsBox() {
+    const wrap = document.getElementById("apiFetchedModelsWrap");
+    const box = document.getElementById("apiFormModelsBox");
+    if (!wrap || !box) return;
+    wrap.classList.toggle("hidden", formAvailableModels.length === 0);
+    box.innerHTML = formAvailableModels.map(function (m) {
+      const checked = formSelectedModels.has(m);
+      return '<label class="model-chip ' + (checked ? "checked" : "") + '" data-model="' + escHtml(m) + '">' +
+        '<input type="checkbox"' + (checked ? " checked" : "") + ' onchange="toggleFormModel(' + escHtml(JSON.stringify(m)) + ', this.checked)">' +
+        '<span>' + escHtml(m) + "</span></label>";
+    }).join("");
+  }
+
+  function toggleFormModel(model, checked) {
+    if (checked) formSelectedModels.add(model);
+    else formSelectedModels.delete(model);
+    renderFormModelsBox();
+  }
+  window.toggleFormModel = toggleFormModel;
+
+  function setFormModelsAll(selectAll) {
+    formSelectedModels = selectAll ? new Set(formAvailableModels) : new Set();
+    renderFormModelsBox();
+  }
+  window.setFormModelsAll = setFormModelsAll;
+
+  async function fetchFormEndpointModels() {
+    const idVal = document.getElementById("apiEditId").value.trim();
+    const base_url = document.getElementById("apiBaseUrl").value.trim();
+    const keyRaw = document.getElementById("apiKey").value.trim();
+    if (!base_url && !idVal) {
+      showToast(t("toastApiRequired"));
+      return;
+    }
+    const btn = document.getElementById("btnFetchFormModels");
+    fetchingModels = true;
+    if (btn) { btn.disabled = true; btn.textContent = t("orchFetching"); }
+    try {
+      const res = await postControl({
+        action: "orchestrator",
+        op: "fetch_endpoint_models",
+        id: idVal || null,
+        base_url: base_url,
+        api_key: keyRaw ? keyRaw : null
+      });
+      const fetched = (res && Array.isArray(res.models))
+        ? res.models
+        : ((res && res.result && Array.isArray(res.result.models)) ? res.result.models : []);
+      if (fetched.length > 0) {
+        if (!idVal) {
+          formAvailableModels = fetched.slice();
+          formSelectedModels = new Set(fetched);
+        } else {
+          const existing = findEndpoint(idVal);
+          const prevSelected = new Set(formSelectedModels);
+          formAvailableModels = unionModels(fetched, Array.from(prevSelected));
+          if (prevSelected.size === 0 && existing && Array.isArray(existing.allowed_models) && existing.allowed_models.length) {
+            formSelectedModels = new Set(existing.allowed_models);
+          } else if (prevSelected.size === 0) {
+            formSelectedModels = new Set(fetched);
+          }
+        }
+        renderFormModelsBox();
+        showToast(t("toastModelsFetched") + " " + fetched.length);
+      }
+      await fetchState(true);
+    } catch (e) {
+      showToast(e.message);
+    } finally {
+      fetchingModels = false;
+      if (btn) { btn.disabled = false; btn.textContent = t("orchFetchModels"); }
+      sigEndpoints = "";
+      renderEndpointsList();
+    }
+  }
+  window.fetchFormEndpointModels = fetchFormEndpointModels;
+
+  async function testSavedEndpoint(id) {
+    if (!id) return;
+    testingEndpointId = id;
+    sigEndpoints = "";
+    renderEndpointsList();
+    try {
+      const res = await postControl({ action: "orchestrator", op: "test_api_endpoint", id: id });
+      showToast((res && res.message) ? res.message : t("toastTestOk"));
+      await fetchState(true);
+    } catch (e) {
+      showToast(e.message);
+      await fetchState(true);
+    } finally {
+      testingEndpointId = "";
+      sigEndpoints = "";
+      renderEndpointsList();
+    }
+  }
+  window.testSavedEndpoint = testSavedEndpoint;
+
+  function testEditedEndpoint() {
+    const idVal = document.getElementById("apiEditId").value.trim();
+    if (idVal) testSavedEndpoint(idVal);
+  }
+  window.testEditedEndpoint = testEditedEndpoint;
+
+  async function saveApiEndpointForm() {
+    const idVal = document.getElementById("apiEditId").value.trim();
+    const name = document.getElementById("apiName").value.trim();
+    const base_url = document.getElementById("apiBaseUrl").value.trim();
+    if (!name || !base_url) {
+      showToast(t("toastApiRequired"));
+      return;
+    }
+    const keyRaw = document.getElementById("apiKey").value.trim();
+    const allowed_models = Array.from(formSelectedModels);
+    const existing = idVal ? findEndpoint(idVal) : null;
+    try {
+      await postControl({
+        action: "orchestrator",
+        op: "upsert_api_endpoint",
+        id: idVal || null,
+        name: name,
+        base_url: base_url,
+        api_key: keyRaw ? keyRaw : null,
+        enabled: existing ? Boolean(existing.enabled) : true,
+        allowed_models: allowed_models,
+        default_model: existing ? (existing.default_model || null) : null,
+        role: existing ? (existing.role || "coding") : "coding"
+      });
+      resetApiForm();
+      await fetchState(true);
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+  window.saveApiEndpointForm = saveApiEndpointForm;
+
+  function editApiEndpoint(id) {
+    const ep = findEndpoint(id);
+    if (!ep) return;
+    document.getElementById("apiEditId").value = ep.id;
+    document.getElementById("apiName").value = ep.name || "";
+    document.getElementById("apiBaseUrl").value = ep.base_url || "";
+    const keyInput = document.getElementById("apiKey");
+    keyInput.value = "";
+    keyInput.placeholder = ep.has_api_key
+      ? ((ep.api_key_hint || "****") + " — " + t("orchApiKeyKeepHint"))
+      : "sk-...";
+    formAvailableModels = unionModels(ep.discovered_models, ep.allowed_models);
+    formSelectedModels = new Set(ep.allowed_models || []);
+    renderFormModelsBox();
+    document.getElementById("apiFormHeading").textContent = t("orchEditEndpointTitle");
+    document.getElementById("btnApiFormReset").classList.remove("hidden");
+    document.getElementById("btnTestFormEndpoint").classList.remove("hidden");
+  }
+  window.editApiEndpoint = editApiEndpoint;
+
+  function resetApiForm() {
+    document.getElementById("apiEditId").value = "";
+    document.getElementById("apiName").value = "";
+    document.getElementById("apiBaseUrl").value = "";
+    const keyInput = document.getElementById("apiKey");
+    keyInput.value = "";
+    keyInput.placeholder = "sk-...";
+    formAvailableModels = [];
+    formSelectedModels = new Set();
+    renderFormModelsBox();
+    document.getElementById("apiFormHeading").textContent = t("orchAddEndpointTitle");
+    document.getElementById("btnApiFormReset").classList.add("hidden");
+    document.getElementById("btnTestFormEndpoint").classList.add("hidden");
+  }
+  window.resetApiForm = resetApiForm;
+
+  async function sendEndpointUpdate(ep, overrides) {
+    if (!ep) return;
+    const payload = Object.assign({
+      action: "orchestrator",
+      op: "upsert_api_endpoint",
+      id: ep.id,
+      name: ep.name,
+      base_url: ep.base_url,
+      api_key: null,
+      enabled: Boolean(ep.enabled),
+      allowed_models: (ep.allowed_models || []).slice(),
+      default_model: ep.default_model || null,
+      role: ep.role || "coding"
+    }, overrides || {});
+    try {
+      await postControl(payload);
+      await fetchState(true);
+    } catch (e) {
+      showToast(e.message);
+      await fetchState(true);
+    }
+  }
+
+  function toggleEndpointOpen(id) {
+    if (openEndpoints.has(id)) openEndpoints.delete(id);
+    else openEndpoints.add(id);
+    sigEndpoints = "";
+    renderEndpointsList();
+  }
+  window.toggleEndpointOpen = toggleEndpointOpen;
+
+  function toggleEndpointEnabled(id, enabled) {
+    sendEndpointUpdate(findEndpoint(id), { enabled: Boolean(enabled) });
+  }
+  window.toggleEndpointEnabled = toggleEndpointEnabled;
+
+  function toggleEndpointModel(id, model, checked) {
+    const ep = findEndpoint(id);
+    if (!ep) return;
+    const set = new Set(ep.allowed_models || []);
+    if (checked) set.add(model);
+    else set.delete(model);
+    const allowed = Array.from(set);
+    let defModel = ep.default_model || null;
+    if (defModel && allowed.length && !set.has(defModel)) {
+      defModel = allowed[0];
+    }
+    sendEndpointUpdate(ep, { allowed_models: allowed, default_model: defModel });
+  }
+  window.toggleEndpointModel = toggleEndpointModel;
+
+  function setEndpointModelsAll(id, selectAll) {
+    const ep = findEndpoint(id);
+    if (!ep) return;
+    const all = unionModels(ep.discovered_models, ep.allowed_models);
+    const allowed = selectAll ? all : [];
+    const defModel = selectAll ? (ep.default_model || all[0] || null) : null;
+    sendEndpointUpdate(ep, { allowed_models: allowed, default_model: defModel });
+  }
+  window.setEndpointModelsAll = setEndpointModelsAll;
+
+  function setEndpointDefaultModel(id, model) {
+    sendEndpointUpdate(findEndpoint(id), { default_model: model || null });
+  }
+  window.setEndpointDefaultModel = setEndpointDefaultModel;
+
+  async function fetchSavedEndpointModels(id) {
+    fetchingModels = true;
+    sigEndpoints = "";
+    renderEndpointsList();
+    try {
+      await postControl({ action: "orchestrator", op: "fetch_endpoint_models", id: id, base_url: "", api_key: null });
+      await fetchState(true);
+    } catch (e) {
+      showToast(e.message);
+    } finally {
+      fetchingModels = false;
+      sigEndpoints = "";
+      renderEndpointsList();
+    }
+  }
+  window.fetchSavedEndpointModels = fetchSavedEndpointModels;
+
+  async function removeSavedEndpoint(id) {
+    if (document.getElementById("apiEditId").value === id) resetApiForm();
+    try {
+      await postControl({ action: "orchestrator", op: "remove_api_endpoint", id: id });
+      await fetchState(true);
+    } catch (e) { showToast(e.message); }
+  }
+  window.removeSavedEndpoint = removeSavedEndpoint;
 
   function toggleRunExpand(runId) {
     if (expandedRuns.has(runId)) expandedRuns.delete(runId);
@@ -2156,6 +3045,56 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     renderRuns();
   }
   window.toggleRunExpand = toggleRunExpand;
+
+  async function cancelSubagentRun(runId) {
+    try {
+      await postControl({ action: "orchestrator", op: "cancel", run_id: runId });
+      await fetchState(true);
+    } catch (e) { showToast(e.message); }
+  }
+  window.cancelSubagentRun = cancelSubagentRun;
+
+  async function clearFinishedRuns() {
+    try {
+      await postControl({ action: "orchestrator", op: "clear_finished" });
+      await fetchState(true);
+    } catch (e) { showToast(e.message); }
+  }
+  window.clearFinishedRuns = clearFinishedRuns;
+
+  function copyRunOutput(event, runId) {
+    if (event) event.stopPropagation();
+    const runs = Array.isArray(appState.recentRuns) ? appState.recentRuns : [];
+    const run = runs.find(function (r) { return String(r.run_id) === String(runId); });
+    if (!run) return;
+    const text = run.full_output || run.output || run.output_preview || run.error || "";
+    if (!text) return;
+    const fallbackCopy = function () {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch (_) {}
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+    const btn = event && event.currentTarget;
+    if (btn) {
+      const orig = btn.textContent;
+      btn.textContent = "✓";
+      setTimeout(function () { btn.textContent = orig; }, 1200);
+    }
+  }
+  window.copyRunOutput = copyRunOutput;
 
   function toggleLogExpand(key) {
     if (expandedLogs.has(key)) expandedLogs.delete(key);
@@ -2219,103 +3158,308 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     updateConnectModalContent();
   }
 
-  function renderOrchestrator() {
-    const orch = appState.orchestrator || { enabled: false, max_parallel_runs: 4, cli_harnesses: [] };
-    const harnesses = Array.isArray(orch.cli_harnesses) ? orch.cli_harnesses : [];
-    const nextSig = JSON.stringify({
-      enabled: Boolean(orch.enabled),
-      max_parallel_runs: orch.max_parallel_runs || 4,
-      showUndetected: showUndetected,
-      cli_harnesses: harnesses
-    });
-    if (nextSig === sigOrch) return;
-    sigOrch = nextSig;
+  function renderHarnessesList() {
+    const listEl = document.getElementById("orchHarnessesList");
+    if (!listEl) return;
+    const orch = appState.orchestrator || { cli_harnesses: [] };
+    const allHarnesses = Array.isArray(orch.cli_harnesses) ? orch.cli_harnesses : [];
+    const detectedCount = allHarnesses.filter(function (h) { return h.detected || h.is_custom; }).length;
+    const harnesses = showUndetected
+      ? allHarnesses
+      : allHarnesses.filter(function (h) { return h.detected || h.is_custom; });
+    const countBadge = document.getElementById("orchCliCountBadge");
+    if (countBadge) {
+      countBadge.textContent = showUndetected ? (detectedCount + "/" + allHarnesses.length) : String(detectedCount);
+    }
 
+    const nextSig = harnesses.map(function (h) {
+      const disabledProvs = harnessDisabledProviders[h.id]
+        ? Array.from(harnessDisabledProviders[h.id]).sort().join(",")
+        : "";
+      return [
+        h.id, h.name || "", h.command || "", h.version || "",
+        h.detected ? 1 : 0, h.is_custom ? 1 : 0, h.enabled ? 1 : 0,
+        h.default_model || "",
+        (h.providers || []).join(","),
+        (h.discovered_models || []).join(","),
+        (h.allowed_models || []).join(","),
+        formatCacheAge(h.models_updated_at_unix_ms),
+        openHarnesses.has(h.id) ? 1 : 0,
+        disabledProvs
+      ].join("|");
+    }).join("\n") + "|" + (showUndetected ? 1 : 0) + "|" + currentLang;
+
+    if (nextSig === sigHarnesses) return;
+    sigHarnesses = nextSig;
+
+    if (!harnesses.length) {
+      listEl.innerHTML = '<div class="empty-state">' + escHtml(t("orchNoHarnesses")) + "</div>";
+      return;
+    }
+
+    listEl.innerHTML = harnesses.map(function (h) {
+      const isOpen = openHarnesses.has(h.id);
+      const idJson = escHtml(JSON.stringify(h.id));
+      const models = unionModels(h.discovered_models, h.allowed_models);
+      const allowedSet = new Set(h.allowed_models || []);
+      const filterVal = harnessFilters[h.id] || "";
+      const providers = Array.isArray(h.providers) ? h.providers : [];
+      const badgeClass = h.detected ? "brand-tag online" : "brand-tag";
+      const badgeText = h.is_custom
+        ? t("orchCustomBadge")
+        : (h.detected ? (h.version ? h.version : t("orchDetected")) : t("orchNotFound"));
+      const modelCountTag = models.length ? (allowedSet.size + "/" + models.length) : "";
+      const cacheAge = formatCacheAge(h.models_updated_at_unix_ms);
+      const defModelCandidates = (h.allowed_models && h.allowed_models.length) ? h.allowed_models : models;
+      const defaultModelOptionsHtml =
+        '<option value=""' + (!h.default_model ? " selected" : "") + ">" + escHtml(t("orchAutoModel")) + "</option>" +
+        defModelCandidates.map(function (m) {
+          return '<option value="' + escHtml(m) + '"' + (h.default_model === m ? " selected" : "") + ">" + escHtml(m) + "</option>";
+        }).join("");
+      const subText = (!h.detected && !h.is_custom)
+        ? (t("orchNotFoundInPath") + " — " + (h.command || h.id))
+        : (h.command || h.id);
+
+      const disabledProvs = harnessDisabledProviders[h.id] || new Set();
+      const providersHtml = providers.length
+        ? '<div class="field" style="margin-bottom:10px;">' +
+            '<span class="field-label">' + escHtml(t("orchProvidersLabel")) + "</span>" +
+            '<div class="chip-row">' + providers.map(function (p) {
+              const isActive = !disabledProvs.has(p);
+              return '<button type="button" class="provider-chip provider-toggle ' + (isActive ? "active" : "inactive") + '" onclick="toggleHarnessProvider(' + idJson + ', ' + escHtml(JSON.stringify(p)) + ')">' + escHtml(p) + "</button>";
+            }).join("") + "</div></div>"
+        : "";
+
+      const modelsHtml = models.length
+        ? '<div class="model-toolbar">' +
+            '<span class="field-label" style="margin-bottom:0;">' + escHtml(t("orchAllowedModelsLabel")) + " (" + allowedSet.size + "/" + models.length + ")</span>" +
+            '<div class="input-row">' +
+              '<input class="input model-filter" type="text" value="' + escHtml(filterVal) + '" placeholder="' + escHtml(t("orchFilterModelsPlaceholder")) + '" oninput="onHarnessFilterInput(' + idJson + ', this.value)">' +
+              '<button type="button" class="btn btn-sm" onclick="setHarnessModelsAll(' + idJson + ', true)">' + escHtml(t("orchSelectAll")) + "</button>" +
+              '<button type="button" class="btn btn-sm" onclick="setHarnessModelsAll(' + idJson + ', false)">' + escHtml(t("orchClearSel")) + "</button>" +
+            "</div></div>" +
+          '<div id="h-models-' + encodeURIComponent(h.id) + '" class="model-chips-box">' +
+            models.map(function (m) {
+              const checked = allowedSet.has(m);
+              const hiddenCls = !isModelVisibleForHarness(h, m) ? " hidden" : "";
+              return '<label class="model-chip ' + (checked ? "checked" : "") + hiddenCls + '" data-model="' + escHtml(m) + '">' +
+                '<input type="checkbox"' + (checked ? " checked" : "") + ' onchange="toggleHarnessModel(' + idJson + ', ' + escHtml(JSON.stringify(m)) + ', this.checked)">' +
+                '<span>' + escHtml(m) + "</span></label>";
+            }).join("") +
+          "</div>"
+        : '<div class="control-row-sub">' + escHtml(t("orchNoModels")) + "</div>";
+
+      const controlsHtml =
+        '<div class="field" style="margin-top:10px;margin-bottom:0;">' +
+          '<span class="field-label">' + escHtml(t("orchDefaultModelLabel")) + "</span>" +
+          '<select class="select-input input-mono" onchange="setHarnessDefaultModel(' + idJson + ', this.value)">' + defaultModelOptionsHtml + "</select>" +
+        "</div>";
+
+      return '<div class="acc-item ' + (isOpen ? "open " : "") + (h.enabled ? "enabled " : "") + (h.detected ? "" : "undetected") + '">' +
+        '<div class="acc-head" onclick="toggleHarnessOpen(' + idJson + ')">' +
+          '<div class="acc-head-left">' +
+            '<span class="acc-chevron">&#9656;</span>' +
+            '<div class="acc-title-wrap">' +
+              '<div class="acc-title-line">' +
+                '<span class="acc-name">' + escHtml(h.name || h.id) + "</span>" +
+                '<span class="' + badgeClass + '">' + escHtml(badgeText) + "</span>" +
+                (modelCountTag ? '<span class="provider-chip">' + escHtml(modelCountTag) + "</span>" : "") +
+                (cacheAge ? '<span class="provider-chip" style="opacity:0.75">' + escHtml(cacheAge) + "</span>" : "") +
+              "</div>" +
+              '<div class="acc-sub">' + escHtml(subText) + "</div>" +
+            "</div>" +
+          "</div>" +
+          '<div class="acc-head-right" onclick="event.stopPropagation()">' +
+            (h.is_custom ? '<button type="button" class="btn btn-danger btn-sm" onclick="removeCustomHarness(' + idJson + ')">' + escHtml(t("orchDelete")) + "</button>" : "") +
+            '<label class="switch">' +
+              '<input type="checkbox"' + (h.enabled ? " checked" : "") + ((!h.detected && !h.is_custom) ? " disabled" : "") + ' onchange="toggleHarnessEnabled(' + idJson + ', this.checked)">' +
+              '<span class="slider"></span>' +
+            "</label>" +
+          "</div>" +
+        "</div>" +
+        '<div class="acc-body">' + providersHtml + modelsHtml + controlsHtml + "</div>" +
+      "</div>";
+    }).join("");
+  }
+
+  function renderEndpointsList() {
+    const listEl = document.getElementById("orchEndpointsList");
+    if (!listEl) return;
+    const orch = appState.orchestrator || { api_endpoints: [] };
+    const endpoints = Array.isArray(orch.api_endpoints) ? orch.api_endpoints : [];
+    const countBadge = document.getElementById("orchApiCountBadge");
+    if (countBadge) countBadge.textContent = String(endpoints.length);
+
+    const nextSig = endpoints.map(function (ep) {
+      return [
+        ep.id, ep.name || "", ep.base_url || "", ep.enabled ? 1 : 0,
+        ep.default_model || "", ep.has_api_key ? 1 : 0, ep.api_key_hint || "",
+        ep.last_test_ok === true ? "1" : (ep.last_test_ok === false ? "0" : ""),
+        ep.last_test_latency_ms != null ? ep.last_test_latency_ms : "",
+        ep.last_error || "",
+        (ep.discovered_models || []).join(","),
+        (ep.allowed_models || []).join(","),
+        openEndpoints.has(ep.id) ? 1 : 0
+      ].join("|");
+    }).join("\n") + "|" + (fetchingModels ? 1 : 0) + "|" + testingEndpointId + "|" + currentLang;
+
+    if (nextSig === sigEndpoints) return;
+    sigEndpoints = nextSig;
+
+    if (!endpoints.length) {
+      listEl.innerHTML = '<div class="empty-state">' + escHtml(t("orchNoEndpoints")) + "</div>";
+      return;
+    }
+
+    listEl.innerHTML = endpoints.map(function (ep) {
+      const isOpen = openEndpoints.has(ep.id);
+      const idJson = escHtml(JSON.stringify(ep.id));
+      const models = unionModels(ep.discovered_models, ep.allowed_models);
+      const allowedSet = new Set(ep.allowed_models || []);
+      const isTesting = testingEndpointId === ep.id;
+      const defModelCandidates = (ep.allowed_models && ep.allowed_models.length) ? ep.allowed_models : models;
+      const defaultModelOptionsHtml =
+        '<option value=""' + (!ep.default_model ? " selected" : "") + ">" + escHtml(t("orchAutoModel")) + "</option>" +
+        defModelCandidates.map(function (m) {
+          return '<option value="' + escHtml(m) + '"' + (ep.default_model === m ? " selected" : "") + ">" + escHtml(m) + "</option>";
+        }).join("");
+
+      let statusPill = '<span class="brand-tag">' + escHtml(t("orchUntested")) + "</span>";
+      if (ep.last_test_ok === true) {
+        const ms = ep.last_test_latency_ms != null ? (" · " + ep.last_test_latency_ms + "ms") : "";
+        statusPill = '<span class="brand-tag online">OK' + escHtml(ms) + "</span>";
+      } else if (ep.last_test_ok === false) {
+        statusPill = '<span class="pill error" title="' + escHtml(ep.last_error || "") + '">' + escHtml(t("orchTestFail")) + "</span>";
+      }
+
+      const modelsHtml = models.length
+        ? '<div class="model-toolbar">' +
+            '<span class="field-label" style="margin-bottom:0;">' + escHtml(t("orchAllowedModelsLabel")) + " (" + allowedSet.size + "/" + models.length + ")</span>" +
+            '<div class="input-row">' +
+              '<button type="button" class="btn btn-sm" onclick="setEndpointModelsAll(' + idJson + ', true)">' + escHtml(t("orchSelectAll")) + "</button>" +
+              '<button type="button" class="btn btn-sm" onclick="setEndpointModelsAll(' + idJson + ', false)">' + escHtml(t("orchClearSel")) + "</button>" +
+            "</div></div>" +
+          '<div class="model-chips-box">' +
+            models.map(function (m) {
+              const checked = allowedSet.has(m);
+              return '<label class="model-chip ' + (checked ? "checked" : "") + '">' +
+                '<input type="checkbox"' + (checked ? " checked" : "") + ' onchange="toggleEndpointModel(' + idJson + ', ' + escHtml(JSON.stringify(m)) + ', this.checked)">' +
+                '<span>' + escHtml(m) + "</span></label>";
+            }).join("") +
+          "</div>"
+        : '<div class="control-row-sub">' + escHtml(t("orchNoModels")) + "</div>";
+
+      const controlsHtml =
+        '<div class="field" style="margin-top:10px;margin-bottom:0;">' +
+          '<span class="field-label">' + escHtml(t("orchDefaultModelLabel")) + "</span>" +
+          '<select class="select-input input-mono" onchange="setEndpointDefaultModel(' + idJson + ', this.value)">' + defaultModelOptionsHtml + "</select>" +
+        "</div>";
+
+      const errHtml = ep.last_error
+        ? '<div class="run-error" style="margin-bottom:8px;">' + escHtml(ep.last_error) + "</div>"
+        : "";
+
+      return '<div class="acc-item ' + (isOpen ? "open " : "") + (ep.enabled ? "enabled" : "") + '">' +
+        '<div class="acc-head" onclick="toggleEndpointOpen(' + idJson + ')">' +
+          '<div class="acc-head-left">' +
+            '<span class="acc-chevron">&#9656;</span>' +
+            '<div class="acc-title-wrap">' +
+              '<div class="acc-title-line">' +
+                '<span class="acc-name">' + escHtml(ep.name || ep.id) + "</span>" +
+                statusPill +
+                (ep.api_key_hint ? '<span class="provider-chip">' + escHtml(ep.api_key_hint) + "</span>" : "") +
+              "</div>" +
+              '<div class="acc-sub">' + escHtml(ep.base_url) + "</div>" +
+            "</div>" +
+          "</div>" +
+          '<div class="acc-head-right" onclick="event.stopPropagation()">' +
+            '<button type="button" class="btn btn-sm"' + (isTesting ? " disabled" : "") + ' onclick="testSavedEndpoint(' + idJson + ')">' + escHtml(isTesting ? t("orchTesting") : t("orchTestEndpoint")) + "</button>" +
+            '<button type="button" class="btn btn-sm" onclick="editApiEndpoint(' + idJson + ')">' + escHtml(t("orchEdit")) + "</button>" +
+            '<button type="button" class="btn btn-danger btn-sm" onclick="removeSavedEndpoint(' + idJson + ')">' + escHtml(t("orchDelete")) + "</button>" +
+            '<label class="switch">' +
+              '<input type="checkbox"' + (ep.enabled ? " checked" : "") + ' onchange="toggleEndpointEnabled(' + idJson + ', this.checked)">' +
+              '<span class="slider"></span>' +
+            "</label>" +
+          "</div>" +
+        "</div>" +
+        '<div class="acc-body">' +
+          errHtml +
+          '<div class="input-row" style="margin-bottom:10px;flex-wrap:wrap;">' +
+            '<button type="button" class="btn btn-sm"' + (fetchingModels ? " disabled" : "") + ' onclick="fetchSavedEndpointModels(' + idJson + ')">' + escHtml(fetchingModels ? t("orchFetching") : t("orchFetchModels")) + "</button>" +
+          "</div>" +
+          modelsHtml + controlsHtml +
+        "</div>" +
+      "</div>";
+    }).join("");
+  }
+
+  function renderOrchestrator() {
+    const orch = appState.orchestrator || { enabled: false, max_parallel_runs: 4, cli_harnesses: [], api_endpoints: [] };
+    const runs = Array.isArray(appState.recentRuns) ? appState.recentRuns : [];
+    const harnesses = Array.isArray(orch.cli_harnesses) ? orch.cli_harnesses : [];
+    const endpoints = Array.isArray(orch.api_endpoints) ? orch.api_endpoints : [];
     const enabled = Boolean(orch.enabled);
+
+    const enabledHarnesses = harnesses.filter(function (h) { return h.enabled && (h.detected || h.is_custom); });
+    const enabledEndpoints = endpoints.filter(function (e) { return e.enabled; });
+    const totalModels =
+      enabledHarnesses.reduce(function (acc, h) { return acc + effectiveModelCount(h); }, 0) +
+      enabledEndpoints.reduce(function (acc, e) { return acc + effectiveModelCount(e); }, 0);
+    const runningCount = runs.filter(function (r) { return r.status === "running" || r.status === "queued"; }).length;
+
     const tabBadge = document.getElementById("orchTabBadge");
-    tabBadge.textContent = enabled ? "ON" : "OFF";
-    tabBadge.classList.toggle("on", enabled);
+    if (tabBadge) {
+      if (!enabled) tabBadge.textContent = t("orchOff");
+      else if (runningCount > 0) tabBadge.textContent = "⚡" + runningCount;
+      else tabBadge.textContent = String(totalModels);
+      tabBadge.classList.toggle("on", enabled);
+    }
 
     const statusPill = document.getElementById("orchStatusPill");
-    statusPill.textContent = enabled ? "ON" : "OFF";
-    statusPill.className = "pill " + (enabled ? "on" : "off");
+    if (statusPill) {
+      statusPill.textContent = enabled ? t("orchOn") : t("orchOff");
+      statusPill.className = "pill " + (enabled ? "on" : "off");
+    }
+
+    const masterLabel = document.getElementById("orchMasterLabel");
+    if (masterLabel) {
+      masterLabel.textContent = enabled ? t("orchOn") : t("orchOff");
+      masterLabel.classList.toggle("on", enabled);
+    }
 
     const chk = document.getElementById("chkOrchEnabled");
     if (chk) chk.checked = enabled;
 
-    const sel = document.getElementById("selMaxParallel");
+    const summaryEl = document.getElementById("orchHeroSummary");
+    if (summaryEl) {
+      summaryEl.textContent = formatOrchSummary(enabledHarnesses.length, enabledEndpoints.length, totalModels);
+      summaryEl.classList.toggle("hidden", !enabled);
+    }
+
+    const scanBtn = document.getElementById("btnScanMachine");
+    if (scanBtn) scanBtn.classList.toggle("hidden", !enabled);
+
+    const maxParallelRow = document.getElementById("orchMaxParallelRow");
+    if (maxParallelRow) maxParallelRow.classList.toggle("hidden", !enabled);
+
+    const sel = document.getElementById("selOrchMaxParallel");
     if (sel && document.activeElement !== sel) {
       const val = Math.min(8, Math.max(1, Number(orch.max_parallel_runs || 4)));
       sel.value = String(val);
     }
 
-    const detectedCount = harnesses.filter(function (h) { return h.detected; }).length;
-    document.getElementById("harnessesSummary").textContent =
-      detectedCount + " " + t("detected") + " / " + harnesses.length;
+    const zeroBanner = document.getElementById("orchZeroModelsBanner");
+    if (zeroBanner) zeroBanner.classList.toggle("hidden", !(enabled && totalModels === 0));
 
-    const visible = harnesses.filter(function (h) { return showUndetected || h.detected || h.enabled; });
-    const listEl = document.getElementById("harnessesList");
-    if (!visible.length) {
-      listEl.innerHTML = '<div class="empty-state">' + escHtml(t("emptyHarnesses")) + "</div>";
-      return;
+    const enabledBody = document.getElementById("orchEnabledBody");
+    if (enabledBody) enabledBody.classList.toggle("hidden", !enabled);
+
+    const activeEl = document.activeElement;
+    const isFilterFocused = activeEl && activeEl.classList && activeEl.classList.contains("model-filter");
+    if (!isFilterFocused) {
+      renderHarnessesList();
     }
-
-    const roles = ["fast", "coding", "review", "reasoning"];
-    listEl.innerHTML = visible.map(function (h) {
-      const models = [];
-      const seen = new Set();
-      const pushModel = function (m) {
-        if (m && !seen.has(m)) { seen.add(m); models.push(m); }
-      };
-      (h.discovered_models || []).forEach(pushModel);
-      (h.allowed_models || []).forEach(pushModel);
-      pushModel(h.default_model);
-
-      const providersHtml = (h.providers || []).map(function (p) {
-        return '<span class="chip">' + escHtml(p) + "</span>";
-      }).join("");
-
-      const roleOptions = roles.map(function (r) {
-        const selected = (h.role || "coding") === r ? " selected" : "";
-        return '<option value="' + r + '"' + selected + ">" + r + "</option>";
-      }).join("");
-
-      const modelOptions = ['<option value="">' + escHtml(t("modelAuto")) + "</option>"]
-        .concat(models.map(function (m) {
-          const selected = h.default_model === m ? " selected" : "";
-          return '<option value="' + escHtml(m) + '"' + selected + ">" + escHtml(m) + "</option>";
-        }))
-        .join("");
-
-      const hid = escHtml(h.id);
-      return (
-        '<div class="item-card">' +
-          '<div class="item-top">' +
-            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
-              '<strong>' + escHtml(h.name || h.id) + "</strong>" +
-              '<span class="pill ' + (h.detected ? "online" : "off") + '">' + escHtml(h.detected ? t("detected") : t("notDetected")) + "</span>" +
-              (h.version ? '<span class="chip">' + escHtml(h.version) + "</span>" : "") +
-              '<span class="chip">' + models.length + " " + escHtml(t("modelsCount")) + "</span>" +
-            "</div>" +
-            '<label class="switch">' +
-              '<input type="checkbox"' + (h.enabled ? " checked" : "") + ' onchange="updateHarness(\'' + hid + '\', { enabled: this.checked })">' +
-              '<span class="slider"></span>' +
-            "</label>" +
-          "</div>" +
-          (providersHtml ? '<div class="item-meta">' + providersHtml + "</div>" : "") +
-          '<div class="harness-controls">' +
-            '<div>' +
-              '<div class="metric-label" style="margin-bottom:4px;">' + escHtml(t("roleLabel")) + "</div>" +
-              '<select class="select-input" onchange="updateHarness(\'' + hid + '\', { role: this.value })">' + roleOptions + "</select>" +
-            "</div>" +
-            '<div>' +
-              '<div class="metric-label" style="margin-bottom:4px;">' + escHtml(t("modelLabel")) + "</div>" +
-              '<select class="select-input input-mono" onchange="updateHarness(\'' + hid + '\', { default_model: this.value || null })">' + modelOptions + "</select>" +
-            "</div>" +
-          "</div>" +
-        "</div>"
-      );
-    }).join("");
+    renderEndpointsList();
   }
 
   function formatDuration(ms) {
@@ -2327,36 +3471,58 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
 
   function renderRuns() {
     const runs = Array.isArray(appState.recentRuns) ? appState.recentRuns : [];
-    const nextSig = JSON.stringify(runs) + "|" + Array.from(expandedRuns).join(",");
+    const countBadge = document.getElementById("orchRunsCountBadge");
+    if (countBadge) countBadge.textContent = String(runs.length);
+    const hasFinished = runs.some(function (r) {
+      const st = String(r.status || "").toLowerCase();
+      return st !== "running" && st !== "queued";
+    });
+    const clearBtn = document.getElementById("btnClearFinishedRuns");
+    if (clearBtn) clearBtn.disabled = !hasFinished;
+
+    const nextSig = runs.map(function (r) {
+      return [
+        r.run_id, r.status, r.elapsed_ms || 0, r.output_chars || 0,
+        (r.full_output || r.output || r.output_preview || "").length,
+        expandedRuns.has(String(r.run_id)) ? 1 : 0,
+        r.error || ""
+      ].join("|");
+    }).join("\n") + "|" + currentLang;
     if (nextSig === sigRuns) return;
     sigRuns = nextSig;
 
-    const listEl = document.getElementById("runsList");
+    const listEl = document.getElementById("orchRunsList");
+    if (!listEl) return;
     if (!runs.length) {
-      listEl.innerHTML = '<div class="empty-state">' + escHtml(t("emptyRuns")) + "</div>";
+      listEl.innerHTML = '<div class="empty-state">' + escHtml(t("orchNoRuns")) + "</div>";
       return;
     }
 
     listEl.innerHTML = runs.map(function (r, idx) {
       const rid = String(r.run_id || ("run-" + idx));
+      const idJson = escHtml(JSON.stringify(rid));
       const status = String(r.status || "running").toLowerCase();
+      const isActive = status === "running" || status === "queued";
       const expanded = expandedRuns.has(rid);
-      const outputText = r.output || r.output_preview || r.error || "";
+      const targetModel = r.model ? (r.target_id + " / " + r.model) : (r.target_id || "subagent");
+      const fullOut = r.full_output || r.output || r.output_preview || "";
       return (
-        '<div class="item-card">' +
-          '<div class="item-top">' +
-            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+        '<div class="run-card">' +
+          '<div class="run-top">' +
+            '<div class="run-meta">' +
               '<span class="pill ' + escHtml(status) + '">' + escHtml(status.toUpperCase()) + "</span>" +
-              '<strong>' + escHtml(r.target_id || "subagent") + "</strong>" +
-              (r.model ? '<span class="chip">' + escHtml(r.model) + "</span>" : "") +
-              '<span class="chip">' + escHtml(formatDuration(r.elapsed_ms)) + "</span>" +
+              '<span class="brand-tag">' + escHtml(targetModel) + "</span>" +
+              '<span class="provider-chip">' + escHtml(formatDuration(r.elapsed_ms)) + "</span>" +
             "</div>" +
-            (outputText
-              ? '<button type="button" class="expand-btn" onclick="toggleRunExpand(\'' + escHtml(rid) + '\')">' + escHtml(expanded ? t("hideOutput") : t("showOutput")) + "</button>"
-              : "") +
+            '<div class="input-row">' +
+              (expanded && fullOut ? '<button type="button" class="btn btn-sm" onclick="copyRunOutput(event, ' + idJson + ')">' + escHtml(t("btnCopy")) + "</button>" : "") +
+              '<button type="button" class="btn btn-sm" onclick="toggleRunExpand(' + idJson + ')">' + escHtml(expanded ? t("hideOutput") : t("showOutput")) + "</button>" +
+              (isActive ? '<button type="button" class="btn btn-danger btn-sm" onclick="cancelSubagentRun(' + idJson + ')">' + escHtml(t("orchCancelRun")) + "</button>" : "") +
+            "</div>" +
           "</div>" +
-          (r.prompt_summary ? '<div class="card-sub" style="margin-top:6px;">' + escHtml(r.prompt_summary) + "</div>" : "") +
-          (expanded && outputText ? '<pre class="code-block">' + escHtml(outputText) + "</pre>" : "") +
+          '<div class="run-prompt">' + escHtml(r.prompt_summary || rid) + "</div>" +
+          (r.error ? '<div class="run-error">' + escHtml(r.error) + "</div>" : "") +
+          (expanded ? '<pre class="code-block">' + escHtml(fullOut || t("orchNoOutputYet")) + "</pre>" : "") +
         "</div>"
       );
     }).join("");
@@ -2587,6 +3753,7 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") {
       closeConnectModal();
+      closeCustomCliModal();
     }
   });
 
@@ -2728,6 +3895,24 @@ mod tests {
 
     #[test]
     fn render_web_app_renders_2fa_gate_in_en_and_ru() {
+        // Step 1: 2FA enabled, token NOT yet verified -> password row and Back button MUST be hidden
+        let step1 = render_web_app(&WebAppPageContext {
+            server_name: "Matebook16-linux",
+            version: "0.7.7",
+            base_url: "https://node.ts.net/",
+            lang: "en",
+            authenticated: false,
+            token_verified: false,
+            two_factor_enabled: true,
+            no_auth: false,
+            auto_open_connect: false,
+        });
+        assert!(step1.contains("id=\"loginTokenRow\" class=\"field\""));
+        assert!(step1.contains("id=\"loginPasswordRow\" class=\"field hidden\""));
+        assert!(step1.contains("id=\"btnLoginBack\" type=\"button\" class=\"btn hidden\""));
+        assert!(step1.contains("Sign in to Device Dashboard"));
+
+        // Step 2: 2FA enabled, token verified -> token row hidden, password row and Back button visible
         let en = render_web_app(&WebAppPageContext {
             server_name: "Matebook16-linux",
             version: "0.7.7",
@@ -2745,6 +3930,7 @@ mod tests {
         assert!(en.contains("id=\"dashboardView\" class=\"app hidden\""));
         assert!(en.contains("id=\"loginTokenRow\" class=\"field hidden\""));
         assert!(en.contains("id=\"loginPasswordRow\" class=\"field\""));
+        assert!(en.contains("id=\"btnLoginBack\" type=\"button\" class=\"btn\""));
         assert!(en.contains("Token verified — enter 2FA password to unlock device dashboard"));
         assert!(en.contains("/api/web/login"));
 
@@ -2761,6 +3947,47 @@ mod tests {
         });
         assert!(ru.contains("<html lang=\"ru\">"));
         assert!(ru.contains("Токен подтверждён — введите пароль 2FA"));
+    }
+
+    #[test]
+    fn render_web_app_orchestrator_parity_has_full_controls_and_no_role_ui() {
+        let html = render_web_app(&WebAppPageContext {
+            server_name: "Matebook16-linux",
+            version: "0.8.0",
+            base_url: "https://node.ts.net/",
+            lang: "en",
+            authenticated: true,
+            token_verified: true,
+            two_factor_enabled: false,
+            no_auth: false,
+            auto_open_connect: false,
+        });
+        assert!(html.contains("id=\"orchHeroSummary\""));
+        assert!(html.contains("id=\"orchZeroModelsBanner\""));
+        assert!(html.contains("id=\"orchEnabledBody\""));
+        assert!(html.contains("id=\"orchHarnessesList\""));
+        assert!(html.contains("id=\"orchEndpointsList\""));
+        assert!(html.contains("id=\"orchRunsList\""));
+        assert!(html.contains("id=\"customCliModal\""));
+        assert!(html.contains("id=\"btnClearFinishedRuns\""));
+        for op in [
+            "set_enabled",
+            "update_settings",
+            "scan",
+            "update_harness",
+            "add_custom_harness",
+            "remove_custom_harness",
+            "upsert_api_endpoint",
+            "remove_api_endpoint",
+            "test_api_endpoint",
+            "fetch_endpoint_models",
+            "cancel",
+            "clear_finished",
+        ] {
+            assert!(html.contains(op), "missing orchestrator op {op}");
+        }
+        assert!(!html.contains("role-badge"));
+        assert!(!html.contains("id=\"cliRole\""));
     }
 
     #[test]
