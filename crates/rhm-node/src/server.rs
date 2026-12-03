@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
@@ -25,6 +26,7 @@ use rhm_core::policy::NodePolicy;
 use rhm_core::protocol::{JsonRpcRequest, JsonRpcResponse};
 use rhm_core::tools;
 use serde_json::{json, Value};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
@@ -309,6 +311,50 @@ impl NodeHandle {
     }
 }
 
+async fn bind_with_port_fallback(host: &str, requested_port: u16) -> anyhow::Result<TcpListener> {
+    match TcpListener::bind((host, requested_port)).await {
+        Ok(listener) => Ok(listener),
+        Err(err) if err.kind() == io::ErrorKind::AddrInUse && requested_port != 0 => {
+            let start = requested_port.saturating_add(1);
+            let end = requested_port.saturating_add(32);
+            if start > requested_port {
+                for candidate in start..=end {
+                    match TcpListener::bind((host, candidate)).await {
+                        Ok(listener) => {
+                            let actual_port = listener
+                                .local_addr()
+                                .map(|addr| addr.port())
+                                .unwrap_or(candidate);
+                            tracing::warn!(
+                                host = %host,
+                                requested_port,
+                                bound_port = actual_port,
+                                "requested port already in use; bound to next available port"
+                            );
+                            return Ok(listener);
+                        }
+                        Err(candidate_err) if candidate_err.kind() == io::ErrorKind::AddrInUse => {
+                            continue;
+                        }
+                        Err(candidate_err) => return Err(candidate_err.into()),
+                    }
+                }
+            }
+
+            let listener = TcpListener::bind((host, 0)).await?;
+            let actual_port = listener.local_addr()?.port();
+            tracing::warn!(
+                host = %host,
+                requested_port,
+                bound_port = actual_port,
+                "requested port and fallback range already in use; bound to OS-assigned port"
+            );
+            Ok(listener)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 /// Start the embedded MCP server and return a handle to the running instance.
 ///
 /// Binding to port `0` is supported: the actual bound port is reported through
@@ -387,8 +433,7 @@ pub async fn start_node(
     let public_url = Arc::clone(&state.public_url);
     let app = build_router(state);
 
-    let addr: SocketAddr = format!("{host}:{port}").parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = bind_with_port_fallback(&host, port).await?;
     let bound_addr = listener.local_addr()?;
     bound_port.store(bound_addr.port(), Ordering::Relaxed);
     tracing::info!(
@@ -3570,5 +3615,36 @@ mod tests {
         )
         .await;
         assert!(empty_settings.is_err());
+    }
+
+    #[tokio::test]
+    async fn start_node_falls_back_to_next_free_port_when_busy() {
+        let busy_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind occupied listener");
+        let busy_port = busy_listener
+            .local_addr()
+            .expect("read occupied local_addr")
+            .port();
+
+        let config = NodeConfig {
+            host: "127.0.0.1".to_string(),
+            port: busy_port,
+            no_auth: true,
+            funnel: false,
+            cloudflare: false,
+            token: None,
+            token_file: PathBuf::new(),
+            ..NodeConfig::default()
+        };
+        let handle = start_node(config, None)
+            .await
+            .expect("start node with occupied port falls back to next free port");
+        let bound_port = handle.local_addr().port();
+        assert_ne!(bound_port, busy_port);
+        assert_ne!(bound_port, 0);
+
+        handle.shutdown().await.expect("shutdown fallback node");
+        drop(busy_listener);
     }
 }
