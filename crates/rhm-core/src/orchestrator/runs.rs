@@ -7,12 +7,40 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use crate::orchestrator::config::{AgentRole, DEFAULT_MAX_PARALLEL_RUNS, MAX_PARALLEL_RUNS_CAP};
 
 pub const MAX_RUNS: usize = 64;
 pub const MAX_OUTPUT_CHARS_STORED: usize = 2 * 1024 * 1024;
+pub const DEFAULT_WAIT_MS: u64 = 45_000;
+pub const MAX_WAIT_MS: u64 = 50_000;
 const PREVIEW_MAX_CHARS: usize = 240;
+
+/// Clamp an optional `wait_ms` parameter to `[0, MAX_WAIT_MS]`, defaulting to `DEFAULT_WAIT_MS`.
+pub fn clamp_wait_ms(wait_ms: Option<u64>) -> u64 {
+    wait_ms.unwrap_or(DEFAULT_WAIT_MS).min(MAX_WAIT_MS)
+}
+
+/// Completion policy for batch waiting in [`RunManager::wait_jobs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitMode {
+    All,
+    Any,
+}
+
+/// Compact status snapshot returned by [`RunManager::wait_jobs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitJobsResult {
+    pub all_done: bool,
+    pub timed_out: bool,
+    pub running: Vec<String>,
+    pub completed: Vec<String>,
+    pub failed: Vec<String>,
+    pub missing: Vec<String>,
+    pub jobs: Vec<SubagentRunSnapshot>,
+}
 
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 static BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -218,6 +246,7 @@ pub struct RunManager {
     slots: Mutex<SlotState>,
     slot_cv: Condvar,
     hook: Mutex<Option<RunEventHook>>,
+    notify: Notify,
 }
 
 impl Default for RunManager {
@@ -236,6 +265,7 @@ impl RunManager {
             }),
             slot_cv: Condvar::new(),
             hook: Mutex::new(None),
+            notify: Notify::new(),
         }
     }
 
@@ -421,6 +451,9 @@ impl RunManager {
             st.finished_elapsed_ms = Some(entry.started_at.elapsed().as_millis() as u64);
             drop(st);
             entry.finished_cv.notify_all();
+            if status.is_terminal() {
+                self.notify.notify_waiters();
+            }
             entry.snapshot()
         };
         self.emit(RunEvent::Finished(snap));
@@ -442,6 +475,204 @@ impl RunManager {
             .take(limit.max(1))
             .map(|r| r.snapshot())
             .collect()
+    }
+
+    pub fn run_ids_for_batch(&self, batch_id: &str) -> Vec<String> {
+        let runs = lock_or_recover(&self.runs);
+        runs.iter()
+            .filter(|r| r.batch_id.as_deref() == Some(batch_id))
+            .map(|r| r.run_id.clone())
+            .collect()
+    }
+
+    fn collect_wait_snapshot(&self, job_ids: &[&str]) -> WaitJobsResult {
+        let mut running = Vec::new();
+        let mut completed = Vec::new();
+        let mut failed = Vec::new();
+        let mut missing = Vec::new();
+        let mut jobs = Vec::new();
+
+        let entries: Vec<(&str, Option<Arc<RunEntry>>)> = {
+            let runs = lock_or_recover(&self.runs);
+            job_ids
+                .iter()
+                .map(|id| {
+                    let found = runs.iter().find(|r| r.run_id == *id).map(Arc::clone);
+                    (*id, found)
+                })
+                .collect()
+        };
+
+        for (id, entry_opt) in entries {
+            let Some(entry) = entry_opt else {
+                missing.push(id.to_string());
+                continue;
+            };
+            let snap = entry.snapshot();
+            match snap.status {
+                RunStatus::Queued | RunStatus::Running => {
+                    running.push(snap.run_id);
+                }
+                RunStatus::Succeeded => {
+                    completed.push(snap.run_id.clone());
+                    jobs.push(snap);
+                }
+                RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled => {
+                    failed.push(snap.run_id.clone());
+                    jobs.push(snap);
+                }
+            }
+        }
+
+        let all_done = running.is_empty();
+        WaitJobsResult {
+            all_done,
+            timed_out: false,
+            running,
+            completed,
+            failed,
+            missing,
+            jobs,
+        }
+    }
+
+    /// Wait asynchronously for a set of jobs using `tokio::sync::Notify` for instant wakeup.
+    ///
+    /// - `WaitMode::All`: returns immediately once every requested job is in a terminal state
+    ///   (or missing).
+    /// - `WaitMode::Any`: returns immediately once at least one requested job is in a terminal
+    ///   state (or missing).
+    /// - Clamps `wait_ms` to [`MAX_WAIT_MS`] (50_000 ms) so MCP calls stay under client deadlines.
+    pub async fn wait_jobs(
+        &self,
+        job_ids: &[String],
+        mode: WaitMode,
+        wait_ms: u64,
+    ) -> WaitJobsResult {
+        let clamped_ms = wait_ms.min(MAX_WAIT_MS);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_ms);
+
+        let mut unique_ids: Vec<&str> = Vec::with_capacity(job_ids.len());
+        for id in job_ids {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !unique_ids.contains(&trimmed) {
+                unique_ids.push(trimmed);
+            }
+        }
+
+        let is_satisfied = |snap: &WaitJobsResult| -> bool {
+            match mode {
+                WaitMode::All => snap.running.is_empty(),
+                WaitMode::Any => {
+                    unique_ids.is_empty()
+                        || !snap.completed.is_empty()
+                        || !snap.failed.is_empty()
+                        || !snap.missing.is_empty()
+                }
+            }
+        };
+
+        loop {
+            // Register the Notify waiter BEFORE checking job states to avoid missed-wakeup races.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let mut snap = self.collect_wait_snapshot(&unique_ids);
+            if is_satisfied(&snap) {
+                snap.timed_out = false;
+                return snap;
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                snap.timed_out = true;
+                return snap;
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                let mut final_snap = self.collect_wait_snapshot(&unique_ids);
+                final_snap.timed_out = !is_satisfied(&final_snap);
+                return final_snap;
+            }
+        }
+    }
+
+    /// Wait asynchronously for a single run to reach a terminal state using `tokio::sync::Notify`.
+    pub async fn wait_for_run_async(
+        &self,
+        run_id: &str,
+        wait_ms: u64,
+    ) -> Result<SubagentRunSnapshot, String> {
+        let entry = self
+            .get(run_id)
+            .ok_or_else(|| format!("subagent run not found: {run_id}"))?;
+        let clamped_ms = wait_ms.min(MAX_WAIT_MS);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_ms);
+
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let snap = entry.snapshot();
+            if snap.status.is_terminal() {
+                return Ok(snap);
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(snap);
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return Ok(entry.snapshot());
+            }
+        }
+    }
+
+    /// Wait asynchronously for all runs in a batch to reach a terminal state using `tokio::sync::Notify`.
+    pub async fn wait_for_batch_async(
+        &self,
+        batch_id: &str,
+        wait_ms: u64,
+    ) -> Result<Vec<SubagentRunSnapshot>, String> {
+        let entries: Vec<Arc<RunEntry>> = {
+            let runs = lock_or_recover(&self.runs);
+            runs.iter()
+                .filter(|r| r.batch_id.as_deref() == Some(batch_id))
+                .map(Arc::clone)
+                .collect()
+        };
+        if entries.is_empty() {
+            return Err(format!("subagent batch not found: {batch_id}"));
+        }
+        let clamped_ms = wait_ms.min(MAX_WAIT_MS);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_ms);
+
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let snapshots: Vec<SubagentRunSnapshot> =
+                entries.iter().map(|e| e.snapshot()).collect();
+            if snapshots.iter().all(|s| s.status.is_terminal()) {
+                return Ok(snapshots);
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(snapshots);
+            }
+
+            let remaining = deadline.saturating_duration_since(now);
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return Ok(entries.iter().map(|e| e.snapshot()).collect());
+            }
+        }
     }
 
     pub fn wait_for_run(
@@ -809,5 +1040,297 @@ mod tests {
         let p_end = entry.read_output_page(99, 10);
         assert_eq!(p_end.output, "");
         assert_eq!(p_end.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn wait_all_wakes_immediately_when_last_job_finishes() {
+        let mgr = Arc::new(RunManager::new(4));
+        let j1 = mgr
+            .register_run(
+                None,
+                "target-1".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "job 1",
+            )
+            .expect("register j1");
+        let j2 = mgr
+            .register_run(
+                None,
+                "target-2".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "job 2",
+            )
+            .expect("register j2");
+
+        let mgr_bg = Arc::clone(&mgr);
+        let j1_bg = Arc::clone(&j1);
+        let j2_bg = Arc::clone(&j2);
+        let finisher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            mgr_bg.finish_run(
+                &j1_bg,
+                RunStatus::Succeeded,
+                Some(0),
+                1,
+                Some("first done".to_string()),
+                false,
+                None,
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            mgr_bg.finish_run(
+                &j2_bg,
+                RunStatus::Succeeded,
+                Some(0),
+                1,
+                Some("second done".to_string()),
+                false,
+                None,
+            );
+        });
+
+        let start = Instant::now();
+        let res = mgr
+            .wait_jobs(
+                &[j1.run_id.clone(), j2.run_id.clone()],
+                WaitMode::All,
+                10_000,
+            )
+            .await;
+        finisher.await.expect("finisher task should join");
+
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "wait_all should wake immediately via Notify, took {:?}",
+            start.elapsed()
+        );
+        assert!(res.all_done);
+        assert!(!res.timed_out);
+        assert!(res.running.is_empty());
+        assert_eq!(res.completed, vec![j1.run_id.clone(), j2.run_id.clone()]);
+        assert!(res.failed.is_empty());
+        assert!(res.missing.is_empty());
+        assert_eq!(res.jobs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn wait_any_wakes_immediately_when_first_job_finishes() {
+        let mgr = Arc::new(RunManager::new(4));
+        let j1 = mgr
+            .register_run(
+                None,
+                "target-1".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "fast job",
+            )
+            .expect("register j1");
+        let j2 = mgr
+            .register_run(
+                None,
+                "target-2".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "slow job",
+            )
+            .expect("register j2");
+
+        let mgr_bg = Arc::clone(&mgr);
+        let j1_bg = Arc::clone(&j1);
+        let finisher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            mgr_bg.finish_run(
+                &j1_bg,
+                RunStatus::Succeeded,
+                Some(0),
+                1,
+                Some("fast output".to_string()),
+                false,
+                None,
+            );
+        });
+
+        let start = Instant::now();
+        let res = mgr
+            .wait_jobs(
+                &[j1.run_id.clone(), j2.run_id.clone()],
+                WaitMode::Any,
+                10_000,
+            )
+            .await;
+        finisher.await.expect("finisher task should join");
+
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "wait_any should wake immediately when first job finishes, took {:?}",
+            start.elapsed()
+        );
+        assert!(!res.all_done);
+        assert!(!res.timed_out);
+        assert_eq!(res.completed, vec![j1.run_id.clone()]);
+        assert_eq!(res.running, vec![j2.run_id.clone()]);
+        assert!(res.failed.is_empty());
+        assert!(res.missing.is_empty());
+        assert_eq!(res.jobs.len(), 1);
+        assert_eq!(res.jobs[0].run_id, j1.run_id);
+    }
+
+    #[tokio::test]
+    async fn wait_jobs_timeout_returns_accurate_lists() {
+        let mgr = RunManager::new(4);
+        let done_job = mgr
+            .register_run(
+                None,
+                "target-done".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "already done",
+            )
+            .expect("register done_job");
+        let failed_job = mgr
+            .register_run(
+                None,
+                "target-failed".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Review,
+                "already failed",
+            )
+            .expect("register failed_job");
+        let running_job = mgr
+            .register_run(
+                None,
+                "target-running".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "still running",
+            )
+            .expect("register running_job");
+
+        mgr.finish_run(
+            &done_job,
+            RunStatus::Succeeded,
+            Some(0),
+            1,
+            Some("ok".to_string()),
+            false,
+            None,
+        );
+        mgr.finish_run(
+            &failed_job,
+            RunStatus::Failed,
+            Some(1),
+            1,
+            None,
+            false,
+            Some("err".to_string()),
+        );
+
+        let missing_id = "run-does-not-exist".to_string();
+        let res = mgr
+            .wait_jobs(
+                &[
+                    done_job.run_id.clone(),
+                    failed_job.run_id.clone(),
+                    running_job.run_id.clone(),
+                    missing_id.clone(),
+                ],
+                WaitMode::All,
+                40,
+            )
+            .await;
+
+        assert!(!res.all_done);
+        assert!(res.timed_out);
+        assert_eq!(res.running, vec![running_job.run_id.clone()]);
+        assert_eq!(res.completed, vec![done_job.run_id.clone()]);
+        assert_eq!(res.failed, vec![failed_job.run_id.clone()]);
+        assert_eq!(res.missing, vec![missing_id]);
+        assert_eq!(res.jobs.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn wait_ms_clamps_at_50_000() {
+        assert_eq!(DEFAULT_WAIT_MS, 45_000);
+        assert_eq!(MAX_WAIT_MS, 50_000);
+        assert_eq!(clamp_wait_ms(None), 45_000);
+        assert_eq!(clamp_wait_ms(Some(0)), 0);
+        assert_eq!(clamp_wait_ms(Some(12_345)), 12_345);
+        assert_eq!(clamp_wait_ms(Some(50_000)), 50_000);
+        assert_eq!(clamp_wait_ms(Some(120_000)), 50_000);
+        assert_eq!(clamp_wait_ms(Some(u64::MAX)), 50_000);
+
+        // Passing u64::MAX to wait_jobs must clamp cleanly without Duration overflow.
+        let mgr = RunManager::new(2);
+        let j1 = mgr
+            .register_run(
+                None,
+                "target-clamp".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "already finished",
+            )
+            .expect("register j1");
+        mgr.finish_run(&j1, RunStatus::Succeeded, Some(0), 1, None, false, None);
+
+        let res = mgr
+            .wait_jobs(std::slice::from_ref(&j1.run_id), WaitMode::All, u64::MAX)
+            .await;
+        assert!(res.all_done);
+        assert!(!res.timed_out);
+        assert_eq!(res.completed, vec![j1.run_id.clone()]);
+    }
+
+    #[tokio::test]
+    async fn wait_for_run_async_wakes_immediately_via_notify() {
+        let mgr = Arc::new(RunManager::new(2));
+        let entry = mgr
+            .register_run(
+                None,
+                "target-single".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "single notify wait",
+            )
+            .expect("register entry");
+
+        let mgr_bg = Arc::clone(&mgr);
+        let entry_bg = Arc::clone(&entry);
+        let finisher = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            mgr_bg.finish_run(
+                &entry_bg,
+                RunStatus::Succeeded,
+                Some(0),
+                1,
+                Some("single done".to_string()),
+                false,
+                None,
+            );
+        });
+
+        let start = Instant::now();
+        let snap = mgr
+            .wait_for_run_async(&entry.run_id, 50_000)
+            .await
+            .expect("wait_for_run_async should succeed");
+        finisher.await.expect("finisher should join");
+
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "single wait should wake immediately via Notify, took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(snap.status, RunStatus::Succeeded);
+        assert_eq!(snap.output_preview, "single done");
     }
 }

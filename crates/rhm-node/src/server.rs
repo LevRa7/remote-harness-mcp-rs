@@ -1840,11 +1840,15 @@ async fn dispatch_rpc_async(
     let rev_before = rhm_core::orchestrator::state_revision();
     let policy = Arc::clone(&state.policy);
     let name_for_task = name.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        tools::call_tool_with_policy_lock(policy.as_ref(), &name_for_task, &arguments)
-    })
-    .await
-    .unwrap_or_else(|err| Err(format!("tool task failed: {err}")));
+    let result = if name_for_task == "orchestrator_jobs" {
+        tools::call_orchestrator_jobs_async(policy.as_ref(), &arguments).await
+    } else {
+        tokio::task::spawn_blocking(move || {
+            tools::call_tool_with_policy_lock(policy.as_ref(), &name_for_task, &arguments)
+        })
+        .await
+        .unwrap_or_else(|err| Err(format!("tool task failed: {err}")))
+    };
     if rhm_core::orchestrator::state_revision() != rev_before {
         state.notify_tools_list_changed();
     }
@@ -2173,7 +2177,8 @@ fn is_structured_job_payload(tool_name: &str, value: &Value) -> bool {
     (tool_name == "job_output" || tool_name == "orchestrator_jobs")
         && (value.get("status").is_some()
             || value.get("run").is_some()
-            || value.get("runs").is_some())
+            || value.get("runs").is_some()
+            || value.get("jobs").is_some())
 }
 
 fn summarize_tool_result(tool_name: &str, result: &Result<Value, String>) -> (bool, String) {
@@ -3841,6 +3846,49 @@ mod tests {
             })),
         );
         assert_eq!(result["isError"], false);
+
+        let batch_result = mcp_call_tool_result_for(
+            "orchestrator_jobs",
+            Ok(json!({
+                "all_done": true,
+                "timed_out": false,
+                "running": [],
+                "completed": ["run-1"],
+                "failed": ["run-2"],
+                "missing": [],
+                "jobs": []
+            })),
+        );
+        assert_eq!(batch_result["isError"], false);
+    }
+
+    #[test]
+    fn orchestrator_jobs_schema_exposes_wait_all_wait_any_and_wait_cap() {
+        let defs = rhm_core::orchestrator::orchestrator_tool_definitions();
+        let jobs_def = defs
+            .iter()
+            .find(|d| d.name == "orchestrator_jobs")
+            .expect("orchestrator_jobs definition should exist");
+        assert!(jobs_def.description.contains("wait_all"));
+        assert!(jobs_def.description.contains("wait_any"));
+        let actions = jobs_def.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum");
+        let action_strs: Vec<&str> = actions.iter().filter_map(Value::as_str).collect();
+        assert!(action_strs.contains(&"wait_all"));
+        assert!(action_strs.contains(&"wait_any"));
+        assert_eq!(
+            jobs_def.input_schema["properties"]["job_ids"]["type"],
+            "array"
+        );
+        assert_eq!(
+            jobs_def.input_schema["properties"]["wait_ms"]["default"],
+            45_000
+        );
+        assert_eq!(
+            jobs_def.input_schema["properties"]["wait_ms"]["maximum"],
+            50_000
+        );
     }
 
     #[test]

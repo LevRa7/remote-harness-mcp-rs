@@ -10,8 +10,8 @@ use crate::orchestrator::config::CliHarnessKind;
 pub fn orchestrator_runtime_note() -> &'static str {
     "Runtime & parallelism rules: `read_only: true` is natively enforced only on `cli:dsh` \
      (`--permission-mode read-only`) and `cli:codex` (`--sandbox read-only`); non-sandboxed \
-     harnesses reject per-task `read_only: true`. Blocking `wait_ms` is capped at `20_000` ms \
-     (default `15_000` ms); poll `orchestrator_jobs` for longer runs. `max_parallel_runs` is \
+     harnesses reject per-task `read_only: true`. Blocking `wait_ms` is capped at `50_000` ms \
+     (default `45_000` ms); use `orchestrator_jobs` (`wait_all` / `wait_any`) for batch waiting under the 60s MCP timeout. `max_parallel_runs` is \
      live-editable (1-8) via the Desktop UI or `rhm orchestrator parallel <N>`. For parallel \
      write agents, isolate each writer in its own `git worktree` (separate branch + `cwd`) \
      instead of sharing a working tree. On Windows Electron `dsh` installs, `rhm-core` launches \

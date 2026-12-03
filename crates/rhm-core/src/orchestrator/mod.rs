@@ -31,7 +31,8 @@ use crate::orchestrator::runner_http::{
     run_http, HttpExecutionMode, HttpRunRequest, DEFAULT_TOOL_USE_MAX_TURNS, MAX_TOOL_USE_TURNS,
 };
 use crate::orchestrator::runs::{
-    OutputCallback, RunEntry, RunEventHook, RunManager, SubagentRunSnapshot,
+    clamp_wait_ms, OutputCallback, RunEntry, RunEventHook, RunManager, SubagentRunSnapshot,
+    WaitJobsResult, WaitMode, DEFAULT_WAIT_MS, MAX_WAIT_MS,
 };
 use crate::policy::NodePolicy;
 use crate::protocol::ToolDefinition;
@@ -39,8 +40,6 @@ use crate::shell_tools::{ensure_shell_allowed, resolve_cwd};
 
 const DEFAULT_OUTPUT_MAX_CHARS: usize = 16_000;
 const MAX_OUTPUT_MAX_CHARS: usize = 512 * 1024;
-const DEFAULT_WAIT_MS: u64 = 15_000;
-const MAX_WAIT_MS: u64 = 20_000;
 const MAX_DISPATCH_TASKS: usize = 16;
 
 /// Partial update payload for an existing CLI harness.
@@ -844,7 +843,15 @@ impl OrchestratorRuntime {
         });
     }
 
-    pub fn handle_jobs(&self, _policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    pub fn handle_jobs(&self, policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+        block_on_orchestrator(self.handle_jobs_async(policy, args))
+    }
+
+    pub async fn handle_jobs_async(
+        &self,
+        _policy: &NodePolicy,
+        args: &Value,
+    ) -> Result<Value, String> {
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -893,25 +900,77 @@ impl OrchestratorRuntime {
                 }))
             }
             "wait" => {
-                let wait_ms = args
-                    .get("wait_ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(DEFAULT_WAIT_MS)
-                    .clamp(0, MAX_WAIT_MS);
-                let timeout = Duration::from_millis(wait_ms);
+                let wait_ms = clamp_wait_ms(args.get("wait_ms").and_then(Value::as_u64));
                 if let Some(batch_id) = args
                     .get("batch_id")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let runs = self.run_manager.wait_for_batch(batch_id, timeout)?;
+                    let runs = self
+                        .run_manager
+                        .wait_for_batch_async(batch_id, wait_ms)
+                        .await?;
                     Ok(json!({ "batch_id": batch_id, "runs": runs }))
                 } else {
                     let run_id = required_str(args, "run_id")?;
-                    let run = self.run_manager.wait_for_run(&run_id, timeout)?;
+                    let run = self
+                        .run_manager
+                        .wait_for_run_async(&run_id, wait_ms)
+                        .await?;
                     Ok(json!({ "run": run }))
                 }
+            }
+            "wait_all" | "wait_any" => {
+                let mode = if action == "wait_all" {
+                    WaitMode::All
+                } else {
+                    WaitMode::Any
+                };
+                let wait_ms = clamp_wait_ms(args.get("wait_ms").and_then(Value::as_u64));
+                let job_ids = if let Some(raw_ids) = args.get("job_ids") {
+                    let arr = raw_ids.as_array().ok_or_else(|| {
+                        "job_ids must be an array of run_id strings".to_string()
+                    })?;
+                    let mut ids = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                "each entry in job_ids must be a non-empty string".to_string()
+                            })?;
+                        ids.push(s.to_string());
+                    }
+                    if ids.is_empty() {
+                        return Err(
+                            "job_ids must contain at least one run_id (or pass batch_id)"
+                                .to_string(),
+                        );
+                    }
+                    ids
+                } else if let Some(batch_id) = args
+                    .get("batch_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let ids = self.run_manager.run_ids_for_batch(batch_id);
+                    if ids.is_empty() {
+                        return Err(format!("subagent batch not found: {batch_id}"));
+                    }
+                    ids
+                } else {
+                    return Err(format!(
+                        "job_ids (array of run IDs) or batch_id is required for {action}"
+                    ));
+                };
+
+                let result: WaitJobsResult =
+                    self.run_manager.wait_jobs(&job_ids, mode, wait_ms).await;
+                serde_json::to_value(&result)
+                    .map_err(|err| format!("failed to serialize wait_jobs result: {err}"))
             }
             "cancel" => {
                 let run_id = required_str(args, "run_id")?;
@@ -923,7 +982,7 @@ impl OrchestratorRuntime {
                 Ok(json!({ "ok": true, "cleared": cleared }))
             }
             other => Err(format!(
-                "unknown orchestrator_jobs action '{other}'; expected list, output, wait, cancel, or clear"
+                "unknown orchestrator_jobs action '{other}'; expected list, output, wait, wait_all, wait_any, cancel, or clear"
             )),
         }
     }
@@ -1715,15 +1774,16 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "orchestrator_jobs",
-            description: "List, wait on, read paginated output from, cancel, or clear Orchestrator Mode subagent runs.",
+            description: "List, wait on (`wait`, `wait_all`, `wait_any` for batch waiting under the 60s MCP timeout), read paginated output from, cancel, or clear Orchestrator Mode subagent runs.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "output", "wait", "cancel", "clear"] },
+                    "action": { "type": "string", "enum": ["list", "output", "wait", "wait_all", "wait_any", "cancel", "clear"] },
                     "run_id": { "type": "string" },
                     "batch_id": { "type": "string" },
+                    "job_ids": { "type": "array", "items": { "type": "string" } },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 64 },
-                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "default": DEFAULT_WAIT_MS },
                     "cursor": { "type": "integer", "minimum": 0 },
                     "max_chars": { "type": "integer", "minimum": 1 }
                 },
@@ -1774,8 +1834,33 @@ pub fn tool_orchestrator_dispatch(policy: &NodePolicy, args: &Value) -> Result<V
     global_runtime().handle_dispatch(policy, args)
 }
 
+fn block_on_orchestrator<F: std::future::Future>(fut: F) -> F::Output {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(|| handle.block_on(fut));
+        }
+    }
+    static FALLBACK_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    let rt = FALLBACK_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .thread_name("rhm-orch-wait")
+            .build()
+            .expect("failed to initialize fallback tokio runtime for orchestrator_jobs")
+    });
+    rt.block_on(fut)
+}
+
 pub fn tool_orchestrator_jobs(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     global_runtime().handle_jobs(policy, args)
+}
+
+pub async fn tool_orchestrator_jobs_async(
+    policy: &NodePolicy,
+    args: &Value,
+) -> Result<Value, String> {
+    global_runtime().handle_jobs_async(policy, args).await
 }
 
 #[cfg(test)]
@@ -2319,7 +2404,7 @@ mod tests {
         assert!(instr.contains("gemini-4-hydrogen-*"));
         assert!(instr.contains("deepseek-flash"));
         assert!(instr.contains(&format!("max_parallel_runs={}", snap.max_parallel_runs)));
-        assert!(instr.contains("20_000"));
+        assert!(instr.contains("50_000"));
         assert!(instr.contains("read_only: true"));
 
         let updated = rt.update_settings(Some(6), None, None).unwrap();
@@ -2414,8 +2499,8 @@ mod tests {
 
     #[test]
     fn read_only_sandbox_routing_and_wait_cap() {
-        assert_eq!(MAX_WAIT_MS, 20_000);
-        assert_eq!(DEFAULT_WAIT_MS, 15_000);
+        assert_eq!(MAX_WAIT_MS, 50_000);
+        assert_eq!(DEFAULT_WAIT_MS, 45_000);
 
         let dir = TempDir::new("ro-routing");
         let cfg = OrchestratorConfig {
