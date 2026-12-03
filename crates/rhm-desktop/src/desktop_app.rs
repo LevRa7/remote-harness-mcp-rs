@@ -540,7 +540,50 @@ fn localized_status(status: NodeStatus, is_ru: bool) -> &'static str {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn copy_via_linux_cli(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+            ("wl-copy", &[]),
+        ]
+    };
+
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let wrote = stdin.write_all(text.as_bytes()).is_ok();
+                drop(stdin);
+                if wrote && child.wait().is_ok_and(|s| s.success()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn copy_to_clipboard(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    if copy_via_linux_cli(text) {
+        return Ok(());
+    }
     if clipboard.is_none() {
         *clipboard = Some(arboard::Clipboard::new()?);
     }

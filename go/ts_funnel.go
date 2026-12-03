@@ -488,25 +488,54 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	proxy.FlushInterval = -1
 
 	// Middleware to check Authorization header or ?token= query param.
-	// Public health endpoints (/ and /health) and public shares (/share/) remain accessible.
+	// Public health endpoints (/ and /health), public shares (/share/),
+	// and Web Dashboard API routes (/api/web/) are forwarded to rhm-node
+	// (which enforces constant-time token, 2FA, session cookie, and rate-limit auth).
+	isBrowserNav := func(r *http.Request) bool {
+		if r.Method != http.MethodGet {
+			return false
+		}
+		accept := strings.ToLower(r.Header.Get("Accept"))
+		if strings.Contains(accept, "text/event-stream") {
+			return false
+		}
+		if strings.EqualFold(r.Header.Get("Sec-Fetch-Dest"), "document") ||
+			strings.EqualFold(r.Header.Get("Sec-Fetch-Mode"), "navigate") {
+			return true
+		}
+		ua := strings.ToLower(r.Header.Get("User-Agent"))
+		return strings.Contains(accept, "text/html") && strings.Contains(ua, "mozilla")
+	}
+	tokenMatches := func(candidate string) bool {
+		if subtle.ConstantTimeCompare([]byte(candidate), []byte(goExpectedToken)) == 1 {
+			return true
+		}
+		if idx := strings.IndexByte(candidate, ':'); idx > 0 {
+			return subtle.ConstantTimeCompare([]byte(candidate[:idx]), []byte(goExpectedToken)) == 1
+		}
+		return false
+	}
 	authMiddleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/local/") {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
-		if goExpectedToken != "" && r.URL.Path != "/health" && r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/share/") {
+		publicOrWeb := r.URL.Path == "/health" ||
+			r.URL.Path == "/" ||
+			strings.HasPrefix(r.URL.Path, "/share/") ||
+			strings.HasPrefix(r.URL.Path, "/api/web/") ||
+			((r.URL.Path == "/mcp" || r.URL.Path == "/sse") && isBrowserNav(r))
+		if goExpectedToken != "" && !publicOrWeb {
 			authHeader := r.Header.Get("Authorization")
-			expectedHeader := "Bearer " + goExpectedToken
-			queryToken := r.URL.Query().Get("token")
-
-			headerMatch := subtle.ConstantTimeCompare([]byte(authHeader), []byte(expectedHeader)) == 1
-			queryMatch := subtle.ConstantTimeCompare([]byte(queryToken), []byte(goExpectedToken)) == 1
+			headerToken := strings.TrimPrefix(authHeader, "Bearer ")
+			headerMatch := strings.HasPrefix(authHeader, "Bearer ") && tokenMatches(headerToken)
+			queryMatch := tokenMatches(r.URL.Query().Get("token"))
 			if !headerMatch && !queryMatch {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
 		}
-		// If token matches (or is empty / public health route), pass to proxy.
+		// If token matches (or is empty / public / web route), pass to proxy.
 		proxy.ServeHTTP(w, r)
 	})
 

@@ -2509,8 +2509,24 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     const el = document.getElementById(id);
     if (!el) return;
     const text = el.value !== undefined ? el.value : el.textContent;
+    const fallbackCopy = function () {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, ta.value.length);
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch (_) {}
+    };
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).catch(function () {});
+      navigator.clipboard.writeText(text).catch(fallbackCopy);
+    } else {
+      fallbackCopy();
     }
     if (btn) {
       btn.textContent = t("btnCopied");

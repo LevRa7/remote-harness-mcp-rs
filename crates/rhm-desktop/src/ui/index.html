@@ -66,6 +66,7 @@
     line-height: 1.45;
     -webkit-font-smoothing: antialiased;
     overflow: hidden;
+    -webkit-user-select: none;
     user-select: none;
   }
 
@@ -781,6 +782,7 @@
     font-size: 13px;
     outline: none;
     transition: border-color 0.15s ease;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -917,11 +919,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    -webkit-user-select: text;
     user-select: text;
     flex: 1;
   }
 
   .code-actions {
+    -webkit-user-select: none;
+    user-select: none;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -1094,6 +1099,7 @@
     padding: 12px 16px;
     font-family: var(--font-mono);
     font-size: 12px;
+    -webkit-user-select: text;
     user-select: text;
   }
 
@@ -1233,6 +1239,7 @@
     white-space: pre-wrap;
     word-break: break-word;
     overflow-x: auto;
+    -webkit-user-select: text;
     user-select: text;
     cursor: text;
   }
