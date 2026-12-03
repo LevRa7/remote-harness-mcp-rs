@@ -94,7 +94,7 @@ pub fn build_cli_invocation(
             args.push("--mode".to_string());
             args.push("auto".to_string());
             args.push("--output-format".to_string());
-            args.push("json".to_string());
+            args.push("stream-json".to_string());
         }
         CliHarnessKind::Codex => {
             args.push("exec".to_string());
@@ -123,7 +123,8 @@ pub fn build_cli_invocation(
                 args.push(m.to_string());
             }
             args.push("--output-format".to_string());
-            args.push("json".to_string());
+            args.push("stream-json".to_string());
+            args.push("--verbose".to_string());
         }
         CliHarnessKind::OpenCode => {
             // OpenCode v2 resolves workspace via `$PWD ?? process.cwd()`; set PWD explicitly
@@ -448,12 +449,14 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
         Arc::clone(&stdout_done),
         Arc::clone(&stdout_overflow),
         req.on_output.clone(),
+        Some(req.harness.kind),
     );
     let stderr_pump = spawn_stream_pump(
         stderr,
         Arc::clone(&stderr_buf),
         Arc::clone(&stderr_done),
         Arc::clone(&stderr_overflow),
+        None,
         None,
     );
 
@@ -562,36 +565,72 @@ fn spawn_stream_pump(
     done: Arc<AtomicBool>,
     overflow: Arc<AtomicBool>,
     on_output: Option<OutputCallback>,
+    stream_kind: Option<CliHarnessKind>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        let json_stream = match (on_output.as_ref(), stream_kind) {
+            (Some(_), Some(kind)) if is_json_cli_harness(kind) => Some(kind),
+            _ => None,
+        };
+        let mut pending = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
                     let slice = &chunk[..n];
-                    let mut guard = buffer
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let remaining = STREAM_CAPTURE_CAP.saturating_sub(guard.len());
-                    if remaining == 0 {
-                        overflow.store(true, Ordering::Relaxed);
-                    } else {
-                        let take = remaining.min(slice.len());
-                        guard.extend_from_slice(&slice[..take]);
-                        if take < slice.len() {
+                    let captured = {
+                        let mut guard = buffer
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let remaining = STREAM_CAPTURE_CAP.saturating_sub(guard.len());
+                        if remaining == 0 {
                             overflow.store(true, Ordering::Relaxed);
+                            0
+                        } else {
+                            let take = remaining.min(slice.len());
+                            guard.extend_from_slice(&slice[..take]);
+                            if take < slice.len() {
+                                overflow.store(true, Ordering::Relaxed);
+                            }
+                            take
                         }
-                        if let Some(cb) = &on_output {
-                            let text = sanitize_output(&String::from_utf8_lossy(&slice[..take]));
+                    };
+                    match (&on_output, json_stream) {
+                        (Some(cb), Some(kind)) => {
+                            pending.extend_from_slice(&slice[..captured]);
+                            while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
+                                let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                                let line = String::from_utf8_lossy(&line_bytes);
+                                if let Some(formatted) =
+                                    format_stream_json_line(kind, &line).filter(|s| !s.is_empty())
+                                {
+                                    cb(&formatted);
+                                }
+                            }
+                        }
+                        (Some(cb), None) => {
+                            let text =
+                                sanitize_output(&String::from_utf8_lossy(&slice[..captured]));
                             if !text.is_empty() {
                                 cb(&text);
                             }
                         }
+                        _ => {}
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
+            }
+        }
+        if let (Some(cb), Some(kind)) = (&on_output, json_stream) {
+            if !pending.is_empty() {
+                let line = String::from_utf8_lossy(&pending);
+                if let Some(formatted) =
+                    format_stream_json_line(kind, &line).filter(|s| !s.is_empty())
+                {
+                    cb(&formatted);
+                }
             }
         }
         done.store(true, Ordering::Release);
@@ -617,6 +656,261 @@ fn is_json_cli_harness(kind: CliHarnessKind) -> bool {
             | CliHarnessKind::OpenCode
             | CliHarnessKind::Omp
     )
+}
+
+fn brief_tool_args(val: Option<&Value>) -> String {
+    let Some(v) = val else {
+        return String::new();
+    };
+    let raw = match v {
+        Value::Null => return String::new(),
+        Value::String(s) => s.trim().to_string(),
+        Value::Object(map) => {
+            for key in [
+                "path",
+                "file_path",
+                "AbsolutePath",
+                "TargetFile",
+                "command",
+                "CommandLine",
+                "pattern",
+                "query",
+                "url",
+            ] {
+                if let Some(s) = map.get(key).and_then(Value::as_str) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        return if t.chars().count() > 90 {
+                            format!("{}…", t.chars().take(90).collect::<String>())
+                        } else {
+                            t.to_string()
+                        };
+                    }
+                }
+            }
+            v.to_string()
+        }
+        other => other.to_string(),
+    };
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() > 90 {
+        format!("{}…", single.chars().take(90).collect::<String>())
+    } else {
+        single
+    }
+}
+
+/// Format a single NDJSON stdout line from a streaming JSON CLI harness
+/// (`agy`, `claude`, `opencode`, `omp`) into human-readable live progress
+/// (`[thought] ...`, `▸ tool ...`, or streamed assistant text).
+fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+
+    match kind {
+        CliHarnessKind::Agy => {
+            if val.get("event").and_then(Value::as_str) == Some("step_update") {
+                let su = val.get("step_update")?;
+                let step_type = su
+                    .get("step_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let state = su
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+
+                if step_type.contains("thought")
+                    || step_type.contains("thinking")
+                    || step_type.contains("reasoning")
+                {
+                    let txt = su
+                        .get("text_delta")
+                        .or_else(|| su.get("thought"))
+                        .or_else(|| su.get("thinking"))
+                        .or_else(|| su.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    return Some(format!("[thought] {txt}\n"));
+                }
+
+                if step_type.contains("tool")
+                    || step_type.contains("command")
+                    || su.get("tool_name").is_some()
+                    || su.get("tool").is_some()
+                {
+                    if state == "DONE" && su.get("tool_name").is_none() && su.get("tool").is_none()
+                    {
+                        return None;
+                    }
+                    let tool_name = su
+                        .get("tool_name")
+                        .or_else(|| su.get("tool"))
+                        .or_else(|| su.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(if step_type.is_empty() {
+                            "tool"
+                        } else {
+                            step_type.as_str()
+                        });
+                    let brief = brief_tool_args(
+                        su.get("args")
+                            .or_else(|| su.get("input"))
+                            .or_else(|| su.get("command_line")),
+                    );
+                    return if brief.is_empty() {
+                        Some(format!("▸ {tool_name}\n"))
+                    } else {
+                        Some(format!("▸ {tool_name} {brief}\n"))
+                    };
+                }
+
+                if step_type == "agent_response" {
+                    if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
+                        if !delta.is_empty() {
+                            return Some(delta.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        }
+        CliHarnessKind::ClaudeCode => {
+            if val.get("type").and_then(Value::as_str) == Some("assistant") {
+                let items = val.pointer("/message/content").and_then(Value::as_array)?;
+                let mut out = String::new();
+                for item in items {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("thinking") => {
+                            if let Some(t) = item
+                                .get("thinking")
+                                .or_else(|| item.get("text"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                out.push_str(&format!("[thought] {t}\n"));
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            let brief = brief_tool_args(item.get("input"));
+                            if brief.is_empty() {
+                                out.push_str(&format!("▸ {name}\n"));
+                            } else {
+                                out.push_str(&format!("▸ {name} {brief}\n"));
+                            }
+                        }
+                        Some("text") => {
+                            if let Some(t) = item
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                out.push_str(t);
+                                if !t.ends_with('\n') {
+                                    out.push('\n');
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !out.is_empty() {
+                    return Some(out);
+                }
+            }
+            None
+        }
+        CliHarnessKind::OpenCode => {
+            let ev_type = val
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let part = val.get("part");
+            let part_type = part
+                .and_then(|p| p.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or(ev_type);
+
+            match part_type {
+                "reasoning" | "thinking" => {
+                    let t = part
+                        .and_then(|p| p.get("text"))
+                        .or_else(|| val.get("text"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?;
+                    Some(format!("[thought] {t}\n"))
+                }
+                "tool" | "tool_use" => {
+                    let name = part
+                        .and_then(|p| p.get("tool").or_else(|| p.get("name")))
+                        .or_else(|| val.get("tool"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let brief = brief_tool_args(
+                        part.and_then(|p| p.pointer("/state/input").or_else(|| p.get("input")))
+                            .or_else(|| val.get("input")),
+                    );
+                    if brief.is_empty() {
+                        Some(format!("▸ {name}\n"))
+                    } else {
+                        Some(format!("▸ {name} {brief}\n"))
+                    }
+                }
+                "text" => {
+                    let t = part
+                        .and_then(|p| p.get("text"))
+                        .or_else(|| val.get("text"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?;
+                    if t.ends_with('\n') {
+                        Some(t.to_string())
+                    } else {
+                        Some(format!("{t}\n"))
+                    }
+                }
+                _ => None,
+            }
+        }
+        CliHarnessKind::Omp => {
+            if val.get("type").and_then(Value::as_str) == Some("message_update") {
+                let ev = val.get("assistantMessageEvent")?;
+                match ev.get("type").and_then(Value::as_str) {
+                    Some("thinking_delta") => {
+                        let d = ev.get("delta").and_then(Value::as_str)?;
+                        (!d.is_empty()).then(|| format!("[thought] {d}"))
+                    }
+                    Some("toolcall_start") => {
+                        let name = ev
+                            .get("toolName")
+                            .or_else(|| ev.pointer("/partial/name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        Some(format!("▸ {name}\n"))
+                    }
+                    Some("text_delta") => {
+                        let d = ev.get("delta").and_then(Value::as_str)?;
+                        (!d.is_empty()).then(|| d.to_string())
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Inspect JSON (or NDJSON) stdout from JSON-formatted CLI harnesses for
@@ -746,6 +1040,44 @@ fn extract_cli_output(kind: CliHarnessKind, raw: &str) -> String {
             }
         }
     }
+    // Handle NDJSON streams (e.g. Agy `--output-format stream-json`, Claude `--output-format stream-json`,
+    // OpenCode `--format json`, Omp `--mode json`).
+    let mut streamed_text = String::new();
+    for line in trimmed.lines() {
+        let l = line.trim();
+        if !l.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(l) else {
+            continue;
+        };
+        if val.get("event").and_then(Value::as_str) == Some("result") {
+            if let Some(resp) = val
+                .pointer("/result/response")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return resp.to_string();
+            }
+        }
+        if val.get("type").and_then(Value::as_str) == Some("result") {
+            if let Some(resp) = val
+                .get("result")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return resp.to_string();
+            }
+        }
+        if let Some(formatted) = format_stream_json_line(kind, l) {
+            streamed_text.push_str(&formatted);
+        }
+    }
+    if !streamed_text.trim().is_empty() {
+        return streamed_text.trim().to_string();
+    }
     trimmed.to_string()
 }
 
@@ -777,6 +1109,35 @@ mod tests {
             role: Default::default(),
             mutates_workspace: false,
         }
+    }
+
+    #[test]
+    fn format_stream_json_extracts_thoughts_tools_and_text_deltas() {
+        let agy_thought = r#"{"event":"step_update","step_update":{"step_type":"thinking","state":"ACTIVE","text_delta":"Checking config"}}"#;
+        assert_eq!(
+            format_stream_json_line(CliHarnessKind::Agy, agy_thought),
+            Some("[thought] Checking config\n".to_string())
+        );
+        let agy_tool = r#"{"event":"step_update","step_update":{"step_type":"tool_call","state":"ACTIVE","tool_name":"view_file","args":{"path":"Cargo.toml"}}}"#;
+        assert_eq!(
+            format_stream_json_line(CliHarnessKind::Agy, agy_tool),
+            Some("▸ view_file Cargo.toml\n".to_string())
+        );
+        let agy_text = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"Done!"}}"#;
+        assert_eq!(
+            format_stream_json_line(CliHarnessKind::Agy, agy_text),
+            Some("Done!".to_string())
+        );
+        let claude_ev = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspecting"},{"type":"tool_use","name":"Read","input":{"file_path":"src/lib.rs"}},{"type":"text","text":"All good"}]}}"#;
+        assert_eq!(
+            format_stream_json_line(CliHarnessKind::ClaudeCode, claude_ev),
+            Some("[thought] Inspecting\n▸ Read src/lib.rs\nAll good\n".to_string())
+        );
+        let agy_ndjson = "{\"event\":\"init\"}\n{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"Hi\"}}\n{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"Final answer\"}}\n";
+        assert_eq!(
+            extract_cli_output(CliHarnessKind::Agy, agy_ndjson),
+            "Final answer"
+        );
     }
 
     #[test]

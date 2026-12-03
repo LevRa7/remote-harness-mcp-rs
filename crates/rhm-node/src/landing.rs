@@ -2593,6 +2593,21 @@ __CUSTOM_CLI_MODAL_HTML__
     return Math.floor(n / 60000) + "m " + Math.round((n % 60000) / 1000) + "s";
   }
 
+  function formatRunOutputHtml(output) {
+    return String(output == null ? "" : output)
+      .split("\n")
+      .map(function (line) {
+        if (line.indexOf("[thought]") === 0) {
+          return '<span class="run-line-thought">' + escHtml(line) + "</span>";
+        }
+        if (line.indexOf("▸ ") === 0) {
+          return '<span class="run-line-tool">' + escHtml(line) + "</span>";
+        }
+        return escHtml(line);
+      })
+      .join("\n");
+  }
+
   function renderRuns() {
     const runs = Array.isArray(appState.recentRuns) ? appState.recentRuns : [];
     const countBadge = document.getElementById("orchRunsCountBadge");
@@ -2605,9 +2620,10 @@ __CUSTOM_CLI_MODAL_HTML__
     if (clearBtn) clearBtn.disabled = !hasFinished;
 
     const nextSig = runs.map(function (r) {
+      const fullOut = r.full_output || r.output || r.output_preview || "";
       return [
         r.run_id, r.status, r.elapsed_ms || 0, r.output_chars || 0,
-        (r.full_output || r.output || r.output_preview || "").length,
+        fullOut.length, fullOut.slice(-64),
         expandedRuns.has(String(r.run_id)) ? 1 : 0,
         r.error || ""
       ].join("|");
@@ -2645,9 +2661,9 @@ __CUSTOM_CLI_MODAL_HTML__
               (isActive ? '<button type="button" class="btn btn-danger btn-sm" onclick="cancelSubagentRun(' + idJson + ')">' + escHtml(t("orchCancelRun")) + "</button>" : "") +
             "</div>" +
           "</div>" +
-          '<div class="run-prompt">' + escHtml(r.prompt_summary || rid) + "</div>" +
+          '<div class="run-prompt' + (expanded ? " expanded" : "") + '">' + escHtml(expanded ? (r.prompt || r.prompt_summary || rid) : (r.prompt_summary || rid)) + "</div>" +
           (r.error ? '<div class="run-error">' + escHtml(r.error) + "</div>" : "") +
-          (expanded ? '<div class="run-output">' + escHtml(fullOut || t("orchNoOutputYet")) + "</div>" : "") +
+          (expanded ? '<div class="run-output">' + (fullOut ? formatRunOutputHtml(fullOut) : escHtml(t("orchNoOutputYet"))) + "</div>" : "") +
         "</div>"
       );
     }).join("");

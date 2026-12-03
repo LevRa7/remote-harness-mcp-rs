@@ -2058,7 +2058,7 @@ mod tests {
                 "--mode",
                 "auto",
                 "--output-format",
-                "json"
+                "stream-json"
             ]
         );
 

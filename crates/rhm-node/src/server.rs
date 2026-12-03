@@ -3123,6 +3123,29 @@ async fn web_logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
     response
 }
 
+/// Read a run's captured output for the Web Dashboard. The orchestrator exposes
+/// this through its runtime facade (the same path the Desktop app uses), so we
+/// fall back to the snapshot preview when the run is no longer tracked.
+fn read_run_output_for_web(run_id: &str) -> Option<String> {
+    rhm_core::orchestrator::global_runtime()
+        .handle_jobs(
+            &NodePolicy::default(),
+            &json!({
+                "action": "output",
+                "run_id": run_id,
+                "cursor": 0,
+                "max_chars": 32_768,
+            }),
+        )
+        .ok()
+        .and_then(|value| {
+            value
+                .get("output")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+}
+
 async fn web_state(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
     if let Err(resp) = authenticate_web_request(&state, &headers, uri.query()) {
         return resp;
@@ -3165,7 +3188,18 @@ async fn web_state(State(state): State<AppState>, headers: HeaderMap, uri: Uri) 
     let qr_svg = rhm_core::qr::render_qr_svg(&mcp_endpoint).unwrap_or_default();
     let language = lock_lang(&state.landing_lang).clone();
     let orchestrator = rhm_core::orchestrator::snapshot();
-    let recent_runs = rhm_core::orchestrator::list_runs(20, None);
+    let recent_runs: Vec<Value> = rhm_core::orchestrator::list_runs(20, None)
+        .into_iter()
+        .map(|run| {
+            let full_output =
+                read_run_output_for_web(&run.run_id).unwrap_or_else(|| run.output_preview.clone());
+            let mut value = serde_json::to_value(&run).unwrap_or_else(|_| json!({}));
+            if let Value::Object(ref mut map) = value {
+                map.insert("full_output".to_string(), Value::String(full_output));
+            }
+            value
+        })
+        .collect();
     let recent_logs: Vec<Value> = lock_recent_logs(&state.recent_logs)
         .iter()
         .cloned()

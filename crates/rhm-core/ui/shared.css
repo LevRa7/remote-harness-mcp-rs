@@ -1993,6 +1993,17 @@
     user-select: text;
   }
 
+  .run-prompt.expanded {
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 220px;
+    overflow-y: auto;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border);
+  }
+
   .run-output {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -2008,6 +2019,16 @@
     overflow-y: auto;
     -webkit-user-select: text;
     user-select: text;
+  }
+
+  .run-line-thought {
+    color: var(--text-muted);
+    font-style: italic;
+  }
+
+  .run-line-tool {
+    color: var(--primary);
+    font-weight: 500;
   }
 
   .run-error {

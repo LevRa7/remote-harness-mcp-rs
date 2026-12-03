@@ -1625,6 +1625,21 @@ __SHARED_UI_JS__
     }).join('');
   }
 
+  function formatRunOutputHtml(output) {
+    return String(output == null ? '' : output)
+      .split('\n')
+      .map(line => {
+        if (line.startsWith('[thought]')) {
+          return `<span class="run-line-thought">${escapeHtml(line)}</span>`;
+        }
+        if (line.startsWith('▸ ')) {
+          return `<span class="run-line-tool">${escapeHtml(line)}</span>`;
+        }
+        return escapeHtml(line);
+      })
+      .join('\n');
+  }
+
   function renderRunsList(runs) {
     const listEl = document.getElementById('orchRunsList');
     document.getElementById('orchRunsCountBadge').textContent = String(runs.length);
@@ -1634,10 +1649,10 @@ __SHARED_UI_JS__
 
     const nextRunsSignature =
       runs
-        .map(
-          r =>
-            `${r.run_id}|${r.status}|${r.elapsed_ms || 0}|${r.output_chars || 0}|${(r.full_output || '').length}|${openRuns.has(r.run_id) ? 1 : 0}|${r.error || ''}`
-        )
+        .map(r => {
+          const fullOut = r.full_output || r.output_preview || '';
+          return `${r.run_id}|${r.status}|${r.elapsed_ms || 0}|${r.output_chars || 0}|${fullOut.length}|${fullOut.slice(-64)}|${openRuns.has(r.run_id) ? 1 : 0}|${r.error || ''}`;
+        })
         .join('\n') +
       '|' +
       currentLang;
@@ -1671,9 +1686,9 @@ __SHARED_UI_JS__
             ${isActive ? `<button type="button" class="btn btn-danger btn-sm" onclick="cancelSubagent(${idJson})">${escapeHtml(t('orchCancelRun'))}</button>` : ''}
           </div>
         </div>
-        <div class="run-prompt">${escapeHtml(r.prompt_summary || r.run_id)}</div>
+        <div class="run-prompt${isExpanded ? ' expanded' : ''}">${escapeHtml(isExpanded ? (r.prompt || r.prompt_summary || r.run_id) : (r.prompt_summary || r.run_id))}</div>
         ${r.error ? `<div class="run-error">${escapeHtml(r.error)}</div>` : ''}
-        ${isExpanded ? `<div class="run-output">${escapeHtml(fullOut || t('orchNoOutputYet'))}</div>` : ''}
+        ${isExpanded ? `<div class="run-output">${fullOut ? formatRunOutputHtml(fullOut) : escapeHtml(t('orchNoOutputYet'))}</div>` : ''}
       </div>`;
     }).join('');
   }
