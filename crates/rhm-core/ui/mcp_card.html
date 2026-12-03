@@ -1,0 +1,53 @@
+      <!-- MCP Connection & QR Card -->
+      <div id="mcpCredentialsCard" class="card mcp-card hidden">
+        <div class="card-title-row">
+          <span class="card-title" data-i18n="mcpTitle">MCP Connection &amp; QR</span>
+          <span id="authModeBadge" class="brand-tag">bearer</span>
+        </div>
+
+        <div class="mcp-layout">
+          <div>
+            <div class="field-group" style="margin-top: 0;">
+              <span class="field-label" data-i18n="mcpEndpoint">MCP Endpoint</span>
+              <div class="code-box">
+                <span id="mcpEndpointText" class="code-text">http://127.0.0.1:18096/mcp</span>
+                <div class="code-actions">
+                  <button type="button" class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyEndpoint()">Copy</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label" data-i18n="bearerToken">Bearer Token</span>
+              <div class="code-box">
+                <span id="tokenText" class="code-text">••••••••••••••••</span>
+                <div class="code-actions">
+                  <button type="button" id="btnRevealToken" class="btn btn-outlined btn-sm" onclick="toggleRevealToken()">Reveal</button>
+                  <button type="button" id="btnCopyToken" class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyToken()">Copy</button>
+                  <button type="button" id="btnRegenerateToken" class="btn btn-outlined btn-sm" data-i18n="regenerate" onclick="onRegenerateToken()">Regenerate</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="input-row" style="margin-top: var(--space-field-top); flex-wrap: wrap;">
+              <button type="button" class="btn btn-tonal btn-sm" data-i18n="copyClientJson" onclick="copyClientJson()">Copy Client JSON (Claude / Gemini / Cursor)</button>
+            </div>
+          </div>
+
+          <div class="qr-preview-wrap">
+            <div id="inlineQrBox" class="qr-box qr-blurred" data-i18n-title="qrHoverClickHint" title="Hover to preview · Click to enlarge" onclick="openQrModal()">
+              <div id="inlineQrSvg" class="qr-svg-wrap"></div>
+              <div class="qr-blur-overlay" aria-hidden="true">
+                <span class="qr-blur-pill">
+                  <svg class="qr-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                  <span data-i18n="qrHoverClickHint">Hover to preview · Click to enlarge</span>
+                </span>
+              </div>
+            </div>
+            <div class="qr-actions-row">
+              <span id="inlineQrHint" class="qr-hint" data-i18n="qrHoverClickHint">Hover to preview · Click to enlarge</span>
+              <button type="button" class="qr-expand-btn" data-i18n="qrExpandShort" onclick="openQrModal()">Expand</button>
+            </div>
+          </div>
+        </div>
+      </div>

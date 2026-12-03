@@ -390,7 +390,8 @@
     margin-top: var(--space-grid-gap);
   }
 
-  .stack > .grid-2 {
+  .stack > .grid-2,
+  .stack > .mcp-card {
     margin-top: 0;
   }
 

@@ -7,12 +7,14 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 base64.workspace = true
 globset.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true
 ignore.workspace = true
 image.workspace = true
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

@@ -411,7 +411,7 @@ pub fn render_web_app(ctx: &WebAppPageContext<'_>) -> String {
     };
 
     let two_factor_badge = if ctx.two_factor_enabled { "ON" } else { "OFF" };
-    let two_factor_badge_class = if ctx.two_factor_enabled { "on" } else { "off" };
+    let two_factor_badge_class = if ctx.two_factor_enabled { " online" } else { "" };
 
     // Expand shared UI fragments first, then structural/boolean placeholders,
     // and user-supplied values last so user input can never trigger secondary
@@ -559,26 +559,21 @@ __SHARED_CSS__
   <main class="main">
     <!-- Tab 1: Node -->
     <section id="tab-node" class="stack">
-      <div class="card">
-        <div class="hero-row">
-          <div>
-            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <span id="nodeStatusPill" class="pill online">ONLINE</span>
-              <span id="heroServerName" class="card-title">__SERVER_NAME_HTML__</span>
+      <div class="card-hero">
+        <div class="hero-top">
+          <div class="hero-meta">
+            <div class="hero-title-line">
+              <span id="nodeStatusPill" class="status-pill online">ONLINE</span>
+              <span id="heroServerName" class="node-name">__SERVER_NAME_HTML__</span>
             </div>
-            <div class="card-sub" id="heroBaseUrl">__BASE_URL_HTML__</div>
+            <div class="hero-sub">
+              <span id="heroBaseUrl">__BASE_URL_HTML__</span>
+              <span id="usageChip" class="usage-chip">0 calls today</span>
+              <span id="sessionsChip" class="usage-chip">0 SSE sessions</span>
+            </div>
           </div>
-          <button type="button" id="btnPauseResume" class="btn" onclick="togglePauseResume()" data-i18n="btnPause">Pause</button>
-        </div>
-
-        <div class="hero-metrics">
-          <div class="metric">
-            <div class="metric-label" data-i18n="metricSessions">Active SSE sessions</div>
-            <div class="metric-val" id="metricSessions">0</div>
-          </div>
-          <div class="metric">
-            <div class="metric-label" data-i18n="metricCalls">Tool calls today</div>
-            <div class="metric-val" id="metricCalls">0</div>
+          <div class="hero-actions">
+            <button type="button" id="btnPauseResume" class="btn btn-tonal" onclick="togglePauseResume()" data-i18n="btnPause">Pause</button>
           </div>
         </div>
       </div>
@@ -586,36 +581,31 @@ __SHARED_CSS__
       <div class="grid-2">
         <!-- Access & Security Card -->
         <div class="card">
-          <div class="card-head">
-            <div>
-              <div class="card-title" data-i18n="cardAccessTitle">Access &amp; Security</div>
-              <div class="card-sub" data-i18n="cardAccessSub">Live execution policy for connected MCP clients</div>
-            </div>
+          <div class="card-title-row">
+            <span class="card-title" data-i18n="cardAccessTitle">Access &amp; Security</span>
+            <span class="brand-tag" data-i18n="liveBadge">Live</span>
           </div>
 
-          <div class="control-row">
-            <div>
-              <div class="control-row-title" data-i18n="labelAccessMode">Access mode</div>
-              <div class="control-row-sub" data-i18n="subAccessMode">Restrict tools to read-only or allow writes</div>
-            </div>
-            <div class="seg-group" role="group">
+          <div>
+            <span class="field-label" data-i18n="modeLabel">Mode</span>
+            <div class="segmented" style="margin-top: var(--space-field-gap);">
               <button type="button" id="btnModeRo" class="seg-btn" onclick="setAccessMode('read_only')" data-i18n="modeReadOnly">Read-only</button>
               <button type="button" id="btnModeFull" class="seg-btn active" onclick="setAccessMode('full')" data-i18n="modeFull">Full access</button>
             </div>
           </div>
 
-          <div class="control-row" style="display:block;">
-            <label class="control-row-title" for="wsInput" style="display:block;margin-bottom:6px;" data-i18n="labelWorkspace">Workspace</label>
+          <div class="field-group">
+            <label class="field-label" for="wsInput" data-i18n="workspaceLabel">Home / Workspace</label>
             <div class="input-row">
-              <input id="wsInput" class="input input-mono" type="text" placeholder="/path/to/workspace">
-              <button type="button" class="btn btn-tonal" onclick="setWorkspace()" data-i18n="btnSet">Set</button>
+              <input id="wsInput" class="input input-mono" type="text" placeholder="/path/to/workspace" onkeydown="if(event.key==='Enter') setWorkspace()">
+              <button type="button" class="btn btn-tonal btn-sm" onclick="setWorkspace()" data-i18n="btnSet">Set</button>
             </div>
           </div>
 
-          <div class="control-row">
+          <div class="toggle-row">
             <div>
-              <div class="control-row-title" data-i18n="labelRemoteControl">Remote control</div>
-              <div class="control-row-sub" data-i18n="subRemoteControl">Allow remote clients to change node switches</div>
+              <div class="toggle-title" data-i18n="labelRemoteControl">Remote Control</div>
+              <div class="toggle-sub" data-i18n="subRemoteControl">Allow remote clients to change node switches</div>
             </div>
             <label class="switch">
               <input id="chkRemoteControl" type="checkbox" onchange="toggleRemoteControl(this.checked)">
@@ -626,31 +616,30 @@ __SHARED_CSS__
 
         <!-- 2FA Password Protection Card -->
         <div class="card">
-          <div class="card-head">
-            <div>
-              <div class="card-title" data-i18n="card2faTitle">2FA Password Protection</div>
-              <div class="card-sub" data-i18n="card2faSub">Require a second-factor password in addition to the node token</div>
-            </div>
-            <span id="twoFactorPill" class="pill __TWO_FACTOR_BADGE_CLASS__">__TWO_FACTOR_BADGE__</span>
+          <div class="card-title-row">
+            <span class="card-title" data-i18n="card2faTitle">2FA Password Protection</span>
+            <span id="twoFactorPill" class="brand-tag__TWO_FACTOR_BADGE_CLASS__">__TWO_FACTOR_BADGE__</span>
           </div>
 
           <div id="twoFactorMsg" class="banner hidden"></div>
 
-          <div class="field">
+          <div class="field-group" style="margin-top: 0;">
             <label class="field-label" for="twoFaNewPwd" data-i18n="labelNew2faPwd">New 2FA password</label>
             <input id="twoFaNewPwd" class="input" type="password" autocomplete="new-password" placeholder="••••••••">
           </div>
-          <div class="field">
+          <div class="field-group">
             <label class="field-label" for="twoFaConfirmPwd" data-i18n="labelConfirm2faPwd">Confirm password</label>
             <input id="twoFaConfirmPwd" class="input" type="password" autocomplete="new-password" placeholder="••••••••">
           </div>
 
-          <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button type="button" id="btnSet2fa" class="btn btn-primary" onclick="saveTwoFactor()" data-i18n="btnSet2fa">Set 2FA Password</button>
-            <button type="button" id="btnClear2fa" class="btn btn-danger__CLEAR_2FA_HIDDEN__" onclick="clearTwoFactor()" data-i18n="btnDisable2fa">Disable 2FA</button>
+          <div class="input-row" style="margin-top: var(--space-field-top); flex-wrap: wrap;">
+            <button type="button" id="btnSet2fa" class="btn btn-primary btn-sm" onclick="saveTwoFactor()" data-i18n="btnSet2fa">Set 2FA Password</button>
+            <button type="button" id="btnClear2fa" class="btn btn-danger btn-sm__CLEAR_2FA_HIDDEN__" onclick="clearTwoFactor()" data-i18n="btnDisable2fa">Disable 2FA</button>
           </div>
         </div>
       </div>
+
+__MCP_CARD_HTML__
     </section>
 
     <!-- Tab 2: Orchestrator -->
@@ -760,6 +749,9 @@ __LOGS_HTML__
   </div>
 </div>
 
+<!-- QR Code Modal Dialog -->
+__QR_MODAL_HTML__
+
 <!-- Custom CLI Modal Dialog -->
 __CUSTOM_CLI_MODAL_HTML__
 
@@ -819,6 +811,27 @@ __CUSTOM_CLI_MODAL_HTML__
       metricCalls: "Tool calls today",
       cardAccessTitle: "Access & Security",
       cardAccessSub: "Live execution policy for connected MCP clients",
+      liveBadge: "Live",
+      modeLabel: "Mode",
+      workspaceLabel: "Home / Workspace",
+      mcpTitle: "MCP Connection & QR",
+      authModeBearer: "bearer",
+      authModeNoAuth: "no-auth",
+      mcpEndpoint: "MCP Endpoint",
+      bearerToken: "Bearer Token",
+      tokenDisabled: "Disabled (no-auth)",
+      regenerate: "Regenerate",
+      copyClientJson: "Copy Client JSON (Claude / Gemini / Cursor)",
+      qrExpandShort: "Expand",
+      qrHoverClickHint: "Hover to preview · Click to enlarge",
+      qrModalTitle: "Connect MCP Client",
+      qrModeUrl: "MCP URL",
+      qrModeJson: "Client JSON",
+      labelMcpEndpoint: "MCP Endpoint",
+      labelBearerToken: "Bearer Token",
+      labelClientJson: "Client Config JSON",
+      labelMcpUrl: "MCP URL",
+      labelClientJsonShort: "Client JSON",
       card2faTitle: "2FA Password Protection",
       card2faSub: "Require a second-factor password in addition to the node token",
       labelNew2faPwd: "New 2FA password",
@@ -987,6 +1000,27 @@ __CUSTOM_CLI_MODAL_HTML__
       metricCalls: "Вызовов инструментов сегодня",
       cardAccessTitle: "Доступ и безопасность",
       cardAccessSub: "Текущие политики выполнения для подключённых MCP-клиентов",
+      liveBadge: "На лету",
+      modeLabel: "Режим",
+      workspaceLabel: "Рабочая папка",
+      mcpTitle: "Подключение MCP и QR",
+      authModeBearer: "токен",
+      authModeNoAuth: "без токена",
+      mcpEndpoint: "MCP-эндпоинт",
+      bearerToken: "Токен доступа",
+      tokenDisabled: "Отключён (без авторизации)",
+      regenerate: "Обновить",
+      copyClientJson: "Копировать JSON клиента (Claude / Gemini / Cursor)",
+      qrExpandShort: "Увеличить",
+      qrHoverClickHint: "Наведите — показать · Клик — увеличить",
+      qrModalTitle: "Подключение MCP-клиента",
+      qrModeUrl: "MCP URL",
+      qrModeJson: "JSON клиента",
+      labelMcpEndpoint: "MCP-эндпоинт",
+      labelBearerToken: "Токен доступа",
+      labelClientJson: "JSON-конфиг клиента",
+      labelMcpUrl: "MCP URL",
+      labelClientJsonShort: "JSON клиента",
       card2faTitle: "Защита паролем 2FA",
       card2faSub: "Запрашивать второй фактор (пароль) в дополнение к токену узла",
       labelNew2faPwd: "Новый пароль 2FA",
@@ -1145,6 +1179,9 @@ __CUSTOM_CLI_MODAL_HTML__
     activeSseSessions: 0,
     toolCallsToday: 0,
     token: "",
+    mcpEndpoint: "",
+    clientConfigJson: "",
+    qrSvg: "",
     orchestrator: { enabled: false, max_parallel_runs: 4, cli_harnesses: [], api_endpoints: [] },
     recentRuns: [],
     recentLogs: []
@@ -1193,6 +1230,20 @@ __CUSTOM_CLI_MODAL_HTML__
       return n + " " + ruPlural(n, "событие", "события", "событий");
     }
     return n + (n === 1 ? " event" : " events");
+  }
+
+  function formatCallsToday(n) {
+    if (currentLang === "ru") {
+      return n + " " + ruPlural(n, "вызов сегодня", "вызова сегодня", "вызовов сегодня");
+    }
+    return n + (n === 1 ? " call today" : " calls today");
+  }
+
+  function formatSseSessions(n) {
+    if (currentLang === "ru") {
+      return n + " " + ruPlural(n, "SSE-сессия", "SSE-сессии", "SSE-сессий");
+    }
+    return n + (n === 1 ? " SSE session" : " SSE sessions");
   }
 
   function formatRunningCount(n) {
@@ -1270,6 +1321,10 @@ __CUSTOM_CLI_MODAL_HTML__
         el.textContent = t(key);
       }
     });
+    document.querySelectorAll("[data-i18n-title]").forEach(function (el) {
+      const key = el.getAttribute("data-i18n-title");
+      if (key) el.setAttribute("title", t(key));
+    });
     const renderSteps = function (id, items) {
       const ol = document.getElementById(id);
       if (!ol) return;
@@ -1325,6 +1380,7 @@ __CUSTOM_CLI_MODAL_HTML__
       }
     } else {
       stopPolling();
+      closeQrModal();
       renderLoginGate();
     }
   }
@@ -2166,7 +2222,11 @@ __CUSTOM_CLI_MODAL_HTML__
       activeSseSessions: appState.activeSseSessions,
       toolCallsToday: appState.toolCallsToday,
       twoFactorEnabled: appState.twoFactorEnabled,
-      noAuth: appState.noAuth
+      noAuth: appState.noAuth,
+      token: appState.token,
+      mcpEndpoint: appState.mcpEndpoint,
+      clientConfigJson: appState.clientConfigJson,
+      qrSvg: appState.qrSvg
     });
     if (nextSig === sigNode) return;
     sigNode = nextSig;
@@ -2180,14 +2240,16 @@ __CUSTOM_CLI_MODAL_HTML__
     dot.className = "status-dot " + (appState.paused ? "paused" : "online");
 
     const pill = document.getElementById("nodeStatusPill");
-    pill.className = "pill " + (appState.paused ? "paused" : "online");
+    pill.className = "status-pill " + (appState.paused ? "paused" : "online");
     pill.textContent = appState.paused ? t("statusPaused") : t("statusOnline");
 
     const pauseBtn = document.getElementById("btnPauseResume");
     pauseBtn.textContent = appState.paused ? t("btnResume") : t("btnPause");
 
-    document.getElementById("metricSessions").textContent = String(appState.activeSseSessions);
-    document.getElementById("metricCalls").textContent = String(appState.toolCallsToday);
+    const usageChip = document.getElementById("usageChip");
+    if (usageChip) usageChip.textContent = formatCallsToday(appState.toolCallsToday);
+    const sessionsChip = document.getElementById("sessionsChip");
+    if (sessionsChip) sessionsChip.textContent = formatSseSessions(appState.activeSseSessions);
 
     document.getElementById("btnModeRo").classList.toggle("active", appState.readOnly);
     document.getElementById("btnModeFull").classList.toggle("active", !appState.readOnly);
@@ -2200,10 +2262,22 @@ __CUSTOM_CLI_MODAL_HTML__
     if (chkRc) chkRc.checked = Boolean(appState.remoteControl);
 
     const tfPill = document.getElementById("twoFactorPill");
-    tfPill.className = "pill " + (appState.twoFactorEnabled ? "on" : "off");
+    tfPill.className = "brand-tag" + (appState.twoFactorEnabled ? " online" : "");
     tfPill.textContent = appState.twoFactorEnabled ? "ON" : "OFF";
     document.getElementById("btnSet2fa").textContent = appState.twoFactorEnabled ? t("btnUpdate2fa") : t("btnSet2fa");
     document.getElementById("btnClear2fa").classList.toggle("hidden", !appState.twoFactorEnabled);
+
+    renderMcpCredentials({
+      visible: Boolean(appState.authenticated),
+      noAuth: Boolean(appState.noAuth),
+      authMode: appState.noAuth ? "no-auth" : "bearer",
+      mcpEndpoint: appState.mcpEndpoint,
+      token: appState.noAuth ? "" : appState.token,
+      clientConfigJson: appState.clientConfigJson,
+      qrUrlSvg: appState.qrSvg,
+      qrJsonSvg: "",
+      canRegenerate: false
+    });
 
     updateConnectModalContent();
   }
@@ -2602,6 +2676,8 @@ __CUSTOM_CLI_MODAL_HTML__
     }
   }
 
+__SHARED_UI_JS__
+
   function formatLogTimestamp(entry) {
     if (entry.timestamp) return String(entry.timestamp);
     if (entry.ts_ms) {
@@ -2923,10 +2999,18 @@ __CUSTOM_CLI_MODAL_HTML__
       appState.workspace = data.workspace || "";
       if (data.remote_control !== undefined) appState.remoteControl = Boolean(data.remote_control);
       appState.activeSseSessions = Number(data.active_sse_sessions || 0);
-      appState.toolCallsToday = Number(data.tool_calls_today != null ? data.tool_calls_today : (data.usage_today || 0));
+      appState.toolCallsToday = Number(
+        data.tool_calls_today != null
+          ? data.tool_calls_today
+          : (data.tool_calls != null ? data.tool_calls : (data.usage_today || 0))
+      );
       if (data.two_factor_enabled !== undefined) appState.twoFactorEnabled = Boolean(data.two_factor_enabled);
       if (data.no_auth !== undefined) appState.noAuth = Boolean(data.no_auth);
       if (typeof data.token === "string") appState.token = data.token;
+      else if (data.token === null) appState.token = "";
+      if (typeof data.mcp_endpoint === "string") appState.mcpEndpoint = data.mcp_endpoint;
+      if (typeof data.client_config_json === "string") appState.clientConfigJson = data.client_config_json;
+      if (typeof data.qr_svg === "string") appState.qrSvg = data.qr_svg;
       if (data.orchestrator) appState.orchestrator = data.orchestrator;
       if (Array.isArray(data.recent_runs)) appState.recentRuns = data.recent_runs;
       else if (Array.isArray(data.orchestrator_runs)) appState.recentRuns = data.orchestrator_runs;
@@ -2953,6 +3037,7 @@ __CUSTOM_CLI_MODAL_HTML__
 
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") {
+      closeQrModal();
       closeConnectModal();
       closeCustomCliModal();
     }
@@ -3194,12 +3279,21 @@ mod tests {
             "__ORCHESTRATOR_HTML__",
             "__CUSTOM_CLI_MODAL_HTML__",
             "__LOGS_HTML__",
+            "__MCP_CARD_HTML__",
+            "__QR_MODAL_HTML__",
+            "__SHARED_UI_JS__",
         ] {
             assert!(
                 !html.contains(placeholder),
                 "leftover shared placeholder {placeholder}"
             );
         }
+        assert!(html.contains("id=\"usageChip\""));
+        assert!(html.contains("id=\"sessionsChip\""));
+        assert!(html.contains("id=\"mcpCredentialsCard\""));
+        assert!(html.contains("id=\"btnRegenerateToken\""));
+        assert!(html.contains("id=\"qrModal\""));
+        assert!(html.contains("function renderMcpCredentials"));
         for handler in [
             "onOrchEnabledChange",
             "onScanHarnesses",

@@ -11,6 +11,7 @@ pub mod node_tools;
 pub mod orchestrator;
 pub mod policy;
 pub mod protocol;
+pub mod qr;
 pub mod shares;
 pub mod shell_tools;
 pub mod termux_api;

@@ -238,58 +238,7 @@ __SHARED_CSS__
       </div>
 
       <!-- 4. MCP Connection & QR Card (hidden until credentials_ready === true) -->
-      <div id="mcpCredentialsCard" class="card mcp-card hidden">
-        <div class="card-title-row">
-          <span class="card-title" data-i18n="mcpTitle">MCP Connection &amp; QR</span>
-          <span id="authModeBadge" class="brand-tag">bearer</span>
-        </div>
-
-        <div class="mcp-layout">
-          <div>
-            <div class="field-group" style="margin-top: 0;">
-              <span class="field-label" data-i18n="mcpEndpoint">MCP Endpoint</span>
-              <div class="code-box">
-                <span id="mcpEndpointText" class="code-text">http://127.0.0.1:18096/mcp</span>
-                <div class="code-actions">
-                  <button class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyEndpoint()">Copy</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="field-group">
-              <span class="field-label" data-i18n="bearerToken">Bearer Token</span>
-              <div class="code-box">
-                <span id="tokenText" class="code-text">••••••••••••••••</span>
-                <div class="code-actions">
-                  <button id="btnRevealToken" class="btn btn-outlined btn-sm" onclick="toggleRevealToken()">Reveal</button>
-                  <button id="btnCopyToken" class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyToken()">Copy</button>
-                  <button class="btn btn-outlined btn-sm" data-i18n="regenerate" onclick="send({cmd:'regenerate_token'})">Regenerate</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="input-row" style="margin-top: var(--space-field-top); flex-wrap: wrap;">
-              <button class="btn btn-tonal btn-sm" data-i18n="copyClientJson" onclick="copyClientJson()">Copy Client JSON (Claude / Gemini / Cursor)</button>
-            </div>
-          </div>
-
-          <div class="qr-preview-wrap">
-            <div id="inlineQrBox" class="qr-box qr-blurred" data-i18n-title="qrHoverClickHint" title="Hover to preview · Click to enlarge" onclick="openQrModal()">
-              <div id="inlineQrSvg" class="qr-svg-wrap"></div>
-              <div class="qr-blur-overlay" aria-hidden="true">
-                <span class="qr-blur-pill">
-                  <svg class="qr-eye-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
-                  <span data-i18n="qrHoverClickHint">Hover to preview · Click to enlarge</span>
-                </span>
-              </div>
-            </div>
-            <div class="qr-actions-row">
-              <span id="inlineQrHint" class="qr-hint" data-i18n="qrHoverClickHint">Hover to preview · Click to enlarge</span>
-              <button type="button" class="qr-expand-btn" data-i18n="qrExpandShort" onclick="openQrModal()">Expand</button>
-            </div>
-          </div>
-        </div>
-      </div>
+__MCP_CARD_HTML__
     </section>
 
     <!-- Orchestrator View -->
@@ -304,24 +253,7 @@ __LOGS_HTML__
   </main>
 </div>
 
-<!-- QR Code Modal Dialog -->
-<div id="qrModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeQrModal()">
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
-    <div id="qrModalTitle" class="modal-title" data-i18n="qrModalTitle">Connect MCP Client</div>
-    <div class="segmented">
-      <button id="qrModeUrl" class="seg-btn active" data-i18n="qrModeUrl" onclick="setQrMode('url')">MCP URL</button>
-      <button id="qrModeJson" class="seg-btn" data-i18n="qrModeJson" onclick="setQrMode('json')">Client JSON</button>
-    </div>
-    <div id="modalQrBox" class="modal-qr">
-      <div id="modalQrSvg" class="qr-svg-wrap"></div>
-    </div>
-    <div id="modalPayload" class="modal-payload"></div>
-    <div class="modal-actions">
-      <button class="btn btn-tonal btn-sm" data-i18n="copy" onclick="copyModalPayload()">Copy</button>
-      <button class="btn btn-outlined btn-sm" data-i18n="close" onclick="closeQrModal()">Close</button>
-    </div>
-  </div>
-</div>
+__QR_MODAL_HTML__
 
 <!-- Custom CLI Modal Dialog -->
 __CUSTOM_CLI_MODAL_HTML__
@@ -685,10 +617,6 @@ __CUSTOM_CLI_MODAL_HTML__
   let state = null;
   let currentLang = 'en';
   let lastAppliedLanguage = null;
-  let lastInlineQrSvg = null;
-  let lastModalQrSvg = null;
-  let revealToken = false;
-  let qrMode = 'url';
   let toastTimer = null;
   let lastOrchToastSeq = 0;
 
@@ -863,11 +791,6 @@ __CUSTOM_CLI_MODAL_HTML__
     if (port > 0 && port <= 65535) send({ cmd: 'set_port', port });
   }
 
-  function toggleRevealToken() {
-    revealToken = !revealToken;
-    renderToken();
-  }
-
   function copyWithFeedback(label, text) {
     if (!text) return;
     send({ cmd: 'copy_text', label, text });
@@ -877,21 +800,6 @@ __CUSTOM_CLI_MODAL_HTML__
   function copyActiveBaseUrl() {
     if (!state || !state.credentials_ready) return;
     copyWithFeedback(t('labelUrl'), state.public_url || state.local_url);
-  }
-
-  function copyEndpoint() {
-    if (!state) return;
-    copyWithFeedback(t('labelMcpEndpoint'), state.mcp_endpoint);
-  }
-
-  function copyToken() {
-    if (!state || !state.token) return;
-    copyWithFeedback(t('labelBearerToken'), state.token);
-  }
-
-  function copyClientJson() {
-    if (!state) return;
-    copyWithFeedback(t('labelClientJson'), state.client_config_json);
   }
 
   function copyAllLogs() {
@@ -987,64 +895,7 @@ __CUSTOM_CLI_MODAL_HTML__
     }
   }
 
-  function openQrModal() {
-    document.getElementById('qrModal').classList.remove('hidden');
-    renderQrModal();
-  }
-
-  function closeQrModal() {
-    document.getElementById('qrModal').classList.add('hidden');
-  }
-
-  function setQrMode(mode) {
-    qrMode = mode;
-    document.getElementById('qrModeUrl').classList.toggle('active', mode === 'url');
-    document.getElementById('qrModeJson').classList.toggle('active', mode === 'json');
-    renderQrModal();
-  }
-
-  function copyModalPayload() {
-    if (!state) return;
-    if (qrMode === 'url') {
-      copyWithFeedback(t('labelMcpUrl'), state.mcp_endpoint);
-    } else {
-      copyWithFeedback(t('labelClientJsonShort'), state.client_config_json);
-    }
-  }
-
-  function renderQrModal() {
-    if (!state) return;
-    const svgBox = document.getElementById('modalQrSvg');
-    const payloadBox = document.getElementById('modalPayload');
-    const nextModalSvg = qrMode === 'url' ? (state.qr_url_svg || '') : (state.qr_json_svg || '');
-    if (nextModalSvg !== lastModalQrSvg) {
-      lastModalQrSvg = nextModalSvg;
-      svgBox.innerHTML = nextModalSvg;
-    }
-    if (qrMode === 'url') {
-      payloadBox.textContent = state.mcp_endpoint || '';
-    } else {
-      payloadBox.textContent = state.client_config_json || '';
-    }
-  }
-
-  function renderToken() {
-    if (!state) return;
-    const tokenEl = document.getElementById('tokenText');
-    const revealBtn = document.getElementById('btnRevealToken');
-    const copyBtn = document.getElementById('btnCopyToken');
-    if (!state.token) {
-      tokenEl.textContent = t('tokenDisabled');
-      revealBtn.textContent = t('reveal');
-      revealBtn.disabled = true;
-      copyBtn.disabled = true;
-    } else {
-      revealBtn.disabled = false;
-      copyBtn.disabled = false;
-      tokenEl.textContent = revealToken ? state.token : '•'.repeat(28);
-      revealBtn.textContent = revealToken ? t('hide') : t('reveal');
-    }
-  }
+__SHARED_UI_JS__
 
   function escapeHtml(str) {
     return String(str == null ? '' : str)
@@ -2147,25 +1998,7 @@ __CUSTOM_CLI_MODAL_HTML__
     document.getElementById('chkRemoteControl').checked = !!next.remote_control;
 
     // MCP & QR Card — strictly gated on credentials_ready
-    const mcpCard = document.getElementById('mcpCredentialsCard');
-    mcpCard.classList.toggle('hidden', !credsReady);
-    if (!credsReady || next.status === 'stopped') {
-      closeQrModal();
-    } else {
-      document.getElementById('authModeBadge').textContent =
-        next.auth_mode === 'no-auth' ? t('authModeNoAuth') : t('authModeBearer');
-      document.getElementById('mcpEndpointText').textContent = next.mcp_endpoint || '';
-      renderToken();
-
-      const nextInlineQrSvg = next.qr_url_svg || '';
-      if (nextInlineQrSvg !== lastInlineQrSvg) {
-        lastInlineQrSvg = nextInlineQrSvg;
-        document.getElementById('inlineQrSvg').innerHTML = nextInlineQrSvg;
-      }
-      if (!document.getElementById('qrModal').classList.contains('hidden')) {
-        renderQrModal();
-      }
-    }
+    renderMcpCredentials(next);
 
     // Logs
     const logs = next.logs || [];

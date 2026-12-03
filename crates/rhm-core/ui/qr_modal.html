@@ -1,0 +1,18 @@
+<!-- QR Code Modal Dialog -->
+<div id="qrModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeQrModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="qrModalTitle" onclick="event.stopPropagation()">
+    <div id="qrModalTitle" class="modal-title" data-i18n="qrModalTitle">Connect MCP Client</div>
+    <div id="qrModeSwitch" class="segmented">
+      <button type="button" id="qrModeUrl" class="seg-btn active" data-i18n="qrModeUrl" onclick="setQrMode('url')">MCP URL</button>
+      <button type="button" id="qrModeJson" class="seg-btn" data-i18n="qrModeJson" onclick="setQrMode('json')">Client JSON</button>
+    </div>
+    <div id="modalQrBox" class="modal-qr">
+      <div id="modalQrSvg" class="qr-svg-wrap"></div>
+    </div>
+    <div id="modalPayload" class="modal-payload"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-tonal btn-sm" data-i18n="copy" onclick="copyModalPayload()">Copy</button>
+      <button type="button" class="btn btn-outlined btn-sm" data-i18n="close" onclick="closeQrModal()">Close</button>
+    </div>
+  </div>
+</div>

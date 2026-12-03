@@ -928,6 +928,9 @@ mod tests {
             "__ORCHESTRATOR_HTML__",
             "__CUSTOM_CLI_MODAL_HTML__",
             "__LOGS_HTML__",
+            "__MCP_CARD_HTML__",
+            "__QR_MODAL_HTML__",
+            "__SHARED_UI_JS__",
         ] {
             assert!(
                 !html.contains(placeholder),
@@ -935,8 +938,12 @@ mod tests {
             );
         }
         assert!(html.contains("--primary: #80CBC4;"));
+        assert!(html.contains("id=\"mcpCredentialsCard\""));
+        assert!(html.contains("id=\"btnRegenerateToken\""));
+        assert!(html.contains("id=\"qrModal\""));
         assert!(html.contains("id=\"orchHarnessesList\""));
         assert!(html.contains("id=\"customCliModal\""));
         assert!(html.contains("id=\"logsList\""));
+        assert!(html.contains("function renderMcpCredentials"));
     }
 }

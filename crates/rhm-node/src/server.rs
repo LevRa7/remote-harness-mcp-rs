@@ -3158,6 +3158,11 @@ async fn web_state(State(state): State<AppState>, headers: HeaderMap, uri: Uri) 
     let tool_calls = state.tool_calls.load(Ordering::Relaxed);
     let public_url = public_base_from_headers(&headers, state.bound_port.load(Ordering::Relaxed));
     let mcp_url = format!("{public_url}/mcp");
+    let effective_token = state.token.as_deref().filter(|_| !state.no_auth);
+    let mcp_endpoint = rhm_core::qr::build_mcp_endpoint_url(&public_url, effective_token);
+    let client_config_json =
+        rhm_core::qr::build_client_config_json(&server_name, &mcp_url, effective_token);
+    let qr_svg = rhm_core::qr::render_qr_svg(&mcp_endpoint).unwrap_or_default();
     let language = lock_lang(&state.landing_lang).clone();
     let orchestrator = rhm_core::orchestrator::snapshot();
     let recent_runs = rhm_core::orchestrator::list_runs(20, None);
@@ -3183,6 +3188,9 @@ async fn web_state(State(state): State<AppState>, headers: HeaderMap, uri: Uri) 
             "tool_calls": tool_calls,
             "public_url": public_url,
             "mcp_url": mcp_url,
+            "mcp_endpoint": mcp_endpoint,
+            "client_config_json": client_config_json,
+            "qr_svg": qr_svg,
             "token": state.token.as_deref(),
             "language": language,
             "orchestrator": orchestrator,
@@ -4798,5 +4806,47 @@ mod tests {
 
         handle.shutdown().await.expect("shutdown fallback node");
         drop(busy_listener);
+    }
+
+    #[tokio::test]
+    async fn web_state_includes_mcp_endpoint_client_config_and_qr_svg() {
+        let policy = NodePolicy {
+            server_name: "workstation".to_string(),
+            ..Default::default()
+        };
+        let state = AppState::new(policy, Some("tok-123".to_string()), false);
+        state.bound_port.store(18096, Ordering::Relaxed);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("work.ts.net"));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-123"),
+        );
+
+        let resp = web_state(State(state), headers, Uri::from_static("/api/web/state")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
+            .await
+            .expect("read body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(body["mcp_endpoint"], "https://work.ts.net/mcp?token=tok-123");
+        let cfg: Value = serde_json::from_str(
+            body["client_config_json"]
+                .as_str()
+                .expect("client_config_json string"),
+        )
+        .expect("valid client config json");
+        assert_eq!(
+            cfg["mcpServers"]["workstation"]["url"],
+            "https://work.ts.net/mcp"
+        );
+        assert_eq!(
+            cfg["mcpServers"]["workstation"]["headers"]["Authorization"],
+            "Bearer tok-123"
+        );
+        let svg = body["qr_svg"].as_str().expect("qr_svg string");
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.ends_with("</svg>"));
     }
 }
