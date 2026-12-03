@@ -85,6 +85,20 @@ const ANDROID_SKIP_MOUNT_PREFIXES: &[&str] = &[
 /// (e.g. WSL2 kernel module squashfs and snap loop mounts).
 const LINUX_SKIP_MOUNT_PREFIXES: &[&str] = &["/lib/modules", "/usr/lib/modules", "/snap"];
 
+/// System mount prefixes filtered out of `win_places` drives on macOS.
+const MACOS_SKIP_MOUNT_PREFIXES: &[&str] = &[
+    "/System/Volumes/VM",
+    "/System/Volumes/Preboot",
+    "/System/Volumes/Update",
+    "/System/Volumes/xarts",
+    "/System/Volumes/iSCPreboot",
+    "/System/Volumes/Hardware",
+    "/System/Volumes/Recovery",
+    "/System/Volumes/FieldService",
+    "/System/Volumes/BaseSystem",
+    "/dev",
+];
+
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 // MS-SHLLINK constants.
@@ -453,6 +467,13 @@ fn is_linux_system_mount(mount: &Path) -> bool {
     has_mount_prefix(mount, LINUX_SKIP_MOUNT_PREFIXES)
 }
 
+/// Returns true for noisy macOS APFS/device system mounts that should be
+/// hidden from `win_places` drives while keeping `/`, `/System/Volumes/Data`,
+/// and `/Volumes/*`.
+fn is_macos_system_mount(mount: &Path) -> bool {
+    has_mount_prefix(mount, MACOS_SKIP_MOUNT_PREFIXES)
+}
+
 fn drives_overview(top_level_limit: usize) -> Vec<Value> {
     let disks = Disks::new_with_refreshed_list();
     let mut snapshots = Vec::new();
@@ -464,6 +485,9 @@ fn drives_overview(top_level_limit: usize) -> Vec<Value> {
             continue;
         }
         if cfg!(target_os = "linux") && is_linux_system_mount(&root) {
+            continue;
+        }
+        if cfg!(target_os = "macos") && is_macos_system_mount(&root) {
             continue;
         }
         if !seen.insert(display_root(&root).to_ascii_lowercase()) {
@@ -595,10 +619,184 @@ fn top_level_dirs(root: &Path, limit: usize) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 fn recent_files(limit: usize, only_existing: bool) -> Vec<Value> {
+    if cfg!(target_os = "macos") {
+        return macos_recent_files(limit, only_existing);
+    }
     let Some(directory) = recent_directory() else {
         return Vec::new();
     };
     recent_files_from_dir(&directory, limit, only_existing)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_recent_files(limit: usize, only_existing: bool) -> Vec<Value> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Some(stdout) = run_mdfind_recent(std::time::Duration::from_millis(2_500)) else {
+        return Vec::new();
+    };
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    parse_macos_recent_files(&stdout, limit, only_existing, home.as_deref())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_recent_files(_limit: usize, _only_existing: bool) -> Vec<Value> {
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
+fn run_mdfind_recent(timeout: std::time::Duration) -> Option<String> {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/usr/bin/mdfind")
+        .arg("kMDItemLastUsedDate >= $time.today(-14)")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                if !status.success() {
+                    return None;
+                }
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
+
+/// Returns true when a macOS Spotlight path is hidden or inside an internal
+/// system/user `Library` directory.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_macos_internal_recent_path(path: &Path, home: Option<&Path>) -> bool {
+    if path.as_os_str().is_empty() {
+        return true;
+    }
+    if path.components().any(|component| match component {
+        std::path::Component::Normal(part) => part.to_string_lossy().starts_with('.'),
+        _ => false,
+    }) {
+        return true;
+    }
+    if path.starts_with("/Library") || path.starts_with("/System") {
+        return true;
+    }
+    if let Some(home) = home {
+        if path.starts_with(home.join("Library")) {
+            return true;
+        }
+    }
+    let mut comps = path.components();
+    if let (
+        Some(std::path::Component::RootDir),
+        Some(std::path::Component::Normal(users)),
+        Some(std::path::Component::Normal(_user)),
+        Some(std::path::Component::Normal(lib)),
+    ) = (comps.next(), comps.next(), comps.next(), comps.next())
+    {
+        if users == "Users" && lib == "Library" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parse newline-delimited `/usr/bin/mdfind` paths into `win_places` recent-file
+/// entries, filtering hidden and `Library` internal files.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_recent_files(
+    output: &str,
+    limit: usize,
+    only_existing: bool,
+    home: Option<&Path>,
+) -> Vec<Value> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let scan_cap = limit.saturating_mul(20).max(200);
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<(SystemTime, PathBuf, bool, bool)> = Vec::new();
+
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if is_macos_internal_recent_path(&path, home) {
+            continue;
+        }
+        if !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        let exists = path.exists();
+        if only_existing && !exists {
+            continue;
+        }
+        let is_dir = exists && path.is_dir();
+        let modified = fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(UNIX_EPOCH);
+        candidates.push((modified, path, exists, is_dir));
+        if candidates.len() >= scan_cap {
+            break;
+        }
+    }
+
+    candidates.sort_by_key(|left| std::cmp::Reverse(left.0));
+    candidates.truncate(limit);
+
+    candidates
+        .into_iter()
+        .map(|(modified, path, exists, is_dir)| {
+            let target = path_to_string(&path);
+            let name = path
+                .file_name()
+                .filter(|name| !name.is_empty())
+                .map_or_else(
+                    || target.clone(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+            json!({
+                "name": name,
+                "target": target,
+                "exists": exists,
+                "is_dir": is_dir,
+                "mtime": round_seconds(modified),
+            })
+        })
+        .collect()
 }
 
 fn recent_directory() -> Option<PathBuf> {
@@ -1343,5 +1541,98 @@ mod tests {
                 "expected {kept} to be kept"
             );
         }
+    }
+
+    #[test]
+    fn filters_macos_system_mounts_while_keeping_root_data_and_volumes() {
+        for skipped in [
+            "/System/Volumes/VM",
+            "/System/Volumes/Preboot",
+            "/System/Volumes/Update",
+            "/System/Volumes/Update/SFR/mnt1",
+            "/System/Volumes/xarts",
+            "/System/Volumes/iSCPreboot",
+            "/System/Volumes/Hardware",
+            "/System/Volumes/Recovery",
+            "/System/Volumes/FieldService",
+            "/System/Volumes/BaseSystem",
+            "/dev",
+            "/dev/fd",
+        ] {
+            assert!(
+                is_macos_system_mount(Path::new(skipped)),
+                "expected {skipped} to be filtered out"
+            );
+        }
+
+        for kept in [
+            "/",
+            "/System/Volumes/Data",
+            "/Volumes/Macintosh HD",
+            "/Volumes/External",
+            "/System/Volumes/DataCustom",
+        ] {
+            assert!(
+                !is_macos_system_mount(Path::new(kept)),
+                "expected {kept} to be kept"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_recent_files_filters_hidden_library_missing_and_limits() {
+        let dir = TestDir::new("macos-recent");
+        let home = dir.path.join("home");
+        let docs = home.join("Documents");
+        let user_lib = home.join("Library").join("Caches");
+        let hidden_dir = home.join(".config");
+        fs::create_dir_all(&docs).expect("create docs");
+        fs::create_dir_all(&user_lib).expect("create user library");
+        fs::create_dir_all(&hidden_dir).expect("create hidden dir");
+
+        let report = docs.join("report.pdf");
+        let notes = docs.join("notes.md");
+        let missing = docs.join("deleted.txt");
+        let hidden_file = docs.join(".DS_Store");
+        let config_file = hidden_dir.join("app.toml");
+        let cached_file = user_lib.join("index.db");
+
+        fs::write(&report, b"pdf").expect("write report");
+        fs::write(&notes, b"md").expect("write notes");
+        fs::write(&hidden_file, b"ds").expect("write ds_store");
+        fs::write(&config_file, b"toml").expect("write config");
+        fs::write(&cached_file, b"db").expect("write cache");
+
+        let mdfind_output = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            hidden_file.display(),
+            config_file.display(),
+            cached_file.display(),
+            "/Library/Preferences/com.apple.plist",
+            "/System/Library/CoreServices/Finder.app",
+            report.display(),
+            report.display(),
+            missing.display(),
+        );
+        let mdfind_with_notes = format!("{mdfind_output}{}\n", notes.display());
+
+        let existing = parse_macos_recent_files(&mdfind_with_notes, 20, true, Some(&home));
+        assert_eq!(existing.len(), 2);
+        assert!(existing.iter().any(|e| e["name"] == json!("report.pdf")));
+        assert!(existing.iter().any(|e| e["name"] == json!("notes.md")));
+        assert!(existing.iter().all(|e| e["exists"] == json!(true)));
+
+        let all = parse_macos_recent_files(&mdfind_with_notes, 20, false, Some(&home));
+        assert_eq!(all.len(), 3);
+        assert!(all
+            .iter()
+            .any(|e| e["name"] == json!("deleted.txt") && e["exists"] == json!(false)));
+
+        assert_eq!(
+            parse_macos_recent_files(&mdfind_with_notes, 1, true, Some(&home)).len(),
+            1
+        );
+        assert!(parse_macos_recent_files("", 20, true, Some(&home)).is_empty());
+        assert!(parse_macos_recent_files(&mdfind_with_notes, 0, true, Some(&home)).is_empty());
     }
 }

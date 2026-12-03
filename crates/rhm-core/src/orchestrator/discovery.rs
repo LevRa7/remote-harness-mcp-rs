@@ -1907,6 +1907,35 @@ fn home_dir() -> Option<PathBuf> {
     }
 }
 
+/// Standard macOS user and package-manager binary directories searched when
+/// GUI hosts such as `rhm-desktop` run without an interactive shell `PATH`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn macos_standard_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = home {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".npm-global").join("bin"));
+        dirs.push(home.join(".opencode").join("bin"));
+        dirs.push(home.join(".bun").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+    }
+    dirs
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn find_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        let candidate = dir.join(name);
+        if is_valid_executable_candidate(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 pub(crate) fn find_executable(name: &str, extra_paths: &[PathBuf]) -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -1926,6 +1955,14 @@ pub(crate) fn find_executable(name: &str, extra_paths: &[PathBuf]) -> Option<Pat
         for candidate in extra_paths {
             if is_valid_executable_candidate(candidate) {
                 return Some(candidate.clone());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let home = home_dir();
+            let dirs = macos_standard_bin_dirs(home.as_deref());
+            if let Some(found) = find_executable_in_dirs(name, &dirs) {
+                return Some(found);
             }
         }
         None
@@ -2159,6 +2196,21 @@ fn run_probe_command_capture(
         } else {
             Stdio::null()
         });
+    #[cfg(target_os = "macos")]
+    if !env.iter().any(|(k, _)| *k == "PATH") {
+        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        let home = home_dir();
+        for extra_dir in macos_standard_bin_dirs(home.as_deref()) {
+            if !dirs.contains(&extra_dir) {
+                dirs.push(extra_dir);
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            cmd.env("PATH", joined);
+        }
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -2525,5 +2577,104 @@ plugins:
         assert!(!looks_like_uninstalled_shim_output("codex-cli 0.116.0"));
         assert!(!looks_like_uninstalled_shim_output("1.0.51 (Claude Code)"));
         assert!(!looks_like_uninstalled_shim_output(""));
+    }
+
+    #[test]
+    fn macos_standard_bin_dirs_include_homebrew_local_and_user_tool_paths() {
+        let home = Path::new("/Users/example");
+        let dirs = macos_standard_bin_dirs(Some(home));
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/Users/example/.local/bin"),
+                PathBuf::from("/Users/example/.npm-global/bin"),
+                PathBuf::from("/Users/example/.opencode/bin"),
+                PathBuf::from("/Users/example/.bun/bin"),
+                PathBuf::from("/Users/example/.cargo/bin"),
+            ]
+        );
+
+        assert_eq!(
+            macos_standard_bin_dirs(None),
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn find_executable_in_dirs_locates_harnesses_and_node_in_fallback_dirs() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let root = std::env::temp_dir().join(format!(
+            "rhm-discovery-macos-bins-{}-{unique}",
+            std::process::id()
+        ));
+        let home = root.join("home");
+        let homebrew = root.join("opt").join("homebrew").join("bin");
+        let local_bin = home.join(".local").join("bin");
+        let npm_global = home.join(".npm-global").join("bin");
+        let opencode_bin = home.join(".opencode").join("bin");
+        let bun_bin = home.join(".bun").join("bin");
+        let cargo_bin = home.join(".cargo").join("bin");
+        for dir in [
+            &homebrew,
+            &local_bin,
+            &npm_global,
+            &opencode_bin,
+            &bun_bin,
+            &cargo_bin,
+        ] {
+            fs::create_dir_all(dir).expect("create bin dir");
+        }
+
+        let targets = [
+            (&local_bin, "agy"),
+            (&opencode_bin, "opencode"),
+            (&npm_global, "codex"),
+            (&homebrew, "claude"),
+            (&bun_bin, "gemini"),
+            (&cargo_bin, "dsh"),
+            (&homebrew, "node"),
+        ];
+        for (dir, bin) in targets {
+            let path = dir.join(bin);
+            fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write stub binary");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(&path).expect("meta").permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(&path, perms).expect("chmod");
+            }
+        }
+
+        let search_dirs = vec![
+            homebrew.clone(),
+            local_bin.clone(),
+            npm_global.clone(),
+            opencode_bin.clone(),
+            bun_bin.clone(),
+            cargo_bin.clone(),
+        ];
+
+        for (expected_dir, bin) in targets {
+            assert_eq!(
+                find_executable_in_dirs(bin, &search_dirs),
+                Some(expected_dir.join(bin)),
+                "failed to find {bin}"
+            );
+        }
+        assert_eq!(
+            find_executable_in_dirs("nonexistent-tool", &search_dirs),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

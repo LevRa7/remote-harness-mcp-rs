@@ -224,7 +224,9 @@ pub fn screen_capture(policy: &NodePolicy, args: &Value) -> Result<Value, String
         let captured = capture_primary_screen();
         #[cfg(target_os = "linux")]
         let captured = capture_primary_screen();
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        let captured = capture_primary_screen();
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let captured: Result<DynamicImage, String> =
             Err("screen capture is not implemented on this platform".to_string());
 
@@ -1439,6 +1441,188 @@ fn channel_from_mask(pixel: u32, mask: u32) -> u8 {
     ((u64::from(value) * 255 + u64::from(max) / 2) / u64::from(max)) as u8
 }
 
+/// Settings path users must enable when macOS blocks screen capture.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_SCREEN_RECORDING_PERMISSION_HINT: &str =
+    "System Settings -> Privacy & Security -> Screen & System Audio Recording";
+
+/// Return `true` when `screencapture` stderr text points to a macOS Screen
+/// Recording permission or display capture denial.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_macos_permission_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not permitted")
+        || lower.contains("permission")
+        || lower.contains("denied")
+        || lower.contains("tcc")
+        || lower.contains("screen recording")
+        || lower.contains("could not create image")
+        || lower.contains("cannot capture")
+}
+
+/// Format an actionable error message for a failed or empty macOS
+/// `/usr/sbin/screencapture` invocation.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn format_macos_screencapture_error(
+    exit_code: Option<i32>,
+    stderr: &str,
+    empty_or_missing_output: bool,
+) -> String {
+    let exit_desc = match exit_code {
+        Some(code) => format!("exit code {code}"),
+        None => "terminated by signal".to_string(),
+    };
+    let trimmed = stderr.trim();
+    let detail_suffix = if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(": {trimmed}")
+    };
+
+    if is_macos_permission_error(trimmed) {
+        format!(
+            "macOS screencapture failed ({exit_desc}){detail_suffix}; grant Screen Recording \
+             permission in {MACOS_SCREEN_RECORDING_PERMISSION_HINT}"
+        )
+    } else if empty_or_missing_output {
+        format!(
+            "macOS screencapture produced an empty or missing image ({exit_desc}){detail_suffix}; \
+             grant Screen Recording permission in {MACOS_SCREEN_RECORDING_PERMISSION_HINT}"
+        )
+    } else {
+        format!(
+            "macOS screencapture failed ({exit_desc}){detail_suffix}; if display capture is \
+             blocked, check Screen Recording permission in {MACOS_SCREEN_RECORDING_PERMISSION_HINT}"
+        )
+    }
+}
+
+/// Format an error message when `/usr/sbin/screencapture` exceeds its timeout.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn format_macos_screencapture_timeout_error(timeout: std::time::Duration) -> String {
+    format!(
+        "macOS screencapture timed out after {}s; check display state and Screen Recording \
+         permission in {MACOS_SCREEN_RECORDING_PERMISSION_HINT}",
+        timeout.as_secs()
+    )
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(target_os = "macos")]
+const MACOS_CAPTURE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+#[cfg(target_os = "macos")]
+static MACOS_CAPTURE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// RAII guard for a temporary screenshot PNG file created during macOS capture.
+#[cfg(target_os = "macos")]
+struct TempCaptureFile(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl TempCaptureFile {
+    /// Allocate a unique temporary `.png` path under [`std::env::temp_dir`].
+    fn new_unique() -> Self {
+        let seq = MACOS_CAPTURE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let path =
+            std::env::temp_dir().join(format!("rhm-cap-{}-{stamp}-{seq}.png", std::process::id()));
+        Self(path)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for TempCaptureFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// macOS screen capture via `/usr/sbin/screencapture -x -t png`, bounded by a
+/// 5-second timeout and decoded into a [`DynamicImage`].
+#[cfg(target_os = "macos")]
+fn capture_primary_screen() -> Result<DynamicImage, String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    let temp_file = TempCaptureFile::new_unique();
+    let mut child = Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-t", "png"])
+        .arg(&temp_file.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to launch /usr/sbin/screencapture: {error}"))?;
+
+    let deadline = Instant::now() + MACOS_CAPTURE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format_macos_screencapture_timeout_error(
+                        MACOS_CAPTURE_TIMEOUT,
+                    ));
+                }
+                std::thread::sleep(MACOS_CAPTURE_POLL_INTERVAL);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "failed waiting for /usr/sbin/screencapture: {error}"
+                ));
+            }
+        }
+    };
+
+    let mut stderr_bytes = Vec::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_end(&mut stderr_bytes);
+    }
+    let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+
+    if !status.success() {
+        let missing_or_empty = fs::metadata(&temp_file.0)
+            .map(|meta| meta.len() == 0)
+            .unwrap_or(true);
+        return Err(format_macos_screencapture_error(
+            status.code(),
+            &stderr_text,
+            missing_or_empty,
+        ));
+    }
+
+    let bytes = fs::read(&temp_file.0).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            format_macos_screencapture_error(status.code(), &stderr_text, true)
+        } else {
+            format!(
+                "failed to read captured screenshot {}: {error}",
+                temp_file.0.display()
+            )
+        }
+    })?;
+
+    if bytes.is_empty() {
+        return Err(format_macos_screencapture_error(
+            status.code(),
+            &stderr_text,
+            true,
+        ));
+    }
+
+    image::load_from_memory(&bytes)
+        .map_err(|error| format!("failed to decode captured PNG from screencapture: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1709,6 +1893,90 @@ mod tests {
         assert_eq!(
             format_x11_get_image_error(Some(9), "BadDrawable"),
             "X11 GetImage failed: BadDrawable"
+        );
+    }
+
+    #[test]
+    fn formats_macos_screencapture_errors_with_permission_guidance() {
+        let perm_msg = format_macos_screencapture_error(
+            Some(1),
+            "could not create image from display\n",
+            true,
+        );
+        assert!(
+            perm_msg.contains("exit code 1"),
+            "missing exit code: {perm_msg}"
+        );
+        assert!(
+            perm_msg.contains("could not create image from display"),
+            "missing stderr detail: {perm_msg}"
+        );
+        assert!(
+            perm_msg.contains(MACOS_SCREEN_RECORDING_PERMISSION_HINT),
+            "missing permission hint: {perm_msg}"
+        );
+
+        let empty_msg = format_macos_screencapture_error(Some(0), "", true);
+        assert!(
+            empty_msg.contains("empty or missing image"),
+            "missing empty/missing notice: {empty_msg}"
+        );
+        assert!(
+            empty_msg.contains(MACOS_SCREEN_RECORDING_PERMISSION_HINT),
+            "missing permission hint: {empty_msg}"
+        );
+
+        let signal_msg = format_macos_screencapture_error(None, "Permission denied", false);
+        assert!(
+            signal_msg.contains("terminated by signal"),
+            "missing signal notice: {signal_msg}"
+        );
+        assert!(
+            signal_msg.contains(MACOS_SCREEN_RECORDING_PERMISSION_HINT),
+            "missing permission hint: {signal_msg}"
+        );
+
+        let generic_msg = format_macos_screencapture_error(Some(2), "", false);
+        assert!(
+            generic_msg.contains("exit code 2"),
+            "missing exit code: {generic_msg}"
+        );
+        assert!(
+            generic_msg.contains(MACOS_SCREEN_RECORDING_PERMISSION_HINT),
+            "missing permission hint: {generic_msg}"
+        );
+
+        let timeout_msg =
+            format_macos_screencapture_timeout_error(std::time::Duration::from_secs(5));
+        assert!(
+            timeout_msg.contains("5s"),
+            "missing timeout seconds: {timeout_msg}"
+        );
+        assert!(
+            timeout_msg.contains(MACOS_SCREEN_RECORDING_PERMISSION_HINT),
+            "missing permission hint: {timeout_msg}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_temp_capture_file_is_unique_and_cleans_up_on_drop() {
+        let first = TempCaptureFile::new_unique();
+        let second = TempCaptureFile::new_unique();
+        assert_ne!(first.0, second.0);
+        assert_eq!(
+            first.0.extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+
+        let tracked_path = first.0.clone();
+        fs::write(&tracked_path, b"temp").expect("write temp capture file");
+        assert!(tracked_path.exists());
+        drop(first);
+        assert!(
+            !tracked_path.exists(),
+            "TempCaptureFile::drop must remove {}",
+            tracked_path.display()
         );
     }
 

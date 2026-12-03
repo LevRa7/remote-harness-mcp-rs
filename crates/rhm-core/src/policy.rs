@@ -73,7 +73,7 @@ impl Default for NodePolicy {
             read_only: false,
             write_roots: Vec::new(),
             allow_shell: true,
-            allow_desktop_input: cfg!(windows),
+            allow_desktop_input: cfg!(any(windows, target_os = "linux", target_os = "macos")),
             server_name: default_server_name(),
         }
     }

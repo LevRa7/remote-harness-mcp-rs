@@ -461,6 +461,7 @@ fn android_device_class() -> &'static str {
 fn desktop_device_class() -> &'static str {
     if (cfg!(target_os = "linux") && linux_battery_present())
         || (cfg!(windows) && windows_battery_present())
+        || (cfg!(target_os = "macos") && macos_battery_present())
     {
         "laptop"
     } else if cfg!(windows) || cfg!(target_os = "macos") || has_desktop_session() {
@@ -635,10 +636,131 @@ fn desktop_battery() -> Value {
         return unavailable("no BAT* device under /sys/class/power_supply", POWER_SUPPLY);
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        macos_battery()
+    }
+
+    #[cfg(not(target_os = "macos"))]
     unavailable(
         "battery telemetry is not provided by sysinfo on this platform",
         std::env::consts::OS,
     )
+}
+
+#[cfg(target_os = "macos")]
+fn macos_battery_present() -> bool {
+    let Some(output) = run_quick_command(
+        "/usr/bin/pmset",
+        &["-g", "batt"],
+        std::time::Duration::from_millis(1_500),
+    ) else {
+        return false;
+    };
+    parse_pmset_batt(&output)
+        .get("available")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_battery_present() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn macos_battery() -> Value {
+    let Some(output) = run_quick_command(
+        "/usr/bin/pmset",
+        &["-g", "batt"],
+        std::time::Duration::from_millis(2_000),
+    ) else {
+        return unavailable("pmset -g batt did not respond", "pmset");
+    };
+    parse_pmset_batt(&output)
+}
+
+/// Parse `/usr/bin/pmset -g batt` output into the `device_info` battery schema.
+#[cfg(any(target_os = "macos", test))]
+fn parse_pmset_batt(output: &str) -> Value {
+    let power_source = output.lines().find_map(|line| {
+        let start = line.find("Now drawing from '")?;
+        let rest = &line[start + "Now drawing from '".len()..];
+        let end = rest.find('\'')?;
+        let source = rest[..end].trim();
+        (!source.is_empty()).then(|| source.to_string())
+    });
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if !line.contains("InternalBattery") {
+            continue;
+        }
+
+        let after_dash = line.trim_start_matches('-').trim_start();
+        let name = after_dash
+            .split(|ch: char| ch.is_whitespace() || ch == '(')
+            .find(|part| !part.is_empty())
+            .unwrap_or("InternalBattery-0")
+            .to_string();
+
+        let stats_part = if let Some((_, rhs)) = line.split_once('\t') {
+            rhs
+        } else if let Some((_, rhs)) = line.split_once(')') {
+            rhs
+        } else {
+            after_dash.strip_prefix(&name).unwrap_or(after_dash)
+        };
+
+        let mut segments = stats_part.split(';').map(str::trim);
+        let percent = segments.next().and_then(|seg| {
+            let digits = seg.strip_suffix('%').unwrap_or(seg).trim();
+            digits
+                .parse::<i64>()
+                .ok()
+                .filter(|value| (0..=100).contains(value))
+        });
+
+        let Some(percent) = percent else {
+            continue;
+        };
+
+        let raw_status = segments.next().unwrap_or("");
+        let status_clean = raw_status
+            .split("present:")
+            .next()
+            .unwrap_or(raw_status)
+            .trim()
+            .to_ascii_lowercase();
+        let status = if status_clean.is_empty() {
+            "unknown".to_string()
+        } else {
+            status_clean
+        };
+
+        let charging = matches!(status.as_str(), "charging" | "finishing charge");
+
+        return json!({
+            "available": true,
+            "source": "pmset",
+            "name": name,
+            "percent": percent,
+            "status": status,
+            "charging": charging,
+            "power_source": power_source,
+        });
+    }
+
+    if let Some(power_source) = power_source {
+        return json!({
+            "available": false,
+            "reason": "no internal battery detected",
+            "source": "pmset",
+            "power_source": power_source,
+        });
+    }
+
+    unavailable("no internal battery detected", "pmset")
 }
 
 fn linux_battery_present() -> bool {
@@ -1381,6 +1503,11 @@ fn desktop_hardware() -> Value {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    if let Some((_, thermal)) = read_macos_thermal() {
+        block["thermal"] = thermal;
+    }
+
     block
 }
 
@@ -1646,6 +1773,182 @@ fn parse_thermal_millidegrees(label: &str, raw: i64) -> Option<f64> {
     Some(round1(celsius))
 }
 
+/// Parse `/usr/bin/pmset -g therm` output into a structured thermal summary.
+///
+/// Returns `None` when the output contains only errors (for example `0xe00002bc`
+/// on Apple Silicon hosts) or no recognizable thermal state.
+#[cfg(any(target_os = "macos", test))]
+fn parse_pmset_therm(output: &str) -> Option<Value> {
+    let mut cpu_speed_limit: Option<i64> = None;
+    let mut scheduler_limit: Option<i64> = None;
+    let mut thermal_level: Option<i64> = None;
+    let mut available_cpus: Option<i64> = None;
+    let mut no_thermal_warning = false;
+    let mut no_performance_warning = false;
+    let mut has_warning_message = false;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("Error:") {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("no thermal warning level") {
+            no_thermal_warning = true;
+            continue;
+        }
+        if lower.contains("no performance warning level") {
+            no_performance_warning = true;
+            continue;
+        }
+        if lower.contains("thermal warning") {
+            has_warning_message = true;
+            continue;
+        }
+
+        if let Some((key, val)) = line.split_once('=') {
+            let key_norm = key.trim().to_ascii_lowercase();
+            let parsed = val
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.parse::<i64>().ok());
+            let Some(num) = parsed else {
+                continue;
+            };
+            match key_norm.as_str() {
+                "cpu_speed_limit" => cpu_speed_limit = Some(num),
+                "scheduler_limit" | "cpu_scheduler_limit" => scheduler_limit = Some(num),
+                "thermal_level" => thermal_level = Some(num),
+                "cpu_available_cpus" => available_cpus = Some(num),
+                _ => {}
+            }
+        }
+    }
+
+    if cpu_speed_limit.is_none()
+        && scheduler_limit.is_none()
+        && thermal_level.is_none()
+        && available_cpus.is_none()
+        && !no_thermal_warning
+        && !no_performance_warning
+        && !has_warning_message
+    {
+        return None;
+    }
+
+    let state = if cpu_speed_limit.is_some_and(|v| v < 100)
+        || scheduler_limit.is_some_and(|v| v < 100)
+        || has_warning_message
+    {
+        "throttled"
+    } else if thermal_level.is_some_and(|v| v > 0) {
+        "elevated"
+    } else {
+        "normal"
+    };
+
+    let mut obj = Map::new();
+    obj.insert("state".to_string(), json!(state));
+    if let Some(v) = cpu_speed_limit {
+        obj.insert("cpu_speed_limit".to_string(), json!(v));
+    }
+    if let Some(v) = scheduler_limit {
+        obj.insert("scheduler_limit".to_string(), json!(v));
+    }
+    if let Some(v) = thermal_level {
+        obj.insert("thermal_level".to_string(), json!(v));
+    }
+    if let Some(v) = available_cpus {
+        obj.insert("available_cpus".to_string(), json!(v));
+    }
+    if no_thermal_warning {
+        obj.insert("thermal_warning".to_string(), json!(false));
+    } else if has_warning_message {
+        obj.insert("thermal_warning".to_string(), json!(true));
+    }
+    if no_performance_warning {
+        obj.insert("performance_warning".to_string(), json!(false));
+    }
+    Some(Value::Object(obj))
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_thermal() -> Option<(&'static str, Value)> {
+    let timeout = std::time::Duration::from_millis(2_000);
+    if let Some(out) = run_quick_command("/usr/bin/pmset", &["-g", "therm"], timeout) {
+        if let Some(parsed) = parse_pmset_therm(&out) {
+            return Some(("pmset -g therm", parsed));
+        }
+    }
+    if let Some(out) = run_quick_command(
+        "/usr/sbin/sysctl",
+        &["-n", "machdep.xcpm.cpu_thermal_level"],
+        timeout,
+    ) {
+        if let Ok(level) = out.trim().parse::<i64>() {
+            let state = if level > 0 { "elevated" } else { "normal" };
+            return Some((
+                "sysctl:machdep.xcpm.cpu_thermal_level",
+                json!({
+                    "state": state,
+                    "cpu_thermal_level": level,
+                }),
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn run_quick_command(program: &str, args: &[&str], timeout: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                if !status.success() {
+                    return None;
+                }
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Storage and media
 // ---------------------------------------------------------------------------
@@ -1854,6 +2157,16 @@ fn collect_sensors(termux: bool, sensor: Option<&str>) -> Value {
                 "thermal": thermal,
             });
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some((source, thermal)) = read_macos_thermal() {
+        return json!({
+            "available": true,
+            "source": source,
+            "sampling": "state",
+            "thermal": thermal,
+        });
     }
 
     unavailable(
@@ -2529,5 +2842,101 @@ mod tests {
 
         let no_battery = windows_battery_from_status(1, 128, 255);
         assert_eq!(no_battery["available"], false);
+    }
+
+    #[test]
+    fn pmset_batt_parses_charging_discharging_charged_and_desktop_absent() {
+        let charging = parse_pmset_batt(
+            "Now drawing from 'AC Power'\n \
+             -InternalBattery-0 (id=1234567)\t87%; charging; 0:42 remaining present: true\n",
+        );
+        assert_eq!(charging["available"], true);
+        assert_eq!(charging["source"], "pmset");
+        assert_eq!(charging["name"], "InternalBattery-0");
+        assert_eq!(charging["percent"], 87);
+        assert_eq!(charging["status"], "charging");
+        assert_eq!(charging["charging"], true);
+        assert_eq!(charging["power_source"], "AC Power");
+
+        let discharging = parse_pmset_batt(
+            "Now drawing from 'Battery Power'\n \
+             -InternalBattery-0 (id=1234567)\t62%; discharging; 4:12 remaining present: true\n",
+        );
+        assert_eq!(discharging["available"], true);
+        assert_eq!(discharging["percent"], 62);
+        assert_eq!(discharging["status"], "discharging");
+        assert_eq!(discharging["charging"], false);
+        assert_eq!(discharging["power_source"], "Battery Power");
+
+        let charged = parse_pmset_batt(
+            "Now drawing from 'AC Power'\n \
+             -InternalBattery-0 (id=1234567)\t100%; charged; 0:00 remaining present: true\n",
+        );
+        assert_eq!(charged["available"], true);
+        assert_eq!(charged["percent"], 100);
+        assert_eq!(charged["status"], "charged");
+        assert_eq!(charged["charging"], false);
+        assert_eq!(charged["power_source"], "AC Power");
+
+        let finishing = parse_pmset_batt(
+            "Now drawing from 'AC Power'\n \
+             -InternalBattery-0 (id=1234567)\t99%; finishing charge; 0:05 remaining present: true\n",
+        );
+        assert_eq!(finishing["available"], true);
+        assert_eq!(finishing["percent"], 99);
+        assert_eq!(finishing["status"], "finishing charge");
+        assert_eq!(finishing["charging"], true);
+        assert_eq!(finishing["power_source"], "AC Power");
+
+        let desktop = parse_pmset_batt("Now drawing from 'AC Power'\n");
+        assert_eq!(desktop["available"], false);
+        assert_eq!(desktop["reason"], "no internal battery detected");
+        assert_eq!(desktop["source"], "pmset");
+        assert_eq!(desktop["power_source"], "AC Power");
+    }
+
+    #[test]
+    fn pmset_therm_parses_normal_throttled_and_error_outputs() {
+        let normal = parse_pmset_therm(
+            "Note: No thermal warning level has been recorded\n\
+             Note: No performance warning level has been recorded\n\
+             CPU_Scheduler_Limit \t= 100\n\
+             CPU_Available_CPUs \t= 8\n\
+             CPU_Speed_Limit \t= 100\n",
+        )
+        .expect("normal thermal state");
+        assert_eq!(normal["state"], "normal");
+        assert_eq!(normal["cpu_speed_limit"], 100);
+        assert_eq!(normal["scheduler_limit"], 100);
+        assert_eq!(normal["available_cpus"], 8);
+        assert_eq!(normal["thermal_warning"], false);
+        assert_eq!(normal["performance_warning"], false);
+
+        let throttled = parse_pmset_therm(
+            "CPU_Speed_Limit = 65\n\
+             Scheduler_Limit = 80\n\
+             Thermal_Level = 2\n",
+        )
+        .expect("throttled thermal state");
+        assert_eq!(throttled["state"], "throttled");
+        assert_eq!(throttled["cpu_speed_limit"], 65);
+        assert_eq!(throttled["scheduler_limit"], 80);
+        assert_eq!(throttled["thermal_level"], 2);
+
+        let note_only = parse_pmset_therm(
+            "Note: No thermal warning level has been recorded\n\
+             Note: No performance warning level has been recorded\n",
+        )
+        .expect("note-only thermal state");
+        assert_eq!(note_only["state"], "normal");
+        assert_eq!(note_only["thermal_warning"], false);
+
+        assert!(parse_pmset_therm(
+            "Error:Failed to get thermal warning level with error code 0xe00002bc\n\
+             Error: Failed to get performance warning level with error code 0xe00002bc\n\
+             Error: No CPU power status with error code 0xe00002bc\n",
+        )
+        .is_none());
+        assert!(parse_pmset_therm("").is_none());
     }
 }
