@@ -809,31 +809,11 @@ fn public_base_from_headers(headers: &HeaderMap, fallback_port: u16) -> String {
     format!("{proto}://{host}")
 }
 
-fn landing_response(
-    state: &AppState,
-    headers: &HeaderMap,
-    params: &HashMap<String, String>,
-) -> Response {
-    let public_base = public_base_from_headers(headers, state.bound_port.load(Ordering::Relaxed));
-    let token = if state.no_auth {
-        ""
-    } else {
-        params.get("token").map(String::as_str).unwrap_or("")
-    };
-    let lang = lock_lang(&state.landing_lang).clone();
-    let html = crate::landing::render_landing(&public_base, token, &lang);
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        html,
-    )
-        .into_response()
-}
-
 fn web_app_response(
     state: &AppState,
     headers: &HeaderMap,
     params: &HashMap<String, String>,
+    auto_open_connect: bool,
 ) -> Response {
     let public_base = public_base_from_headers(headers, state.bound_port.load(Ordering::Relaxed));
     let lang = lock_lang(&state.landing_lang).clone();
@@ -875,6 +855,7 @@ fn web_app_response(
         token_verified,
         two_factor_enabled,
         no_auth: state.no_auth,
+        auto_open_connect,
     };
     let html = crate::landing::render_web_app(&ctx);
 
@@ -902,7 +883,7 @@ async fn root_handler(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if crate::landing::is_browser(&headers) {
-        return web_app_response(&state, &headers, &params);
+        return web_app_response(&state, &headers, &params, false);
     }
     Json(health_payload(&state)).into_response()
 }
@@ -1548,7 +1529,7 @@ async fn sse_messages(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if crate::landing::is_browser(&headers) {
-        return landing_response(&state, &headers, &params);
+        return web_app_response(&state, &headers, &params, true);
     }
     sse_response(&state, "/messages", session_id_from(&headers, &params))
 }
@@ -1566,7 +1547,7 @@ async fn sse_mcp(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if crate::landing::is_browser(&headers) {
-        return landing_response(&state, &headers, &params);
+        return web_app_response(&state, &headers, &params, true);
     }
     if accepts_event_stream(&headers) {
         sse_response(&state, "/mcp", session_id_from(&headers, &params))
@@ -3628,7 +3609,7 @@ mod tests {
 
         let client = reqwest::Client::new();
 
-        // Browser GET /mcp?token=... returns English HTML landing page.
+        // Browser GET /mcp?token=... returns Web Dashboard with Connect modal auto-opened.
         let resp = client
             .get(format!("http://{addr}/mcp?token=tok-landing-42"))
             .header("sec-fetch-dest", "document")
@@ -3643,10 +3624,15 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("text/html; charset=utf-8")
         );
+        assert!(resp.headers().contains_key(header::SET_COOKIE));
         let body = resp.text().await.expect("html body");
         assert!(body.contains("<html lang=\"en\">"));
-        assert!(body.contains(&format!("http://{addr}/mcp?token=tok-landing-42")));
-        assert!(body.contains(&format!("http://{addr}/sse?token=tok-landing-42")));
+        assert!(body.contains("id=\"dashboardView\" class=\"app\""));
+        assert!(body.contains("id=\"connectModal\""));
+        assert!(body.contains("authenticated: true"));
+        assert!(body.contains("autoOpenConnect: true"));
+        assert!(body.contains(&format!("http://{addr}/mcp?token=&lt;token&gt;")));
+        assert!(body.contains(&format!("http://{addr}/sse?token=&lt;token&gt;")));
 
         // Switch language live to Russian and verify GET /sse and GET /.
         handle.set_language("ru-RU");
@@ -3662,7 +3648,9 @@ mod tests {
             .await
             .expect("sse html");
         assert!(sse_html.contains("<html lang=\"ru\">"));
-        assert!(sse_html.contains("Ссылка с токеном - это пароль."));
+        assert!(sse_html.contains("id=\"connectModal\""));
+        assert!(sse_html.contains("authenticated: true"));
+        assert!(sse_html.contains("autoOpenConnect: true"));
 
         let root_html = client
             .get(format!("http://{addr}/"))
@@ -3675,6 +3663,7 @@ mod tests {
             .await
             .expect("root html");
         assert!(root_html.contains("<html lang=\"ru\">"));
+        assert!(root_html.contains("autoOpenConnect: false"));
         assert!(!root_html.contains("tok-landing-42"));
 
         // Non-browser GET / still returns JSON status.

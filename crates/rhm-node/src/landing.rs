@@ -305,6 +305,7 @@ pub struct WebAppPageContext<'a> {
     pub token_verified: bool,
     pub two_factor_enabled: bool,
     pub no_auth: bool,
+    pub auto_open_connect: bool,
 }
 
 /// Escape a string for safe embedding inside a double-quoted JavaScript string
@@ -443,6 +444,14 @@ pub fn render_web_app(ctx: &WebAppPageContext<'_>) -> String {
         .replace(
             "__BOOT_NO_AUTH__",
             if ctx.no_auth { "true" } else { "false" },
+        )
+        .replace(
+            "__BOOT_AUTO_OPEN_CONNECT__",
+            if ctx.auto_open_connect {
+                "true"
+            } else {
+                "false"
+            },
         )
         .replace("__CONNECT_HTTP_URL__", &connect_http_html)
         .replace("__CONNECT_SSE_URL__", &connect_sse_html)
@@ -1555,7 +1564,8 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
     authenticated: __BOOT_AUTHENTICATED__,
     tokenVerified: __BOOT_TOKEN_VERIFIED__,
     twoFactorEnabled: __BOOT_TWO_FACTOR__,
-    noAuth: __BOOT_NO_AUTH__
+    noAuth: __BOOT_NO_AUTH__,
+    autoOpenConnect: __BOOT_AUTO_OPEN_CONNECT__
   };
 
   const I18N = {
@@ -1761,7 +1771,7 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
 
   const urlParams = new URLSearchParams(window.location.search);
   let capturedUrlToken = (urlParams.get("token") || "").trim();
-  const autoOpenConnect = urlParams.get("connect") === "1";
+  const autoOpenConnect = BOOT.autoOpenConnect || urlParams.get("connect") === "1";
 
   let appState = {
     authenticated: BOOT.authenticated,
@@ -1812,8 +1822,16 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
   function stripTokenFromUrl() {
     try {
       const u = new URL(window.location.href);
+      let changed = false;
       if (u.searchParams.has("token")) {
         u.searchParams.delete("token");
+        changed = true;
+      }
+      if (u.pathname === "/mcp" || u.pathname === "/sse") {
+        u.pathname = "/";
+        changed = true;
+      }
+      if (changed) {
         const q = u.searchParams.toString();
         window.history.replaceState({}, "", u.pathname + (q ? "?" + q : "") + u.hash);
       }
@@ -2703,6 +2721,7 @@ mod tests {
             token_verified: true,
             two_factor_enabled: true,
             no_auth: false,
+            auto_open_connect: false,
         });
         assert!(en.starts_with("<!doctype html>"));
         assert!(en.contains("<html lang=\"en\">"));
@@ -2722,6 +2741,7 @@ mod tests {
             token_verified: true,
             two_factor_enabled: true,
             no_auth: false,
+            auto_open_connect: false,
         });
         assert!(ru.contains("<html lang=\"ru\">"));
         assert!(ru.contains("Токен подтверждён — введите пароль 2FA"));
@@ -2738,6 +2758,7 @@ mod tests {
             token_verified: true,
             two_factor_enabled: true,
             no_auth: false,
+            auto_open_connect: false,
         });
         assert!(html.contains("id=\"loginView\" class=\"gate-wrap hidden\""));
         assert!(html.contains("id=\"dashboardView\" class=\"app\""));
@@ -2766,7 +2787,9 @@ mod tests {
             token_verified: false,
             two_factor_enabled: false,
             no_auth: true,
+            auto_open_connect: true,
         });
+        assert!(html.contains("autoOpenConnect: true"));
         assert!(html.contains("value=\"http://127.0.0.1:18096/mcp\""));
         assert!(html.contains("value=\"http://127.0.0.1:18096/sse\""));
         assert!(html.contains("id=\"connect2faNotice\" class=\"banner banner-warn hidden\""));
@@ -2783,6 +2806,7 @@ mod tests {
             token_verified: true,
             two_factor_enabled: false,
             no_auth: false,
+            auto_open_connect: false,
         });
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(!html.contains("<script>alert(2)</script>"));
