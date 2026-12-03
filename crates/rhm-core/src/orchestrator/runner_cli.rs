@@ -461,7 +461,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
     );
 
     let started = Instant::now();
-    let timeout = Duration::from_secs(req.timeout_sec.max(1));
+    let timeout = (req.timeout_sec > 0).then(|| Duration::from_secs(req.timeout_sec));
     let mut poll_us = 500u64;
 
     let (mut status, exit_code, mut error) = loop {
@@ -488,7 +488,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
                 }
             }
             Ok(None) => {
-                if started.elapsed() >= timeout {
+                if timeout.is_some_and(|t| started.elapsed() >= t) {
                     kill_process_tree(pid, &mut child);
                     let _ = child.wait();
                     break (

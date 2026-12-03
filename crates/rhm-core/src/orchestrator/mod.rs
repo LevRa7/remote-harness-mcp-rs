@@ -754,7 +754,12 @@ impl OrchestratorRuntime {
             }));
         }
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(wait_timeout_sec);
+        let effective_wait_sec = if wait_timeout_sec == 0 {
+            MAX_TIMEOUT_SEC_CAP
+        } else {
+            wait_timeout_sec
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(effective_wait_sec);
         let mut results = Vec::with_capacity(handles.len());
         for entry in handles {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1743,7 +1748,7 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
                     "role": { "type": "string", "enum": ["fast", "coding", "review", "reasoning"] },
                     "model": { "type": "string" },
                     "cwd": { "type": "string" },
-                    "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 900 },
+                    "timeout_sec": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Optional timeout in seconds (0 = unlimited, default 0)." },
                     "read_only": { "type": "boolean" },
                     "execution_mode": { "type": "string", "enum": ["prompt_response", "tool_use"] },
                     "max_turns": { "type": "integer", "minimum": 1, "maximum": 16 },
@@ -1759,7 +1764,7 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
                                 "role": { "type": "string", "enum": ["fast", "coding", "review", "reasoning"] },
                                 "model": { "type": "string" },
                                 "cwd": { "type": "string" },
-                                "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 900 },
+                                "timeout_sec": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Optional timeout in seconds (0 = unlimited, default 0)." },
                                 "read_only": { "type": "boolean" },
                                 "execution_mode": { "type": "string", "enum": ["prompt_response", "tool_use"] },
                                 "max_turns": { "type": "integer", "minimum": 1, "maximum": 16 },
@@ -1935,7 +1940,7 @@ mod tests {
         let mut cfg = OrchestratorConfig {
             enabled: true,
             max_parallel_runs: 99,     // should clamp to 8
-            default_timeout_sec: 9999, // should clamp to 900
+            default_timeout_sec: 100_000, // should clamp to MAX_TIMEOUT_SEC_CAP (86400)
             custom_instructions: Some("Prefer fast models for triage.".to_string()),
             cli_harnesses: vec![sample_cli_harness("codex", CliHarnessKind::Codex)],
             api_endpoints: vec![ApiEndpointConfig {

@@ -254,7 +254,11 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
     let session_id = next_session_id();
     let request_headers = build_request_headers(&req.endpoint, &session_id);
     let started = Instant::now();
-    let total_budget = Duration::from_secs(req.timeout_sec.max(1));
+    let total_budget = Duration::from_secs(if req.timeout_sec == 0 {
+        crate::orchestrator::config::MAX_TIMEOUT_SEC_CAP
+    } else {
+        req.timeout_sec
+    });
 
     match prepare_decision_request(&req.model, &req.prompt) {
         DecisionRoute::Decisions(decision_body) => {

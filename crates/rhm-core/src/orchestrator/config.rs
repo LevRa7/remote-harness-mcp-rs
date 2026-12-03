@@ -14,9 +14,11 @@ use crate::policy::default_config_dir;
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_PARALLEL_RUNS: usize = 4;
 pub const MAX_PARALLEL_RUNS_CAP: usize = 8;
-pub const DEFAULT_TIMEOUT_SEC: u64 = 180;
-pub const MIN_TIMEOUT_SEC: u64 = 5;
-pub const MAX_TIMEOUT_SEC_CAP: u64 = 900;
+/// Default subagent timeout in seconds (`0` = unlimited; cancel manually if needed).
+pub const DEFAULT_TIMEOUT_SEC: u64 = 0;
+pub const MIN_TIMEOUT_SEC: u64 = 0;
+/// Maximum explicit finite timeout (24 hours). `0` means unlimited.
+pub const MAX_TIMEOUT_SEC_CAP: u64 = 86_400;
 /// Default TTL for cached CLI harness model lists (6 hours).
 pub const DEFAULT_MODEL_CACHE_TTL_MS: u64 = 6 * 60 * 60 * 1000;
 
