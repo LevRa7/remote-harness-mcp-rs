@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,11 +38,14 @@ enum UserEvent {
 
 pub fn run() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
-        && (std::env::var_os("WSL_DISTRO_NAME").is_some()
-            || std::env::var_os("RHM_SOFTWARE_RENDER").is_some())
     {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        enrich_linux_path();
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+            && (std::env::var_os("WSL_DISTRO_NAME").is_some()
+                || std::env::var_os("RHM_SOFTWARE_RENDER").is_some())
+        {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
     }
 
     let config = DesktopConfig::load();
@@ -83,6 +87,11 @@ pub fn run() -> anyhow::Result<()> {
 
     let win_rgba = generate_rgba_icon(NodeStatus::Stopped);
     let win_icon = WindowIcon::from_rgba(win_rgba, ICON_SIZE, ICON_SIZE).ok();
+    // Note: `tao 0.30`'s `WindowBuilderExtUnix` has no `.with_app_id`, and
+    // `EventLoopBuilderExtUnix::with_app_id` passes straight to `gtk::Application::new`
+    // which rejects non-dotted IDs like `"rhm-desktop"`. On Linux, GTK3 derives
+    // `prgname` / `WM_CLASS` / Wayland `app_id` from the binary name (`rhm-desktop`),
+    // matching `/usr/share/applications/rhm-desktop.desktop` (`StartupWMClass=rhm-desktop`).
     let window = WindowBuilder::new()
         .with_title("Remote Harness MCP")
         .with_inner_size(initial_size)
@@ -345,16 +354,15 @@ pub fn run() -> anyhow::Result<()> {
                         let current = snap.workspace;
                         let is_ru = snap.language == "ru";
                         std::thread::spawn(move || {
-                            let mut dialog = rfd::FileDialog::new().set_title(if is_ru {
+                            let title = if is_ru {
                                 "Выберите рабочую папку"
                             } else {
                                 "Select Workspace Folder"
-                            });
-                            let cur_path = std::path::PathBuf::from(&current);
-                            if cur_path.is_dir() {
-                                dialog = dialog.set_directory(cur_path);
-                            }
-                            if let Some(folder) = dialog.pick_folder() {
+                            };
+                            let cur_path = PathBuf::from(&current);
+                            let initial_dir = cur_path.is_dir().then_some(cur_path);
+                            if let Some(folder) = pick_folder_native(title, initial_dir.as_deref())
+                            {
                                 let chosen = folder.to_string_lossy().into_owned();
                                 let _ =
                                     ctrl.handle_command(UiCommand::SetWorkspace { path: chosen });
@@ -510,4 +518,141 @@ fn open_url_in_browser(url: &str) {
     {
         let _ = Command::new("xdg-open").arg(trimmed).spawn();
     }
+}
+
+/// Ensure standard user bin directories are present in `PATH` when launched from a
+/// Linux desktop menu (`.desktop` entry) where shell login profiles aren't sourced.
+#[cfg(target_os = "linux")]
+fn enrich_linux_path() {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(home.join(".local/bin"));
+        candidates.push(home.join(".opencode/bin"));
+        candidates.push(home.join(".omp/bin"));
+        candidates.push(home.join(".bun/bin"));
+        candidates.push(home.join(".cargo/bin"));
+    }
+    candidates.push(PathBuf::from("/usr/local/bin"));
+
+    let existing: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|val| std::env::split_paths(&val).collect())
+        .unwrap_or_default();
+
+    let mut missing: Vec<PathBuf> = Vec::new();
+    for dir in candidates {
+        if dir.is_dir() && !existing.iter().any(|p| p == &dir) && !missing.iter().any(|p| p == &dir)
+        {
+            missing.push(dir);
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+
+    missing.extend(existing);
+    if let Ok(joined) = std::env::join_paths(missing) {
+        std::env::set_var("PATH", joined);
+    }
+}
+
+/// Open a native folder picker via `rfd`, falling back on Linux to `zenity` or `kdialog`
+/// only when `xdg-desktop-portal` is unavailable.
+fn pick_folder_native(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if let Some(dir) = initial_dir {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(folder) = dialog.pick_folder() {
+        return Some(folder);
+    }
+
+    #[cfg(target_os = "linux")]
+    if !is_xdg_desktop_portal_available() {
+        return pick_folder_linux_fallback(title, initial_dir);
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn is_xdg_desktop_portal_available() -> bool {
+    if let Ok(out) = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.NameHasOwner",
+            "string:org.freedesktop.portal.Desktop",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).contains("boolean true");
+        }
+    }
+
+    if let Ok(out) = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.DBus",
+            "--object-path",
+            "/org/freedesktop/DBus",
+            "--method",
+            "org.freedesktop.DBus.NameHasOwner",
+            "org.freedesktop.portal.Desktop",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).contains("true");
+        }
+    }
+
+    if let Ok(status) = Command::new("pgrep")
+        .args(["-x", "xdg-desktop-portal"])
+        .status()
+    {
+        return status.success();
+    }
+
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn pick_folder_linux_fallback(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    let mut zenity = Command::new("zenity");
+    zenity.args(["--file-selection", "--directory", "--title", title]);
+    if let Some(dir) = initial_dir {
+        let mut arg = dir.as_os_str().to_os_string();
+        arg.push("/");
+        zenity.arg("--filename").arg(arg);
+    }
+    if let Ok(out) = zenity.output() {
+        if out.status.success() {
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return (!chosen.is_empty()).then(|| PathBuf::from(chosen));
+        }
+        // zenity ran and user cancelled; don't open a second dialog.
+        return None;
+    }
+
+    let mut kdialog = Command::new("kdialog");
+    kdialog.arg("--getexistingdirectory");
+    if let Some(dir) = initial_dir {
+        kdialog.arg(dir);
+    } else {
+        kdialog.arg(".");
+    }
+    kdialog.args(["--title", title]);
+    if let Ok(out) = kdialog.output() {
+        if out.status.success() {
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return (!chosen.is_empty()).then(|| PathBuf::from(chosen));
+        }
+    }
+
+    None
 }

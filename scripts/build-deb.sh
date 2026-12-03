@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
 BINARY=""
+DESKTOP_BINARY=""
 ARCH=""
 VERSION=""
 OUT_DIR="dist"
@@ -9,6 +13,7 @@ OUT_DIR="dist"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --binary) BINARY="$2"; shift 2 ;;
+    --desktop-binary) DESKTOP_BINARY="$2"; shift 2 ;;
     --arch) ARCH="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
@@ -54,6 +59,42 @@ mkdir -p \
 install -m 0755 "$BINARY" "$PKG_ROOT/usr/bin/rhm-node"
 ln -s rhm-node "$PKG_ROOT/usr/bin/rhm"
 
+HAS_DESKTOP=0
+if [[ -n "$DESKTOP_BINARY" && -f "$DESKTOP_BINARY" ]]; then
+  HAS_DESKTOP=1
+  install -m 0755 "$DESKTOP_BINARY" "$PKG_ROOT/usr/bin/rhm-desktop"
+
+  ICON_512="$REPO_ROOT/assets/icons/rhm-icon-512.png"
+  ICON_256="$REPO_ROOT/assets/icons/rhm-icon-256.png"
+  if [[ -f "$ICON_256" ]]; then
+    mkdir -p "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps"
+    install -m 0644 "$ICON_256" "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps/rhm-desktop.png"
+  elif [[ -f "$ICON_512" ]]; then
+    mkdir -p "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps"
+    install -m 0644 "$ICON_512" "$PKG_ROOT/usr/share/icons/hicolor/256x256/apps/rhm-desktop.png"
+  fi
+  if [[ -f "$ICON_512" ]]; then
+    mkdir -p "$PKG_ROOT/usr/share/icons/hicolor/512x512/apps"
+    install -m 0644 "$ICON_512" "$PKG_ROOT/usr/share/icons/hicolor/512x512/apps/rhm-desktop.png"
+  fi
+
+  mkdir -p "$PKG_ROOT/usr/share/applications"
+  cat > "$PKG_ROOT/usr/share/applications/rhm-desktop.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=Remote Harness MCP
+Comment=Local MCP node & AI agent orchestrator
+Exec=/usr/bin/rhm-desktop
+Icon=rhm-desktop
+Terminal=false
+Categories=Development;Utility;Network;
+StartupWMClass=rhm-desktop
+DESKTOP
+  chmod 0644 "$PKG_ROOT/usr/share/applications/rhm-desktop.desktop"
+elif [[ -n "$DESKTOP_BINARY" ]]; then
+  echo "WARNING: --desktop-binary '$DESKTOP_BINARY' not found; skipping desktop bundle" >&2
+fi
+
 cat > "$PKG_ROOT/usr/lib/systemd/user/rhm-node.service" <<'UNIT'
 [Unit]
 Description=Remote Harness MCP Node
@@ -85,7 +126,8 @@ chmod 0644 "$PKG_ROOT/usr/share/doc/rhm-node/copyright"
 
 INSTALLED_SIZE="$(du -sk "$PKG_ROOT/usr" | awk '{print $1}')"
 
-cat > "$PKG_ROOT/DEBIAN/control" <<CTRL
+{
+  cat <<CTRL
 Package: rhm-node
 Version: ${VERSION}
 Section: utils
@@ -95,11 +137,17 @@ Installed-Size: ${INSTALLED_SIZE}
 Maintainer: LevRa7 <https://github.com/LevRa7/remote-harness-mcp-rs>
 Homepage: https://github.com/LevRa7/remote-harness-mcp-rs
 Depends: libc6, ca-certificates
+CTRL
+  if [[ "$HAS_DESKTOP" -eq 1 ]]; then
+    echo "Recommends: libwebkit2gtk-4.1-0, libgtk-3-0t64 | libgtk-3-0, libayatana-appindicator3-1, xdg-utils"
+  fi
+  cat <<'CTRL'
 Description: Remote Harness MCP standalone node and CLI
  Standalone Model Context Protocol (MCP) server node written in Rust with
  embedded Tailscale Funnel and Cloudflare Quick Tunnel support, filesystem
  and shell tools, public file sharing, and Google Drive transfer.
 CTRL
+} > "$PKG_ROOT/DEBIAN/control"
 chmod 0644 "$PKG_ROOT/DEBIAN/control"
 
 mkdir -p "$OUT_DIR"

@@ -182,6 +182,7 @@ jobs:
           chmod +x "dist/rhm-node-linux-${{ matrix.arch_label }}" "dist/rhm-desktop-linux-${{ matrix.arch_label }}"
           ./scripts/build-deb.sh \
             --binary "target/${{ matrix.target }}/release/rhm-node" \
+            --desktop-binary "target/${{ matrix.target }}/release/rhm-desktop" \
             --arch "${{ matrix.deb_arch }}" \
             --out-dir dist
           ls -la dist

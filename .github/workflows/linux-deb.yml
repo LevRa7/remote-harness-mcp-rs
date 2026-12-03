@@ -43,6 +43,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install GTK and WebKitGTK dev dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev pkg-config
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -59,8 +64,8 @@ jobs:
         with:
           key: linux-deb-${{ matrix.deb_arch }}
 
-      - name: Build rhm-node
-        run: cargo build --release --package rhm-node --target ${{ matrix.target }}
+      - name: Build rhm-node and rhm-desktop
+        run: cargo build --release --package rhm-node --package rhm-desktop --target ${{ matrix.target }}
 
       - name: Package .deb
         shell: bash
@@ -68,6 +73,7 @@ jobs:
           chmod +x scripts/build-deb.sh
           ./scripts/build-deb.sh \
             --binary "target/${{ matrix.target }}/release/rhm-node" \
+            --desktop-binary "target/${{ matrix.target }}/release/rhm-desktop" \
             --arch "${{ matrix.deb_arch }}" \
             --out-dir dist
 
@@ -80,6 +86,10 @@ jobs:
           sudo dpkg -i "./$DEB"
           rhm-node --version
           rhm --version
+          test -x /usr/bin/rhm-desktop
+          test -f /usr/share/applications/rhm-desktop.desktop
+          test -f /usr/share/icons/hicolor/256x256/apps/rhm-desktop.png
+          test -f /usr/share/icons/hicolor/512x512/apps/rhm-desktop.png
           test -f /usr/lib/systemd/user/rhm-node.service
           rm -rf /tmp/rhm-deb-smoke
           mkdir -p /tmp/rhm-deb-smoke
