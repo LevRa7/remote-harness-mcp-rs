@@ -5,11 +5,11 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Icon as WindowIcon, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{
@@ -24,12 +24,16 @@ use crate::ipc::{parse_command, UiCommand};
 use crate::state::NodeStatus;
 
 const INDEX_HTML: &str = include_str!("ui/index.html");
+const DEV_UI_ENV: &str = "RHM_DEV_UI";
+const UI_OVERRIDE_FILENAME: &str = "ui-override.html";
+const CUSTOM_CSS_FILENAME: &str = "custom.css";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug)]
 enum UserEvent {
     StateUpdated,
+    ReloadUi,
     IpcMessage(String),
     TrayMenu(MenuId),
     TrayLeftClick,
@@ -52,6 +56,7 @@ pub fn run() -> anyhow::Result<()> {
     let auto_start = config.auto_start && config.onboarding_completed;
     let initial_lang = config.language.clone();
     let init_ru = initial_lang == "ru";
+    let app_data_dir = DesktopConfig::app_data_dir();
     let config_path = DesktopConfig::default_config_path();
     let controller = NodeController::new(config, config_path)?;
 
@@ -78,6 +83,9 @@ pub fn run() -> anyhow::Result<()> {
         });
     }
 
+    // Lightweight background watcher for live UI hot-reload (RHM_DEV_UI, ui-override.html, custom.css).
+    spawn_ui_watcher(app_data_dir.clone(), proxy.clone());
+
     // Native Window (adapt initial & min size to the primary monitor's logical work area)
     let monitor_logical = event_loop
         .primary_monitor()
@@ -100,10 +108,17 @@ pub fn run() -> anyhow::Result<()> {
         .build(&event_loop)?;
 
     // WebView (WebView2 on Windows, WebKitGTK on Linux)
+    let (initial_html, initial_overridden) = load_ui_html(&app_data_dir);
+    if initial_overridden {
+        tracing::info!(
+            dir = %app_data_dir.display(),
+            "Loaded custom/overridden desktop UI"
+        );
+    }
     let ipc_proxy = proxy.clone();
     let webview_builder = WebViewBuilder::new()
         .with_background_color((0x0E, 0x14, 0x14, 0xFF))
-        .with_html(INDEX_HTML)
+        .with_html(initial_html)
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::IpcMessage(req.into_body()));
         });
@@ -167,6 +182,15 @@ pub fn run() -> anyhow::Result<()> {
         true,
         None,
     );
+    let item_reset_ui = MenuItem::new(
+        if init_ru {
+            "Сбросить UI по умолчанию"
+        } else {
+            "Reset UI to Built-in"
+        },
+        true,
+        None,
+    );
     let item_quit = MenuItem::new(if init_ru { "Выход" } else { "Quit" }, true, None);
 
     tray_menu.append(&item_show_hide)?;
@@ -176,6 +200,7 @@ pub fn run() -> anyhow::Result<()> {
     tray_menu.append(&item_mode)?;
     tray_menu.append(&item_copy_mcp)?;
     tray_menu.append(&item_restart)?;
+    tray_menu.append(&item_reset_ui)?;
     tray_menu.append(&PredefinedMenuItem::separator())?;
     tray_menu.append(&item_quit)?;
 
@@ -226,6 +251,7 @@ pub fn run() -> anyhow::Result<()> {
     let id_mode = item_mode.id().clone();
     let id_copy_mcp = item_copy_mcp.id().clone();
     let id_restart = item_restart.id().clone();
+    let id_reset_ui = item_reset_ui.id().clone();
     let id_quit = item_quit.id().clone();
 
     event_loop.run(move |event, _, control_flow| {
@@ -294,6 +320,11 @@ pub fn run() -> anyhow::Result<()> {
                 } else {
                     "Restart Node"
                 });
+                item_reset_ui.set_text(if is_ru {
+                    "Сбросить UI по умолчанию"
+                } else {
+                    "Reset UI to Built-in"
+                });
                 item_quit.set_text(if is_ru { "Выход" } else { "Quit" });
 
                 if snap.status != last_tray_status {
@@ -335,6 +366,17 @@ pub fn run() -> anyhow::Result<()> {
                         format!("window.__rhmUpdateState && window.__rhmUpdateState({json});");
                     let _ = webview.evaluate_script(&script);
                 }
+            }
+
+            Event::UserEvent(UserEvent::ReloadUi) => {
+                let (html, is_overridden) = load_ui_html(&app_data_dir);
+                tracing::info!(overridden = is_overridden, "Hot-reloading desktop UI");
+                let _ = webview.load_html(&html);
+                let proxy = proxy.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(150));
+                    let _ = proxy.send_event(UserEvent::StateUpdated);
+                });
             }
 
             Event::UserEvent(UserEvent::Toast(msg)) => {
@@ -425,6 +467,22 @@ pub fn run() -> anyhow::Result<()> {
                     }
                 } else if id == id_restart {
                     let _ = controller.handle_command(UiCommand::RestartNode);
+                } else if id == id_reset_ui {
+                    let _ = std::fs::remove_file(app_data_dir.join(UI_OVERRIDE_FILENAME));
+                    let _ = std::fs::remove_file(app_data_dir.join(CUSTOM_CSS_FILENAME));
+                    let _ = webview.load_html(INDEX_HTML);
+                    let is_ru = controller.snapshot().language == "ru";
+                    let msg = if is_ru {
+                        "Интерфейс сброшен по умолчанию"
+                    } else {
+                        "UI reset to built-in"
+                    };
+                    let proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(150));
+                        let _ = proxy.send_event(UserEvent::StateUpdated);
+                        let _ = proxy.send_event(UserEvent::Toast(msg.to_string()));
+                    });
                 } else if id == id_quit {
                     controller.shutdown_blocking();
                     *control_flow = ControlFlow::Exit;
@@ -679,4 +737,141 @@ fn pick_folder_linux_fallback(title: &str, initial_dir: Option<&Path>) -> Option
     }
 
     None
+}
+
+/// Resolve the optional `RHM_DEV_UI` path from the process environment.
+fn dev_ui_path() -> Option<PathBuf> {
+    std::env::var_os(DEV_UI_ENV)
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Inject an optional custom CSS overlay into `base_html` right before `</head>`
+/// (or prepend it if `</head>` is absent). Preserves `base_html` intact when
+/// `custom_css` is `None` or empty/whitespace-only.
+fn compose_ui_html(base_html: &str, custom_css: Option<&str>) -> String {
+    let Some(css) = custom_css.filter(|s| !s.trim().is_empty()) else {
+        return base_html.to_string();
+    };
+    let style_tag = format!("<style id=\"rhm-custom-css\">\n{css}\n</style>");
+    if let Some(pos) = base_html
+        .find("</head>")
+        .or_else(|| base_html.find("</HEAD>"))
+    {
+        let mut out = String::with_capacity(base_html.len() + style_tag.len() + 1);
+        out.push_str(&base_html[..pos]);
+        out.push_str(&style_tag);
+        out.push('\n');
+        out.push_str(&base_html[pos..]);
+        out
+    } else {
+        format!("{style_tag}\n{base_html}")
+    }
+}
+
+/// Load the desktop UI HTML with live override & custom CSS overlay support.
+///
+/// Base HTML source priority:
+/// 1. `RHM_DEV_UI` environment variable (if set and readable UTF-8 file)
+/// 2. `<app_data_dir>/ui-override.html` (if present and readable UTF-8 file)
+/// 3. Compiled-in `INDEX_HTML`
+///
+/// Returns `(html, is_overridden)`.
+fn load_ui_html(app_data_dir: &Path) -> (String, bool) {
+    let mut overridden = false;
+    let base_html = dev_ui_path()
+        .and_then(|path| std::fs::read_to_string(&path).ok())
+        .inspect(|_| overridden = true)
+        .or_else(|| {
+            std::fs::read_to_string(app_data_dir.join(UI_OVERRIDE_FILENAME))
+                .ok()
+                .inspect(|_| overridden = true)
+        })
+        .unwrap_or_else(|| INDEX_HTML.to_string());
+
+    let custom_css = std::fs::read_to_string(app_data_dir.join(CUSTOM_CSS_FILENAME))
+        .ok()
+        .filter(|css| !css.trim().is_empty());
+    if custom_css.is_some() {
+        overridden = true;
+    }
+
+    (
+        compose_ui_html(&base_html, custom_css.as_deref()),
+        overridden,
+    )
+}
+
+type FileFingerprint = (bool, u64, Option<SystemTime>);
+
+fn file_fingerprint(path: &Path) -> FileFingerprint {
+    match std::fs::metadata(path) {
+        Ok(meta) => (true, meta.len(), meta.modified().ok()),
+        Err(_) => (false, 0, None),
+    }
+}
+
+/// Poll watched UI override files (`RHM_DEV_UI`, `ui-override.html`, `custom.css`)
+/// every 300ms and emit `UserEvent::ReloadUi` whenever any fingerprint changes.
+fn spawn_ui_watcher(app_data_dir: PathBuf, proxy: EventLoopProxy<UserEvent>) {
+    let mut watched: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Some(dev_path) = dev_ui_path() {
+        watched.push(dev_path);
+    }
+    let override_path = app_data_dir.join(UI_OVERRIDE_FILENAME);
+    if !watched.iter().any(|p| p == &override_path) {
+        watched.push(override_path);
+    }
+    let css_path = app_data_dir.join(CUSTOM_CSS_FILENAME);
+    if !watched.iter().any(|p| p == &css_path) {
+        watched.push(css_path);
+    }
+
+    std::thread::spawn(move || {
+        let mut last: Vec<FileFingerprint> = watched.iter().map(|p| file_fingerprint(p)).collect();
+        loop {
+            std::thread::sleep(Duration::from_millis(300));
+            let current: Vec<FileFingerprint> =
+                watched.iter().map(|p| file_fingerprint(p)).collect();
+            if current != last {
+                last = current;
+                if proxy.send_event(UserEvent::ReloadUi).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_ui_html_injects_custom_css_before_head_close() {
+        let base = "<!doctype html><html><head><title>RHM</title></head><body>hi</body></html>";
+        let css = "body { background: #111; }";
+        let out = compose_ui_html(base, Some(css));
+        let expected_tag = "<style id=\"rhm-custom-css\">\nbody { background: #111; }\n</style>";
+        let tag_pos = out.find(expected_tag).expect("custom CSS tag injected");
+        let head_close = out.find("</head>").expect("</head> preserved");
+        assert!(tag_pos < head_close, "style tag must precede </head>");
+        assert!(out.contains("<body>hi</body>"));
+    }
+
+    #[test]
+    fn compose_ui_html_preserves_html_when_custom_css_is_none_or_blank() {
+        let base = "<html><head></head><body>ok</body></html>";
+        assert_eq!(compose_ui_html(base, None), base);
+        assert_eq!(compose_ui_html(base, Some("   \n\t ")), base);
+    }
+
+    #[test]
+    fn compose_ui_html_prepends_when_head_close_missing() {
+        let base = "<div>minimal</div>";
+        let css = "div { color: teal; }";
+        let out = compose_ui_html(base, Some(css));
+        assert!(out.starts_with("<style id=\"rhm-custom-css\">\ndiv { color: teal; }\n</style>\n"));
+        assert!(out.ends_with(base));
+    }
 }
