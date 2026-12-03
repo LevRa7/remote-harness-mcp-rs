@@ -97,8 +97,8 @@ pub fn spawn_funnel(hostname: &str, auth_key: &str, mcp_port: u16, auth_token: &
     spawn_funnel_ex(hostname, auth_key, None, mcp_port, auth_token, None);
 }
 
-/// Stop any active Tailscale Funnel helper subprocess (Android) and clear the
-/// event callback.
+/// Stop any active Tailscale Funnel server/subprocess and clear the event
+/// callback.
 pub fn stop_funnel() {
     set_event_callback(None);
     imp::stop_funnel();
@@ -116,6 +116,7 @@ mod imp {
         use std::os::raw::c_char;
         use std::os::windows::ffi::OsStrExt;
         use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use super::super::{emit_event, TailscaleEvent};
 
@@ -131,6 +132,10 @@ mod imp {
         );
 
         type StartFunnelFn = unsafe extern "C" fn(*const c_char, *const c_char, i32, *const c_char);
+
+        type StopFunnelFn = unsafe extern "C" fn();
+
+        static DLL_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
         extern "system" {
             fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
@@ -164,18 +169,23 @@ mod imp {
             auth_token: *const c_char,
             event_cb: EventCb,
         ) {
-            let dll_path = resolve_dll_path();
-            let wide: Vec<u16> = OsStr::new(&dll_path)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let handle = LoadLibraryW(wide.as_ptr());
+            let mut handle = DLL_HANDLE.load(Ordering::Acquire) as *mut c_void;
             if handle.is_null() {
-                let err = GetLastError();
-                let message = format!("failed to load {} (Win32 error {err})", dll_path.display());
-                eprintln!("[tsnet] {message}");
-                emit_event(TailscaleEvent::Error(message));
-                return;
+                let dll_path = resolve_dll_path();
+                let wide: Vec<u16> = OsStr::new(&dll_path)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                handle = LoadLibraryW(wide.as_ptr());
+                if handle.is_null() {
+                    let err = GetLastError();
+                    let message =
+                        format!("failed to load {} (Win32 error {err})", dll_path.display());
+                    eprintln!("[tsnet] {message}");
+                    emit_event(TailscaleEvent::Error(message));
+                    return;
+                }
+                DLL_HANDLE.store(handle as usize, Ordering::Release);
             }
 
             let ex_symbol = b"StartTailscaleFunnelEx\0";
@@ -205,10 +215,23 @@ mod imp {
             let message = format!(
                 "StartTailscaleFunnelEx/StartTailscaleFunnel symbols not found in {} \
                  (Win32 error {err})",
-                dll_path.display()
+                resolve_dll_path().display()
             );
             eprintln!("[tsnet] {message}");
             emit_event(TailscaleEvent::Error(message));
+        }
+
+        pub unsafe fn call_stop_funnel() {
+            let handle = DLL_HANDLE.load(Ordering::Acquire) as *mut c_void;
+            if handle.is_null() {
+                return;
+            }
+            let stop_symbol = b"StopTailscaleFunnel\0";
+            let stop_proc = GetProcAddress(handle, stop_symbol.as_ptr() as *const c_char);
+            if !stop_proc.is_null() {
+                let func: StopFunnelFn = std::mem::transmute(stop_proc);
+                func();
+            }
         }
     }
 
@@ -242,7 +265,11 @@ mod imp {
         });
     }
 
-    pub fn stop_funnel() {}
+    pub fn stop_funnel() {
+        unsafe {
+            win_loader::call_stop_funnel();
+        }
+    }
 }
 
 #[cfg(all(
@@ -266,6 +293,7 @@ mod imp {
             auth_token: *const c_char,
             event_cb: Option<extern "C" fn(*const c_char, *const c_char)>,
         );
+        fn StopTailscaleFunnel();
     }
 
     pub fn spawn_funnel_ex(
@@ -297,7 +325,11 @@ mod imp {
         });
     }
 
-    pub fn stop_funnel() {}
+    pub fn stop_funnel() {
+        unsafe {
+            StopTailscaleFunnel();
+        }
+    }
 }
 
 #[cfg(target_os = "android")]

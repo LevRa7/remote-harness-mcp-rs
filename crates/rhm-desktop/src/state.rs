@@ -70,6 +70,8 @@ pub struct DesktopStateSnapshot {
     pub usage_today: u64,
     pub tunnel_mode: TunnelMode,
     pub tunnel_verified: bool,
+    pub onboarding_completed: bool,
+    pub credentials_ready: bool,
     pub public_url: Option<String>,
     pub local_url: String,
     pub mcp_base_url: String,

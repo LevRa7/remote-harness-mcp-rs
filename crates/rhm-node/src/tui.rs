@@ -15,6 +15,7 @@ use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlt
 use qrcode::{Color, EcLevel, QrCode};
 use reqwest::Client;
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
 use crate::cli_control::{call_node_control, ControlTarget};
 
@@ -247,7 +248,28 @@ pub struct OrchestratorHarnessInfo {
     pub version: Option<String>,
     pub providers: Vec<String>,
     pub discovered_models: Vec<String>,
+    pub allowed_models: Vec<String>,
     pub default_model: Option<String>,
+}
+
+impl OrchestratorHarnessInfo {
+    /// Return the next model in `discovered_models` after `default_model`
+    /// (wrapping around to the first entry, or `None` when none are discovered).
+    pub fn next_default_model(&self) -> Option<String> {
+        if self.discovered_models.is_empty() {
+            return None;
+        }
+        let next_idx = match self.default_model.as_deref() {
+            Some(cur) => self
+                .discovered_models
+                .iter()
+                .position(|m| m == cur)
+                .map(|idx| (idx + 1) % self.discovered_models.len())
+                .unwrap_or(0),
+            None => 0,
+        };
+        self.discovered_models.get(next_idx).cloned()
+    }
 }
 
 /// Summary of a configured HTTP API endpoint in the Orchestrator tab.
@@ -376,6 +398,7 @@ impl OrchestratorSnapshot {
                             version: parse_optional_nonempty(item.get("version")),
                             providers: parse_string_array(item.get("providers")),
                             discovered_models: parse_string_array(item.get("discovered_models")),
+                            allowed_models: parse_string_array(item.get("allowed_models")),
                             default_model: parse_optional_nonempty(item.get("default_model")),
                         })
                     })
@@ -427,6 +450,14 @@ impl OrchestratorSnapshot {
     }
 }
 
+/// In-flight background orchestrator request indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrchPendingOp {
+    Loading,
+    Scanning,
+    Updating,
+}
+
 /// Complete client-side TUI view state.
 #[derive(Debug, Clone)]
 pub struct TuiState {
@@ -441,6 +472,7 @@ pub struct TuiState {
     pub active_tab: TuiTab,
     pub orchestrator: OrchestratorSnapshot,
     pub selected_harness: usize,
+    pub orch_pending: Option<OrchPendingOp>,
 }
 
 impl TuiState {
@@ -461,6 +493,7 @@ impl TuiState {
             active_tab: TuiTab::Dashboard,
             orchestrator: OrchestratorSnapshot::default(),
             selected_harness: 0,
+            orch_pending: None,
         }
     }
 
@@ -528,6 +561,21 @@ impl TuiState {
             self.selected_harness += 1;
         }
     }
+
+    /// Handle `Esc` navigation (outside inline home-directory editing).
+    /// Closes help first, switches back to Dashboard from Orchestrator, and
+    /// only returns `true` (quit) when on Dashboard with help closed.
+    pub fn handle_escape(&mut self) -> bool {
+        if self.show_help {
+            self.show_help = false;
+            false
+        } else if self.active_tab == TuiTab::Orchestrator {
+            self.active_tab = TuiTab::Dashboard;
+            false
+        } else {
+            true
+        }
+    }
 }
 
 /// Map Cyrillic (Russian ЙЦУКЕН) hotkey characters onto their QWERTY Latin
@@ -558,6 +606,8 @@ pub fn normalize_hotkey(c: char) -> char {
         'Л' => 'K',
         'х' | 'Х' => '[',
         'ъ' | 'Ъ' => ']',
+        'ь' => 'm',
+        'Ь' => 'M',
         other => other,
     }
 }
@@ -652,6 +702,96 @@ fn pad_right_chars(text: &str, width: usize) -> String {
         truncated
     } else {
         format!("{truncated}{}", " ".repeat(width - len))
+    }
+}
+
+/// Count visible characters in a string, ignoring ANSI CSI escape sequences.
+fn visible_char_count(s: &str) -> usize {
+    let mut count = 0usize;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for esc_c in chars.by_ref() {
+                if ('@'..='~').contains(&esc_c) {
+                    break;
+                }
+            }
+        } else {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Truncate an ANSI-styled line to at most `max_cols` visible characters,
+/// preserving ANSI CSI escape sequences and appending `ANSI_RESET` if truncated.
+fn truncate_ansi_line(line: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if visible_char_count(line) <= max_cols {
+        return line.to_string();
+    }
+    if max_cols == 1 {
+        return "…".to_string();
+    }
+    let keep = max_cols - 1;
+    let mut out = String::with_capacity(line.len());
+    let mut kept = 0usize;
+    let mut saw_ansi = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            saw_ansi = true;
+            out.push(c);
+            if let Some(bracket) = chars.next() {
+                out.push(bracket);
+            }
+            for esc_c in chars.by_ref() {
+                out.push(esc_c);
+                if ('@'..='~').contains(&esc_c) {
+                    break;
+                }
+            }
+        } else if kept < keep {
+            out.push(c);
+            kept += 1;
+            if kept == keep {
+                break;
+            }
+        }
+    }
+    out.push('…');
+    if saw_ansi {
+        out.push_str(ANSI_RESET);
+    }
+    out
+}
+
+/// Strictly clamp a rendered frame to at most `rows` lines and `cols` visible
+/// characters per line (omitting a trailing `\r\n` so the bottom row never scrolls).
+fn clamp_frame(frame: &str, cols: u16, rows: u16) -> String {
+    let max_cols = cols as usize;
+    let max_rows = rows as usize;
+    let mut lines: Vec<&str> = frame
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    if matches!(lines.last(), Some(last) if last.is_empty()) {
+        lines.pop();
+    }
+    if max_rows > 0 && lines.len() > max_rows {
+        lines.truncate(max_rows);
+    }
+    if max_cols > 0 {
+        lines
+            .into_iter()
+            .map(|l| truncate_ansi_line(l, max_cols))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    } else {
+        lines.join("\r\n")
     }
 }
 
@@ -932,6 +1072,40 @@ fn format_models_preview(models: &[String], ru: bool) -> String {
     }
 }
 
+fn format_harness_model_summary(h: &OrchestratorHarnessInfo, ru: bool) -> String {
+    let discovered = h.discovered_models.len();
+    let count_part = if !h.allowed_models.is_empty() {
+        format!("{}/{discovered}", h.allowed_models.len())
+    } else if discovered > 0 {
+        if ru {
+            format!("все ({discovered})")
+        } else {
+            format!("all ({discovered})")
+        }
+    } else if ru {
+        "0 мод.".to_string()
+    } else {
+        "0 models".to_string()
+    };
+    match h.default_model.as_deref() {
+        Some(def) => format!("{count_part} · {def}"),
+        None => count_part,
+    }
+}
+
+fn push_clamped_line(out: &mut String, styled_row: &str, width: usize) {
+    out.push_str(&truncate_ansi_line(styled_row, width));
+    out.push_str(ANSI_RESET);
+    out.push_str("\r\n");
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetailMode {
+    None,
+    Compact,
+    Full,
+}
+
 fn render_orchestrator_tab(out: &mut String, state: &TuiState, width: usize, rows: u16) {
     let ru = state.lang == UiLang::Ru;
     let orch = &state.orchestrator;
@@ -968,14 +1142,16 @@ fn render_orchestrator_tab(out: &mut String, state: &TuiState, width: usize, row
         "{orch_lbl} {orch_val} (o)   {par_lbl} {} {par_hint}   {scan_hint}   {run_lbl} {}",
         orch.max_parallel_runs, state.snapshot.orchestrator_running
     );
-    if ctrl_plain.chars().count() <= width {
-        out.push_str(&format!(
+    let ctrl_rows = if ctrl_plain.chars().count() <= width {
+        let row = format!(
             "{ANSI_DIM}{orch_lbl}{ANSI_RESET} {orch_color}{ANSI_BOLD}{orch_val}{ANSI_RESET} {ANSI_DIM}(o){ANSI_RESET}   \
              {ANSI_DIM}{par_lbl}{ANSI_RESET} {ANSI_BOLD}{}{ANSI_RESET} {ANSI_DIM}{par_hint}{ANSI_RESET}   \
              {ANSI_DIM}{scan_hint}{ANSI_RESET}   \
-             {ANSI_DIM}{run_lbl}{ANSI_RESET} {ANSI_BOLD}{}{ANSI_RESET}\r\n",
+             {ANSI_DIM}{run_lbl}{ANSI_RESET} {ANSI_BOLD}{}{ANSI_RESET}",
             orch.max_parallel_runs, state.snapshot.orchestrator_running
-        ));
+        );
+        push_clamped_line(out, &row, width);
+        1usize
     } else {
         let line1 = truncate_chars(
             &format!(
@@ -991,53 +1167,137 @@ fn render_orchestrator_tab(out: &mut String, state: &TuiState, width: usize, row
             ),
             width,
         );
-        out.push_str(&format!("{ANSI_BOLD}{line1}{ANSI_RESET}\r\n"));
-        out.push_str(&format!("{ANSI_DIM}{line2}{ANSI_RESET}\r\n"));
-    }
+        push_clamped_line(out, &format!("{ANSI_BOLD}{line1}"), width);
+        push_clamped_line(out, &format!("{ANSI_DIM}{line2}"), width);
+        2usize
+    };
 
-    if !state.snapshot.online {
+    let banner_rows = if !state.snapshot.online {
         let msg = if ru {
             "○ OFFLINE — локальный узел недоступен (ожидание подключения...)"
         } else {
             "○ OFFLINE — local node unreachable (waiting to reconnect...)"
         };
-        out.push_str(&format!(
-            "{ANSI_RED}{ANSI_BOLD}{}{ANSI_RESET}\r\n",
-            truncate_chars(msg, width)
-        ));
+        push_clamped_line(
+            out,
+            &format!("{ANSI_RED}{ANSI_BOLD}{}", truncate_chars(msg, width)),
+            width,
+        );
+        1usize
+    } else if let Some(pending) = state.orch_pending {
+        let (color, msg) = match pending {
+            OrchPendingOp::Scanning => (
+                ANSI_YELLOW,
+                if ru {
+                    "Сканирование…"
+                } else {
+                    "Scanning…"
+                },
+            ),
+            OrchPendingOp::Loading => (
+                ANSI_CYAN,
+                if ru {
+                    "Загрузка…"
+                } else {
+                    "Loading…"
+                },
+            ),
+            OrchPendingOp::Updating => (
+                ANSI_YELLOW,
+                if ru {
+                    "Обновление…"
+                } else {
+                    "Updating…"
+                },
+            ),
+        };
+        push_clamped_line(out, &format!("{color}{msg}"), width);
+        1usize
     } else if let Some(ref err) = orch.error {
-        out.push_str(&format!(
-            "{ANSI_YELLOW}{}{ANSI_RESET}\r\n",
-            truncate_chars(err, width)
-        ));
+        push_clamped_line(
+            out,
+            &format!("{ANSI_YELLOW}{}", truncate_chars(err, width)),
+            width,
+        );
+        1usize
     } else if !orch.loaded {
         let loading = if ru {
-            "Загрузка состояния оркестратора..."
+            "Загрузка…"
         } else {
-            "Loading orchestrator state..."
+            "Loading…"
         };
-        out.push_str(&format!(
-            "{ANSI_DIM}{}{ANSI_RESET}\r\n",
-            truncate_chars(loading, width)
-        ));
-    }
+        push_clamped_line(out, &format!("{ANSI_DIM}{loading}"), width);
+        1usize
+    } else {
+        0usize
+    };
+
+    // Dynamically budget fixed chrome rows so Tab 2 fits 24-30 row terminals cleanly.
+    // Top fixed rows: 3 (header + tab bar + divider) + ctrl_rows + banner_rows
+    //                 + 3 (divider + harnesses section title + column header)
+    let total_rows = if rows > 0 { rows as usize } else { 30 };
+    let top_fixed = 3 + ctrl_rows + banner_rows + 3;
+    let bottom_fixed = 1 + usize::from(state.show_help) + usize::from(state.notice.is_some());
+    let mut body_budget = total_rows.saturating_sub(top_fixed + bottom_fixed);
+
+    let total_h = orch.cli_harnesses.len();
+    let min_h = if total_h == 0 { 1 } else { total_h.min(3) };
+
+    let has_selected = orch.cli_harnesses.get(state.selected_harness).is_some();
+    let detail_mode = if has_selected {
+        if body_budget >= min_h + 5 {
+            body_budget -= 5;
+            DetailMode::Full
+        } else if body_budget >= min_h + 3 {
+            body_budget -= 3;
+            DetailMode::Compact
+        } else {
+            DetailMode::None
+        }
+    } else {
+        DetailMode::None
+    };
+
+    let (ep_shown, ep_more) = if !orch.api_endpoints.is_empty() {
+        let total_ep = orch.api_endpoints.len();
+        let h_reserve = if total_h > min_h { min_h + 1 } else { min_h };
+        let ep_avail = body_budget.saturating_sub(h_reserve);
+        if ep_avail >= 3 {
+            if total_ep <= 4 && 2 + total_ep <= ep_avail {
+                body_budget -= 2 + total_ep;
+                (total_ep, false)
+            } else if ep_avail >= 4 {
+                let shown = (ep_avail - 3).clamp(1, 4);
+                let more = total_ep > shown;
+                body_budget -= 2 + shown + usize::from(more);
+                (shown, more)
+            } else {
+                body_budget -= 3;
+                (1, false)
+            }
+        } else {
+            (0, false)
+        }
+    } else {
+        (0, false)
+    };
 
     out.push_str(&format!("{ANSI_DIM}{}{ANSI_RESET}\r\n", "─".repeat(width)));
 
     // CLI Harnesses section
-    let total_h = orch.cli_harnesses.len();
     let detected_h = orch.cli_harnesses.iter().filter(|h| h.detected).count();
     let h_title = if ru {
         format!("CLI-харнессы ({detected_h} найдено / {total_h} всего)")
     } else {
         format!("CLI Harnesses ({detected_h} detected / {total_h} total)")
     };
-    out.push_str(&format!(
-        "{ANSI_BOLD}{ANSI_CYAN}{}{ANSI_RESET}\r\n",
-        truncate_chars(&h_title, width)
-    ));
+    push_clamped_line(
+        out,
+        &format!("{ANSI_BOLD}{ANSI_CYAN}{}", truncate_chars(&h_title, width)),
+        width,
+    );
 
-    // Column widths computed safely for any terminal width >= 40
+    // Column widths computed safely for any terminal width (including narrow rem < 18)
     let prefix_w = 6; // "> [x] "
     let id_w = if width >= 72 { 11 } else { 9 };
     let status_w = if width >= 96 {
@@ -1047,15 +1307,22 @@ fn render_orchestrator_tab(out: &mut String, state: &TuiState, width: usize, row
     } else {
         11
     };
-    let rem = width.saturating_sub(prefix_w + id_w + 1 + status_w + 1);
-    let (prov_w, models_w) = if rem >= 18 {
-        let pw = (rem * 44) / 100;
-        let mw = rem.saturating_sub(pw + 1);
+    let base_w = prefix_w + id_w + 1 + status_w;
+    let rem = width.saturating_sub(base_w);
+    let (prov_w, models_w) = if rem >= 19 {
+        let inner = rem.saturating_sub(2);
+        let pw = (inner * 44) / 100;
+        let mw = inner.saturating_sub(pw);
         (pw, mw)
+    } else if rem >= 6 {
+        let inner = rem.saturating_sub(2);
+        let pw = inner / 2;
+        let mw = inner.saturating_sub(pw);
+        (pw, mw)
+    } else if rem >= 2 {
+        (0, rem - 1)
     } else {
-        let pw = rem / 2;
-        let mw = rem.saturating_sub(pw);
-        (pw, mw)
+        (0, 0)
     };
 
     let (col_h, col_s, col_p, col_m) = if ru {
@@ -1076,26 +1343,31 @@ fn render_orchestrator_tab(out: &mut String, state: &TuiState, width: usize, row
         hdr.push(' ');
         hdr.push_str(&pad_right_chars(col_m, models_w));
     }
-    out.push_str(&format!(
-        "{ANSI_DIM}{}{ANSI_RESET}\r\n",
-        truncate_chars(&hdr, width)
-    ));
+    push_clamped_line(
+        out,
+        &format!("{ANSI_DIM}{}", truncate_chars(&hdr, width)),
+        width,
+    );
 
-    if orch.cli_harnesses.is_empty() {
+    let leftover_rows = if orch.cli_harnesses.is_empty() {
         let empty_msg = if ru {
             "  (CLI-харнессы не найдены — нажмите s для сканирования)"
         } else {
             "  (no CLI harnesses found — press s to scan)"
         };
-        out.push_str(&format!(
-            "{ANSI_DIM}{}{ANSI_RESET}\r\n",
-            truncate_chars(empty_msg, width)
-        ));
+        push_clamped_line(
+            out,
+            &format!("{ANSI_DIM}{}", truncate_chars(empty_msg, width)),
+            width,
+        );
+        body_budget.saturating_sub(1)
     } else {
-        let max_visible = if rows > 0 {
-            (rows as usize).saturating_sub(18).max(4)
+        let (max_visible, show_range_hint, leftover) = if total_h <= body_budget {
+            (total_h, false, body_budget - total_h)
+        } else if body_budget >= 2 {
+            (body_budget - 1, true, 0)
         } else {
-            16
+            (body_budget.max(1), false, 0)
         };
         let selected = state.selected_harness.min(total_h - 1);
         let start = if total_h <= max_visible || selected < max_visible / 2 {
@@ -1140,11 +1412,7 @@ fn render_orchestrator_tab(out: &mut String, state: &TuiState, width: usize, row
                 String::new()
             };
 
-            let model_word = if ru { "мод." } else { "models" };
-            let models_raw = match h.default_model.as_deref() {
-                Some(def) => format!("{} {model_word} ({def})", h.discovered_models.len()),
-                None => format!("{} {model_word}", h.discovered_models.len()),
-            };
+            let models_raw = format_harness_model_summary(h, ru);
             let models_col = if models_w > 0 {
                 format!(" {}", pad_right_chars(&models_raw, models_w))
             } else {
@@ -1156,91 +1424,103 @@ fn render_orchestrator_tab(out: &mut String, state: &TuiState, width: usize, row
             } else {
                 (ANSI_DIM, "")
             };
-            out.push_str(&format!(
+            let row = format!(
                 "{cur_style}{cursor}{ANSI_RESET} {check_color}{check}{ANSI_RESET} \
                  {id_style}{id_col}{ANSI_RESET} {status_color}{status_col}{ANSI_RESET}\
-                 {ANSI_CYAN}{prov_col}{ANSI_RESET}{models_col}\r\n"
-            ));
+                 {ANSI_CYAN}{prov_col}{ANSI_RESET}{models_col}"
+            );
+            push_clamped_line(out, &row, width);
         }
 
-        if end < total_h || start > 0 {
+        if show_range_hint && (end < total_h || start > 0) {
             let range_hint = if ru {
                 format!("  … показаны {}-{} из {total_h}", start + 1, end)
             } else {
                 format!("  … showing {}-{} of {total_h}", start + 1, end)
             };
-            out.push_str(&format!(
-                "{ANSI_DIM}{}{ANSI_RESET}\r\n",
-                truncate_chars(&range_hint, width)
-            ));
+            push_clamped_line(
+                out,
+                &format!("{ANSI_DIM}{}", truncate_chars(&range_hint, width)),
+                width,
+            );
+        }
+        leftover
+    };
+
+    // Selected-harness detail footer
+    if detail_mode != DetailMode::None {
+        if let Some(sel) = orch.cli_harnesses.get(state.selected_harness) {
+            out.push_str(&format!("{ANSI_DIM}{}{ANSI_RESET}\r\n", "─".repeat(width)));
+            let sel_lbl = if ru { "Выбрано:" } else { "Selected:" };
+            let title = if sel.name.is_empty() || sel.name == sel.id {
+                sel.id.clone()
+            } else {
+                format!("{} ({})", sel.id, sel.name)
+            };
+            let sel_row = format!(
+                "{ANSI_DIM}{sel_lbl}{ANSI_RESET} {ANSI_BOLD}{}{ANSI_RESET}",
+                truncate_chars(&title, width.saturating_sub(sel_lbl.chars().count() + 1))
+            );
+            push_clamped_line(out, &sel_row, width);
+
+            if detail_mode == DetailMode::Full {
+                let bin_lbl = if ru { "Бинарник:" } else { "Binary:" };
+                let bin_val = if sel.command.is_empty() {
+                    "—"
+                } else {
+                    sel.command.as_str()
+                };
+                let bin_avail = width.saturating_sub(bin_lbl.chars().count() + 1);
+                let bin_row = format!(
+                    "{ANSI_DIM}{bin_lbl}{ANSI_RESET} {}",
+                    truncate_chars(bin_val, bin_avail)
+                );
+                push_clamped_line(out, &bin_row, width);
+
+                let prov_lbl = if ru {
+                    "Провайдеры:"
+                } else {
+                    "Providers:"
+                };
+                let prov_val = if sel.providers.is_empty() {
+                    "—".to_string()
+                } else {
+                    sel.providers.join(", ")
+                };
+                let prov_avail = width.saturating_sub(prov_lbl.chars().count() + 1);
+                let prov_row = format!(
+                    "{ANSI_DIM}{prov_lbl}{ANSI_RESET} {ANSI_CYAN}{}{ANSI_RESET}",
+                    truncate_chars(&prov_val, prov_avail)
+                );
+                push_clamped_line(out, &prov_row, width);
+            }
+
+            let mod_lbl = if ru { "Модели:" } else { "Models:" };
+            let mod_val = format_models_preview(&sel.discovered_models, ru);
+            let mod_avail = width.saturating_sub(mod_lbl.chars().count() + 1);
+            let mod_row = format!(
+                "{ANSI_DIM}{mod_lbl}{ANSI_RESET} {}",
+                truncate_chars(&mod_val, mod_avail)
+            );
+            push_clamped_line(out, &mod_row, width);
         }
     }
 
-    // Selected-harness detail footer
-    if let Some(sel) = orch.cli_harnesses.get(state.selected_harness) {
-        out.push_str(&format!("{ANSI_DIM}{}{ANSI_RESET}\r\n", "─".repeat(width)));
-        let sel_lbl = if ru { "Выбрано:" } else { "Selected:" };
-        let title = if sel.name.is_empty() || sel.name == sel.id {
-            sel.id.clone()
-        } else {
-            format!("{} ({})", sel.id, sel.name)
-        };
-        out.push_str(&format!(
-            "{ANSI_DIM}{sel_lbl}{ANSI_RESET} {ANSI_BOLD}{}{ANSI_RESET}\r\n",
-            truncate_chars(&title, width.saturating_sub(sel_lbl.chars().count() + 1))
-        ));
-
-        let bin_lbl = if ru { "Бинарник:" } else { "Binary:" };
-        let bin_val = if sel.command.is_empty() {
-            "—"
-        } else {
-            sel.command.as_str()
-        };
-        let bin_avail = width.saturating_sub(bin_lbl.chars().count() + 1);
-        out.push_str(&format!(
-            "{ANSI_DIM}{bin_lbl}{ANSI_RESET} {}\r\n",
-            truncate_chars(bin_val, bin_avail)
-        ));
-
-        let prov_lbl = if ru {
-            "Провайдеры:"
-        } else {
-            "Providers:"
-        };
-        let prov_val = if sel.providers.is_empty() {
-            "—".to_string()
-        } else {
-            sel.providers.join(", ")
-        };
-        let prov_avail = width.saturating_sub(prov_lbl.chars().count() + 1);
-        out.push_str(&format!(
-            "{ANSI_DIM}{prov_lbl}{ANSI_RESET} {ANSI_CYAN}{}{ANSI_RESET}\r\n",
-            truncate_chars(&prov_val, prov_avail)
-        ));
-
-        let mod_lbl = if ru { "Модели:" } else { "Models:" };
-        let mod_val = format_models_preview(&sel.discovered_models, ru);
-        let mod_avail = width.saturating_sub(mod_lbl.chars().count() + 1);
-        out.push_str(&format!(
-            "{ANSI_DIM}{mod_lbl}{ANSI_RESET} {}\r\n",
-            truncate_chars(&mod_val, mod_avail)
-        ));
-    }
-
-    // Compact API endpoints section (when configured)
-    if !orch.api_endpoints.is_empty() {
+    // Compact API endpoints section (when configured and budget permits)
+    if ep_shown > 0 {
         out.push_str(&format!("{ANSI_DIM}{}{ANSI_RESET}\r\n", "─".repeat(width)));
         let ep_title = if ru {
             format!("API-эндпоинты ({})", orch.api_endpoints.len())
         } else {
             format!("API Endpoints ({})", orch.api_endpoints.len())
         };
-        out.push_str(&format!(
-            "{ANSI_BOLD}{ANSI_CYAN}{}{ANSI_RESET}\r\n",
-            truncate_chars(&ep_title, width)
-        ));
+        push_clamped_line(
+            out,
+            &format!("{ANSI_BOLD}{ANSI_CYAN}{}", truncate_chars(&ep_title, width)),
+            width,
+        );
         let model_word = if ru { "мод." } else { "models" };
-        for ep in orch.api_endpoints.iter().take(4) {
+        for ep in orch.api_endpoints.iter().take(ep_shown) {
             let (check, check_color) = if ep.enabled {
                 ("[x]", ANSI_GREEN)
             } else {
@@ -1253,58 +1533,65 @@ fn render_orchestrator_tab(out: &mut String, state: &TuiState, width: usize, row
                 ep.discovered_models.len()
             );
             let avail = width.saturating_sub(6);
-            out.push_str(&format!(
-                "  {check_color}{check}{ANSI_RESET} {}\r\n",
+            let ep_row = format!(
+                "  {check_color}{check}{ANSI_RESET} {}",
                 truncate_chars(&rest, avail)
-            ));
+            );
+            push_clamped_line(out, &ep_row, width);
         }
-        if orch.api_endpoints.len() > 4 {
-            let extra = orch.api_endpoints.len() - 4;
+        if ep_more {
+            let extra = orch.api_endpoints.len().saturating_sub(ep_shown);
             let more = if ru {
                 format!("  +{extra} ещё")
             } else {
                 format!("  +{extra} more")
             };
-            out.push_str(&format!("{ANSI_DIM}{more}{ANSI_RESET}\r\n"));
+            push_clamped_line(out, &format!("{ANSI_DIM}{more}"), width);
         }
+    }
+
+    // Optional spacer line only when vertical budget has room
+    if leftover_rows >= 1 {
+        out.push_str("\r\n");
     }
 
     // Transient notice
     if let Some(ref msg) = state.notice {
-        out.push_str(&format!(
-            "\r\n{ANSI_YELLOW}{}{ANSI_RESET}\r\n",
-            truncate_chars(msg, width)
-        ));
-    } else {
-        out.push_str("\r\n");
+        push_clamped_line(
+            out,
+            &format!("{ANSI_YELLOW}{}", truncate_chars(msg, width)),
+            width,
+        );
     }
 
     if state.show_help {
         let help_text = if ru {
-            "Горячие клавиши: 1/2 вкладки · ↑/↓/j/k выбор · Space/Enter вкл/выкл харнесс · o оркестратор · +/- или [/] параллельность · s скан · r обновить · l EN/RU · q выход"
+            "Горячие клавиши: 1/2 вкладки · ↑/↓/j/k выбор · Space/Enter харнесс · m модель · o оркестратор · +/- или [/] паралл. · s скан · r обнов. · l EN/RU · Esc назад · q выход"
         } else {
-            "Keys: 1/2 tabs · ↑/↓/j/k select · Space/Enter toggle harness · o orchestrator · +/- or [/] max parallel · s scan · r refresh · l EN/RU · q quit"
+            "Keys: 1/2 tabs · ↑/↓/j/k select · Space/Enter toggle harness · m model · o orchestrator · +/- or [/] parallel · s scan · r refresh · l EN/RU · Esc back · q quit"
         };
-        out.push_str(&format!(
-            "{ANSI_DIM}{}{ANSI_RESET}\r\n",
-            truncate_chars(help_text, width)
-        ));
+        push_clamped_line(
+            out,
+            &format!("{ANSI_DIM}{}", truncate_chars(help_text, width)),
+            width,
+        );
     }
 
     let bar = if ru {
-        "1/2 вкладки   ↑/↓/j/k выбор   Space/Enter перекл.   o вкл/выкл   +/- паралл.   s скан   r обнов.   l EN/RU   ? помощь   q выход"
+        "1/2 вкладки  ↑/↓/j/k выбор  Space/Enter вкл  m модель  o оркестр.  +/- паралл.  s скан  r обнов.  l EN/RU  ? помощь  q выход"
     } else {
-        "1/2 tabs   ↑/↓/j/k select   Space/Enter toggle   o on/off   +/- parallel   s scan   r refresh   l EN/RU   ? help   q quit"
+        "1/2 tabs  ↑/↓/j/k select  Space/Enter toggle  m model  o on/off  +/- parallel  s scan  r refresh  l EN/RU  ? help  q quit"
     };
-    out.push_str(&format!(
-        "{ANSI_BOLD}{}{ANSI_RESET}\r\n",
-        truncate_chars(bar, width)
-    ));
+    push_clamped_line(
+        out,
+        &format!("{ANSI_BOLD}{}", truncate_chars(bar, width)),
+        width,
+    );
 }
 
 /// Render a full TUI frame as an ANSI-styled string using `\r\n` line endings.
 pub fn render_frame(state: &TuiState, cols: u16, rows: u16) -> String {
-    let width = (cols as usize).max(40);
+    let width = if cols > 0 { (cols as usize).max(1) } else { 80 };
     let ru = state.lang == UiLang::Ru;
     let mut out = String::with_capacity(4096);
 
@@ -1314,16 +1601,17 @@ pub fn render_frame(state: &TuiState, cols: u16, rows: u16) -> String {
     let gap = width
         .saturating_sub(header_title.chars().count() + lang_badge.chars().count())
         .max(2);
-    out.push_str(&format!(
-        "{ANSI_BOLD}{ANSI_CYAN}{header_title}{ANSI_RESET}{}{ANSI_DIM}{lang_badge}{ANSI_RESET}\r\n",
+    let header_row = format!(
+        "{ANSI_BOLD}{ANSI_CYAN}{header_title}{ANSI_RESET}{}{ANSI_DIM}{lang_badge}{ANSI_RESET}",
         " ".repeat(gap)
-    ));
-    out.push_str(&format!("{}\r\n", render_tab_bar(state)));
+    );
+    push_clamped_line(&mut out, &header_row, width);
+    push_clamped_line(&mut out, &render_tab_bar(state), width);
     out.push_str(&format!("{ANSI_DIM}{}{ANSI_RESET}\r\n", "─".repeat(width)));
 
     if state.active_tab == TuiTab::Orchestrator {
         render_orchestrator_tab(&mut out, state, width, rows);
-        return out;
+        return clamp_frame(&out, cols, rows);
     }
 
     // QR code in right column when terminal is wide enough (>= 88 cols)
@@ -1435,7 +1723,7 @@ pub fn render_frame(state: &TuiState, cols: u16, rows: u16) -> String {
     };
     out.push_str(&format!("{ANSI_BOLD}{bar}{ANSI_RESET}\r\n"));
 
-    out
+    clamp_frame(&out, cols, rows)
 }
 
 async fn poll_health(client: &Client, target: &ControlTarget) -> NodeSnapshot {
@@ -1480,12 +1768,82 @@ impl Drop for TerminalGuard {
 
 fn draw(state: &TuiState) -> Result<()> {
     let (cols, rows) = terminal::size().unwrap_or((100, 30));
-    let frame = render_frame(state, cols, rows);
+    let frame = clamp_frame(&render_frame(state, cols, rows), cols, rows);
     let mut stdout = io::stdout();
     execute!(stdout, MoveTo(0, 0), Clear(ClearType::All))?;
     stdout.write_all(frame.as_bytes())?;
     stdout.flush()?;
     Ok(())
+}
+
+/// Asynchronous background results sent back to the TUI event loop.
+enum BgResult {
+    Health(NodeSnapshot),
+    OrchestratorSnapshot(OrchestratorSnapshot),
+    OrchestratorMutation {
+        res: Result<Value>,
+        snapshot: Option<OrchestratorSnapshot>,
+        health: Option<NodeSnapshot>,
+    },
+}
+
+fn spawn_health_poll(client: Client, target: ControlTarget, tx: mpsc::UnboundedSender<BgResult>) {
+    tokio::spawn(async move {
+        let snap = poll_health(&client, &target).await;
+        let _ = tx.send(BgResult::Health(snap));
+    });
+}
+
+fn spawn_orchestrator_fetch(target: ControlTarget, tx: mpsc::UnboundedSender<BgResult>) {
+    tokio::spawn(async move {
+        let snap = fetch_orchestrator_snapshot(&target).await;
+        let _ = tx.send(BgResult::OrchestratorSnapshot(snap));
+    });
+}
+
+fn spawn_orchestrator_mutation(
+    client: Client,
+    target: ControlTarget,
+    args: Value,
+    fallback_args: Option<Value>,
+    fetch_after_if_missing: bool,
+    tx: mpsc::UnboundedSender<BgResult>,
+) {
+    tokio::spawn(async move {
+        let primary = call_node_control(&target, args).await;
+        let res = match (primary, fallback_args) {
+            (Ok(val), _) => Ok(val),
+            (Err(err), Some(fb)) if err.to_string().contains("unknown orchestrator op") => {
+                call_node_control(&target, fb).await
+            }
+            (Err(err), _) => Err(err),
+        };
+        match res {
+            Ok(val) => {
+                let snapshot =
+                    if val.get("snapshot").is_some() || val.get("cli_harnesses").is_some() {
+                        Some(OrchestratorSnapshot::from_json(&val))
+                    } else if fetch_after_if_missing {
+                        Some(fetch_orchestrator_snapshot(&target).await)
+                    } else {
+                        None
+                    };
+                let health = Some(poll_health(&client, &target).await);
+                let _ = tx.send(BgResult::OrchestratorMutation {
+                    res: Ok(val),
+                    snapshot,
+                    health,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(BgResult::OrchestratorMutation {
+                    res: Err(err),
+                    snapshot: None,
+                    health: None,
+                });
+            }
+        }
+    });
 }
 
 /// Launch the interactive console TUI attached to the running local node.
@@ -1498,37 +1856,107 @@ pub async fn run_tui(target: &ControlTarget) -> Result<()> {
     let mut state = TuiState::new(target.clone());
     let mut guard = TerminalGuard::enter()?;
 
+    let (bg_tx, mut bg_rx) = mpsc::unbounded_channel::<BgResult>();
+
     let initial = poll_health(&client, target).await;
     state.apply_snapshot(initial);
     draw(&state)?;
 
     let mut last_poll = Instant::now();
     let mut last_orch_poll = Instant::now();
+    let mut health_poll_in_flight = false;
+    let mut orch_poll_in_flight = false;
 
     loop {
-        if last_poll.elapsed() >= POLL_INTERVAL {
-            let snap = poll_health(&client, target).await;
-            state.apply_snapshot(snap);
+        let mut needs_redraw = false;
+
+        while let Ok(msg) = bg_rx.try_recv() {
+            match msg {
+                BgResult::Health(snap) => {
+                    health_poll_in_flight = false;
+                    state.apply_snapshot(snap);
+                    needs_redraw = true;
+                }
+                BgResult::OrchestratorSnapshot(snap) => {
+                    orch_poll_in_flight = false;
+                    if matches!(state.orch_pending, Some(OrchPendingOp::Loading)) {
+                        state.orch_pending = None;
+                    }
+                    state.apply_orchestrator_snapshot(snap);
+                    last_orch_poll = Instant::now();
+                    needs_redraw = true;
+                }
+                BgResult::OrchestratorMutation {
+                    res,
+                    snapshot,
+                    health,
+                } => {
+                    orch_poll_in_flight = false;
+                    state.orch_pending = None;
+                    match res {
+                        Ok(val) => {
+                            state.notice = val
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string);
+                        }
+                        Err(err) => {
+                            state.notice = Some(format!("Error: {err}"));
+                        }
+                    }
+                    if let Some(snap) = snapshot {
+                        state.apply_orchestrator_snapshot(snap);
+                    }
+                    if let Some(h) = health {
+                        state.apply_snapshot(h);
+                    }
+                    last_orch_poll = Instant::now();
+                    needs_redraw = true;
+                }
+            }
+        }
+
+        if last_poll.elapsed() >= POLL_INTERVAL && !health_poll_in_flight {
+            health_poll_in_flight = true;
             last_poll = Instant::now();
-            draw(&state)?;
+            spawn_health_poll(client.clone(), target.clone(), bg_tx.clone());
         }
 
         if state.active_tab == TuiTab::Orchestrator
             && state.snapshot.online
+            && !orch_poll_in_flight
+            && state.orch_pending.is_none()
             && last_orch_poll.elapsed() >= ORCH_POLL_INTERVAL
         {
-            refresh_orchestrator(&mut state).await;
+            orch_poll_in_flight = true;
+            if !state.orchestrator.loaded {
+                state.orch_pending = Some(OrchPendingOp::Loading);
+                needs_redraw = true;
+            }
             last_orch_poll = Instant::now();
+            spawn_orchestrator_fetch(target.clone(), bg_tx.clone());
+        }
+
+        if needs_redraw {
             draw(&state)?;
         }
 
         if event::poll(EVENT_POLL_STEP)? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if handle_key(&client, &mut state, key, &mut last_orch_poll).await? {
+                    if handle_key(
+                        &client,
+                        &mut state,
+                        key,
+                        &mut last_orch_poll,
+                        &mut orch_poll_in_flight,
+                        &bg_tx,
+                    )
+                    .await?
+                    {
                         break;
                     }
-                    last_poll = Instant::now();
                     draw(&state)?;
                 }
                 Event::Resize(_, _) => {
@@ -1549,6 +1977,8 @@ async fn handle_key(
     state: &mut TuiState,
     key: KeyEvent,
     last_orch_poll: &mut Instant,
+    orch_poll_in_flight: &mut bool,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
 ) -> Result<bool> {
     if key.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
@@ -1583,7 +2013,7 @@ async fn handle_key(
     }
 
     match key.code {
-        KeyCode::Esc => return Ok(true),
+        KeyCode::Esc => return Ok(state.handle_escape()),
         KeyCode::Tab | KeyCode::Left | KeyCode::Right if state.active_tab == TuiTab::Dashboard => {
             if state.snapshot.online {
                 let next_mode = if state.snapshot.read_only {
@@ -1606,8 +2036,8 @@ async fn handle_key(
             state.select_next_harness();
         }
         KeyCode::Enter if state.active_tab == TuiTab::Orchestrator => {
-            if state.snapshot.online {
-                toggle_selected_harness(client, state).await;
+            if state.snapshot.online && state.orchestrator.loaded {
+                spawn_toggle_selected_harness(client, state, orch_poll_in_flight, bg_tx);
                 *last_orch_poll = Instant::now();
             }
         }
@@ -1618,9 +2048,11 @@ async fn handle_key(
             }
             '2' => {
                 state.active_tab = TuiTab::Orchestrator;
-                if state.snapshot.online {
-                    refresh_orchestrator(state).await;
+                if state.snapshot.online && !*orch_poll_in_flight && state.orch_pending.is_none() {
+                    *orch_poll_in_flight = true;
+                    state.orch_pending = Some(OrchPendingOp::Loading);
                     *last_orch_poll = Instant::now();
+                    spawn_orchestrator_fetch(state.target.clone(), bg_tx.clone());
                 }
             }
             '?' => {
@@ -1631,16 +2063,20 @@ async fn handle_key(
                 state.lang_overridden = true;
             }
             'r' | 'R' => {
-                let snap = poll_health(client, &state.target).await;
-                state.apply_snapshot(snap);
-                if state.active_tab == TuiTab::Orchestrator && state.snapshot.online {
-                    refresh_orchestrator(state).await;
+                spawn_health_poll(client.clone(), state.target.clone(), bg_tx.clone());
+                if state.active_tab == TuiTab::Orchestrator
+                    && state.snapshot.online
+                    && !*orch_poll_in_flight
+                {
+                    *orch_poll_in_flight = true;
+                    state.orch_pending = Some(OrchPendingOp::Loading);
                     *last_orch_poll = Instant::now();
+                    spawn_orchestrator_fetch(state.target.clone(), bg_tx.clone());
                 }
                 state.notice = Some(if state.lang == UiLang::Ru {
-                    "Обновлено".to_string()
+                    "Обновление…".to_string()
                 } else {
-                    "Refreshed".to_string()
+                    "Refreshing…".to_string()
                 });
             }
             'o' | 'O' if state.snapshot.online => {
@@ -1650,17 +2086,21 @@ async fn handle_key(
                     } else {
                         state.snapshot.orchestrator_enabled
                     };
-                let res = call_node_control(
-                    &state.target,
+                state.orch_pending = Some(OrchPendingOp::Updating);
+                *orch_poll_in_flight = true;
+                *last_orch_poll = Instant::now();
+                spawn_orchestrator_mutation(
+                    client.clone(),
+                    state.target.clone(),
                     json!({
                         "action": "orchestrator",
                         "op": "set_enabled",
                         "enabled": !current
                     }),
-                )
-                .await;
-                handle_orchestrator_mutation_result(client, state, res).await;
-                *last_orch_poll = Instant::now();
+                    None,
+                    state.active_tab == TuiTab::Orchestrator,
+                    bg_tx.clone(),
+                );
             }
             // Tab 1 (Dashboard) hotkeys
             'p' | 'P' if state.active_tab == TuiTab::Dashboard => {
@@ -1725,46 +2165,64 @@ async fn handle_key(
             'k' | 'K' if state.active_tab == TuiTab::Orchestrator => {
                 state.select_prev_harness();
             }
-            ' ' if state.active_tab == TuiTab::Orchestrator && state.snapshot.online => {
-                toggle_selected_harness(client, state).await;
+            ' ' if state.active_tab == TuiTab::Orchestrator
+                && state.snapshot.online
+                && state.orchestrator.loaded =>
+            {
+                spawn_toggle_selected_harness(client, state, orch_poll_in_flight, bg_tx);
+                *last_orch_poll = Instant::now();
+            }
+            'm' | 'M'
+                if state.active_tab == TuiTab::Orchestrator
+                    && state.snapshot.online
+                    && state.orchestrator.loaded =>
+            {
+                spawn_cycle_selected_harness_model(client, state, orch_poll_in_flight, bg_tx);
                 *last_orch_poll = Instant::now();
             }
             '+' | '=' | ']'
-                if state.active_tab == TuiTab::Orchestrator && state.snapshot.online =>
+                if state.active_tab == TuiTab::Orchestrator
+                    && state.snapshot.online
+                    && state.orchestrator.loaded =>
             {
                 let next = state
                     .orchestrator
                     .max_parallel_runs
                     .saturating_add(1)
                     .clamp(MAX_PARALLEL_MIN, MAX_PARALLEL_MAX);
-                apply_orchestrator_max_parallel(client, state, next).await;
+                spawn_orchestrator_max_parallel(client, state, next, orch_poll_in_flight, bg_tx);
                 *last_orch_poll = Instant::now();
             }
             '-' | '_' | '['
-                if state.active_tab == TuiTab::Orchestrator && state.snapshot.online =>
+                if state.active_tab == TuiTab::Orchestrator
+                    && state.snapshot.online
+                    && state.orchestrator.loaded =>
             {
                 let next = state
                     .orchestrator
                     .max_parallel_runs
                     .saturating_sub(1)
                     .clamp(MAX_PARALLEL_MIN, MAX_PARALLEL_MAX);
-                apply_orchestrator_max_parallel(client, state, next).await;
+                spawn_orchestrator_max_parallel(client, state, next, orch_poll_in_flight, bg_tx);
                 *last_orch_poll = Instant::now();
             }
             's' | 'S' if state.active_tab == TuiTab::Orchestrator && state.snapshot.online => {
+                state.orch_pending = Some(OrchPendingOp::Scanning);
+                *orch_poll_in_flight = true;
                 state.notice = Some(if state.lang == UiLang::Ru {
-                    "Сканирование харнессов...".to_string()
+                    "Сканирование…".to_string()
                 } else {
-                    "Scanning harnesses...".to_string()
+                    "Scanning…".to_string()
                 });
-                let _ = draw(state);
-                let res = call_node_control(
-                    &state.target,
-                    json!({ "action": "orchestrator", "op": "scan" }),
-                )
-                .await;
-                handle_orchestrator_mutation_result(client, state, res).await;
                 *last_orch_poll = Instant::now();
+                spawn_orchestrator_mutation(
+                    client.clone(),
+                    state.target.clone(),
+                    json!({ "action": "orchestrator", "op": "scan" }),
+                    None,
+                    true,
+                    bg_tx.clone(),
+                );
             }
             _ => {}
         },
@@ -1794,67 +2252,40 @@ async fn fetch_orchestrator_snapshot(target: &ControlTarget) -> OrchestratorSnap
     }
 }
 
-async fn refresh_orchestrator(state: &mut TuiState) {
-    let snap = fetch_orchestrator_snapshot(&state.target).await;
-    state.apply_orchestrator_snapshot(snap);
-}
-
-async fn handle_orchestrator_mutation_result(
+fn spawn_orchestrator_max_parallel(
     client: &Client,
     state: &mut TuiState,
-    res: Result<Value>,
+    next: usize,
+    orch_poll_in_flight: &mut bool,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
 ) {
-    match res {
-        Ok(val) => {
-            state.notice = val
-                .get("message")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            if val.get("snapshot").is_some() || val.get("cli_harnesses").is_some() {
-                state.apply_orchestrator_snapshot(OrchestratorSnapshot::from_json(&val));
-            } else if state.active_tab == TuiTab::Orchestrator {
-                refresh_orchestrator(state).await;
-            }
-            let snap = poll_health(client, &state.target).await;
-            state.apply_snapshot(snap);
-        }
-        Err(err) => {
-            state.notice = Some(format!("Error: {err}"));
-        }
-    }
-}
-
-async fn apply_orchestrator_max_parallel(client: &Client, state: &mut TuiState, next: usize) {
     let clamped = next.clamp(MAX_PARALLEL_MIN, MAX_PARALLEL_MAX);
-    let primary = call_node_control(
-        &state.target,
+    state.orch_pending = Some(OrchPendingOp::Updating);
+    *orch_poll_in_flight = true;
+    spawn_orchestrator_mutation(
+        client.clone(),
+        state.target.clone(),
         json!({
             "action": "orchestrator",
             "op": "update_settings",
             "max_parallel_runs": clamped
         }),
-    )
-    .await;
-    let res = match primary {
-        Ok(val) => Ok(val),
-        Err(err) if err.to_string().contains("unknown orchestrator op") => {
-            call_node_control(
-                &state.target,
-                json!({
-                    "action": "orchestrator",
-                    "op": "set_settings",
-                    "max_parallel_runs": clamped
-                }),
-            )
-            .await
-        }
-        Err(err) => Err(err),
-    };
-    handle_orchestrator_mutation_result(client, state, res).await;
+        Some(json!({
+            "action": "orchestrator",
+            "op": "set_settings",
+            "max_parallel_runs": clamped
+        })),
+        true,
+        bg_tx.clone(),
+    );
 }
 
-async fn toggle_selected_harness(client: &Client, state: &mut TuiState) {
+fn spawn_toggle_selected_harness(
+    client: &Client,
+    state: &mut TuiState,
+    orch_poll_in_flight: &mut bool,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
     let Some(harness) = state
         .orchestrator
         .cli_harnesses
@@ -1864,17 +2295,60 @@ async fn toggle_selected_harness(client: &Client, state: &mut TuiState) {
         return;
     };
     let next_enabled = !harness.enabled;
-    let res = call_node_control(
-        &state.target,
+    state.orch_pending = Some(OrchPendingOp::Updating);
+    *orch_poll_in_flight = true;
+    spawn_orchestrator_mutation(
+        client.clone(),
+        state.target.clone(),
         json!({
             "action": "orchestrator",
             "op": "update_harness",
             "id": harness.id,
             "enabled": next_enabled
         }),
-    )
-    .await;
-    handle_orchestrator_mutation_result(client, state, res).await;
+        None,
+        true,
+        bg_tx.clone(),
+    );
+}
+
+fn spawn_cycle_selected_harness_model(
+    client: &Client,
+    state: &mut TuiState,
+    orch_poll_in_flight: &mut bool,
+    bg_tx: &mpsc::UnboundedSender<BgResult>,
+) {
+    let Some(harness) = state
+        .orchestrator
+        .cli_harnesses
+        .get(state.selected_harness)
+        .cloned()
+    else {
+        return;
+    };
+    let Some(next_model) = harness.next_default_model() else {
+        return;
+    };
+    state.orch_pending = Some(OrchPendingOp::Updating);
+    *orch_poll_in_flight = true;
+    state.notice = Some(if state.lang == UiLang::Ru {
+        format!("Модель: {next_model}…")
+    } else {
+        format!("Model: {next_model}…")
+    });
+    spawn_orchestrator_mutation(
+        client.clone(),
+        state.target.clone(),
+        json!({
+            "action": "orchestrator",
+            "op": "update_harness",
+            "id": harness.id,
+            "default_model": next_model
+        }),
+        None,
+        true,
+        bg_tx.clone(),
+    );
 }
 
 async fn apply_control(client: &Client, state: &mut TuiState, args: Value) {
@@ -1979,6 +2453,8 @@ mod tests {
         assert_eq!(normalize_hotkey('Л'), 'K');
         assert_eq!(normalize_hotkey('х'), '[');
         assert_eq!(normalize_hotkey('ъ'), ']');
+        assert_eq!(normalize_hotkey('ь'), 'm');
+        assert_eq!(normalize_hotkey('Ь'), 'M');
         assert_eq!(normalize_hotkey('q'), 'q');
         assert_eq!(normalize_hotkey('?'), '?');
     }
@@ -2207,7 +2683,7 @@ mod tests {
         assert!(frame_en.contains("opencode"));
         assert!(frame_en.contains("DETECTED 1.2.10"));
         assert!(frame_en.contains("anthropic, openai, google"));
-        assert!(frame_en.contains("8 models (claude-sonnet-4-5)"));
+        assert!(frame_en.contains("all (8) · claude-sonnet-4-5"));
         assert!(frame_en.contains("codex"));
         assert!(frame_en.contains("not found"));
         assert!(frame_en.contains("/usr/local/bin/opencode"));
@@ -2232,7 +2708,7 @@ mod tests {
         assert!(frame_ru.contains("CLI-харнессы (1 найдено / 2 всего)"));
         assert!(frame_ru.contains("НАЙДЕН 1.2.10"));
         assert!(frame_ru.contains("не найден"));
-        assert!(frame_ru.contains("8 мод. (claude-sonnet-4-5)"));
+        assert!(frame_ru.contains("все (8) · claude-sonnet-4-5"));
         assert!(frame_ru.contains("+2 ещё"));
         assert!(frame_ru.contains("API-эндпоинты (1)"));
 
@@ -2242,5 +2718,183 @@ mod tests {
         state.lang = UiLang::En;
         let tiny_en = render_frame(&state, 40, 16);
         assert!(tiny_en.contains("opencode"));
+    }
+
+    #[test]
+    fn render_frame_orchestrator_tab_80x24_clamps_rows_and_cols() {
+        let mut state = sample_online_state(UiLang::En);
+        state.active_tab = TuiTab::Orchestrator;
+        state.show_help = true;
+        state.orch_pending = Some(OrchPendingOp::Scanning);
+        state.notice = Some("Scanning all local CLI harnesses for available models...".to_string());
+
+        let harnesses: Vec<Value> = (0..10)
+            .map(|idx| {
+                json!({
+                    "id": format!("harness-{idx:02}"),
+                    "name": format!("Long Harness Name #{idx}"),
+                    "enabled": idx % 2 == 0,
+                    "detected": true,
+                    "command": format!("/usr/local/bin/very-long-harness-binary-{idx}"),
+                    "version": "2.4.11-beta.1",
+                    "providers": ["anthropic", "openai", "google", "openrouter"],
+                    "discovered_models": [
+                        "claude-sonnet-4-5",
+                        "gpt-5-codex",
+                        "gemini-2.5-pro",
+                        "deepseek-r1-0528"
+                    ],
+                    "allowed_models": if idx % 2 == 0 {
+                        json!(["claude-sonnet-4-5", "gpt-5-codex"])
+                    } else {
+                        json!([])
+                    },
+                    "default_model": "claude-sonnet-4-5"
+                })
+            })
+            .collect();
+        let endpoints: Vec<Value> = (0..3)
+            .map(|idx| {
+                json!({
+                    "id": format!("ep-{idx}"),
+                    "name": format!("Endpoint {idx}"),
+                    "base_url": format!("https://api-{idx}.example.com/v1/openai"),
+                    "enabled": true,
+                    "discovered_models": ["model-a", "model-b"]
+                })
+            })
+            .collect();
+
+        state.apply_orchestrator_snapshot(OrchestratorSnapshot::from_json(&json!({
+            "enabled": true,
+            "max_parallel_runs": 5,
+            "cli_harnesses": harnesses,
+            "api_endpoints": endpoints
+        })));
+
+        for (lang, expected_tab, expected_busy) in [
+            (UiLang::En, "[2] Orchestrator", "Scanning…"),
+            (UiLang::Ru, "[2] Оркестратор", "Сканирование…"),
+        ] {
+            state.lang = lang;
+            let frame = render_frame(&state, 80, 24);
+            let lines: Vec<&str> = frame.split("\r\n").collect();
+            assert!(
+                lines.len() <= 24,
+                "80x24 frame must have <= 24 lines, got {}",
+                lines.len()
+            );
+            assert!(
+                lines[0].contains("Remote Harness MCP  ·  rhm"),
+                "top header must stay on row 0"
+            );
+            assert!(
+                lines[1].contains(expected_tab),
+                "tab bar must stay on row 1"
+            );
+            assert!(frame.contains(expected_busy));
+            for (i, line) in lines.iter().enumerate() {
+                let vis = visible_char_count(line);
+                assert!(
+                    vis <= 80,
+                    "line {i} exceeded 80 visible chars ({vis}): {line:?}"
+                );
+            }
+        }
+
+        // Narrow terminal (rem < 18) must also never exceed width or height.
+        state.lang = UiLang::En;
+        let narrow = render_frame(&state, 52, 20);
+        let narrow_lines: Vec<&str> = narrow.split("\r\n").collect();
+        assert!(narrow_lines.len() <= 20);
+        for (i, line) in narrow_lines.iter().enumerate() {
+            let vis = visible_char_count(line);
+            assert!(
+                vis <= 52,
+                "narrow line {i} exceeded 52 visible chars ({vis}): {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn orchestrator_allowed_models_parsing_and_model_cycling() {
+        let snap = OrchestratorSnapshot::from_json(&json!({
+            "enabled": true,
+            "max_parallel_runs": 4,
+            "cli_harnesses": [
+                {
+                    "id": "claude",
+                    "name": "Claude Code",
+                    "enabled": true,
+                    "detected": true,
+                    "command": "claude",
+                    "providers": ["anthropic"],
+                    "discovered_models": [
+                        "claude-sonnet-4-5",
+                        "claude-opus-4-1",
+                        "claude-haiku-3-5",
+                        "gpt-5"
+                    ],
+                    "allowed_models": ["claude-sonnet-4-5", "claude-opus-4-1"],
+                    "default_model": "claude-sonnet-4-5"
+                },
+                {
+                    "id": "opencode",
+                    "name": "OpenCode",
+                    "enabled": true,
+                    "detected": true,
+                    "command": "opencode",
+                    "providers": ["openai"],
+                    "discovered_models": ["gpt-5", "o3-mini"],
+                    "allowed_models": [],
+                    "default_model": "o3-mini"
+                }
+            ],
+            "api_endpoints": []
+        }));
+
+        assert_eq!(snap.cli_harnesses.len(), 2);
+        let h0 = &snap.cli_harnesses[0];
+        assert_eq!(
+            h0.allowed_models,
+            vec!["claude-sonnet-4-5", "claude-opus-4-1"]
+        );
+        assert_eq!(
+            format_harness_model_summary(h0, false),
+            "2/4 · claude-sonnet-4-5"
+        );
+        assert_eq!(h0.next_default_model().as_deref(), Some("claude-opus-4-1"));
+
+        let h1 = &snap.cli_harnesses[1];
+        assert!(h1.allowed_models.is_empty());
+        assert_eq!(format_harness_model_summary(h1, false), "all (2) · o3-mini");
+        assert_eq!(format_harness_model_summary(h1, true), "все (2) · o3-mini");
+        // Cycling from last model wraps around to first discovered model.
+        assert_eq!(h1.next_default_model().as_deref(), Some("gpt-5"));
+    }
+
+    #[test]
+    fn escape_navigation_closes_help_switches_tabs_and_quits_only_on_dashboard() {
+        let mut state = sample_online_state(UiLang::En);
+        state.active_tab = TuiTab::Orchestrator;
+        state.show_help = true;
+
+        // 1) Help open on Tab 2 -> closes help, stays on Tab 2, does not quit
+        assert!(!state.handle_escape());
+        assert!(!state.show_help);
+        assert_eq!(state.active_tab, TuiTab::Orchestrator);
+
+        // 2) Help closed on Tab 2 -> switches back to Tab 1 (Dashboard), does not quit
+        assert!(!state.handle_escape());
+        assert_eq!(state.active_tab, TuiTab::Dashboard);
+
+        // 3) Help open on Tab 1 -> closes help, stays on Tab 1, does not quit
+        state.show_help = true;
+        assert!(!state.handle_escape());
+        assert!(!state.show_help);
+        assert_eq!(state.active_tab, TuiTab::Dashboard);
+
+        // 4) Help closed on Tab 1 -> quits
+        assert!(state.handle_escape());
     }
 }

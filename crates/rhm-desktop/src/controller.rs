@@ -53,6 +53,7 @@ struct RuntimeView {
     orchestrator_fetching_models: bool,
     orchestrator_testing_endpoint: Option<String>,
     orchestrator_fetched_models: Vec<String>,
+    orchestrator_fetched_models_for: Option<String>,
     orchestrator_toast: Option<String>,
     orchestrator_toast_seq: u64,
     last_orch_revision: u64,
@@ -121,9 +122,11 @@ impl NodeController {
         // Only auto-scan / refresh models in the background when Orchestrator Mode is enabled.
         if orchestrator::is_enabled() {
             if orchestrator::snapshot().cli_harnesses.is_empty() {
+                lock(&controller.runtime).orchestrator_scanning = true;
                 let ctrl = Arc::clone(&controller);
                 std::thread::spawn(move || {
                     let _ = orchestrator::scan_harnesses();
+                    lock(&ctrl.runtime).orchestrator_scanning = false;
                     ctrl.notify_changed();
                 });
             } else {
@@ -258,6 +261,7 @@ impl NodeController {
         }
         let cfg = {
             let mut cfg = lock(&self.config);
+            cfg.onboarding_completed = true;
             if !cfg.no_auth {
                 let _ = cfg.ensure_token();
             }
@@ -559,6 +563,9 @@ impl NodeController {
             NodeEvent::TailscaleError { message } => {
                 {
                     let mut view = lock(&self.runtime);
+                    view.status = NodeStatus::Error;
+                    view.tunnel_verified = false;
+                    view.tailscale_auth_url = None;
                     view.last_error = Some(message.clone());
                     view.tailscale_state = Some("Error".to_string());
                 }
@@ -839,6 +846,7 @@ impl NodeController {
                 {
                     let mut cfg = lock(&self.config);
                     cfg.tunnel_mode = mode;
+                    cfg.onboarding_completed = true;
                     if mode != TunnelMode::Cloudflare {
                         cfg.no_auth = false;
                     }
@@ -848,6 +856,29 @@ impl NodeController {
                 self.notify_changed();
                 if is_running {
                     self.restart_node();
+                }
+                CommandOutcome::Handled
+            }
+            UiCommand::SelectTunnelAndStart { mode } => {
+                let is_running = lock(&self.handle).is_some();
+                {
+                    let mut cfg = lock(&self.config);
+                    cfg.tunnel_mode = mode;
+                    cfg.onboarding_completed = true;
+                    if mode != TunnelMode::Cloudflare {
+                        cfg.no_auth = false;
+                    }
+                    self.persist_config(&cfg);
+                }
+                self.push_log(
+                    "INFO",
+                    format!("Selected connection mode: {}", mode.label()),
+                );
+                self.notify_changed();
+                if is_running {
+                    self.restart_node();
+                } else {
+                    self.start_node();
                 }
                 CommandOutcome::Handled
             }
@@ -941,11 +972,26 @@ impl NodeController {
                         );
                         if enabled {
                             if snap.cli_harnesses.is_empty() {
-                                let ctrl = Arc::clone(self);
-                                std::thread::spawn(move || {
-                                    let _ = orchestrator::scan_harnesses();
-                                    ctrl.notify_changed();
-                                });
+                                let should_scan = {
+                                    let mut view = lock(&self.runtime);
+                                    if view.orchestrator_scanning {
+                                        false
+                                    } else {
+                                        view.orchestrator_scanning = true;
+                                        true
+                                    }
+                                };
+                                if should_scan {
+                                    let ctrl = Arc::clone(self);
+                                    std::thread::spawn(move || {
+                                        let _ = orchestrator::scan_harnesses();
+                                        {
+                                            let mut view = lock(&ctrl.runtime);
+                                            view.orchestrator_scanning = false;
+                                        }
+                                        ctrl.notify_changed();
+                                    });
+                                }
                             } else {
                                 orchestrator::maybe_refresh_stale_models_async();
                             }
@@ -1174,16 +1220,21 @@ impl NodeController {
                             .collect();
                         slugify_id(&name, "api-endpoint", &existing_ids)
                     });
-                let fetched_preview = if is_update {
-                    None
-                } else {
-                    let preview = lock(&self.runtime).orchestrator_fetched_models.clone();
-                    if preview.is_empty() {
-                        None
+                let fetched_preview = {
+                    let view = lock(&self.runtime);
+                    let matches_target = if is_update {
+                        view.orchestrator_fetched_models_for.as_deref()
+                            == Some(resolved_id.as_str())
                     } else {
-                        Some(preview)
+                        view.orchestrator_fetched_models_for.is_none()
+                    };
+                    if matches_target && !view.orchestrator_fetched_models.is_empty() {
+                        Some(view.orchestrator_fetched_models.clone())
+                    } else {
+                        None
                     }
                 };
+                let consumed_preview = fetched_preview.is_some();
                 let upsert = ApiEndpointUpsert {
                     id: resolved_id.clone(),
                     name,
@@ -1197,8 +1248,10 @@ impl NodeController {
                 };
                 match orchestrator::upsert_api_endpoint(upsert) {
                     Ok(_) => {
-                        if !is_update {
-                            lock(&self.runtime).orchestrator_fetched_models.clear();
+                        if consumed_preview {
+                            let mut view = lock(&self.runtime);
+                            view.orchestrator_fetched_models.clear();
+                            view.orchestrator_fetched_models_for = None;
                         }
                         self.push_log("ORCH", format!("Saved API endpoint '{resolved_id}'"));
                         let msg = if self.is_ru() {
@@ -1279,9 +1332,8 @@ impl NodeController {
                             {
                                 let mut view = lock(&ctrl.runtime);
                                 view.orchestrator_fetching_models = false;
-                                if saved_id.is_none() {
-                                    view.orchestrator_fetched_models = models;
-                                }
+                                view.orchestrator_fetched_models = models;
+                                view.orchestrator_fetched_models_for = saved_id;
                             }
                             ctrl.push_log(
                                 "ORCH",
@@ -1462,6 +1514,14 @@ impl NodeController {
             }
         };
 
+        let is_active = matches!(view.status, NodeStatus::Online | NodeStatus::Paused);
+        let credentials_ready = match cfg.tunnel_mode {
+            TunnelMode::Localhost => is_active,
+            TunnelMode::TailscaleFunnel | TunnelMode::Cloudflare => {
+                view.tunnel_verified && is_active
+            }
+        };
+
         DesktopStateSnapshot {
             status: view.status,
             status_label: view.status.label().to_string(),
@@ -1470,6 +1530,8 @@ impl NodeController {
             usage_today: view.usage_today,
             tunnel_mode: cfg.tunnel_mode,
             tunnel_verified: view.tunnel_verified,
+            onboarding_completed: cfg.onboarding_completed,
+            credentials_ready,
             public_url: view.public_url.clone(),
             local_url,
             mcp_base_url,
@@ -1854,6 +1916,8 @@ mod tests {
         assert_eq!(decoded["status"], "stopped");
         assert_eq!(decoded["status_label"], "STOPPED");
         assert_eq!(decoded["tunnel_verified"], false);
+        assert_eq!(decoded["credentials_ready"], false);
+        assert_eq!(decoded["onboarding_completed"], false);
         assert!(decoded["mcp_endpoint"].as_str().unwrap().contains("/mcp"));
         assert!(decoded["orchestrator"].is_object());
         assert_eq!(decoded["orchestrator_scanning"], false);
@@ -1900,6 +1964,7 @@ mod tests {
         let snap = ctrl.snapshot();
         assert_eq!(snap.status, NodeStatus::Starting);
         assert!(!snap.tunnel_verified);
+        assert!(!snap.credentials_ready);
 
         // NeedsHTTPS / NeedsFunnel auth URLs are surfaced while remaining Starting.
         ctrl.on_node_event(NodeEvent::TailscaleState {
@@ -1910,13 +1975,14 @@ mod tests {
         });
         let snap = ctrl.snapshot();
         assert_eq!(snap.status, NodeStatus::Starting);
+        assert!(!snap.credentials_ready);
         assert_eq!(snap.tailscale_state.as_deref(), Some("NeedsHTTPS"));
         assert_eq!(
             snap.tailscale_auth_url.as_deref(),
             Some("https://login.tailscale.com/admin/dns")
         );
 
-        // TailscaleReady sets public_url & "Verifying", but stays Starting (yellow).
+        // TailscaleReady sets public_url & "Verifying", but stays Starting (yellow) and credentials hidden.
         ctrl.on_node_event(NodeEvent::TailscaleReady {
             url: "https://test-node.tail123.ts.net".to_string(),
             mcp_url: "https://test-node.tail123.ts.net/mcp".to_string(),
@@ -1924,6 +1990,7 @@ mod tests {
         let snap = ctrl.snapshot();
         assert_eq!(snap.status, NodeStatus::Starting);
         assert!(!snap.tunnel_verified);
+        assert!(!snap.credentials_ready);
         assert_eq!(
             snap.public_url.as_deref(),
             Some("https://test-node.tail123.ts.net")
@@ -1931,15 +1998,30 @@ mod tests {
         assert_eq!(snap.tailscale_state.as_deref(), Some("Verifying"));
         assert!(snap.tailscale_auth_url.is_none());
 
-        // TailscaleState("Verified") flips tunnel_verified = true and status = Online (green).
+        // TailscaleState("Verified") flips tunnel_verified = true, status = Online, credentials_ready = true.
         ctrl.on_node_event(NodeEvent::TailscaleState {
             state: "Verified".to_string(),
         });
         let snap = ctrl.snapshot();
         assert_eq!(snap.status, NodeStatus::Online);
         assert!(snap.tunnel_verified);
+        assert!(snap.credentials_ready);
         assert_eq!(snap.tailscale_state.as_deref(), Some("Verified"));
         assert!(snap.tailscale_auth_url.is_none());
+
+        // TailscaleError moves status to Error, clears auth URL, and hides credentials.
+        ctrl.on_node_event(NodeEvent::TailscaleAuthUrl {
+            url: "https://login.tailscale.com/f/funnel".to_string(),
+        });
+        ctrl.on_node_event(NodeEvent::TailscaleError {
+            message: "funnel timeout".to_string(),
+        });
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.status, NodeStatus::Error);
+        assert!(!snap.tunnel_verified);
+        assert!(!snap.credentials_ready);
+        assert!(snap.tailscale_auth_url.is_none());
+        assert_eq!(snap.last_error.as_deref(), Some("funnel timeout"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

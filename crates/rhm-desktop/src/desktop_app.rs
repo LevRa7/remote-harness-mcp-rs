@@ -45,7 +45,7 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     let config = DesktopConfig::load();
-    let auto_start = config.auto_start;
+    let auto_start = config.auto_start && config.onboarding_completed;
     let initial_lang = config.language.clone();
     let init_ru = initial_lang == "ru";
     let config_path = DesktopConfig::default_config_path();
@@ -210,7 +210,7 @@ pub fn run() -> anyhow::Result<()> {
 
     let mut last_tray_status = NodeStatus::Stopped;
     let mut last_tray_lang = initial_lang;
-    let mut last_opened_auth_url: Option<String> = None;
+    let mut opened_auth_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut clipboard: Option<arboard::Clipboard> = None;
     let id_show_hide = item_show_hide.id().clone();
     let id_pause = item_pause.id().clone();
@@ -274,6 +274,7 @@ pub fn run() -> anyhow::Result<()> {
                     (true, false) => "Mode: Read-only (click for Full)",
                     (false, false) => "Mode: Full access (click for Read-only)",
                 });
+                item_copy_mcp.set_enabled(snap.credentials_ready);
                 item_copy_mcp.set_text(if is_ru {
                     "Копировать MCP-эндпоинт"
                 } else {
@@ -309,15 +310,14 @@ pub fn run() -> anyhow::Result<()> {
                 }
                 last_tray_lang = snap.language.clone();
 
-                // Auto-open Tailscale login URL in browser once per unique auth URL
-                // so first-run setup immediately guides the user through authorization.
-                if let Some(ref auth_url) = snap.tailscale_auth_url {
-                    if last_opened_auth_url.as_deref() != Some(auth_url.as_str()) {
-                        last_opened_auth_url = Some(auth_url.clone());
+                // Auto-open Tailscale login, NeedsHTTPS, and NeedsFunnel URLs in the browser
+                // once per unique URL so setup guides the user through every required step.
+                if snap.status == NodeStatus::Stopped || snap.tunnel_verified {
+                    opened_auth_urls.clear();
+                } else if let Some(ref auth_url) = snap.tailscale_auth_url {
+                    if opened_auth_urls.insert(auth_url.clone()) {
                         open_url_in_browser(auth_url);
                     }
-                } else {
-                    last_opened_auth_url = None;
                 }
 
                 // Push state JSON to WebView2

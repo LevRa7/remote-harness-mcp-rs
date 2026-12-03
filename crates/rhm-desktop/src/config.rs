@@ -100,6 +100,10 @@ pub fn default_language() -> String {
     "en".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// User-facing settings persisted between desktop app launches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -114,6 +118,8 @@ pub struct DesktopConfig {
     pub remote_control: bool,
     pub token: Option<String>,
     pub auto_start: bool,
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
     #[serde(default = "default_language")]
     pub language: String,
 }
@@ -139,6 +145,7 @@ impl Default for DesktopConfig {
             remote_control: true,
             token: None,
             auto_start: true,
+            onboarding_completed: false,
             language: default_language(),
         }
     }
@@ -268,6 +275,7 @@ mod tests {
             remote_control: false,
             token: Some("abc123def456".to_string()),
             auto_start: false,
+            onboarding_completed: true,
             language: "ru".to_string(),
         };
 
@@ -276,6 +284,16 @@ mod tests {
         assert_eq!(original, loaded);
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn onboarding_completed_defaults_false_for_new_and_true_for_legacy_json() {
+        let fresh = DesktopConfig::default();
+        assert!(!fresh.onboarding_completed);
+
+        let legacy_json = r#"{"server_name":"old-node","port":18096,"tunnel_mode":"cloudflare"}"#;
+        let parsed: DesktopConfig = serde_json::from_str(legacy_json).expect("parse legacy json");
+        assert!(parsed.onboarding_completed);
     }
 
     #[test]

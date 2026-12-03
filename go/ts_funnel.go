@@ -32,8 +32,43 @@ import (
 
 var (
 	emitMu sync.Mutex
-	urlRe  = regexp.MustCompile(`https://login\.tailscale\.com/\S+`)
+	urlRe  = regexp.MustCompile(`https://(?:login\.)?tailscale\.com/\S+`)
+
+	activeMu       sync.Mutex
+	activeCancel   context.CancelFunc
+	activeServer   *tsnet.Server
+	activeListener net.Listener
 )
+
+func extractTailscaleURL(s string) string {
+	u := urlRe.FindString(s)
+	if u == "" {
+		return ""
+	}
+	return strings.TrimRight(u, ".,;)]\"'")
+}
+
+//export StopTailscaleFunnel
+func StopTailscaleFunnel() {
+	activeMu.Lock()
+	cancel := activeCancel
+	srv := activeServer
+	ln := activeListener
+	activeCancel = nil
+	activeServer = nil
+	activeListener = nil
+	activeMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if srv != nil {
+		_ = srv.Close()
+	}
+}
 
 func sanitizeHostname(raw string) string {
 	raw = strings.TrimSpace(strings.ToLower(raw))
@@ -108,6 +143,10 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	}
 	fmt.Fprintf(os.Stderr, "[tsnet] state dir: %s\n", absStateDir)
 
+	// Cleanly stop any previously active in-process funnel before starting a new one.
+	StopTailscaleFunnel()
+	runCtx, runCancel := context.WithCancel(context.Background())
+
 	s := &tsnet.Server{
 		Hostname:  goHostname,
 		AuthKey:   goAuthKey,
@@ -116,8 +155,8 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 		UserLogf: func(format string, args ...any) {
 			msg := fmt.Sprintf(format, args...)
 			fmt.Fprintf(os.Stderr, "[tsnet] %s\n", msg)
-			if u := urlRe.FindString(msg); u != "" {
-				emitEvent(eventCb, "auth_url", strings.TrimRight(u, ".,;)"))
+			if u := extractTailscaleURL(msg); u != "" {
+				emitEvent(eventCb, "auth_url", u)
 			}
 		},
 		Logf: func(format string, args ...any) {
@@ -140,9 +179,29 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 			}
 		},
 	}
-	defer s.Close()
+
+	activeMu.Lock()
+	activeCancel = runCancel
+	activeServer = s
+	activeListener = nil
+	activeMu.Unlock()
+
+	defer func() {
+		runCancel()
+		activeMu.Lock()
+		if activeServer == s {
+			activeCancel = nil
+			activeServer = nil
+			activeListener = nil
+		}
+		activeMu.Unlock()
+		_ = s.Close()
+	}()
 
 	if err := s.Start(); err != nil {
+		if runCtx.Err() != nil {
+			return
+		}
 		fmt.Fprintf(os.Stderr, "[tsnet] s.Start() failed: %v\n", err)
 		emitEvent(eventCb, "error", err.Error())
 		return
@@ -151,12 +210,26 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 
 	// Poll LocalClient status to report AuthURL, BackendState, and capture DNSName.
 	stopPoll := make(chan struct{})
+	var stopPollOnce sync.Once
+	closeStopPoll := func() {
+		stopPollOnce.Do(func() {
+			close(stopPoll)
+		})
+	}
+	defer closeStopPoll()
+
 	var dnsMu sync.Mutex
 	var resolvedDNS string
+
+	var stateMu sync.Mutex
+	var inFunnelCheck bool
 
 	go func() {
 		lc, err := s.LocalClient()
 		if err != nil {
+			if runCtx.Err() != nil {
+				return
+			}
 			fmt.Fprintf(os.Stderr, "[tsnet] LocalClient error: %v\n", err)
 			emitEvent(eventCb, "error", err.Error())
 			return
@@ -167,20 +240,36 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 			select {
 			case <-stopPoll:
 				return
+			case <-runCtx.Done():
+				return
 			default:
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(runCtx, 5*time.Second)
 			st, err := lc.StatusWithoutPeers(ctx)
 			cancel()
 			if err != nil {
+				if runCtx.Err() != nil {
+					return
+				}
 				fmt.Fprintf(os.Stderr, "[tsnet] status error: %v\n", err)
-				time.Sleep(2 * time.Second)
+				select {
+				case <-stopPoll:
+					return
+				case <-runCtx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
 				continue
 			}
 			if st.BackendState != "" && st.BackendState != lastState {
 				lastState = st.BackendState
 				fmt.Fprintf(os.Stderr, "[tsnet] state: %s\n", st.BackendState)
-				emitEvent(eventCb, "state", st.BackendState)
+				stateMu.Lock()
+				suppress := inFunnelCheck && st.BackendState == "Running"
+				if !suppress {
+					emitEvent(eventCb, "state", st.BackendState)
+				}
+				stateMu.Unlock()
 			}
 			if st.AuthURL != "" && st.AuthURL != lastAuthURL {
 				lastAuthURL = st.AuthURL
@@ -196,10 +285,16 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 				resolvedDNS = dns
 				dnsMu.Unlock()
 			}
+			sleepDur := 2 * time.Second
 			if i < 40 {
-				time.Sleep(300 * time.Millisecond)
-			} else {
-				time.Sleep(2 * time.Second)
+				sleepDur = 300 * time.Millisecond
+			}
+			select {
+			case <-stopPoll:
+				return
+			case <-runCtx.Done():
+				return
+			case <-time.After(sleepDur):
 			}
 		}
 	}()
@@ -211,35 +306,58 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	var ln net.Listener
 	lastActionURL := ""
 	for {
+		if runCtx.Err() != nil {
+			return
+		}
 		var err error
 		ln, err = s.ListenFunnel("tcp", ":443")
 		if err == nil {
 			break
 		}
+		if runCtx.Err() != nil {
+			return
+		}
 		errMsg := err.Error()
 		lower := strings.ToLower(errMsg)
+		lowerNoURL := strings.ToLower(urlRe.ReplaceAllString(errMsg, ""))
 		fmt.Fprintf(os.Stderr, "[tsnet] ListenFunnel error: %s\n", errMsg)
 
-		isHTTPSMissing := strings.Contains(lower, "https must be enabled") ||
-			strings.Contains(lower, "tailscale.com/s/https") ||
-			strings.Contains(lower, "https is not enabled")
-		isFunnelMissing := strings.Contains(lower, "funnel not available") ||
-			strings.Contains(lower, "funnel is not enabled") ||
-			strings.Contains(lower, "node does not have the funnel") ||
-			strings.Contains(lower, "enable funnel")
+		isHTTPSMissing := strings.Contains(lower, "tailscale.com/s/https") ||
+			strings.Contains(lowerNoURL, "https must be enabled") ||
+			strings.Contains(lowerNoURL, "https is not enabled") ||
+			strings.Contains(lowerNoURL, "enable https") ||
+			strings.Contains(lowerNoURL, "magicdns") ||
+			strings.Contains(lowerNoURL, "certificate") ||
+			strings.Contains(lowerNoURL, "https") ||
+			strings.Contains(lowerNoURL, "tls")
+		isFunnelMissing := strings.Contains(lowerNoURL, "funnel not available") ||
+			strings.Contains(lowerNoURL, "funnel is not enabled") ||
+			strings.Contains(lowerNoURL, "node does not have the funnel") ||
+			strings.Contains(lowerNoURL, "enable funnel") ||
+			strings.Contains(lowerNoURL, "nodeattr") ||
+			strings.Contains(lowerNoURL, "not allowed") ||
+			strings.Contains(lowerNoURL, "not enabled") ||
+			strings.Contains(lowerNoURL, "funnel")
 
 		if isHTTPSMissing || isFunnelMissing {
-			actionURL := strings.TrimRight(urlRe.FindString(errMsg), ".,;)")
+			actionURL := extractTailscaleURL(errMsg)
+			stateMu.Lock()
+			inFunnelCheck = true
 			if isHTTPSMissing {
 				emitEvent(eventCb, "state", "NeedsHTTPS")
+			} else {
+				emitEvent(eventCb, "state", "NeedsFunnel")
+			}
+			stateMu.Unlock()
+
+			if isHTTPSMissing {
 				if actionURL == "" {
 					actionURL = "https://login.tailscale.com/admin/dns"
 				}
 			} else {
-				emitEvent(eventCb, "state", "NeedsFunnel")
 				if actionURL == "" {
 					if lc, lcErr := s.LocalClient(); lcErr == nil {
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						ctx, cancel := context.WithTimeout(runCtx, 5*time.Second)
 						if st, stErr := lc.StatusWithoutPeers(ctx); stErr == nil && st.Self != nil && st.Self.ID != "" {
 							actionURL = "https://login.tailscale.com/f/funnel?node=" + string(st.Self.ID)
 						}
@@ -254,17 +372,31 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 				lastActionURL = actionURL
 				emitEvent(eventCb, "auth_url", actionURL)
 			}
-			time.Sleep(3 * time.Second)
+			select {
+			case <-runCtx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
 			continue
 		}
 
-		close(stopPoll)
-		if u := urlRe.FindString(errMsg); u != "" {
-			emitEvent(eventCb, "auth_url", strings.TrimRight(u, ".,;)"))
+		closeStopPoll()
+		if u := extractTailscaleURL(errMsg); u != "" {
+			emitEvent(eventCb, "auth_url", u)
 		}
 		emitEvent(eventCb, "error", errMsg)
 		return
 	}
+
+	activeMu.Lock()
+	if activeServer != s || runCtx.Err() != nil {
+		activeMu.Unlock()
+		_ = ln.Close()
+		return
+	}
+	activeListener = ln
+	activeMu.Unlock()
+	defer ln.Close()
 
 	// Ensure we know our MagicDNS hostname before reporting funnel_ready.
 	dnsMu.Lock()
@@ -272,14 +404,17 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	dnsMu.Unlock()
 	if dns == "" {
 		if lc, lcErr := s.LocalClient(); lcErr == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(runCtx, 5*time.Second)
 			if st, stErr := lc.StatusWithoutPeers(ctx); stErr == nil && st.Self != nil {
 				dns = strings.TrimSuffix(st.Self.DNSName, ".")
 			}
 			cancel()
 		}
 	}
-	close(stopPoll)
+	closeStopPoll()
+	if runCtx.Err() != nil {
+		return
+	}
 	if dns == "" {
 		emitEvent(eventCb, "error", "Tailscale Funnel active but DNSName unavailable")
 		return
@@ -291,7 +426,10 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 		emitEvent(eventCb, "state", "Provisioning TLS cert...")
 		var certErr error
 		for attempt := 1; attempt <= 3; attempt++ {
-			certCtx, certCancel := context.WithTimeout(context.Background(), 45*time.Second)
+			if runCtx.Err() != nil {
+				return
+			}
+			certCtx, certCancel := context.WithTimeout(runCtx, 45*time.Second)
 			_, _, certErr = lc.CertPair(certCtx, dns)
 			certCancel()
 			if certErr == nil {
@@ -299,15 +437,26 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 				fmt.Fprintf(os.Stderr, "[tsnet] TLS certificate ready for %s\n", dns)
 				break
 			}
+			if runCtx.Err() != nil {
+				return
+			}
 			fmt.Fprintf(os.Stderr, "[tsnet] CertPair attempt %d/3 for %s failed: %v\n", attempt, dns, certErr)
 			if attempt < 3 {
 				emitEvent(eventCb, "state", fmt.Sprintf("TLS cert retry %d/3...", attempt+1))
-				time.Sleep(3 * time.Second)
+				select {
+				case <-runCtx.Done():
+					return
+				case <-time.After(3 * time.Second):
+				}
 			}
 		}
 		if certErr != nil {
 			emitEvent(eventCb, "state", fmt.Sprintf("TLS cert warning: %v", certErr))
 		}
+	}
+
+	if runCtx.Err() != nil {
+		return
 	}
 
 	// Proxy to local Rust MCP server (FlushInterval=-1 keeps SSE streams unbuffered).
@@ -357,6 +506,8 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 		select {
 		case <-probeDone:
 			return
+		case <-runCtx.Done():
+			return
 		case <-time.After(1 * time.Second):
 		}
 
@@ -366,7 +517,14 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 		}
 		client := &http.Client{Timeout: 10 * time.Second}
 		for attempt := 1; attempt <= 120; attempt++ {
-			req, reqErr := http.NewRequest(http.MethodGet, probeURL, nil)
+			select {
+			case <-probeDone:
+				return
+			case <-runCtx.Done():
+				return
+			default:
+			}
+			req, reqErr := http.NewRequestWithContext(runCtx, http.MethodGet, probeURL, nil)
 			if reqErr == nil {
 				req.Header.Set("Accept", "application/json")
 				resp, doErr := client.Do(req)
@@ -380,6 +538,9 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 					}
 					fmt.Fprintf(os.Stderr, "[tsnet] Funnel probe attempt %d/120 got HTTP %d\n", attempt, resp.StatusCode)
 				} else {
+					if runCtx.Err() != nil {
+						return
+					}
 					fmt.Fprintf(os.Stderr, "[tsnet] Funnel probe attempt %d/120 error: %v\n", attempt, doErr)
 				}
 			}
@@ -387,13 +548,31 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 				select {
 				case <-probeDone:
 					return
+				case <-runCtx.Done():
+					return
 				case <-time.After(5 * time.Second):
 				}
 			}
 		}
+
+		// All verification attempts failed; emit an explicit error unless cancelled.
+		select {
+		case <-probeDone:
+			return
+		case <-runCtx.Done():
+			return
+		default:
+			msg := "Tailscale Funnel verification timed out — check HTTPS & Funnel settings in Tailscale Admin Console"
+			fmt.Fprintf(os.Stderr, "[tsnet] %s\n", msg)
+			emitEvent(eventCb, "error", msg)
+		}
 	}()
 
 	if err := http.Serve(ln, authMiddleware); err != nil {
+		if runCtx.Err() != nil {
+			fmt.Fprintf(os.Stderr, "[tsnet] Funnel stopped cleanly\n")
+			return
+		}
 		fmt.Fprintf(os.Stderr, "[tsnet] Error serving HTTP via Funnel: %v\n", err)
 		emitEvent(eventCb, "error", err.Error())
 		return

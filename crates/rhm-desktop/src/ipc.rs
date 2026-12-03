@@ -32,6 +32,9 @@ pub enum UiCommand {
     SetTunnelMode {
         mode: TunnelMode,
     },
+    SelectTunnelAndStart {
+        mode: TunnelMode,
+    },
     SetNoAuth {
         no_auth: bool,
     },
@@ -198,6 +201,13 @@ mod tests {
             parse_command(r#"{"cmd":"set_tunnel_mode","mode":"cloudflare"}"#).unwrap(),
             UiCommand::SetTunnelMode {
                 mode: TunnelMode::Cloudflare
+            }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"select_tunnel_and_start","mode":"tailscale_funnel"}"#)
+                .unwrap(),
+            UiCommand::SelectTunnelAndStart {
+                mode: TunnelMode::TailscaleFunnel
             }
         );
         assert_eq!(

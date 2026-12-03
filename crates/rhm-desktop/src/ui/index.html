@@ -498,6 +498,210 @@
     display: none !important;
   }
 
+  /* Onboarding Mode Chooser Card */
+  .onboarding-card {
+    margin-bottom: var(--space-grid-gap);
+    background: linear-gradient(135deg, rgba(0, 80, 74, 0.24), rgba(20, 28, 28, 0.96));
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    padding: clamp(14px, 2vh, 20px) clamp(16px, 2.2vw, 22px);
+  }
+
+  .onboarding-header {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 14px;
+  }
+
+  .onboarding-title {
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .onboarding-sub {
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
+  .onboarding-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 680px) {
+    .onboarding-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .onboarding-option {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    text-align: left;
+    padding: 14px 16px;
+    border-radius: var(--radius-md);
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease, transform 0.08s ease;
+    font-family: var(--font-sans);
+  }
+  .onboarding-option:hover {
+    border-color: var(--primary);
+    background: rgba(128, 203, 196, 0.08);
+    transform: translateY(-1px);
+  }
+  .onboarding-option.recommended {
+    border-color: var(--primary);
+    background: rgba(0, 80, 74, 0.34);
+  }
+  .onboarding-option.recommended:hover {
+    background: rgba(0, 80, 74, 0.5);
+  }
+
+  .onboarding-opt-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .onboarding-opt-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .onboarding-opt-desc {
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
+  .onboarding-footer {
+    margin-top: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+  }
+
+  /* 3-Step Tailscale Progress Panel */
+  .ts-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .ts-step {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 11px 13px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .ts-step.active {
+    border-color: var(--primary);
+    background: rgba(0, 80, 74, 0.24);
+  }
+  .ts-step.done {
+    border-color: rgba(34, 197, 94, 0.32);
+    background: rgba(34, 197, 94, 0.08);
+  }
+  .ts-step.error {
+    border-color: rgba(255, 180, 171, 0.38);
+    background: rgba(110, 26, 24, 0.28);
+  }
+
+  .ts-step-num {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    background: var(--surface-variant);
+    color: var(--text-muted);
+    border: 1px solid var(--border-strong);
+  }
+  .ts-step.active .ts-step-num {
+    background: var(--primary);
+    color: var(--on-primary);
+    border-color: var(--primary);
+  }
+  .ts-step.done .ts-step-num {
+    background: var(--online);
+    color: #052e16;
+    border-color: var(--online);
+  }
+  .ts-step.error .ts-step-num {
+    background: var(--error-container);
+    color: var(--error);
+    border-color: var(--error);
+  }
+
+  .ts-step-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .ts-step-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .ts-step-desc {
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.42;
+  }
+
+  .ts-step-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 6px;
+  }
+
+  .orch-toggle-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .orch-toggle-chip:hover {
+    color: var(--text);
+    border-color: var(--border-strong);
+  }
+  .orch-toggle-chip input {
+    accent-color: var(--primary);
+    cursor: pointer;
+    margin: 0;
+  }
+
   /* Segmented Control (M3 SingleChoiceSegmentedButtonRow) */
   .segmented {
     display: flex;
@@ -1102,7 +1306,9 @@
   .acc-head-right {
     display: flex;
     align-items: center;
+    justify-content: flex-end;
     gap: 8px;
+    flex-wrap: wrap;
     flex-shrink: 0;
   }
 
@@ -1735,6 +1941,32 @@
   <main class="main">
     <!-- Dashboard View -->
     <section id="view-dashboard" class="view active">
+      <!-- 0. First-Launch Connection Mode Onboarding Card -->
+      <div id="onboardingCard" class="onboarding-card hidden">
+        <div class="onboarding-header">
+          <div class="onboarding-title" data-i18n="onboardTitle">Choose Connection Mode</div>
+          <div class="onboarding-sub" data-i18n="onboardSub">Pick how your AI clients will reach this computer.</div>
+        </div>
+        <div class="onboarding-grid">
+          <button type="button" class="onboarding-option recommended" onclick="selectTunnelAndStart('tailscale_funnel')">
+            <div class="onboarding-opt-head">
+              <span class="onboarding-opt-title" data-i18n="onboardTsTitle">Tailscale Funnel</span>
+              <span class="brand-tag online" data-i18n="onboardRecommended">Recommended</span>
+            </div>
+            <div class="onboarding-opt-desc" data-i18n="onboardTsDesc">Permanent HTTPS domain, zero-config auth &amp; automatic Funnel/HTTPS check. Browser opens automatically for sign-in.</div>
+          </button>
+          <button type="button" class="onboarding-option" onclick="selectTunnelAndStart('cloudflare')">
+            <div class="onboarding-opt-head">
+              <span class="onboarding-opt-title" data-i18n="onboardCfTitle">Cloudflare Quick Tunnel</span>
+            </div>
+            <div class="onboarding-opt-desc" data-i18n="onboardCfDesc">Instant temporary HTTPS URL, no account required.</div>
+          </button>
+        </div>
+        <div class="onboarding-footer">
+          <button type="button" class="btn btn-icon btn-sm" data-i18n="onboardLocalhost" onclick="selectTunnelAndStart('localhost')">Localhost only</button>
+        </div>
+      </div>
+
       <!-- 1. Hero Status & Control Card -->
       <div class="card-hero">
         <div class="hero-top">
@@ -1787,7 +2019,7 @@
             <span class="field-label" data-i18n="publicActiveUrl">Public / Active URL</span>
             <div class="code-box">
               <span id="tunnelUrlText" class="code-text">http://127.0.0.1:18096</span>
-              <button class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyActiveBaseUrl()">Copy</button>
+              <button id="btnCopyTunnelUrl" class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyActiveBaseUrl()">Copy</button>
             </div>
           </div>
 
@@ -1860,8 +2092,56 @@
         </div>
       </div>
 
-      <!-- 4. MCP Connection & QR Card -->
-      <div class="card mcp-card">
+      <!-- 4a. Tailscale Funnel 3-Step Setup Progress Panel (shown while !credentials_ready) -->
+      <div id="tailscaleSetupCard" class="card mcp-card hidden">
+        <div class="card-title-row">
+          <span class="card-title" data-i18n="tsSetupTitle">Tailscale Funnel Setup</span>
+          <span id="tsSetupBadge" class="brand-tag warn">Starting</span>
+        </div>
+        <div class="ts-steps">
+          <div id="tsStep1" class="ts-step">
+            <span id="tsStep1Num" class="ts-step-num">1</span>
+            <div class="ts-step-body">
+              <div class="ts-step-title" data-i18n="tsStep1Title">Sign in to Tailscale</div>
+              <div id="tsStep1Desc" class="ts-step-desc" data-i18n="tsStep1Desc">Approve this device in the Tailscale page that opens automatically in your browser.</div>
+              <div id="tsStep1Actions" class="ts-step-actions hidden">
+                <button type="button" class="btn btn-primary btn-sm" data-i18n="openInBrowser" onclick="openTailscaleAuth()">Open in Browser</button>
+                <button type="button" class="btn btn-outlined btn-sm" data-i18n="copyLink" onclick="copyTailscaleAuthUrl()">Copy Link</button>
+              </div>
+            </div>
+          </div>
+          <div id="tsStep2" class="ts-step">
+            <span id="tsStep2Num" class="ts-step-num">2</span>
+            <div class="ts-step-body">
+              <div class="ts-step-title" data-i18n="tsStep2Title">Verify HTTPS &amp; Funnel</div>
+              <div id="tsStep2Desc" class="ts-step-desc" data-i18n="tsStep2Wait">Checking HTTPS certificates and Funnel routing for your tailnet…</div>
+              <div id="tsStep2Actions" class="ts-step-actions hidden">
+                <button id="tsStep2OpenBtn" type="button" class="btn btn-primary btn-sm" data-i18n="tailscaleHttpsBtn" onclick="openTailscaleAuth()">Enable HTTPS in Tailscale</button>
+                <button type="button" class="btn btn-outlined btn-sm" data-i18n="copyLink" onclick="copyTailscaleAuthUrl()">Copy Link</button>
+              </div>
+            </div>
+          </div>
+          <div id="tsStep3" class="ts-step">
+            <span id="tsStep3Num" class="ts-step-num">3</span>
+            <div class="ts-step-body">
+              <div class="ts-step-title" data-i18n="tsStep3Title">Ready</div>
+              <div class="ts-step-desc" data-i18n="tsStep3Desc">Your verified domain, MCP endpoint, Bearer token, and QR code appear automatically once Funnel is verified.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4b. Cloudflare Pending Panel (shown while Cloudflare tunnel is connecting) -->
+      <div id="tunnelPendingCard" class="card mcp-card hidden">
+        <div class="card-title-row">
+          <span class="card-title" data-i18n="cfConnectingTitle">Connecting Cloudflare Quick Tunnel</span>
+          <span class="brand-tag warn" data-i18n="status_starting">STARTING</span>
+        </div>
+        <div class="toggle-sub" data-i18n="cfConnectingDesc">Establishing encrypted QUIC tunnel… Your MCP endpoint, Bearer token, and QR code will appear once verified.</div>
+      </div>
+
+      <!-- 4. MCP Connection & QR Card (hidden until credentials_ready === true) -->
+      <div id="mcpCredentialsCard" class="card mcp-card hidden">
         <div class="card-title-row">
           <span class="card-title" data-i18n="mcpTitle">MCP Connection &amp; QR</span>
           <span id="authModeBadge" class="brand-tag">bearer</span>
@@ -1960,7 +2240,11 @@
         <div class="card">
           <div class="card-title-row">
             <span class="card-title" data-i18n="orchCliTitle">Installed CLI Harnesses</span>
-            <div class="input-row">
+            <div class="input-row" style="flex-wrap: wrap;">
+              <label class="orch-toggle-chip">
+                <input id="chkShowUndetected" type="checkbox" onchange="toggleShowUndetected(this.checked)" />
+                <span data-i18n="orchShowUndetected">Show undetected</span>
+              </label>
               <span id="orchCliCountBadge" class="brand-tag">0</span>
               <button class="btn btn-outlined btn-sm" data-i18n="orchAddCustomCli" onclick="openCustomCliModal()">+ Add Custom CLI</button>
             </div>
@@ -2270,7 +2554,36 @@
       run_timed_out: 'TIMED OUT',
       run_cancelled: 'CANCELLED',
       toastCliRequired: 'Name and command are required',
-      toastApiRequired: 'Name and Base URL are required'
+      toastApiRequired: 'Name and Base URL are required',
+      onboardTitle: 'Choose Connection Mode',
+      onboardSub: 'Pick how your AI clients will reach this computer.',
+      onboardRecommended: 'Recommended',
+      onboardTsTitle: 'Tailscale Funnel',
+      onboardTsDesc: 'Permanent HTTPS domain, zero-config auth & automatic Funnel/HTTPS check. Browser opens automatically for sign-in.',
+      onboardCfTitle: 'Cloudflare Quick Tunnel',
+      onboardCfDesc: 'Instant temporary HTTPS URL, no account required.',
+      onboardLocalhost: 'Localhost only',
+      tsSetupTitle: 'Tailscale Funnel Setup',
+      tsStep1Title: 'Sign in to Tailscale',
+      tsStep1Desc: 'Approve this device in the Tailscale page that opens automatically in your browser.',
+      tsStep1Done: 'Signed in to Tailscale.',
+      tsStep2Title: 'Verify HTTPS & Funnel',
+      tsStep2Wait: 'Checking HTTPS certificates and Funnel routing for your tailnet…',
+      tsStep2NeedsHttps: 'Action required: check "Enable HTTPS" on the opened Tailscale DNS settings page, then return here — verification continues automatically.',
+      tsStep2NeedsFunnel: 'Action required: enable Funnel for this device on the opened Tailscale page, then return here — verification continues automatically.',
+      tsStep2Verifying: 'HTTPS & Funnel enabled — verifying public domain reachability & TLS certificate…',
+      tsStep2Done: 'HTTPS & Funnel verified.',
+      tsStep3Title: 'Ready',
+      tsStep3Desc: 'Your verified domain, MCP endpoint, Bearer token, and QR code appear automatically once Funnel is verified.',
+      openInBrowser: 'Open in Browser',
+      copyLink: 'Copy Link',
+      labelAuthLink: 'Tailscale Link',
+      tunnelWaitingUrl: 'Waiting for tunnel verification…',
+      tunnelStoppedUrl: 'Node stopped',
+      cfConnectingTitle: 'Connecting Cloudflare Quick Tunnel',
+      cfConnectingDesc: 'Establishing encrypted QUIC tunnel… Your MCP endpoint, Bearer token, and QR code will appear once verified.',
+      orchShowUndetected: 'Show undetected',
+      orchNotFoundInPath: 'Not found in PATH'
     },
     ru: {
       tabNode: 'Узел',
@@ -2416,7 +2729,36 @@
       run_timed_out: 'ТАЙМАУТ',
       run_cancelled: 'ОТМЕНЁН',
       toastCliRequired: 'Укажите название и команду',
-      toastApiRequired: 'Укажите название и Base URL'
+      toastApiRequired: 'Укажите название и Base URL',
+      onboardTitle: 'Выберите режим подключения',
+      onboardSub: 'Выберите, как ИИ-клиенты будут подключаться к этому компьютеру.',
+      onboardRecommended: 'Рекомендуется',
+      onboardTsTitle: 'Tailscale Funnel',
+      onboardTsDesc: 'Постоянный HTTPS-домен, автонастройка входа и проверка Funnel/HTTPS. Браузер откроется автоматически.',
+      onboardCfTitle: 'Cloudflare Quick Tunnel',
+      onboardCfDesc: 'Мгновенный временный HTTPS-адрес, аккаунт не требуется.',
+      onboardLocalhost: 'Только Localhost',
+      tsSetupTitle: 'Настройка Tailscale Funnel',
+      tsStep1Title: 'Войдите в Tailscale',
+      tsStep1Desc: 'Подтвердите это устройство на странице Tailscale, которая открылась в браузере.',
+      tsStep1Done: 'Вход в Tailscale выполнен.',
+      tsStep2Title: 'Проверьте HTTPS и Funnel',
+      tsStep2Wait: 'Проверяем HTTPS-сертификаты и маршрутизацию Funnel…',
+      tsStep2NeedsHttps: 'Требуется действие: включите «Enable HTTPS» на открывшейся странице DNS в Tailscale и вернитесь сюда — проверка продолжится автоматически.',
+      tsStep2NeedsFunnel: 'Требуется действие: разрешите Funnel для этого устройства на открывшейся странице Tailscale и вернитесь сюда — проверка продолжится автоматически.',
+      tsStep2Verifying: 'HTTPS и Funnel включены — проверяем доступность публичного домена и TLS-сертификата…',
+      tsStep2Done: 'HTTPS и Funnel подтверждены.',
+      tsStep3Title: 'Готово',
+      tsStep3Desc: 'Проверенный домен, MCP-эндпоинт, токен доступа и QR-код появятся автоматически после проверки.',
+      openInBrowser: 'Открыть в браузере',
+      copyLink: 'Копировать ссылку',
+      labelAuthLink: 'Ссылка Tailscale',
+      tunnelWaitingUrl: 'Ожидание проверки туннеля…',
+      tunnelStoppedUrl: 'Узел остановлен',
+      cfConnectingTitle: 'Подключение Cloudflare Quick Tunnel',
+      cfConnectingDesc: 'Устанавливаем защищённый QUIC-туннель… MCP-эндпоинт, токен и QR-код появятся после проверки.',
+      orchShowUndetected: 'Показать ненайденные',
+      orchNotFoundInPath: 'Не найден в PATH'
     }
   };
 
@@ -2438,6 +2780,9 @@
   let renderedLogEntries = [];
   let lastRenderedLogsSignature = '';
   let lastRenderedRunsSignature = null;
+  let lastRenderedHarnessesSignature = null;
+  let lastRenderedEndpointsSignature = null;
+  let showUndetectedHarnesses = false;
   const harnessFilters = {};
   const harnessDisabledProviders = {};
   let formSelectedModels = new Set();
@@ -2549,6 +2894,16 @@
     send({ cmd: 'set_tunnel_mode', mode });
   }
 
+  function selectTunnelAndStart(mode) {
+    send({ cmd: 'select_tunnel_and_start', mode });
+  }
+
+  function toggleShowUndetected(checked) {
+    showUndetectedHarnesses = !!checked;
+    lastRenderedHarnessesSignature = null;
+    if (state) renderHarnessesList(state.orchestrator);
+  }
+
   function commitWorkspace() {
     const val = document.getElementById('inputWorkspace').value.trim();
     if (val) {
@@ -2579,7 +2934,7 @@
   }
 
   function copyActiveBaseUrl() {
-    if (!state) return;
+    if (!state || !state.credentials_ready) return;
     copyWithFeedback(t('labelUrl'), state.public_url || state.local_url);
   }
 
@@ -2682,6 +3037,12 @@
   function openTailscaleAuth() {
     if (state && state.tailscale_auth_url) {
       send({ cmd: 'open_url', url: state.tailscale_auth_url });
+    }
+  }
+
+  function copyTailscaleAuthUrl() {
+    if (state && state.tailscale_auth_url) {
+      copyWithFeedback(t('labelAuthLink'), state.tailscale_auth_url);
     }
   }
 
@@ -3043,7 +3404,7 @@
       api_key: keyRaw ? keyRaw : null,
       enabled: existing ? !!existing.enabled : true,
       allowed_models,
-      default_model: null,
+      default_model: existing ? (existing.default_model || null) : null,
       role: existing ? (existing.role || 'coding') : 'coding'
     });
     resetApiForm();
@@ -3202,8 +3563,48 @@
   function renderHarnessesList(orch) {
     const listEl = document.getElementById('orchHarnessesList');
     const allHarnesses = (orch && orch.cli_harnesses) ? orch.cli_harnesses : [];
-    const harnesses = allHarnesses.filter(h => h.detected || h.is_custom);
-    document.getElementById('orchCliCountBadge').textContent = String(harnesses.length);
+    const detectedCount = allHarnesses.filter(h => h.detected || h.is_custom).length;
+    const harnesses = showUndetectedHarnesses
+      ? allHarnesses
+      : allHarnesses.filter(h => h.detected || h.is_custom);
+    document.getElementById('orchCliCountBadge').textContent = showUndetectedHarnesses
+      ? `${detectedCount}/${allHarnesses.length}`
+      : String(detectedCount);
+
+    const nextHarnessesSignature =
+      harnesses
+        .map(h => {
+          const disabledProvs = harnessDisabledProviders[h.id]
+            ? Array.from(harnessDisabledProviders[h.id]).sort().join(',')
+            : '';
+          return [
+            h.id,
+            h.name || '',
+            h.command || '',
+            h.version || '',
+            h.detected ? 1 : 0,
+            h.is_custom ? 1 : 0,
+            h.enabled ? 1 : 0,
+            h.role || 'coding',
+            h.default_model || '',
+            (h.providers || []).join(','),
+            (h.discovered_models || []).join(','),
+            (h.allowed_models || []).join(','),
+            formatCacheAge(h.models_updated_at_unix_ms),
+            openHarnesses.has(h.id) ? 1 : 0,
+            disabledProvs
+          ].join('|');
+        })
+        .join('\n') +
+      '|' +
+      (showUndetectedHarnesses ? 1 : 0) +
+      '|' +
+      currentLang;
+
+    if (nextHarnessesSignature === lastRenderedHarnessesSignature) {
+      return;
+    }
+    lastRenderedHarnessesSignature = nextHarnessesSignature;
 
     if (!harnesses.length) {
       listEl.innerHTML = `<div class="empty-state">${escapeHtml(t('orchNoHarnesses'))}</div>`;
@@ -3216,7 +3617,6 @@
       const models = unionModels(h.discovered_models, h.allowed_models);
       const allowedSet = new Set(h.allowed_models || []);
       const filterVal = harnessFilters[h.id] || '';
-      const filterQ = filterVal.trim().toLowerCase();
       const providers = h.providers || [];
       const badgeClass = h.detected ? 'brand-tag online' : 'brand-tag';
       const badgeText = h.is_custom
@@ -3226,6 +3626,16 @@
         ? `${allowedSet.size}/${models.length}`
         : '';
       const cacheAge = formatCacheAge(h.models_updated_at_unix_ms);
+      const roleVal = h.role || 'coding';
+      const defModelCandidates = (h.allowed_models && h.allowed_models.length) ? h.allowed_models : models;
+      const defaultModelOptionsHtml =
+        `<option value="" ${!h.default_model ? 'selected' : ''}>${escapeHtml(t('orchAutoModel'))}</option>` +
+        defModelCandidates.map(m =>
+          `<option value="${escapeAttr(m)}" ${h.default_model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`
+        ).join('');
+      const subText = (!h.detected && !h.is_custom)
+        ? `${t('orchNotFoundInPath')} — ${h.command || h.id}`
+        : (h.command || h.id);
 
       const disabledProvs = harnessDisabledProviders[h.id] || new Set();
       const providersHtml = providers.length
@@ -3260,6 +3670,17 @@
           </div>`
         : `<div class="toggle-sub">${escapeHtml(t('orchNoModels'))}</div>`;
 
+      const controlsHtml = `<div class="controls-grid">
+          <div class="field-group" style="margin-top:0;">
+            <span class="field-label">${escapeHtml(t('orchRoleLabel'))}</span>
+            <select class="select-input" onchange="setHarnessRole(${idJson}, this.value)">${roleOptionsHtml(roleVal)}</select>
+          </div>
+          <div class="field-group" style="margin-top:0;">
+            <span class="field-label">${escapeHtml(t('orchDefaultModelLabel'))}</span>
+            <select class="select-input input-mono" onchange="setHarnessDefaultModel(${idJson}, this.value)">${defaultModelOptionsHtml}</select>
+          </div>
+        </div>`;
+
       return `<div class="acc-item ${isOpen ? 'open' : ''} ${h.enabled ? 'enabled' : ''} ${h.detected ? '' : 'undetected'}">
         <div class="acc-head" onclick="toggleHarnessOpen(${idJson})">
           <div class="acc-head-left">
@@ -3268,16 +3689,17 @@
               <div class="acc-title-line">
                 <span class="acc-name">${escapeHtml(h.name || h.id)}</span>
                 <span class="${badgeClass}">${escapeHtml(badgeText)}</span>
+                <span class="role-badge">${escapeHtml(t('role_' + roleVal))}</span>
                 ${modelCountTag ? `<span class="provider-chip">${escapeHtml(modelCountTag)}</span>` : ''}
                 ${cacheAge ? `<span class="provider-chip" style="opacity:0.75">${escapeHtml(cacheAge)}</span>` : ''}
               </div>
-              <div class="acc-sub">${escapeHtml(h.command || h.id)}</div>
+              <div class="acc-sub">${escapeHtml(subText)}</div>
             </div>
           </div>
           <div class="acc-head-right" onclick="event.stopPropagation()">
             ${h.is_custom ? `<button type="button" class="btn btn-danger btn-sm" onclick="deleteCustomHarness(${idJson})">${escapeHtml(t('orchDelete'))}</button>` : ''}
             <label class="switch">
-              <input type="checkbox" ${h.enabled ? 'checked' : ''} onchange="toggleHarnessEnabled(${idJson}, this.checked)" />
+              <input type="checkbox" ${h.enabled ? 'checked' : ''} ${(!h.detected && !h.is_custom) ? 'disabled' : ''} onchange="toggleHarnessEnabled(${idJson}, this.checked)" />
               <span class="slider"></span>
             </label>
           </div>
@@ -3285,6 +3707,7 @@
         <div class="acc-body">
           ${providersHtml}
           ${modelsHtml}
+          ${controlsHtml}
         </div>
       </div>`;
     }).join('');
@@ -3294,6 +3717,37 @@
     const listEl = document.getElementById('orchEndpointsList');
     const endpoints = (next.orchestrator && next.orchestrator.api_endpoints) ? next.orchestrator.api_endpoints : [];
     document.getElementById('orchApiCountBadge').textContent = String(endpoints.length);
+
+    const nextEndpointsSignature =
+      endpoints
+        .map(ep => [
+          ep.id,
+          ep.name || '',
+          ep.base_url || '',
+          ep.enabled ? 1 : 0,
+          ep.role || 'coding',
+          ep.default_model || '',
+          ep.has_api_key ? 1 : 0,
+          ep.api_key_hint || '',
+          ep.last_test_ok === true ? '1' : (ep.last_test_ok === false ? '0' : ''),
+          ep.last_test_latency_ms != null ? ep.last_test_latency_ms : '',
+          ep.last_error || '',
+          (ep.discovered_models || []).join(','),
+          (ep.allowed_models || []).join(','),
+          openEndpoints.has(ep.id) ? 1 : 0
+        ].join('|'))
+        .join('\n') +
+      '|' +
+      (next.orchestrator_fetching_models ? 1 : 0) +
+      '|' +
+      (next.orchestrator_testing_endpoint || '') +
+      '|' +
+      currentLang;
+
+    if (nextEndpointsSignature === lastRenderedEndpointsSignature) {
+      return;
+    }
+    lastRenderedEndpointsSignature = nextEndpointsSignature;
 
     if (!endpoints.length) {
       listEl.innerHTML = `<div class="empty-state">${escapeHtml(t('orchNoEndpoints'))}</div>`;
@@ -3306,6 +3760,13 @@
       const models = unionModels(ep.discovered_models, ep.allowed_models);
       const allowedSet = new Set(ep.allowed_models || []);
       const isTesting = next.orchestrator_testing_endpoint === ep.id;
+      const roleVal = ep.role || 'coding';
+      const defModelCandidates = (ep.allowed_models && ep.allowed_models.length) ? ep.allowed_models : models;
+      const defaultModelOptionsHtml =
+        `<option value="" ${!ep.default_model ? 'selected' : ''}>${escapeHtml(t('orchAutoModel'))}</option>` +
+        defModelCandidates.map(m =>
+          `<option value="${escapeAttr(m)}" ${ep.default_model === m ? 'selected' : ''}>${escapeHtml(m)}</option>`
+        ).join('');
 
       let statusPill = `<span class="brand-tag">${escapeHtml(t('orchUntested'))}</span>`;
       if (ep.last_test_ok === true) {
@@ -3333,6 +3794,17 @@
           </div>`
         : `<div class="toggle-sub">${escapeHtml(t('orchNoModels'))}</div>`;
 
+      const controlsHtml = `<div class="controls-grid">
+          <div class="field-group" style="margin-top:0;">
+            <span class="field-label">${escapeHtml(t('orchRoleLabel'))}</span>
+            <select class="select-input" onchange="setEndpointRole(${idJson}, this.value)">${roleOptionsHtml(roleVal)}</select>
+          </div>
+          <div class="field-group" style="margin-top:0;">
+            <span class="field-label">${escapeHtml(t('orchDefaultModelLabel'))}</span>
+            <select class="select-input input-mono" onchange="setEndpointDefaultModel(${idJson}, this.value)">${defaultModelOptionsHtml}</select>
+          </div>
+        </div>`;
+
       const errHtml = ep.last_error
         ? `<div class="run-error" style="margin-bottom:8px;">${escapeHtml(ep.last_error)}</div>`
         : '';
@@ -3345,6 +3817,7 @@
               <div class="acc-title-line">
                 <span class="acc-name">${escapeHtml(ep.name || ep.id)}</span>
                 ${statusPill}
+                <span class="role-badge">${escapeHtml(t('role_' + roleVal))}</span>
                 ${ep.api_key_hint ? `<span class="provider-chip">${escapeHtml(ep.api_key_hint)}</span>` : ''}
               </div>
               <div class="acc-sub">${escapeHtml(ep.base_url)}</div>
@@ -3366,6 +3839,7 @@
             <button type="button" class="btn btn-outlined btn-sm" ${next.orchestrator_fetching_models ? 'disabled' : ''} onclick="fetchSavedEndpointModels(${idJson})">${escapeHtml(next.orchestrator_fetching_models ? t('orchFetching') : t('orchFetchModels'))}</button>
           </div>
           ${modelsHtml}
+          ${controlsHtml}
         </div>
       </div>`;
     }).join('');
@@ -3501,14 +3975,26 @@
     fetchFormBtn.disabled = !!next.orchestrator_fetching_models;
     fetchFormBtn.textContent = next.orchestrator_fetching_models ? t('orchFetching') : t('orchFetchModels');
 
-    // Sync newly fetched preview models into the Add Endpoint form
+    // Sync newly fetched preview models into the Add / Edit Endpoint form
     const fetched = next.orchestrator_fetched_models || [];
     const fetchedJson = JSON.stringify(fetched);
     if (fetchedJson !== lastFetchedModelsJson) {
       lastFetchedModelsJson = fetchedJson;
-      if (fetched.length > 0 && !document.getElementById('apiEditId').value) {
-        formAvailableModels = fetched.slice();
-        formSelectedModels = new Set(fetched);
+      if (fetched.length > 0) {
+        const editId = document.getElementById('apiEditId').value.trim();
+        if (!editId) {
+          formAvailableModels = fetched.slice();
+          formSelectedModels = new Set(fetched);
+        } else {
+          const existing = findEndpoint(editId);
+          const prevSelected = new Set(formSelectedModels);
+          formAvailableModels = unionModels(fetched, Array.from(prevSelected));
+          if (prevSelected.size === 0 && existing && existing.allowed_models && existing.allowed_models.length) {
+            formSelectedModels = new Set(existing.allowed_models);
+          } else if (prevSelected.size === 0) {
+            formSelectedModels = new Set(fetched);
+          }
+        }
         renderFormModelsBox();
       }
     }
@@ -3529,8 +4015,67 @@
     }
   }
 
+  function renderTailscaleSetupCard(next) {
+    const tsState = next.tailscale_state || 'Starting';
+    const hasAuthUrl = !!next.tailscale_auth_url;
+    const isError = next.status === 'error' || tsState === 'Error';
+    const isNeedsHttps = tsState === 'NeedsHTTPS';
+    const isNeedsFunnel = tsState === 'NeedsFunnel';
+    const isVerifying = tsState === 'Verifying';
+    const isNeedsLogin = tsState === 'NeedsLogin' || (hasAuthUrl && !isNeedsHttps && !isNeedsFunnel);
+    const step1Done = !isNeedsLogin && (isNeedsHttps || isNeedsFunnel || isVerifying || next.tunnel_verified);
+
+    const badge = document.getElementById('tsSetupBadge');
+    badge.textContent = tsState;
+    badge.className = isError ? 'brand-tag' : 'brand-tag warn';
+
+    const s1 = document.getElementById('tsStep1');
+    const s2 = document.getElementById('tsStep2');
+    const s3 = document.getElementById('tsStep3');
+    const s1Num = document.getElementById('tsStep1Num');
+    const s2Num = document.getElementById('tsStep2Num');
+
+    s1.className = 'ts-step' + (step1Done ? ' done' : (isError ? ' error' : ' active'));
+    s1Num.textContent = step1Done ? '✓' : '1';
+    document.getElementById('tsStep1Desc').textContent = step1Done ? t('tsStep1Done') : t('tsStep1Desc');
+    document.getElementById('tsStep1Actions').classList.toggle('hidden', !(isNeedsLogin && hasAuthUrl));
+
+    const s2Active = step1Done && !next.tunnel_verified;
+    s2.className = 'ts-step' + (next.tunnel_verified ? ' done' : (s2Active ? (isError ? ' error' : ' active') : ''));
+    s2Num.textContent = next.tunnel_verified ? '✓' : '2';
+
+    const s2Desc = document.getElementById('tsStep2Desc');
+    const s2Actions = document.getElementById('tsStep2Actions');
+    const s2OpenBtn = document.getElementById('tsStep2OpenBtn');
+    if (isNeedsHttps) {
+      s2Desc.textContent = t('tsStep2NeedsHttps');
+      s2OpenBtn.textContent = t('tailscaleHttpsBtn');
+      s2Actions.classList.toggle('hidden', !hasAuthUrl);
+    } else if (isNeedsFunnel) {
+      s2Desc.textContent = t('tsStep2NeedsFunnel');
+      s2OpenBtn.textContent = t('tailscaleFunnelBtn');
+      s2Actions.classList.toggle('hidden', !hasAuthUrl);
+    } else if (isVerifying) {
+      s2Desc.textContent = t('tsStep2Verifying');
+      s2Actions.classList.add('hidden');
+    } else if (next.tunnel_verified) {
+      s2Desc.textContent = t('tsStep2Done');
+      s2Actions.classList.add('hidden');
+    } else {
+      s2Desc.textContent = t('tsStep2Wait');
+      s2Actions.classList.add('hidden');
+    }
+
+    s3.className = 'ts-step' + (next.credentials_ready ? ' done' : '');
+  }
+
   function renderDynamicState(next) {
     const isRunning = next.status === 'online' || next.status === 'paused' || next.status === 'starting';
+    const credsReady = !!next.credentials_ready;
+
+    // First-launch onboarding chooser card
+    const showOnboarding = !next.onboarding_completed && next.status === 'stopped';
+    document.getElementById('onboardingCard').classList.toggle('hidden', !showOnboarding);
 
     // Top bar & Hero status
     const dot = document.getElementById('topDot');
@@ -3546,7 +4091,7 @@
 
     document.getElementById('heroNodeName').textContent = next.node_name;
     document.getElementById('heroSubtitle').textContent =
-      (next.public_url ? next.public_url + '  •  ' : '') + '127.0.0.1:' + next.port;
+      (credsReady && next.public_url ? next.public_url + '  •  ' : '') + '127.0.0.1:' + next.port;
     document.getElementById('usageChip').textContent = formatCallsToday(next.usage_today);
 
     const btnStartStop = document.getElementById('btnStartStop');
@@ -3557,7 +4102,7 @@
     btnPause.disabled = !(next.status === 'online' || next.status === 'paused');
     btnPause.textContent = next.paused ? t('resume') : t('pause');
 
-    // Banners
+    // Banners & Tunnel Setup Panels
     const errBanner = document.getElementById('errorBanner');
     if (next.last_error) {
       errBanner.classList.remove('hidden');
@@ -3566,9 +4111,25 @@
       errBanner.classList.add('hidden');
     }
 
+    const showTailscaleSetup =
+      next.tunnel_mode === 'tailscale_funnel' &&
+      !credsReady &&
+      (next.status === 'starting' || next.status === 'error');
+    const showCfPending =
+      next.tunnel_mode === 'cloudflare' &&
+      !credsReady &&
+      next.status === 'starting';
+
+    document.getElementById('tailscaleSetupCard').classList.toggle('hidden', !showTailscaleSetup);
+    if (showTailscaleSetup) {
+      renderTailscaleSetupCard(next);
+    }
+    document.getElementById('tunnelPendingCard').classList.toggle('hidden', !showCfPending);
+
+    // Hide hero auth/warmup banners when the unified 3-step Tailscale setup panel is active
     const authBanner = document.getElementById('tailscaleAuthBanner');
-    authBanner.classList.toggle('hidden', !next.tailscale_auth_url);
-    if (next.tailscale_auth_url) {
+    authBanner.classList.toggle('hidden', showTailscaleSetup || !next.tailscale_auth_url);
+    if (!showTailscaleSetup && next.tailscale_auth_url) {
       const authTextEl = document.getElementById('tailscaleAuthText');
       const authBtnEl = document.getElementById('tailscaleAuthBtn');
       if (next.tailscale_state === 'NeedsHTTPS') {
@@ -3585,6 +4146,7 @@
 
     const warmupBanner = document.getElementById('tunnelWarmupBanner');
     const showWarmup =
+      !showTailscaleSetup &&
       next.tunnel_mode === 'tailscale_funnel' &&
       !!next.public_url &&
       !next.tunnel_verified &&
@@ -3619,7 +4181,15 @@
     }
     tunnelBadge.textContent = tunnelBadgeText;
     tunnelBadge.className = tunnelBadgeClass;
-    document.getElementById('tunnelUrlText').textContent = next.public_url || next.local_url;
+    const tunnelUrlEl = document.getElementById('tunnelUrlText');
+    const copyTunnelBtn = document.getElementById('btnCopyTunnelUrl');
+    if (credsReady) {
+      tunnelUrlEl.textContent = next.public_url || next.local_url;
+      if (copyTunnelBtn) copyTunnelBtn.disabled = false;
+    } else {
+      tunnelUrlEl.textContent = next.status === 'stopped' ? t('tunnelStoppedUrl') : t('tunnelWaitingUrl');
+      if (copyTunnelBtn) copyTunnelBtn.disabled = true;
+    }
 
     const nameInput = document.getElementById('inputServerName');
     if (document.activeElement !== nameInput) nameInput.value = next.node_name;
@@ -3648,19 +4218,25 @@
 
     document.getElementById('chkRemoteControl').checked = !!next.remote_control;
 
-    // MCP & QR Card
-    document.getElementById('authModeBadge').textContent =
-      next.auth_mode === 'no-auth' ? t('authModeNoAuth') : t('authModeBearer');
-    document.getElementById('mcpEndpointText').textContent = next.mcp_endpoint || '';
-    renderToken();
+    // MCP & QR Card — strictly gated on credentials_ready
+    const mcpCard = document.getElementById('mcpCredentialsCard');
+    mcpCard.classList.toggle('hidden', !credsReady);
+    if (!credsReady) {
+      closeQrModal();
+    } else {
+      document.getElementById('authModeBadge').textContent =
+        next.auth_mode === 'no-auth' ? t('authModeNoAuth') : t('authModeBearer');
+      document.getElementById('mcpEndpointText').textContent = next.mcp_endpoint || '';
+      renderToken();
 
-    const nextInlineQrSvg = next.qr_url_svg || '';
-    if (nextInlineQrSvg !== lastInlineQrSvg) {
-      lastInlineQrSvg = nextInlineQrSvg;
-      document.getElementById('inlineQrBox').innerHTML = nextInlineQrSvg;
-    }
-    if (!document.getElementById('qrModal').classList.contains('hidden')) {
-      renderQrModal();
+      const nextInlineQrSvg = next.qr_url_svg || '';
+      if (nextInlineQrSvg !== lastInlineQrSvg) {
+        lastInlineQrSvg = nextInlineQrSvg;
+        document.getElementById('inlineQrBox').innerHTML = nextInlineQrSvg;
+      }
+      if (!document.getElementById('qrModal').classList.contains('hidden')) {
+        renderQrModal();
+      }
     }
 
     // Logs
