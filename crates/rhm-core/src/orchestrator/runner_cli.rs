@@ -190,7 +190,46 @@ pub fn build_cli_invocation(
                     }
                     _ => ("deepseek", m),
                 };
-                if provider == "opencode-go"
+
+                // Inherit provider settings (e.g. `apiKeyEnv`, `baseUrl`) from user's
+                // `~/.dsh/profiles/*/cordis.patch.yml` and resolve missing secret refs from
+                // `~/.dsh/.credentials.yaml` (or `~/.local/share/opencode/auth.json` fallback)
+                // so `--profile headless` can authenticate providers configured in the desktop UI.
+                let dsh_home = resolve_dsh_home();
+                let mut prov_cfg = dsh_home
+                    .as_deref()
+                    .and_then(|dir| load_dsh_provider_config(dir, provider))
+                    .unwrap_or_default();
+                let cred_refs = dsh_home
+                    .as_deref()
+                    .map(load_dsh_credential_refs)
+                    .unwrap_or_default();
+
+                if prov_cfg.api_key_env.is_none()
+                    && provider == "opencode-go"
+                    && (cred_refs.contains_key("OPENCODE_GO_API_KEY")
+                        || std::env::var_os("OPENCODE_GO_API_KEY")
+                            .filter(|v| !v.is_empty())
+                            .is_some())
+                {
+                    prov_cfg.api_key_env = Some("OPENCODE_GO_API_KEY".to_string());
+                }
+
+                if let Some(env_var) = prov_cfg.api_key_env.as_deref() {
+                    let already_set = std::env::var_os(env_var)
+                        .filter(|v| !v.is_empty())
+                        .is_some();
+                    if !already_set {
+                        let resolved_key = cred_refs.get(env_var).cloned().or_else(|| {
+                            (provider == "opencode-go")
+                                .then(|| load_opencode_auth_key(provider))
+                                .flatten()
+                        });
+                        if let Some(key) = resolved_key {
+                            env.push((env_var.to_string(), key));
+                        }
+                    }
+                } else if provider == "opencode-go"
                     && std::env::var_os("OPENCODE_API_KEY")
                         .filter(|v| !v.is_empty())
                         .is_none()
@@ -199,12 +238,11 @@ pub fn build_cli_invocation(
                         env.push(("OPENCODE_API_KEY".to_string(), key));
                     }
                 }
+
                 let seq = PATCH_SEQ.fetch_add(1, Ordering::Relaxed);
                 let patch_path = std::env::temp_dir()
                     .join(format!("rhm-dsh-patch-{}-{seq}.yml", std::process::id()));
-                let patch_yaml = format!(
-                    "- id: llm-pi-ai\n  config:\n    providers:\n      {provider}: {{}}\n- id: agent-default-model\n  config:\n    provider: {provider}\n    model: {model_name}\n"
-                );
+                let patch_yaml = build_dsh_patch_yaml(provider, model_name, &prov_cfg);
                 fs::write(&patch_path, patch_yaml)
                     .map_err(|e| format!("failed to write dsh patch file: {e}"))?;
                 args.push("--patch".to_string());
@@ -250,6 +288,213 @@ pub fn build_cli_invocation(
         stdin_payload,
         temp_files,
     })
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct DshProviderConfig {
+    api_key_env: Option<String>,
+    base_url: Option<String>,
+}
+
+fn resolve_dsh_home() -> Option<PathBuf> {
+    if let Some(dsh_home) = std::env::var_os("DSH_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dsh_home));
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    Some(home.join(".dsh"))
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn parse_dsh_provider_config_yaml(raw: &str, target_provider: &str) -> Option<DshProviderConfig> {
+    let mut in_pi_ai = false;
+    let mut in_providers = false;
+    let mut providers_indent: usize = 0;
+    let mut in_target_provider = false;
+    let mut provider_indent: usize = 0;
+    let mut cfg = DshProviderConfig::default();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+
+        if trimmed.starts_with("- ") {
+            if in_target_provider && (cfg.api_key_env.is_some() || cfg.base_url.is_some()) {
+                return Some(cfg);
+            }
+            in_pi_ai = false;
+            in_providers = false;
+            in_target_provider = false;
+            let rest = trimmed.trim_start_matches("- ").trim();
+            if let Some(val) = rest.strip_prefix("id:") {
+                let id_val = unquote_yaml_scalar(val);
+                if id_val == "llm-pi-ai" {
+                    in_pi_ai = true;
+                }
+            }
+            continue;
+        }
+
+        if !in_pi_ai {
+            if let Some(val) = trimmed.strip_prefix("name:") {
+                let name_val = unquote_yaml_scalar(val);
+                if name_val.contains("dsh-llm-pi-ai") {
+                    in_pi_ai = true;
+                }
+            }
+            continue;
+        }
+
+        if in_target_provider {
+            if indent <= provider_indent {
+                if cfg.api_key_env.is_some() || cfg.base_url.is_some() {
+                    return Some(cfg);
+                }
+                in_target_provider = false;
+            } else if let Some((k, v)) = trimmed.split_once(':') {
+                let key = k.trim();
+                let val = unquote_yaml_scalar(v);
+                if !val.is_empty() {
+                    if key == "apiKeyEnv" {
+                        cfg.api_key_env = Some(val);
+                    } else if key == "baseUrl" {
+                        cfg.base_url = Some(val);
+                    }
+                }
+                continue;
+            }
+        }
+
+        if in_providers {
+            if indent <= providers_indent {
+                in_providers = false;
+            } else if let Some((k, _)) = trimmed.split_once(':') {
+                let prov_name = unquote_yaml_scalar(k);
+                if prov_name == target_provider {
+                    in_target_provider = true;
+                    provider_indent = indent;
+                }
+                continue;
+            }
+        }
+
+        if trimmed == "providers:" {
+            in_providers = true;
+            providers_indent = indent;
+        }
+    }
+
+    if cfg.api_key_env.is_some() || cfg.base_url.is_some() {
+        Some(cfg)
+    } else {
+        None
+    }
+}
+
+fn load_dsh_provider_config(dsh_home: &Path, provider: &str) -> Option<DshProviderConfig> {
+    let profiles_dir = dsh_home.join("profiles");
+    let mut profile_dirs: Vec<PathBuf> = Vec::new();
+    // Prefer headless -> desktop -> any other profile alphabetically.
+    for preferred in ["headless", "desktop"] {
+        let p = profiles_dir.join(preferred);
+        if p.is_dir() {
+            profile_dirs.push(p);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&profiles_dir) {
+        let mut extras: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && !profile_dirs.contains(p))
+            .collect();
+        extras.sort();
+        profile_dirs.extend(extras);
+    }
+
+    for dir in profile_dirs {
+        for fname in ["cordis.patch.yml", "cordis.yml"] {
+            let path = dir.join(fname);
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Some(cfg) = parse_dsh_provider_config_yaml(&raw, provider) {
+                    return Some(cfg);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_dsh_credential_refs_yaml(raw: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut in_refs = false;
+    let mut refs_indent: usize = 0;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if !in_refs {
+            if trimmed == "refs:" {
+                in_refs = true;
+                refs_indent = indent;
+            }
+            continue;
+        }
+        if indent <= refs_indent {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = unquote_yaml_scalar(k);
+            let val = unquote_yaml_scalar(v);
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}
+
+fn load_dsh_credential_refs(dsh_home: &Path) -> std::collections::HashMap<String, String> {
+    let creds_path = dsh_home.join(".credentials.yaml");
+    match fs::read_to_string(creds_path) {
+        Ok(raw) => parse_dsh_credential_refs_yaml(&raw),
+        Err(_) => std::collections::HashMap::new(),
+    }
+}
+
+fn build_dsh_patch_yaml(provider: &str, model_name: &str, cfg: &DshProviderConfig) -> String {
+    let mut provider_block = String::new();
+    if cfg.api_key_env.is_none() && cfg.base_url.is_none() {
+        provider_block.push_str(&format!("      {provider}: {{}}\n"));
+    } else {
+        provider_block.push_str(&format!("      {provider}:\n"));
+        if let Some(env_var) = cfg.api_key_env.as_deref() {
+            provider_block.push_str(&format!("        apiKeyEnv: {env_var}\n"));
+        }
+        if let Some(base_url) = cfg.base_url.as_deref() {
+            provider_block.push_str(&format!("        baseUrl: {base_url}\n"));
+        }
+    }
+    format!(
+        "- id: llm-pi-ai\n  config:\n    providers:\n{provider_block}- id: agent-default-model\n  config:\n    provider: {provider}\n    model: {model_name}\n"
+    )
 }
 
 fn load_opencode_auth_key(provider: &str) -> Option<String> {
@@ -1288,5 +1533,55 @@ mod tests {
             build_cli_invocation(&copilot, "hi", Some("gpt-5.1-codex"), Path::new("."), false)
                 .expect("copilot should build");
         assert!(inv_copilot.args.contains(&"--no-auto-update".to_string()));
+    }
+
+    #[test]
+    fn dsh_provider_config_and_credentials_refs_parse_cleanly() {
+        let patch_yml = r#"
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: opencode-go
+    model: deepseek-v4.1-flash
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      opencode-go:
+        apiKeyEnv: OPENCODE_GO_API_KEY
+        baseUrl: "https://example.invalid/v1"
+      other:
+        apiKeyEnv: OTHER_KEY
+"#;
+        let parsed = parse_dsh_provider_config_yaml(patch_yml, "opencode-go")
+            .expect("should parse opencode-go provider config");
+        assert_eq!(parsed.api_key_env.as_deref(), Some("OPENCODE_GO_API_KEY"));
+        assert_eq!(
+            parsed.base_url.as_deref(),
+            Some("https://example.invalid/v1")
+        );
+        assert!(parse_dsh_provider_config_yaml(patch_yml, "missing").is_none());
+
+        let creds_yml = r#"
+version: 1
+records:
+  deepseek-account-platform/default:
+    kind: grant
+refs:
+  OPENCODE_GO_API_KEY: "test_secret_123"
+  ANOTHER_KEY: 'abc'
+"#;
+        let refs = parse_dsh_credential_refs_yaml(creds_yml);
+        assert_eq!(
+            refs.get("OPENCODE_GO_API_KEY").map(String::as_str),
+            Some("test_secret_123")
+        );
+        assert_eq!(refs.get("ANOTHER_KEY").map(String::as_str), Some("abc"));
+
+        let generated = build_dsh_patch_yaml("opencode-go", "deepseek-v4.1-flash", &parsed);
+        assert!(generated.contains("apiKeyEnv: OPENCODE_GO_API_KEY"));
+        assert!(generated.contains("baseUrl: https://example.invalid/v1"));
+        assert!(generated.contains("model: deepseek-v4.1-flash"));
+        assert!(!generated.contains("test_secret_123"));
     }
 }
