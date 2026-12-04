@@ -59,6 +59,14 @@ pub fn run() -> anyhow::Result<()> {
     let initial_lang = config.language.clone();
     let init_ru = initial_lang == "ru";
     let app_data_dir = DesktopConfig::app_data_dir();
+    #[cfg(unix)]
+    let _instance_guard = match acquire_unix_single_instance(&app_data_dir) {
+        Some(guard) => guard,
+        None => {
+            tracing::info!("rhm-desktop is already running; exiting duplicate instance");
+            return Ok(());
+        }
+    };
     let config_path = DesktopConfig::default_config_path();
     let controller = NodeController::new(config, config_path)?;
 
@@ -965,6 +973,43 @@ fn spawn_ui_watcher(app_data_dir: PathBuf, proxy: EventLoopProxy<UserEvent>) {
             }
         }
     });
+}
+
+#[cfg(unix)]
+struct UnixInstanceGuard {
+    _listener: std::os::unix::net::UnixListener,
+    sock_path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for UnixInstanceGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.sock_path);
+    }
+}
+
+#[cfg(unix)]
+fn acquire_unix_single_instance(app_data_dir: &Path) -> Option<UnixInstanceGuard> {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let _ = std::fs::create_dir_all(app_data_dir);
+    let sock_path = app_data_dir.join("rhm-desktop.instance.sock");
+    if sock_path.exists() {
+        if UnixStream::connect(&sock_path).is_ok() {
+            return None;
+        }
+        let _ = std::fs::remove_file(&sock_path);
+    }
+    match UnixListener::bind(&sock_path) {
+        Ok(listener) => {
+            let _ = listener.set_nonblocking(true);
+            Some(UnixInstanceGuard {
+                _listener: listener,
+                sock_path,
+            })
+        }
+        Err(_) => None,
+    }
 }
 
 #[cfg(test)]

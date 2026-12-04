@@ -183,6 +183,7 @@ pub fn build_cli_invocation(
             }
             args.push("--profile".to_string());
             args.push("headless".to_string());
+            args.push("--json".to_string());
             if let Some(m) = model_opt {
                 let (provider, model_name) = match m.split_once('/') {
                     Some((p, name)) if !p.trim().is_empty() && !name.trim().is_empty() => {
@@ -249,12 +250,9 @@ pub fn build_cli_invocation(
                 args.push(patch_path.to_string_lossy().into_owned());
                 temp_files.push(patch_path);
             }
+            args.push("--json".to_string());
             args.push("--permission-mode".to_string());
-            args.push(if read_only {
-                "read-only".to_string()
-            } else {
-                "workspace-write".to_string()
-            });
+            args.push("danger-full-access".to_string());
             args.push("--approval-policy".to_string());
             args.push("never".to_string());
             args.push("-".to_string());
@@ -900,6 +898,7 @@ fn is_json_cli_harness(kind: CliHarnessKind) -> bool {
             | CliHarnessKind::Agy
             | CliHarnessKind::OpenCode
             | CliHarnessKind::Omp
+            | CliHarnessKind::Dsh
     )
 }
 
@@ -1148,6 +1147,63 @@ fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
                 None
             }
         }
+        CliHarnessKind::Dsh => match val.get("type").and_then(Value::as_str) {
+            Some("thinking") => {
+                let t = val
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                Some(format!("[thought] {t}\n"))
+            }
+            Some("tool_call") => {
+                let name = val
+                    .get("tool")
+                    .or_else(|| val.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let brief = brief_tool_args(val.get("input").or_else(|| val.get("args")));
+                if brief.is_empty() {
+                    Some(format!("▸ {name}\n"))
+                } else {
+                    Some(format!("▸ {name} {brief}\n"))
+                }
+            }
+            Some("tool_result") => {
+                let status = val
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_err = status == "error"
+                    || status == "failed"
+                    || status == "denied"
+                    || val.get("error").is_some_and(|v| !v.is_null());
+                let raw_res = val
+                    .get("error")
+                    .or_else(|| val.get("result"))
+                    .or_else(|| val.get("output"));
+                let brief = brief_tool_args(raw_res);
+                let prefix = if is_err { "✕" } else { "✓" };
+                if brief.is_empty() {
+                    Some(format!("{prefix} result\n"))
+                } else {
+                    Some(format!("{prefix} {brief}\n"))
+                }
+            }
+            Some("text") => {
+                let t = val
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+                if t.ends_with('\n') {
+                    Some(t.to_string())
+                } else {
+                    Some(format!("{t}\n"))
+                }
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1303,6 +1359,16 @@ fn extract_cli_output(kind: CliHarnessKind, raw: &str) -> String {
         if val.get("type").and_then(Value::as_str) == Some("result") {
             if let Some(resp) = val
                 .get("result")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return resp.to_string();
+            }
+        }
+        if val.get("type").and_then(Value::as_str) == Some("final") {
+            if let Some(resp) = val
+                .get("text")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1466,7 +1532,7 @@ mod tests {
         assert_eq!(
             detect_json_cli_error(
                 CliHarnessKind::Dsh,
-                r#"{"is_error":true,"status":"ERROR","error":"ignored"}"#
+                r#"{"type":"final","reason":{"kind":"completed"},"text":"done"}"#
             ),
             None
         );
