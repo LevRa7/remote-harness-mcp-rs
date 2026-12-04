@@ -4,6 +4,9 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.3] — 2026-12-04 — Use `/mcp` Streamable HTTP Endpoint for Gemini Connect & Landing Hints
+- **Updated Gemini Connect & Landing URLs (`crates/rhm-core/ui/connect_modal.html`, `crates/rhm-core/ui/shared_ui.js`, `crates/rhm-desktop/src/ui/index.html`, `crates/rhm-node/src/landing.rs`)**: switched Gemini connection URLs and RU/EN onboarding hints from `/sse` to Streamable HTTP (`/mcp`) while keeping `/sse` available for legacy-transport clients.
+
 ## [0.3.2] — 2026-12-04 — Telegram-Style Shared Update Bar (Desktop & Web), Live Progress & Windows Release Asset Fix
 - **Added Shared Telegram-Style Bottom Update Bar (`crates/rhm-core/ui/update_bar.html`, `shared.css`, `shared_ui.js`, `crates/rhm-core/src/ui.rs`)**: identical blue bottom banner across Desktop and Web UI showing available updates, live chunked download progress (% and MB bar), SHA256 verification, and a **"Запустить новую версию" / "Launch new version"** button on completion (no forced auto-install).
 - **Extended Self-Updater State Machine (`crates/rhm-core/src/updater.rs`)**: added process-wide `UpdateStatusSnapshot`, background check-only polling, streaming download progress callbacks, pre-swap executable path capture + `.bak.<pid>` fallback on Windows, startup stale `.bak` cleanup, and optional `MESH_UPDATE_API_BASE` override.
