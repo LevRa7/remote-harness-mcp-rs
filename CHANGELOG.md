@@ -4,6 +4,19 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-04 — Full macOS Support, Desktop GUI/Tray, Native Tools & Universal DMG Installer
+- **Added macOS Desktop GUI & Menu Bar Tray (`crates/rhm-desktop`)**: enabled `tao` + `wry` (`WKWebView`) + `tray-icon` (`NSStatusBar`) + `rfd` native folder picker + `arboard` clipboard + `open` browser links + Dock reopen (`Event::Reopen`) + close-to-tray persistence.
+- **Ported MCP Tools to macOS (`crates/rhm-core`)**:
+  - `screen_capture` (`media.rs`): macOS capture via `/usr/sbin/screencapture` with timeout, RAII temp cleanup, and Screen Recording permission guidance.
+  - `desktop_input` (`desktop_input.rs`, `policy.rs`): native `CoreGraphics` (`CGEvent`) + `ApplicationServices` (`AXUIElement`) backend for `get_cursor`, `move`, `click`, `drag`, `scroll`, Unicode `type_text`, `key_press`, and `get_tree` (`macos-ax`), plus cross-platform `allow_desktop_input` default.
+  - `device_info` (`device_info.rs`): macOS battery (`pmset -g batt`), thermal/sensors (`pmset -g therm` / `sysctl`), and `laptop`/`desktop` detection.
+  - `win_places` (`win_places.rs`) & `orchestrator/discovery.rs`: APFS system mount filtering, Spotlight `recent_files`, and macOS Homebrew/user bin discovery paths.
+- **Added macOS Packaging, Autostart & Release CI**:
+  - `scripts/build-macos-dmg.sh` & `assets/icons/rhm-installer.icns`: builds `RemoteHarnessMCP.app`, `Install Remote Harness MCP.app`, `.VolumeIcon.icns`, universal `.dmg`, and `rhm-node-macos-*` binaries.
+  - `install.sh`: installs `.app`, CLI symlinks (`rhm`, `rhm-node`, `rhm-desktop`), `zsh` `PATH`, and `LaunchAgent` autostart (`launchctl bootstrap`).
+  - Wired `build-macos` into `.github/workflows/release.yml` and fixed `.github/workflows/macos-installer.yml`.
+- **Verified**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (433 passed), and green GitHub Actions across `CI`, `macOS Installer`, `Linux DEB`, `Windows Installer`, and `Android APK`.
+
 ### 2026-12-02 — Windows Desktop GUI + Tray, Windows Installer, Self-Updater & Audited Termux Tools (296 Win / 223 Linux tests)
 - **Added** `crates/rhm-desktop` (native Material 3 Dark Teal GUI & Windows System Tray app matching Android `Theme.kt`/`RhmApp.kt`/`QrCodeDialog.kt`): replaces the TUI with full live controls (`Status`, `Usage today`, `Tailscale Funnel`/`Cloudflare`/`Localhost`, `Read-only`/`Full access`, `Workspace` folder picker, `Isolation: OFF/Strict/With network`, `Remote control`, `MCP endpoint` + `Token` + `QR code`, live logs) and dynamic Windows tray icon/menu, wired to live `NodeHandle` methods in `crates/rhm-node/src/server.rs`.
 - **Added** `crates/rhm-installer` & `scripts/build-win-installer.ps1` (native Material 3 Dark Teal 4-step Windows GUI installer & uninstaller): User PATH, Start Menu/Desktop shortcuts, Tray autostart (`HKCU\...\Run`), Windows Add/Remove Programs registration, and `--silent`/`--uninstall` CLI modes.
