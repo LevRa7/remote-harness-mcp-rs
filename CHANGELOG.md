@@ -4,6 +4,10 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.4] — 2026-12-04 — Detailed Live Subagent Actions & Auto-Scroll to Latest Entry
+- **Detailed Subagent Stream Formatting (`crates/rhm-desktop/src/ui/index.html`, `crates/rhm-node/src/landing.rs`, `crates/rhm-core/ui/shared.css`)**: parses structured tool args, results, status markers (`▸` / `✓` / `✕`), thoughts, and assistant text across both Desktop and Web monitors.
+- **Auto-Scroll to Latest Entry**: keeps `.run-output` scrolled to the bottom (`scrollTop = scrollHeight`) as new output arrives or during active runs instead of resetting to the top.
+
 ## [0.3.3] — 2026-12-04 — Use `/mcp` Streamable HTTP Endpoint for Gemini Connect & Landing Hints
 - **Updated Gemini Connect & Landing URLs (`crates/rhm-core/ui/connect_modal.html`, `crates/rhm-core/ui/shared_ui.js`, `crates/rhm-desktop/src/ui/index.html`, `crates/rhm-node/src/landing.rs`)**: switched Gemini connection URLs and RU/EN onboarding hints from `/sse` to Streamable HTTP (`/mcp`) while keeping `/sse` available for legacy-transport clients.
 

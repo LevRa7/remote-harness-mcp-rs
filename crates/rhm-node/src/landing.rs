@@ -2508,19 +2508,154 @@ __CUSTOM_CLI_MODAL_HTML__
     return Math.floor(n / 60000) + "m " + Math.round((n % 60000) / 1000) + "s";
   }
 
+  function briefToolArgsWithDetail(val) {
+    if (val === undefined || val === null) return "";
+    if (typeof val === "string") {
+      return val.trim().replace(/\s+/g, " ").slice(0, 140);
+    }
+    if (typeof val === "object") {
+      const keys = ["path", "file_path", "AbsolutePath", "TargetFile", "command", "CommandLine", "pattern", "query", "url", "args", "input"];
+      const parts = [];
+      for (const k of keys) {
+        if (val[k] !== undefined && val[k] !== null && val[k] !== "") {
+          const s = typeof val[k] === "string" ? val[k].trim() : JSON.stringify(val[k]);
+          if (s) {
+            parts.push(k === "path" || k === "file_path" || k === "AbsolutePath" || k === "TargetFile" || k === "command" || k === "CommandLine" ? s : (k + "=" + s));
+          }
+          if (parts.length >= 2) break;
+        }
+      }
+      if (parts.length) return parts.join(" · ").replace(/\s+/g, " ").slice(0, 140);
+      try {
+        return JSON.stringify(val).replace(/\s+/g, " ").slice(0, 140);
+      } catch (_) {}
+    }
+    return String(val).slice(0, 140);
+  }
+
+  function summarizeToolResult(resVal, isError) {
+    if (resVal === undefined || resVal === null) return isError ? "error" : "";
+    let s = "";
+    if (typeof resVal === "string") {
+      s = resVal.trim();
+    } else if (typeof resVal === "object") {
+      const candidate = resVal.error || resVal.message || resVal.output || resVal.result || resVal.text || resVal.content;
+      if (typeof candidate === "string" && candidate.trim()) {
+        s = candidate.trim();
+      } else if (Array.isArray(resVal.content)) {
+        s = resVal.content
+          .map(c => (c && typeof c.text === "string" ? c.text : ""))
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+      } else {
+        try { s = JSON.stringify(resVal); } catch (_) { s = ""; }
+      }
+    } else {
+      s = String(resVal);
+    }
+    const clean = s.replace(/\s+/g, " ").trim();
+    if (!clean) return isError ? "error" : "ok";
+    return clean.length > 110 ? (clean.slice(0, 110) + "…") : clean;
+  }
+
   function formatRunOutputHtml(output) {
-    return String(output == null ? "" : output)
-      .split("\n")
-      .map(function (line) {
-        if (line.indexOf("[thought]") === 0) {
-          return '<span class="run-line-thought">' + escHtml(line) + "</span>";
+    const rawLines = String(output == null ? "" : output).split("\n");
+    const items = [];
+    for (const rawLine of rawLines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (trimmed.indexOf("{") === 0) {
+        try {
+          const ev = JSON.parse(trimmed);
+          if (ev && typeof ev === "object") {
+            if (ev.event === "step_update" && ev.step_update && typeof ev.step_update === "object") {
+              const su = ev.step_update;
+              const stype = String(su.step_type || "").toLowerCase();
+              const toolName = su.tool_name || su.tool || su.name || "";
+              if (stype.indexOf("thought") >= 0 || stype.indexOf("thinking") >= 0 || stype.indexOf("reasoning") >= 0) {
+                const txt = String(su.text_delta || su.thought || su.thinking || su.text || "").trim();
+                if (txt) items.push({ cls: "run-line-thought", text: "[thought] " + txt });
+                continue;
+              }
+              if (stype.indexOf("tool") >= 0 || stype.indexOf("command") >= 0 || toolName) {
+                const argsBrief = briefToolArgsWithDetail(su.args || su.input || su.command_line);
+                const stateStr = String(su.state || "").toUpperCase();
+                const isErr = stateStr === "ERROR" || stateStr === "FAILED" || Boolean(su.error);
+                const isDone = stateStr === "DONE" || stateStr === "COMPLETED" || stateStr === "SUCCESS";
+                const resBrief = summarizeToolResult(su.output || su.result || su.error, isErr);
+                const cls = isErr ? "run-line-tool-err" : (isDone ? "run-line-tool-done" : "run-line-tool");
+                const prefix = isErr ? "✕ " : (isDone ? "✓ " : "▸ ");
+                const line = prefix + (toolName || stype || "tool") + (argsBrief ? (" " + argsBrief) : "") + (resBrief ? (" → " + resBrief) : "");
+                items.push({ cls: cls, text: line });
+                continue;
+              }
+              if (stype === "agent_response" && su.text_delta) {
+                items.push({ cls: "run-line-text", text: String(su.text_delta).trim() });
+                continue;
+              }
+            }
+            if (ev.type === "assistant" && ev.message && Array.isArray(ev.message.content)) {
+              for (const c of ev.message.content) {
+                if (!c || typeof c !== "object") continue;
+                if ((c.type === "thinking" || c.type === "reasoning") && (c.thinking || c.text)) {
+                  items.push({ cls: "run-line-thought", text: "[thought] " + String(c.thinking || c.text).trim() });
+                } else if (c.type === "tool_use" || c.type === "tool_call") {
+                  const name = c.name || c.tool || "tool";
+                  const argsBrief = briefToolArgsWithDetail(c.input || c.args);
+                  items.push({ cls: "run-line-tool", text: "▸ " + name + (argsBrief ? (" " + argsBrief) : "") });
+                } else if (c.type === "tool_result") {
+                  const isErr = Boolean(c.is_error);
+                  const resBrief = summarizeToolResult(c.content, isErr);
+                  items.push({ cls: isErr ? "run-line-tool-err" : "run-line-tool-done", text: (isErr ? "✕ " : "✓ ") + (c.name || "result") + (resBrief ? (" → " + resBrief) : "") });
+                } else if (c.type === "text" && c.text) {
+                  items.push({ cls: "run-line-text", text: String(c.text).trim() });
+                }
+              }
+              continue;
+            }
+          }
+        } catch (_) {}
+      }
+      if (rawLine.indexOf("[thought]") === 0) {
+        items.push({ cls: "run-line-thought", text: rawLine });
+      } else if (rawLine.indexOf("▸ ") === 0 || rawLine.indexOf("✓ ") === 0 || rawLine.indexOf("✕ ") === 0) {
+        const cls = rawLine.indexOf("✕ ") === 0 ? "run-line-tool-err" : (rawLine.indexOf("✓ ") === 0 ? "run-line-tool-done" : "run-line-tool");
+        items.push({ cls: cls, text: rawLine });
+      } else {
+        items.push({ cls: "run-line-text", text: rawLine });
+      }
+    }
+    return items
+      .map(function (it) { return '<span class="run-stream-line ' + it.cls + '">' + escHtml(it.text) + "</span>"; })
+      .join("");
+  }
+
+  const prevRunOutLen = new Map();
+
+  function syncRunOutputsToBottom(runs) {
+    const activeIds = new Set((runs || []).map(function (r) { return String(r.run_id); }));
+    for (const prevId of Array.from(prevRunOutLen.keys())) {
+      if (!activeIds.has(prevId)) prevRunOutLen.delete(prevId);
+    }
+    const cards = document.querySelectorAll("#orchRunsList .run-card");
+    for (const r of (runs || [])) {
+      const rid = String(r.run_id || "");
+      const fullOut = r.full_output || r.output || r.output_preview || "";
+      const prevLen = prevRunOutLen.get(rid) || 0;
+      const hasNewOutput = fullOut.length > prevLen;
+      prevRunOutLen.set(rid, fullOut.length);
+      if (!expandedRuns.has(rid)) continue;
+      for (const card of cards) {
+        if (card.getAttribute("data-run-id") === rid) {
+          const outEl = card.querySelector(".run-output");
+          if (outEl && (hasNewOutput || r.status === "running" || r.status === "queued")) {
+            outEl.scrollTop = outEl.scrollHeight;
+          }
+          break;
         }
-        if (line.indexOf("▸ ") === 0) {
-          return '<span class="run-line-tool">' + escHtml(line) + "</span>";
-        }
-        return escHtml(line);
-      })
-      .join("\n");
+      }
+    }
   }
 
   function renderRuns() {
@@ -2543,7 +2678,10 @@ __CUSTOM_CLI_MODAL_HTML__
         r.error || ""
       ].join("|");
     }).join("\n") + "|" + currentLang;
-    if (nextSig === sigRuns) return;
+    if (nextSig === sigRuns) {
+      syncRunOutputsToBottom(runs);
+      return;
+    }
     sigRuns = nextSig;
 
     const listEl = document.getElementById("orchRunsList");
@@ -2556,6 +2694,7 @@ __CUSTOM_CLI_MODAL_HTML__
     listEl.innerHTML = runs.map(function (r, idx) {
       const rid = String(r.run_id || ("run-" + idx));
       const idJson = escHtml(JSON.stringify(rid));
+      const ridAttr = escHtml(rid);
       const status = String(r.status || "running").toLowerCase();
       const isActive = status === "running" || status === "queued";
       const expanded = expandedRuns.has(rid);
@@ -2563,7 +2702,7 @@ __CUSTOM_CLI_MODAL_HTML__
       const statusLabel = t("run_" + status) || status.toUpperCase();
       const fullOut = r.full_output || r.output || r.output_preview || "";
       return (
-        '<div class="run-card">' +
+        '<div class="run-card" data-run-id="' + ridAttr + '">' +
           '<div class="run-top">' +
             '<div class="run-meta">' +
               '<span class="status-pill ' + escHtml(status) + '">' + escHtml(statusLabel) + "</span>" +
@@ -2582,6 +2721,7 @@ __CUSTOM_CLI_MODAL_HTML__
         "</div>"
       );
     }).join("");
+    syncRunOutputsToBottom(runs);
   }
 
   const LOG_COPY_ICON_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
