@@ -36,7 +36,12 @@ jobs:
 
       - name: Build binaries
         run: |
+          export CGO_ENABLED=1
+          export GOOS=darwin
+          export GOARCH=amd64
           cargo build --release --target x86_64-apple-darwin
+          
+          export GOARCH=arm64
           cargo build --release --target aarch64-apple-darwin
 
       - name: Create App Bundle & DMG
