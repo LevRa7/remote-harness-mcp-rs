@@ -1781,10 +1781,13 @@ __CUSTOM_CLI_MODAL_HTML__
     if (!h) return;
     const all = unionModels(h.discovered_models, h.allowed_models);
     const visible = all.filter(function (m) { return isModelVisibleForHarness(h, m); });
-    const set = new Set(h.allowed_models || []);
+    let set;
     if (selectAll) {
-      visible.forEach(function (m) { set.add(m); });
+      // Only currently visible (unfiltered & active-provider) models should end up checked.
+      if (visible.length === 0) return;
+      set = new Set(visible);
     } else {
+      set = new Set(h.allowed_models || []);
       visible.forEach(function (m) { set.delete(m); });
     }
     const allowed = Array.from(set);
@@ -3324,6 +3327,7 @@ mod tests {
         ] {
             assert!(html.contains(handler), "missing shared handler {handler}");
         }
+        assert!(html.contains("set = new Set(visible);"));
     }
 
     #[test]

@@ -958,5 +958,6 @@ mod tests {
         assert!(html.contains("id=\"customCliModal\""));
         assert!(html.contains("id=\"logsList\""));
         assert!(html.contains("function renderMcpCredentials"));
+        assert!(html.contains("set = new Set(visible);"));
     }
 }

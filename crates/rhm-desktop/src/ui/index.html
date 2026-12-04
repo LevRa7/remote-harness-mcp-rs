@@ -1040,10 +1040,13 @@ __SHARED_UI_JS__
     if (!h) return;
     const all = unionModels(h.discovered_models, h.allowed_models);
     const visible = all.filter(m => isModelVisibleForHarness(h, m));
-    const set = new Set(h.allowed_models || []);
+    let set;
     if (selectAll) {
-      visible.forEach(m => set.add(m));
+      // Only currently visible (unfiltered & active-provider) models should end up checked.
+      if (visible.length === 0) return;
+      set = new Set(visible);
     } else {
+      set = new Set(h.allowed_models || []);
       visible.forEach(m => set.delete(m));
     }
     const allowed = Array.from(set);
