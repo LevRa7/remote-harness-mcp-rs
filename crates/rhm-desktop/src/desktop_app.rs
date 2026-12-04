@@ -59,9 +59,8 @@ pub fn run() -> anyhow::Result<()> {
     let initial_lang = config.language.clone();
     let init_ru = initial_lang == "ru";
     let app_data_dir = DesktopConfig::app_data_dir();
-    #[cfg(unix)]
-    let _instance_guard = match acquire_unix_single_instance(&app_data_dir) {
-        Some(guard) => guard,
+    let mut instance_guard = match acquire_single_instance(&app_data_dir) {
+        Some(guard) => Some(guard),
         None => {
             tracing::info!("rhm-desktop is already running; exiting duplicate instance");
             return Ok(());
@@ -411,6 +410,8 @@ pub fn run() -> anyhow::Result<()> {
 
             Event::UserEvent(UserEvent::RestartToUpdate(exe)) => {
                 controller.shutdown_blocking();
+                // Release the lock before spawning the updated process so it can acquire it.
+                instance_guard.take();
                 spawn_restarted_executable(&exe);
                 *control_flow = ControlFlow::Exit;
             }
@@ -975,41 +976,38 @@ fn spawn_ui_watcher(app_data_dir: PathBuf, proxy: EventLoopProxy<UserEvent>) {
     });
 }
 
-#[cfg(unix)]
-struct UnixInstanceGuard {
-    _listener: std::os::unix::net::UnixListener,
-    sock_path: PathBuf,
+struct SingleInstanceGuard {
+    _file: std::fs::File,
 }
 
-#[cfg(unix)]
-impl Drop for UnixInstanceGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.sock_path);
-    }
-}
-
-#[cfg(unix)]
-fn acquire_unix_single_instance(app_data_dir: &Path) -> Option<UnixInstanceGuard> {
-    use std::os::unix::net::{UnixListener, UnixStream};
+/// Acquires an exclusive, OS-enforced advisory lock on `<app_data_dir>/rhm-desktop.instance.lock`.
+///
+/// Uses `File::try_lock()` (`flock(LOCK_EX | LOCK_NB)` on Unix, `LockFileEx` on Windows), which is
+/// atomic across concurrent launches and automatically released by the kernel on process exit.
+fn acquire_single_instance(app_data_dir: &Path) -> Option<SingleInstanceGuard> {
+    use std::io::Write;
 
     let _ = std::fs::create_dir_all(app_data_dir);
-    let sock_path = app_data_dir.join("rhm-desktop.instance.sock");
-    if sock_path.exists() {
-        if UnixStream::connect(&sock_path).is_ok() {
-            return None;
-        }
-        let _ = std::fs::remove_file(&sock_path);
+    let lock_path = app_data_dir.join("rhm-desktop.instance.lock");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+
+    if file.try_lock().is_err() {
+        return None;
     }
-    match UnixListener::bind(&sock_path) {
-        Ok(listener) => {
-            let _ = listener.set_nonblocking(true);
-            Some(UnixInstanceGuard {
-                _listener: listener,
-                sock_path,
-            })
-        }
-        Err(_) => None,
-    }
+
+    // Best-effort PID record for diagnostics; keep the lockfile on disk across exits
+    // (unlinking a flock'd file introduces an inode race between concurrent openers).
+    let _ = file.set_len(0);
+    let _ = write!(file, "{}", std::process::id());
+    let _ = std::fs::remove_file(app_data_dir.join("rhm-desktop.instance.sock"));
+
+    Some(SingleInstanceGuard { _file: file })
 }
 
 #[cfg(test)]
@@ -1078,5 +1076,60 @@ mod tests {
         assert!(html.contains("function renderMcpCredentials"));
         assert!(html.contains("function openConnectModal"));
         assert!(html.contains("set = new Set(visible);"));
+    }
+
+    #[test]
+    fn single_instance_lock_prevents_duplicate_and_releases_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "rhm-desktop-lock-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let guard = acquire_single_instance(&dir).expect("first instance acquires lock");
+        assert!(
+            acquire_single_instance(&dir).is_none(),
+            "second instance must be rejected while lock is held"
+        );
+        drop(guard);
+        let guard2 = acquire_single_instance(&dir).expect("lock available after drop");
+        drop(guard2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_lock_is_atomic_under_concurrent_contention() {
+        let dir = std::env::temp_dir().join(format!(
+            "rhm-desktop-race-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = dir.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let guard = acquire_single_instance(&dir);
+                    // Hold briefly so all racing threads observe contention.
+                    std::thread::sleep(Duration::from_millis(25));
+                    guard.is_some()
+                })
+            })
+            .collect();
+
+        let winners = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread joined"))
+            .filter(|&won| won)
+            .count();
+        assert_eq!(winners, 1, "exactly one concurrent caller must win the lock");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -33,6 +33,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -263,6 +264,13 @@ pub fn mesh_update(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
                 return Ok(offline_check_response(
                     &config,
                     &reason,
+                    load_state(&config.state_file),
+                ));
+            }
+            if !has_internet_connection(&config) {
+                return Ok(offline_check_response(
+                    &config,
+                    "no internet connection",
                     load_state(&config.state_file),
                 ));
             }
@@ -754,8 +762,28 @@ struct CheckResult {
     checksum: Option<ReleaseAsset>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckError {
+    /// DNS, TCP, TLS, or stream error indicating missing connectivity / reachability.
+    Connectivity(String),
+    /// Server responded with an HTTP error, invalid JSON, or unparseable metadata.
+    Api(String),
+}
+
+impl CheckError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Connectivity(msg) | Self::Api(msg) => msg,
+        }
+    }
+}
+
 fn perform_check(config: &UpdaterConfig) -> Result<CheckResult, String> {
-    let release = fetch_release(config)?;
+    perform_check_detailed(config).map_err(CheckError::into_message)
+}
+
+fn perform_check_detailed(config: &UpdaterConfig) -> Result<CheckResult, CheckError> {
+    let release = fetch_release_detailed(config)?;
     let update_available = is_newer_version(&release.version_text, CURRENT_VERSION);
     let (asset_name, asset) = if is_android_apk_mode() {
         let apk = release
@@ -791,7 +819,7 @@ fn perform_check(config: &UpdaterConfig) -> Result<CheckResult, String> {
     })
 }
 
-fn fetch_release(config: &UpdaterConfig) -> Result<ReleaseInfo, String> {
+fn fetch_release_detailed(config: &UpdaterConfig) -> Result<ReleaseInfo, CheckError> {
     let repo = &config.repo;
     let (url, is_list) = if config.is_prerelease() {
         (
@@ -805,7 +833,7 @@ fn fetch_release(config: &UpdaterConfig) -> Result<ReleaseInfo, String> {
         )
     };
 
-    let client = http_client(HTTP_TIMEOUT)?;
+    let client = http_client(HTTP_TIMEOUT).map_err(CheckError::Api)?;
     let mut request = client
         .get(&url)
         .header("Accept", "application/vnd.github+json")
@@ -813,37 +841,39 @@ fn fetch_release(config: &UpdaterConfig) -> Result<ReleaseInfo, String> {
     if let Some(token) = &config.token {
         request = request.bearer_auth(token);
     }
-    let response = request
-        .send()
-        .map_err(|error| format!("failed to reach the GitHub Releases API: {error}"))?;
+    let response = request.send().map_err(|error| {
+        CheckError::Connectivity(format!("failed to reach the GitHub Releases API: {error}"))
+    })?;
     let status = response.status();
-    let body = response
-        .text()
-        .map_err(|error| format!("failed to read the GitHub response: {error}"))?;
+    let body = response.text().map_err(|error| {
+        CheckError::Connectivity(format!("failed to read the GitHub response: {error}"))
+    })?;
 
     if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
-        return Err(format!(
+        return Err(CheckError::Api(format!(
             "GitHub rate limit reached (HTTP {status}); set MESH_UPDATE_TOKEN to raise the \
              limit from 60 to 5000 requests per hour: {}",
             snippet(&body)
-        ));
+        )));
     }
     if status == StatusCode::NOT_FOUND {
-        return Err(format!("no releases found in {repo} (HTTP 404)"));
+        return Err(CheckError::Api(format!(
+            "no releases found in {repo} (HTTP 404)"
+        )));
     }
     if !status.is_success() {
-        return Err(format!(
+        return Err(CheckError::Api(format!(
             "GitHub answered HTTP {status} for {url}: {}",
             snippet(&body)
-        ));
+        )));
     }
 
     let payload: Value = serde_json::from_str(&body)
-        .map_err(|error| format!("GitHub answered with invalid JSON: {error}"))?;
+        .map_err(|error| CheckError::Api(format!("GitHub answered with invalid JSON: {error}")))?;
     if is_list {
         let items = payload
             .as_array()
-            .ok_or_else(|| "the releases list was not a JSON array".to_string())?;
+            .ok_or_else(|| CheckError::Api("the releases list was not a JSON array".to_string()))?;
         let mut newest: Option<ReleaseInfo> = None;
         for item in items {
             let Some(release) = release_from_value(item) else {
@@ -857,16 +887,20 @@ fn fetch_release(config: &UpdaterConfig) -> Result<ReleaseInfo, String> {
                 newest = Some(release);
             }
         }
-        newest.ok_or_else(|| format!("no release in {repo} carries a parseable version tag"))
+        newest.ok_or_else(|| {
+            CheckError::Api(format!(
+                "no release in {repo} carries a parseable version tag"
+            ))
+        })
     } else {
         release_from_value(&payload).ok_or_else(|| {
-            format!(
+            CheckError::Api(format!(
                 "release {} carries no parseable version tag",
                 payload
                     .get("tag_name")
                     .and_then(Value::as_str)
                     .unwrap_or("<unknown>")
-            )
+            ))
         })
     }
 }
@@ -1005,6 +1039,9 @@ fn apply_update(
     }
     if offline {
         return Err("cannot apply update in offline mode".to_string());
+    }
+    if !has_internet_connection(config) {
+        return Err("cannot apply update: no internet connection".to_string());
     }
 
     let checked = perform_check(config)?;
@@ -1522,9 +1559,164 @@ fn path_string(path: &Path) -> String {
 // ---------------------------------------------------------------------------
 
 const BACKGROUND_STARTUP_DELAY: Duration = Duration::from_secs(3);
-const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const BACKGROUND_OFFLINE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const CONNECTIVITY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
 const RESTART_FLUSH_DELAY: Duration = Duration::from_millis(350);
+
+// ---------------------------------------------------------------------------
+// Connectivity probe
+// ---------------------------------------------------------------------------
+
+fn strip_ascii_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    value
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &value[prefix.len()..])
+}
+
+fn parse_host_port(url: &str) -> Option<(String, u16)> {
+    let trimmed = url.trim();
+    let (default_port, rest) = if let Some(rest) = strip_ascii_prefix(trimmed, "https://") {
+        (443_u16, rest)
+    } else if let Some(rest) = strip_ascii_prefix(trimmed, "http://") {
+        (80_u16, rest)
+    } else {
+        return None;
+    };
+
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_user, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.is_empty() {
+        return None;
+    }
+
+    if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (ipv6, remainder) = after_bracket.split_once(']')?;
+        if ipv6.is_empty() {
+            return None;
+        }
+        if remainder.is_empty() {
+            return Some((ipv6.to_string(), default_port));
+        }
+        let port = remainder.strip_prefix(':')?.parse::<u16>().ok()?;
+        return (port != 0).then(|| (ipv6.to_string(), port));
+    }
+
+    let colon_count = host_port.bytes().filter(|&b| b == b':').count();
+    if colon_count > 1 {
+        return None;
+    }
+    if let Some((host, port_str)) = host_port.rsplit_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        (port != 0).then(|| (host.to_string(), port))
+    } else {
+        Some((host_port.to_string(), default_port))
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn is_bypassed_by_no_proxy(host: &str) -> bool {
+    let Some(no_proxy) = env_string("NO_PROXY").or_else(|| env_string("no_proxy")) else {
+        return false;
+    };
+    let host_lower = host.trim().to_ascii_lowercase();
+    for raw_entry in no_proxy.split(',') {
+        let entry = raw_entry.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let entry_host = entry
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(&entry)
+            .trim_start_matches('.');
+        if host_lower == entry_host || host_lower.ends_with(&format!(".{entry_host}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn proxy_target_for_scheme(is_https: bool) -> Option<(String, u16)> {
+    let vars: &[&str] = if is_https {
+        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    for name in vars {
+        if let Some(raw) = env_string(name) {
+            if let Some(parsed) = parse_host_port(&raw)
+                .or_else(|| parse_host_port(&format!("http://{raw}")))
+            {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn connectivity_probe_target(config: &UpdaterConfig) -> Option<(String, u16)> {
+    let (host, port) = parse_host_port(&config.api_base)?;
+    let is_https = strip_ascii_prefix(config.api_base.trim(), "https://").is_some();
+    if !is_loopback_host(&host) && !is_bypassed_by_no_proxy(&host) {
+        if let Some(proxy_target) = proxy_target_for_scheme(is_https) {
+            return Some(proxy_target);
+        }
+    }
+    Some((host, port))
+}
+
+fn probe_tcp_connectivity(host: &str, port: u16, timeout: Duration) -> bool {
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout;
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if TcpStream::connect_timeout(&addr, remaining).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check whether the updater endpoint (or configured proxy) is reachable over TCP.
+///
+/// Uses a fast TCP connect probe rather than an HTTP API call so offline checks
+/// fail quickly and online checks never consume GitHub REST API rate-limit quota.
+pub fn has_internet_connection(config: &UpdaterConfig) -> bool {
+    has_internet_connection_with(config, probe_tcp_connectivity)
+}
+
+fn has_internet_connection_with<F>(config: &UpdaterConfig, probe: F) -> bool
+where
+    F: FnOnce(&str, u16, Duration) -> bool,
+{
+    let Some((host, port)) = connectivity_probe_target(config) else {
+        return false;
+    };
+    probe(&host, port, CONNECTIVITY_PROBE_TIMEOUT)
+}
 
 /// Snapshot of the process-wide self-update state shared by Desktop and Web UIs.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -1635,35 +1827,120 @@ pub fn start_background_update_checker() {
         .name("rhm-update-checker".to_string())
         .spawn(|| {
             cleanup_stale_backups();
-            if !UpdaterConfig::from_env().enabled {
-                return;
-            }
-
-            std::thread::sleep(BACKGROUND_STARTUP_DELAY);
-            if UpdaterConfig::from_env().enabled && can_start_background_check() {
-                run_check_transition();
-            }
-
-            loop {
-                std::thread::sleep(BACKGROUND_CHECK_INTERVAL);
-                if !UpdaterConfig::from_env().enabled {
-                    continue;
-                }
-                if can_start_background_check() {
-                    run_check_transition();
-                }
-            }
+            run_background_checker_loop(
+                live_state(),
+                UpdaterConfig::from_env,
+                has_internet_connection,
+                perform_check_detailed,
+                notify_update_listeners,
+                BACKGROUND_STARTUP_DELAY,
+                BACKGROUND_CHECK_INTERVAL,
+                BACKGROUND_OFFLINE_RETRY_INTERVAL,
+                std::thread::sleep,
+                || true,
+            );
         });
 }
 
-fn can_start_background_check() -> bool {
-    let guard = live_state()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckStepOutcome {
+    /// Connectivity was unavailable before or during the check; retry without showing an error banner.
+    Offline,
+    /// Check completed (or was skipped because a non-check state is active); wait full interval.
+    CompletedOrSkipped,
+}
+
+fn can_start_background_check_in(state: &Mutex<LiveUpdateState>) -> bool {
+    let guard = state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     matches!(guard.snapshot.status.as_str(), "idle" | "error")
 }
 
-/// Trigger a one-shot background update check if no check or update is already active.
+fn run_background_checker_loop<CfgFn, ConnFn, CheckFn, NotifyFn, SleepFn, ContinueFn>(
+    state: &Mutex<LiveUpdateState>,
+    config_fn: CfgFn,
+    connectivity_fn: ConnFn,
+    check_fn: CheckFn,
+    notify_fn: NotifyFn,
+    startup_delay: Duration,
+    check_interval: Duration,
+    offline_retry_interval: Duration,
+    mut sleep_fn: SleepFn,
+    mut should_continue: ContinueFn,
+) where
+    CfgFn: Fn() -> UpdaterConfig,
+    ConnFn: Fn(&UpdaterConfig) -> bool,
+    CheckFn: Fn(&UpdaterConfig) -> Result<CheckResult, CheckError>,
+    NotifyFn: Fn(),
+    SleepFn: FnMut(Duration),
+    ContinueFn: FnMut() -> bool,
+{
+    if !config_fn().enabled {
+        return;
+    }
+
+    if !startup_delay.is_zero() {
+        sleep_fn(startup_delay);
+    }
+
+    while should_continue() {
+        let config = config_fn();
+        if !config.enabled {
+            sleep_fn(check_interval);
+            continue;
+        }
+
+        let outcome = if can_start_background_check_in(state) {
+            if !connectivity_fn(&config) {
+                CheckStepOutcome::Offline
+            } else {
+                run_background_check_step(state, &config, &check_fn, &notify_fn)
+            }
+        } else {
+            CheckStepOutcome::CompletedOrSkipped
+        };
+
+        if !should_continue() {
+            break;
+        }
+
+        let next_sleep = match outcome {
+            CheckStepOutcome::Offline => offline_retry_interval,
+            CheckStepOutcome::CompletedOrSkipped => check_interval,
+        };
+        sleep_fn(next_sleep);
+    }
+}
+
+fn run_background_check_step<CheckFn, NotifyFn>(
+    state: &Mutex<LiveUpdateState>,
+    config: &UpdaterConfig,
+    check_fn: &CheckFn,
+    notify_fn: &NotifyFn,
+) -> CheckStepOutcome
+where
+    CheckFn: Fn(&UpdaterConfig) -> Result<CheckResult, CheckError>,
+    NotifyFn: Fn(),
+{
+    {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !matches!(guard.snapshot.status.as_str(), "idle" | "error") {
+            return CheckStepOutcome::CompletedOrSkipped;
+        }
+        guard.snapshot.status = "checking".to_string();
+        guard.snapshot.error = None;
+    }
+    notify_fn();
+    execute_check_in_state(state, config, check_fn, notify_fn)
+}
+
+/// Trigger a one-shot update check if no check or update is already active.
+///
+/// When online, runs the check immediately; when offline, avoids calling the API
+/// and returns cleanly to `"idle"` without showing an error banner.
 pub fn trigger_update_check() -> UpdateStatusSnapshot {
     let should_spawn = {
         let mut guard = live_state()
@@ -1684,34 +1961,70 @@ pub fn trigger_update_check() -> UpdateStatusSnapshot {
         notify_update_listeners();
         let _ = std::thread::Builder::new()
             .name("rhm-update-check".to_string())
-            .spawn(execute_check_and_update_state);
+            .spawn(|| {
+                let config = UpdaterConfig::from_env();
+                execute_manual_check_in_state(
+                    live_state(),
+                    &config,
+                    &has_internet_connection,
+                    &perform_check_detailed,
+                    &notify_update_listeners,
+                );
+            });
     }
 
     live_update_snapshot()
 }
 
-fn run_check_transition() {
-    {
-        let mut guard = live_state()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !matches!(guard.snapshot.status.as_str(), "idle" | "error") {
-            return;
+fn execute_manual_check_in_state<ConnFn, CheckFn, NotifyFn>(
+    state: &Mutex<LiveUpdateState>,
+    config: &UpdaterConfig,
+    connectivity_fn: &ConnFn,
+    check_fn: &CheckFn,
+    notify_fn: &NotifyFn,
+) -> CheckStepOutcome
+where
+    ConnFn: Fn(&UpdaterConfig) -> bool,
+    CheckFn: Fn(&UpdaterConfig) -> Result<CheckResult, CheckError>,
+    NotifyFn: Fn(),
+{
+    if !connectivity_fn(config) {
+        let changed = {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.snapshot.status != "checking" {
+                false
+            } else {
+                guard.snapshot.status = "idle".to_string();
+                guard.snapshot.error = None;
+                true
+            }
+        };
+        if changed {
+            notify_fn();
         }
-        guard.snapshot.status = "checking".to_string();
-        guard.snapshot.error = None;
+        return CheckStepOutcome::Offline;
     }
-    notify_update_listeners();
-    execute_check_and_update_state();
+
+    execute_check_in_state(state, config, check_fn, notify_fn)
 }
 
-fn execute_check_and_update_state() {
-    let config = UpdaterConfig::from_env();
-    match perform_check(&config) {
+fn execute_check_in_state<CheckFn, NotifyFn>(
+    state: &Mutex<LiveUpdateState>,
+    config: &UpdaterConfig,
+    check_fn: &CheckFn,
+    notify_fn: &NotifyFn,
+) -> CheckStepOutcome
+where
+    CheckFn: Fn(&UpdaterConfig) -> Result<CheckResult, CheckError>,
+    NotifyFn: Fn(),
+{
+    match check_fn(config) {
         Ok(checked) => {
             let _ = persist_state(&config.state_file, &check_state(&checked));
             let changed = {
-                let mut guard = live_state()
+                let mut guard = state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if guard.snapshot.status != "checking" {
@@ -1743,12 +2056,31 @@ fn execute_check_and_update_state() {
                 }
             };
             if changed {
-                notify_update_listeners();
+                notify_fn();
             }
+            CheckStepOutcome::CompletedOrSkipped
         }
-        Err(error) => {
+        Err(CheckError::Connectivity(_)) => {
             let changed = {
-                let mut guard = live_state()
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.snapshot.status != "checking" {
+                    false
+                } else {
+                    guard.snapshot.status = "idle".to_string();
+                    guard.snapshot.error = None;
+                    true
+                }
+            };
+            if changed {
+                notify_fn();
+            }
+            CheckStepOutcome::Offline
+        }
+        Err(CheckError::Api(error)) => {
+            let changed = {
+                let mut guard = state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if guard.snapshot.status != "checking" {
@@ -1760,8 +2092,9 @@ fn execute_check_and_update_state() {
                 }
             };
             if changed {
-                notify_update_listeners();
+                notify_fn();
             }
+            CheckStepOutcome::CompletedOrSkipped
         }
     }
 }
@@ -2421,5 +2754,314 @@ mod tests {
         cleanup_stale_backups_in_dir(&dir.path, file_name);
         assert!(!primary_bak.exists());
         assert!(!expected_fallback.exists());
+    }
+
+    fn test_updater_config(state_dir: &TestDir, api_base: &str) -> UpdaterConfig {
+        UpdaterConfig {
+            repo: DEFAULT_REPO.to_string(),
+            api_base: api_base.to_string(),
+            channel: "stable".to_string(),
+            enabled: true,
+            auto: true,
+            restart: true,
+            allow_unverified: false,
+            dry_run: false,
+            token: None,
+            state_file: state_dir.path.join("state.json"),
+        }
+    }
+
+    fn sample_check_result(version_str: &str, update_available: bool) -> CheckResult {
+        let version = parse_version(version_str).expect("valid test version");
+        let asset_name = current_asset_name();
+        let asset = ReleaseAsset {
+            name: asset_name.clone(),
+            url: format!("https://example.invalid/download/{asset_name}"),
+            size: 1024,
+        };
+        CheckResult {
+            release: ReleaseInfo {
+                tag: format!("v{}", version.normalized()),
+                version_text: version.normalized(),
+                version,
+                html_url: format!("https://example.invalid/releases/v{version_str}"),
+                prerelease: false,
+                assets: vec![asset.clone()],
+            },
+            update_available,
+            asset_name,
+            asset: Some(asset),
+            checksum: None,
+        }
+    }
+
+    #[test]
+    fn background_check_interval_is_one_hour() {
+        assert_eq!(BACKGROUND_CHECK_INTERVAL, Duration::from_secs(3600));
+        assert!(BACKGROUND_OFFLINE_RETRY_INTERVAL > Duration::ZERO);
+        assert!(BACKGROUND_OFFLINE_RETRY_INTERVAL < BACKGROUND_CHECK_INTERVAL);
+    }
+
+    #[test]
+    fn parse_host_port_handles_schemes_ports_ipv6_and_invalid_urls() {
+        assert_eq!(
+            parse_host_port("https://api.github.com"),
+            Some(("api.github.com".to_string(), 443))
+        );
+        assert_eq!(
+            parse_host_port("http://127.0.0.1:18080/api/v3"),
+            Some(("127.0.0.1".to_string(), 18080))
+        );
+        assert_eq!(
+            parse_host_port("https://[::1]:8443/repos"),
+            Some(("::1".to_string(), 8443))
+        );
+        assert_eq!(
+            parse_host_port("https://user:pass@proxy.example.com/path"),
+            Some(("proxy.example.com".to_string(), 443))
+        );
+        assert_eq!(parse_host_port("ftp://example.com"), None);
+        assert_eq!(parse_host_port("https://"), None);
+        assert_eq!(parse_host_port("https://example.com:0"), None);
+        assert_eq!(parse_host_port("not-a-url"), None);
+    }
+
+    #[test]
+    fn has_internet_connection_detects_reachable_and_unreachable_endpoints() {
+        let dir = TestDir::new();
+
+        let github_cfg = test_updater_config(&dir, "https://api.github.com");
+        let mut probed = None;
+        assert!(has_internet_connection_with(
+            &github_cfg,
+            |host, port, timeout| {
+                probed = Some((host.to_string(), port, timeout));
+                true
+            }
+        ));
+        assert!(probed.is_some());
+        let (_, port, timeout) = probed.unwrap();
+        assert!(port > 0);
+        assert_eq!(timeout, CONNECTIVITY_PROBE_TIMEOUT);
+
+        let local_cfg = test_updater_config(&dir, "http://127.0.0.1:18080");
+        assert!(has_internet_connection_with(&local_cfg, |host, port, _| {
+            host == "127.0.0.1" && port == 18080
+        }));
+        assert!(!has_internet_connection_with(&local_cfg, |_, _, _| false));
+
+        // Unreachable / invalid endpoints always return false without panicking.
+        assert!(!has_internet_connection(&test_updater_config(
+            &dir,
+            "http://127.0.0.1:1"
+        )));
+        assert!(!has_internet_connection(&test_updater_config(
+            &dir,
+            "not-a-url"
+        )));
+    }
+
+    #[test]
+    fn background_checker_waits_while_offline_without_error_banner_then_checks_when_online() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TestDir::new();
+        let state = Mutex::new(LiveUpdateState::default());
+        let config = test_updater_config(&dir, "https://api.github.com");
+
+        let probe_calls = AtomicUsize::new(0);
+        let check_calls = AtomicUsize::new(0);
+        let notify_calls = AtomicUsize::new(0);
+        let observed_statuses = Mutex::new(Vec::<String>::new());
+        let sleeps = Mutex::new(Vec::<Duration>::new());
+
+        // Offline for the first 3 attempts (e.g., before Wi-Fi connects after login),
+        // then online on attempt 4.
+        run_background_checker_loop(
+            &state,
+            || config.clone(),
+            |_| probe_calls.fetch_add(1, AtomicOrdering::SeqCst) >= 3,
+            |_| {
+                check_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(sample_check_result("99.0.0", true))
+            },
+            || {
+                notify_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                let snap = state.lock().unwrap().snapshot.clone();
+                assert_ne!(snap.status, "error");
+                assert_eq!(snap.error, None);
+                observed_statuses.lock().unwrap().push(snap.status);
+            },
+            BACKGROUND_STARTUP_DELAY,
+            BACKGROUND_CHECK_INTERVAL,
+            BACKGROUND_OFFLINE_RETRY_INTERVAL,
+            |duration| {
+                // While offline, ensure the status stays "idle" with no error banner.
+                if duration == BACKGROUND_OFFLINE_RETRY_INTERVAL {
+                    let snap = state.lock().unwrap().snapshot.clone();
+                    assert_eq!(snap.status, "idle");
+                    assert_eq!(snap.error, None);
+                    assert_eq!(check_calls.load(AtomicOrdering::SeqCst), 0);
+                }
+                sleeps.lock().unwrap().push(duration);
+            },
+            || probe_calls.load(AtomicOrdering::SeqCst) < 4,
+        );
+
+        assert_eq!(probe_calls.load(AtomicOrdering::SeqCst), 4);
+        assert_eq!(check_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(notify_calls.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(
+            *observed_statuses.lock().unwrap(),
+            vec!["checking".to_string(), "available".to_string()]
+        );
+
+        let final_snap = state.lock().unwrap().snapshot.clone();
+        assert_eq!(final_snap.status, "available");
+        assert_eq!(final_snap.latest_version.as_deref(), Some("99.0.0"));
+        assert_eq!(final_snap.error, None);
+
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![
+                BACKGROUND_STARTUP_DELAY,
+                BACKGROUND_OFFLINE_RETRY_INTERVAL,
+                BACKGROUND_OFFLINE_RETRY_INTERVAL,
+                BACKGROUND_OFFLINE_RETRY_INTERVAL,
+            ]
+        );
+    }
+
+    #[test]
+    fn background_checker_suppresses_transient_connectivity_errors_and_schedules_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TestDir::new();
+        let state = Mutex::new(LiveUpdateState::default());
+        let config = test_updater_config(&dir, "https://api.github.com");
+
+        let check_calls = AtomicUsize::new(0);
+        let sleeps = Mutex::new(Vec::<Duration>::new());
+
+        // First check hits a transient connectivity error (e.g., Wi-Fi dropped mid-request);
+        // second check succeeds and reports up-to-date, then switches to the 1-hour interval.
+        run_background_checker_loop(
+            &state,
+            || config.clone(),
+            |_| true,
+            |_| {
+                let attempt = check_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                if attempt == 0 {
+                    Err(CheckError::Connectivity(
+                        "failed to reach the GitHub Releases API: connection reset".to_string(),
+                    ))
+                } else {
+                    Ok(sample_check_result(CURRENT_VERSION, false))
+                }
+            },
+            || {
+                let snap = state.lock().unwrap().snapshot.clone();
+                assert_ne!(snap.status, "error");
+                assert_eq!(snap.error, None);
+            },
+            Duration::ZERO,
+            BACKGROUND_CHECK_INTERVAL,
+            BACKGROUND_OFFLINE_RETRY_INTERVAL,
+            |duration| {
+                sleeps.lock().unwrap().push(duration);
+            },
+            || sleeps.lock().unwrap().len() < 2,
+        );
+
+        assert_eq!(check_calls.load(AtomicOrdering::SeqCst), 2);
+        let final_snap = state.lock().unwrap().snapshot.clone();
+        assert_eq!(final_snap.status, "idle");
+        assert_eq!(final_snap.error, None);
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![BACKGROUND_OFFLINE_RETRY_INTERVAL, BACKGROUND_CHECK_INTERVAL]
+        );
+    }
+
+    #[test]
+    fn manual_check_handles_offline_gracefully_and_checks_immediately_when_online() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TestDir::new();
+        let config = test_updater_config(&dir, "https://api.github.com");
+
+        // 1. Offline manual check: must not call check_fn and returns cleanly to "idle".
+        let offline_state = Mutex::new(LiveUpdateState {
+            snapshot: UpdateStatusSnapshot {
+                status: "checking".to_string(),
+                ..UpdateStatusSnapshot::default()
+            },
+            target_exe: None,
+        });
+        let check_calls = AtomicUsize::new(0);
+        let notifications = AtomicUsize::new(0);
+
+        let outcome = execute_manual_check_in_state(
+            &offline_state,
+            &config,
+            &|_| false,
+            &|_| {
+                check_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(sample_check_result("99.0.0", true))
+            },
+            &|| {
+                notifications.fetch_add(1, AtomicOrdering::SeqCst);
+            },
+        );
+        assert_eq!(outcome, CheckStepOutcome::Offline);
+        assert_eq!(check_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(notifications.load(AtomicOrdering::SeqCst), 1);
+        let offline_snap = offline_state.lock().unwrap().snapshot.clone();
+        assert_eq!(offline_snap.status, "idle");
+        assert_eq!(offline_snap.error, None);
+
+        // 2. Online manual check with newer release: updates to "available".
+        let online_state = Mutex::new(LiveUpdateState {
+            snapshot: UpdateStatusSnapshot {
+                status: "checking".to_string(),
+                ..UpdateStatusSnapshot::default()
+            },
+            target_exe: None,
+        });
+        let outcome = execute_manual_check_in_state(
+            &online_state,
+            &config,
+            &|_| true,
+            &|_| Ok(sample_check_result("99.0.0", true)),
+            &|| {},
+        );
+        assert_eq!(outcome, CheckStepOutcome::CompletedOrSkipped);
+        let online_snap = online_state.lock().unwrap().snapshot.clone();
+        assert_eq!(online_snap.status, "available");
+        assert_eq!(online_snap.latest_version.as_deref(), Some("99.0.0"));
+        assert_eq!(online_snap.error, None);
+
+        // 3. Online manual check with API error: reports "error".
+        let api_err_state = Mutex::new(LiveUpdateState {
+            snapshot: UpdateStatusSnapshot {
+                status: "checking".to_string(),
+                ..UpdateStatusSnapshot::default()
+            },
+            target_exe: None,
+        });
+        let outcome = execute_manual_check_in_state(
+            &api_err_state,
+            &config,
+            &|_| true,
+            &|_| Err(CheckError::Api("no releases found (HTTP 404)".to_string())),
+            &|| {},
+        );
+        assert_eq!(outcome, CheckStepOutcome::CompletedOrSkipped);
+        let err_snap = api_err_state.lock().unwrap().snapshot.clone();
+        assert_eq!(err_snap.status, "error");
+        assert_eq!(
+            err_snap.error.as_deref(),
+            Some("no releases found (HTTP 404)")
+        );
     }
 }

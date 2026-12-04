@@ -780,6 +780,8 @@ install_macos_desktop_app() {
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSQuitAlwaysKeepsWindows</key>
+    <false/>
 </dict>
 </plist>
 PLIST
@@ -903,6 +905,84 @@ seed_macos_desktop_config_if_missing() {
 JSON
 }
 
+render_macos_launch_agent_plist() {
+  local mode="$1"
+  local label="$2"
+  local target_path="$3"
+  local log_dir="$4"
+  local port="${5:-18096}"
+  local mode_flag="${6:-}"
+  local path_env="${7:-}"
+
+  if [[ "$mode" == "app" ]]; then
+    # Launch via LaunchServices (`open -g -a`) rather than executing the raw binary directly so
+    # macOS Resume/TAL and LaunchAgent deduplicate onto the single .app bundle instance.
+    # KeepAlive is intentionally omitted because `open` is a one-shot launcher exiting 0.
+    cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/open</string>
+        <string>-g</string>
+        <string>-a</string>
+        <string>${target_path}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>${log_dir}/rhm-desktop.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>${log_dir}/rhm-desktop.err.log</string>
+</dict>
+</plist>
+PLIST
+  else
+    local extra_arg=""
+    if [[ -n "$mode_flag" ]]; then
+      extra_arg="        <string>${mode_flag# }</string>"$'\n'
+    fi
+    cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${label}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${target_path}</string>
+        <string>start</string>
+        <string>--port</string>
+        <string>${port}</string>
+${extra_arg}    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>${path_env}</string>
+        <key>RUST_LOG</key>
+        <string>info</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>${log_dir}/rhm-node.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>${log_dir}/rhm-node.err.log</string>
+</dict>
+</plist>
+PLIST
+  fi
+}
+
 setup_macos_launch_agent() {
   if [[ "$NO_SERVICE" -eq 1 ]]; then
     info "$(msg "Skipping macOS LaunchAgent (--no-service)." "Создание агента автозапуска macOS пропущено (--no-service).")"
@@ -930,76 +1010,20 @@ setup_macos_launch_agent() {
 
   if [[ -n "$INSTALLED_MACOS_APP" && -x "${INSTALLED_MACOS_APP}/Contents/MacOS/rhm-desktop" ]]; then
     seed_macos_desktop_config_if_missing
-    cat > "$plist_file" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>${MACOS_LAUNCHD_LABEL}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>${INSTALLED_MACOS_APP}/Contents/MacOS/rhm-desktop</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key>
-        <false/>
-    </dict>
-    <key>ProcessType</key>
-    <string>Interactive</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>${path_env}</string>
-    </dict>
-    <key>StandardOutPath</key>
-    <string>${log_dir}/rhm-desktop.out.log</string>
-    <key>StandardErrorPath</key>
-    <string>${log_dir}/rhm-desktop.err.log</string>
-</dict>
-</plist>
-PLIST
+    render_macos_launch_agent_plist \
+      "app" \
+      "$MACOS_LAUNCHD_LABEL" \
+      "$INSTALLED_MACOS_APP" \
+      "$log_dir" > "$plist_file"
   else
-    local extra_arg=""
-    if [[ -n "$mode_flag" ]]; then
-      extra_arg="        <string>${mode_flag# }</string>"
-    fi
-    cat > "$plist_file" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>${MACOS_LAUNCHD_LABEL}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>${INSTALL_DIR}/rhm-node</string>
-        <string>start</string>
-        <string>--port</string>
-        <string>${PORT}</string>
-${extra_arg}
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>PATH</key>
-        <string>${path_env}</string>
-        <key>RUST_LOG</key>
-        <string>info</string>
-    </dict>
-    <key>StandardOutPath</key>
-    <string>${log_dir}/rhm-node.out.log</string>
-    <key>StandardErrorPath</key>
-    <string>${log_dir}/rhm-node.err.log</string>
-</dict>
-</plist>
-PLIST
+    render_macos_launch_agent_plist \
+      "headless" \
+      "$MACOS_LAUNCHD_LABEL" \
+      "${INSTALL_DIR}/rhm-node" \
+      "$log_dir" \
+      "$PORT" \
+      "$mode_flag" \
+      "$path_env" > "$plist_file"
   fi
 
   local uid_num
@@ -1164,4 +1188,6 @@ main() {
   print_summary
 }
 
-main "$@"
+if [[ "${RHM_INSTALL_SOURCE_ONLY:-0}" != "1" ]]; then
+  main "$@"
+fi
