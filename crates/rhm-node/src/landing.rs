@@ -659,99 +659,7 @@ __LOGS_HTML__
 </div>
 
 <!-- Connect MCP Client Modal Popup -->
-<div id="connectModal" class="modal-backdrop hidden" onclick="onModalBackdropClick(event)" role="dialog" aria-modal="true" aria-labelledby="connectModalTitle">
-  <div class="modal" onclick="event.stopPropagation()">
-    <div class="modal-head">
-      <div>
-        <h2 id="connectModalTitle" class="card-title" style="font-size:17px;" data-i18n="connectModalTitle">Connect MCP Client</h2>
-        <div class="card-sub" data-i18n="connectModalSub">Copy the endpoint URL or JSON config into your AI assistant</div>
-      </div>
-      <button type="button" class="modal-close" onclick="closeConnectModal()" aria-label="Close">&times;</button>
-    </div>
-
-    <div id="connect2faNotice" class="banner banner-warn__CONNECT_2FA_HIDDEN__">
-      <strong data-i18n="connect2faTitle">2FA Password Protection is active</strong>
-      <div id="connect2faBody" style="margin-top:4px;font-size:12.5px;" data-i18n="connect2faBody">
-        Use <code>&lt;token&gt;:&lt;password&gt;</code> in the URL/Bearer token or send the <code>X-RHM-Password</code> header.
-      </div>
-    </div>
-
-    <div class="client-tabs" role="tablist">
-      <button type="button" class="client-tab active" data-client="gemini" onclick="switchConnectClient('gemini')">Gemini</button>
-      <button type="button" class="client-tab" data-client="claude" onclick="switchConnectClient('claude')">Claude Desktop</button>
-      <button type="button" class="client-tab" data-client="cursor" onclick="switchConnectClient('cursor')">Cursor</button>
-      <button type="button" class="client-tab" data-client="raw" onclick="switchConnectClient('raw')" data-i18n="tabRawJson">Raw JSON &amp; URL</button>
-    </div>
-
-    <!-- Gemini Panel -->
-    <div id="connect-panel-gemini" class="connect-panel">
-      <ol class="steps" id="stepsGemini"></ol>
-      <div class="copy-box">
-        <div class="copy-box-head">
-          <span class="copy-box-label" data-i18n="labelSseUrl">SSE Endpoint URL (Gemini)</span>
-          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectGeminiUrl', this)" data-i18n="btnCopy">Copy</button>
-        </div>
-        <input id="connectGeminiUrl" class="input input-mono" readonly value="__CONNECT_SSE_URL__">
-      </div>
-    </div>
-
-    <!-- Claude Desktop Panel -->
-    <div id="connect-panel-claude" class="connect-panel hidden">
-      <ol class="steps" id="stepsClaude"></ol>
-      <div class="copy-box">
-        <div class="copy-box-head">
-          <span class="copy-box-label" data-i18n="labelHttpUrl">Streamable HTTP URL (Claude Web / Connectors)</span>
-          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectClaudeUrl', this)" data-i18n="btnCopy">Copy</button>
-        </div>
-        <input id="connectClaudeUrl" class="input input-mono" readonly value="__CONNECT_HTTP_URL__">
-      </div>
-      <div class="copy-box">
-        <div class="copy-box-head">
-          <span class="copy-box-label">claude_desktop_config.json</span>
-          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectClaudeJson', this)" data-i18n="btnCopy">Copy</button>
-        </div>
-        <pre id="connectClaudeJson" class="code-block"></pre>
-      </div>
-    </div>
-
-    <!-- Cursor Panel -->
-    <div id="connect-panel-cursor" class="connect-panel hidden">
-      <ol class="steps" id="stepsCursor"></ol>
-      <div class="copy-box">
-        <div class="copy-box-head">
-          <span class="copy-box-label">.cursor/mcp.json</span>
-          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectCursorJson', this)" data-i18n="btnCopy">Copy</button>
-        </div>
-        <pre id="connectCursorJson" class="code-block"></pre>
-      </div>
-    </div>
-
-    <!-- Raw JSON & URL Panel -->
-    <div id="connect-panel-raw" class="connect-panel hidden">
-      <div class="copy-box">
-        <div class="copy-box-head">
-          <span class="copy-box-label">Streamable HTTP URL</span>
-          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectRawHttp', this)" data-i18n="btnCopy">Copy</button>
-        </div>
-        <input id="connectRawHttp" class="input input-mono" readonly value="__CONNECT_HTTP_URL__">
-      </div>
-      <div class="copy-box">
-        <div class="copy-box-head">
-          <span class="copy-box-label">SSE URL</span>
-          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectRawSse', this)" data-i18n="btnCopy">Copy</button>
-        </div>
-        <input id="connectRawSse" class="input input-mono" readonly value="__CONNECT_SSE_URL__">
-      </div>
-      <div class="copy-box">
-        <div class="copy-box-head">
-          <span class="copy-box-label" data-i18n="labelRawJson">Raw MCP Client JSON</span>
-          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectRawJson', this)" data-i18n="btnCopy">Copy</button>
-        </div>
-        <pre id="connectRawJson" class="code-block"></pre>
-      </div>
-    </div>
-  </div>
-</div>
+__CONNECT_MODAL_HTML__
 
 <!-- QR Code Modal Dialog -->
 __QR_MODAL_HTML__
@@ -913,6 +821,7 @@ __CUSTOM_CLI_MODAL_HTML__
       clear: "Clear",
       labelLogs: "Logs",
       toastCopiedSuffix: " copied",
+      mcpConnectHelpTitle: "How to connect MCP client",
       connectModalTitle: "Connect MCP Client",
       connectModalSub: "Copy the endpoint URL or JSON config into your AI assistant",
       connect2faTitle: "2FA Password Protection is active",
@@ -1102,6 +1011,7 @@ __CUSTOM_CLI_MODAL_HTML__
       clear: "Очистить",
       labelLogs: "Логи",
       toastCopiedSuffix: " — скопировано",
+      mcpConnectHelpTitle: "Как подключить MCP-клиент",
       connectModalTitle: "Подключить MCP-клиент",
       connectModalSub: "Скопируйте ссылку или JSON-конфиг в вашего ИИ-ассистента",
       connect2faTitle: "Включена защита паролем 2FA",
@@ -1192,7 +1102,6 @@ __CUSTOM_CLI_MODAL_HTML__
   };
 
   let activeTab = "node";
-  let activeConnectClient = "gemini";
   let showUndetected = false;
   let pollTimer = null;
   let pollInFlight = false;
@@ -1329,14 +1238,9 @@ __CUSTOM_CLI_MODAL_HTML__
       const key = el.getAttribute("data-i18n-title");
       if (key) el.setAttribute("title", t(key));
     });
-    const renderSteps = function (id, items) {
-      const ol = document.getElementById(id);
-      if (!ol) return;
-      ol.innerHTML = items.map(function (s) { return "<li>" + s + "</li>"; }).join("");
-    };
-    renderSteps("stepsGemini", t("stepsGemini"));
-    renderSteps("stepsClaude", t("stepsClaude"));
-    renderSteps("stepsCursor", t("stepsCursor"));
+    if (typeof renderConnectSteps === "function") {
+      renderConnectSteps();
+    }
   }
 
   function renderLoginGate() {
@@ -2883,125 +2787,6 @@ __SHARED_UI_JS__
     renderLogs();
   }
 
-  function updateConnectModalContent() {
-    const base = (appState.baseUrl || window.location.origin).replace(/\/+$/, "");
-    const twoFa = Boolean(appState.twoFactorEnabled);
-    const noAuth = Boolean(appState.noAuth);
-    const tokenPart = noAuth ? "" : (twoFa ? "<token>:<password>" : (appState.token || "<token>"));
-    const httpUrl = noAuth ? (base + "/mcp") : (base + "/mcp?token=" + tokenPart);
-    const sseUrl = noAuth ? (base + "/sse") : (base + "/sse?token=" + tokenPart);
-
-    const notice = document.getElementById("connect2faNotice");
-    if (notice) notice.classList.toggle("hidden", !twoFa);
-
-    const setVal = function (id, v) {
-      const el = document.getElementById(id);
-      if (el) el.value = v;
-    };
-    const setText = function (id, v) {
-      const el = document.getElementById(id);
-      if (el) el.textContent = v;
-    };
-
-    setVal("connectGeminiUrl", sseUrl);
-    setVal("connectClaudeUrl", httpUrl);
-    setVal("connectRawHttp", httpUrl);
-    setVal("connectRawSse", sseUrl);
-
-    const serverKey = (appState.serverName || "remote-harness").toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "remote-harness";
-    const headersObj = {};
-    if (!noAuth) {
-      headersObj["Authorization"] = "Bearer " + tokenPart;
-    }
-    if (twoFa) {
-      headersObj["X-RHM-Password"] = "<password>";
-    }
-
-    const claudeObj = { mcpServers: {} };
-    claudeObj.mcpServers[serverKey] = {
-      url: httpUrl,
-      headers: Object.keys(headersObj).length ? headersObj : undefined
-    };
-    const cursorObj = { mcpServers: {} };
-    cursorObj.mcpServers[serverKey] = {
-      url: httpUrl,
-      transport: "streamable-http",
-      headers: Object.keys(headersObj).length ? headersObj : undefined
-    };
-    const rawObj = {
-      server: appState.serverName,
-      streamable_http: httpUrl,
-      sse: sseUrl,
-      health: base + "/health",
-      headers: Object.keys(headersObj).length ? headersObj : undefined
-    };
-
-    setText("connectClaudeJson", JSON.stringify(claudeObj, null, 2));
-    setText("connectCursorJson", JSON.stringify(cursorObj, null, 2));
-    setText("connectRawJson", JSON.stringify(rawObj, null, 2));
-  }
-
-  function openConnectModal() {
-    updateConnectModalContent();
-    document.getElementById("connectModal").classList.remove("hidden");
-  }
-  window.openConnectModal = openConnectModal;
-
-  function closeConnectModal() {
-    document.getElementById("connectModal").classList.add("hidden");
-  }
-  window.closeConnectModal = closeConnectModal;
-
-  function onModalBackdropClick(e) {
-    if (e.target && e.target.id === "connectModal") {
-      closeConnectModal();
-    }
-  }
-  window.onModalBackdropClick = onModalBackdropClick;
-
-  function switchConnectClient(client) {
-    activeConnectClient = client;
-    document.querySelectorAll(".client-tab").forEach(function (btn) {
-      btn.classList.toggle("active", btn.getAttribute("data-client") === client);
-    });
-    ["gemini", "claude", "cursor", "raw"].forEach(function (name) {
-      const panel = document.getElementById("connect-panel-" + name);
-      if (panel) panel.classList.toggle("hidden", name !== client);
-    });
-  }
-  window.switchConnectClient = switchConnectClient;
-
-  function copyById(id, btn) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    const text = el.value !== undefined ? el.value : el.textContent;
-    const fallbackCopy = function () {
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = text;
-        ta.setAttribute("readonly", "");
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        ta.setSelectionRange(0, ta.value.length);
-        document.execCommand("copy");
-        document.body.removeChild(ta);
-      } catch (_) {}
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).catch(fallbackCopy);
-    } else {
-      fallbackCopy();
-    }
-    if (btn) {
-      btn.textContent = t("btnCopied");
-      if (btn._ct) clearTimeout(btn._ct);
-      btn._ct = setTimeout(function () { btn.textContent = t("btnCopy"); }, 1500);
-    }
-  }
-  window.copyById = copyById;
-
   async function fetchState(force) {
     if (!appState.authenticated) return;
     if (pollInFlight && !force) return;
@@ -3303,6 +3088,7 @@ mod tests {
             "__CUSTOM_CLI_MODAL_HTML__",
             "__LOGS_HTML__",
             "__MCP_CARD_HTML__",
+            "__CONNECT_MODAL_HTML__",
             "__QR_MODAL_HTML__",
             "__SHARED_UI_JS__",
         ] {
@@ -3314,9 +3100,11 @@ mod tests {
         assert!(html.contains("id=\"usageChip\""));
         assert!(html.contains("id=\"sessionsChip\""));
         assert!(html.contains("id=\"mcpCredentialsCard\""));
+        assert!(html.contains("id=\"btnMcpEndpointHelp\""));
         assert!(html.contains("id=\"btnRegenerateToken\""));
         assert!(html.contains("id=\"qrModal\""));
         assert!(html.contains("function renderMcpCredentials"));
+        assert!(html.contains("function openConnectModal"));
         for handler in [
             "onOrchEnabledChange",
             "onScanHarnesses",
@@ -3351,6 +3139,8 @@ mod tests {
         assert!(html.contains("/api/web/logout"));
         assert!(html.contains("/api/web/control"));
         assert!(html.contains("id=\"connectModal\""));
+        assert!(html.contains("id=\"btnMcpEndpointHelp\""));
+        assert!(html.contains("onclick=\"openConnectModal()\""));
         assert!(html.contains("Claude Desktop"));
         assert!(html.contains("Cursor"));
         assert!(html.contains("https://work.ts.net/mcp?token=&lt;token&gt;:&lt;password&gt;"));

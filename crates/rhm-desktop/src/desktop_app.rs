@@ -471,7 +471,7 @@ pub fn run() -> anyhow::Result<()> {
                 } else if id == id_reset_ui {
                     let _ = std::fs::remove_file(app_data_dir.join(UI_OVERRIDE_FILENAME));
                     let _ = std::fs::remove_file(app_data_dir.join(CUSTOM_CSS_FILENAME));
-                    let _ = webview.load_html(&rhm_core::ui::inject_shared_ui(INDEX_HTML));
+                    let _ = webview.load_html(&assemble_desktop_html(INDEX_HTML));
                     let is_ru = controller.snapshot().language == "ru";
                     let msg = if is_ru {
                         "Интерфейс сброшен по умолчанию"
@@ -825,6 +825,13 @@ fn compose_ui_html(base_html: &str, custom_css: Option<&str>) -> String {
     }
 }
 
+fn assemble_desktop_html(base_html: &str) -> String {
+    rhm_core::ui::inject_shared_ui(base_html)
+        .replace("__CONNECT_2FA_HIDDEN__", " hidden")
+        .replace("__CONNECT_HTTP_URL__", "")
+        .replace("__CONNECT_SSE_URL__", "")
+}
+
 /// Load the desktop UI HTML with live override & custom CSS overlay support.
 ///
 /// Base HTML source priority:
@@ -845,7 +852,7 @@ fn load_ui_html(app_data_dir: &Path) -> (String, bool) {
         })
         .unwrap_or_else(|| INDEX_HTML.to_string());
 
-    let assembled = rhm_core::ui::inject_shared_ui(&base_html);
+    let assembled = assemble_desktop_html(&base_html);
 
     let custom_css = std::fs::read_to_string(app_data_dir.join(CUSTOM_CSS_FILENAME))
         .ok()
@@ -935,15 +942,19 @@ mod tests {
 
     #[test]
     fn assembled_index_html_has_no_leftover_shared_ui_placeholders() {
-        let html = rhm_core::ui::inject_shared_ui(INDEX_HTML);
+        let html = assemble_desktop_html(INDEX_HTML);
         for placeholder in [
             "__SHARED_CSS__",
             "__ORCHESTRATOR_HTML__",
             "__CUSTOM_CLI_MODAL_HTML__",
             "__LOGS_HTML__",
             "__MCP_CARD_HTML__",
+            "__CONNECT_MODAL_HTML__",
             "__QR_MODAL_HTML__",
             "__SHARED_UI_JS__",
+            "__CONNECT_2FA_HIDDEN__",
+            "__CONNECT_HTTP_URL__",
+            "__CONNECT_SSE_URL__",
         ] {
             assert!(
                 !html.contains(placeholder),
@@ -952,12 +963,15 @@ mod tests {
         }
         assert!(html.contains("--primary: #80CBC4;"));
         assert!(html.contains("id=\"mcpCredentialsCard\""));
+        assert!(html.contains("id=\"btnMcpEndpointHelp\""));
         assert!(html.contains("id=\"btnRegenerateToken\""));
+        assert!(html.contains("id=\"connectModal\""));
         assert!(html.contains("id=\"qrModal\""));
         assert!(html.contains("id=\"orchHarnessesList\""));
         assert!(html.contains("id=\"customCliModal\""));
         assert!(html.contains("id=\"logsList\""));
         assert!(html.contains("function renderMcpCredentials"));
+        assert!(html.contains("function openConnectModal"));
         assert!(html.contains("set = new Set(visible);"));
     }
 }

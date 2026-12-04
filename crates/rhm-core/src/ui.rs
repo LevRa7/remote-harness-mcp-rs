@@ -7,11 +7,12 @@ pub const ORCHESTRATOR_HTML: &str = include_str!("../ui/orchestrator.html");
 pub const CUSTOM_CLI_MODAL_HTML: &str = include_str!("../ui/custom_cli_modal.html");
 pub const LOGS_HTML: &str = include_str!("../ui/logs.html");
 pub const MCP_CARD_HTML: &str = include_str!("../ui/mcp_card.html");
+pub const CONNECT_MODAL_HTML: &str = include_str!("../ui/connect_modal.html");
 pub const QR_MODAL_HTML: &str = include_str!("../ui/qr_modal.html");
 
 /// Expand shared UI placeholders (`__SHARED_CSS__`, `__ORCHESTRATOR_HTML__`,
 /// `__CUSTOM_CLI_MODAL_HTML__`, `__LOGS_HTML__`, `__MCP_CARD_HTML__`,
-/// `__QR_MODAL_HTML__`, `__SHARED_UI_JS__`) in a shell HTML template.
+/// `__CONNECT_MODAL_HTML__`, `__QR_MODAL_HTML__`, `__SHARED_UI_JS__`) in a shell HTML template.
 ///
 /// Standalone templates without placeholders are returned unchanged.
 pub fn inject_shared_ui(template: &str) -> String {
@@ -21,6 +22,7 @@ pub fn inject_shared_ui(template: &str) -> String {
         .replace("__CUSTOM_CLI_MODAL_HTML__", CUSTOM_CLI_MODAL_HTML)
         .replace("__LOGS_HTML__", LOGS_HTML)
         .replace("__MCP_CARD_HTML__", MCP_CARD_HTML)
+        .replace("__CONNECT_MODAL_HTML__", CONNECT_MODAL_HTML)
         .replace("__QR_MODAL_HTML__", QR_MODAL_HTML)
         .replace("__SHARED_UI_JS__", SHARED_UI_JS)
 }
@@ -35,6 +37,7 @@ mod tests {
             <body><section id=\"node\">__MCP_CARD_HTML__</section>\
             <section id=\"orch\">__ORCHESTRATOR_HTML__</section>\
             <section id=\"logs\">__LOGS_HTML__</section>\
+            __CONNECT_MODAL_HTML__\
             __QR_MODAL_HTML__\
             __CUSTOM_CLI_MODAL_HTML__\
             <script>\n__SHARED_UI_JS__\n</script></body></html>";
@@ -45,6 +48,7 @@ mod tests {
             "__CUSTOM_CLI_MODAL_HTML__",
             "__LOGS_HTML__",
             "__MCP_CARD_HTML__",
+            "__CONNECT_MODAL_HTML__",
             "__QR_MODAL_HTML__",
             "__SHARED_UI_JS__",
         ] {
@@ -55,12 +59,15 @@ mod tests {
         }
         assert!(out.contains("--primary: #80CBC4;"));
         assert!(out.contains("id=\"mcpCredentialsCard\""));
+        assert!(out.contains("id=\"btnMcpEndpointHelp\""));
         assert!(out.contains("id=\"btnRegenerateToken\""));
+        assert!(out.contains("id=\"connectModal\""));
         assert!(out.contains("id=\"qrModal\""));
         assert!(out.contains("id=\"orchHarnessesList\""));
         assert!(out.contains("id=\"customCliModal\""));
         assert!(out.contains("id=\"logsList\""));
         assert!(out.contains("function renderMcpCredentials"));
+        assert!(out.contains("function openConnectModal"));
         assert!(out.contains("function openQrModal"));
         assert!(out.contains("function onRegenerateToken"));
     }

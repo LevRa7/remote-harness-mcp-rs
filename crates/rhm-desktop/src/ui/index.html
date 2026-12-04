@@ -253,6 +253,8 @@ __LOGS_HTML__
   </main>
 </div>
 
+__CONNECT_MODAL_HTML__
+
 __QR_MODAL_HTML__
 
 <!-- Custom CLI Modal Dialog -->
@@ -435,7 +437,30 @@ __CUSTOM_CLI_MODAL_HTML__
       cfConnectingTitle: 'Connecting Cloudflare Quick Tunnel',
       cfConnectingDesc: 'Establishing encrypted QUIC tunnel… Your MCP endpoint, Bearer token, and QR code will appear once verified.',
       orchShowUndetected: 'Show undetected',
-      orchNotFoundInPath: 'Not found in PATH'
+      orchNotFoundInPath: 'Not found in PATH',
+      mcpConnectHelpTitle: 'How to connect MCP client',
+      connectModalTitle: 'Connect MCP Client',
+      connectModalSub: 'Copy the endpoint URL or JSON config into your AI assistant',
+      connect2faTitle: '2FA Password Protection is active',
+      connect2faBody: 'Use <code>&lt;token&gt;:&lt;password&gt;</code> in the URL/Bearer token or send the <code>X-RHM-Password</code> header.',
+      tabRawJson: 'Raw JSON & URL',
+      labelSseUrl: 'SSE Endpoint URL (Gemini)',
+      labelHttpUrl: 'Streamable HTTP URL (Claude Web / Connectors)',
+      labelRawJson: 'Raw MCP Client JSON',
+      btnCopy: 'Copy',
+      btnCopied: 'Copied!',
+      stepsGemini: [
+        'Open <a href="https://gemini.google.com/customize/connectors" target="_blank" rel="noreferrer">Gemini Settings → Connectors</a>.',
+        'Click <strong>Add connector</strong> and paste the <em>SSE</em> URL below.'
+      ],
+      stepsClaude: [
+        'For Claude Web, open <a href="https://claude.ai/settings/connectors" target="_blank" rel="noreferrer">Settings → Connectors</a> → <strong>Add custom connector</strong> and paste the Streamable HTTP URL.',
+        'For Claude Desktop, add the JSON snippet below to <code>claude_desktop_config.json</code>.'
+      ],
+      stepsCursor: [
+        'Open Cursor Settings → <strong>MCP</strong> or edit <code>.cursor/mcp.json</code> in your workspace.',
+        'Paste the server configuration below and reload MCP tools.'
+      ]
     },
     ru: {
       tabNode: 'Узел',
@@ -610,7 +635,30 @@ __CUSTOM_CLI_MODAL_HTML__
       cfConnectingTitle: 'Подключение Cloudflare Quick Tunnel',
       cfConnectingDesc: 'Устанавливаем защищённый QUIC-туннель… MCP-эндпоинт, токен и QR-код появятся после проверки.',
       orchShowUndetected: 'Показать ненайденные',
-      orchNotFoundInPath: 'Не найден в PATH'
+      orchNotFoundInPath: 'Не найден в PATH',
+      mcpConnectHelpTitle: 'Как подключить MCP-клиент',
+      connectModalTitle: 'Подключить MCP-клиент',
+      connectModalSub: 'Скопируйте ссылку или JSON-конфиг в вашего ИИ-ассистента',
+      connect2faTitle: 'Включена защита паролем 2FA',
+      connect2faBody: 'Используйте <code>&lt;token&gt;:&lt;password&gt;</code> в URL/Bearer-токене или передавайте заголовок <code>X-RHM-Password</code>.',
+      tabRawJson: 'Raw JSON и URL',
+      labelSseUrl: 'SSE-адрес (Gemini)',
+      labelHttpUrl: 'Streamable HTTP (Claude Web / Коннекторы)',
+      labelRawJson: 'Raw JSON для MCP-клиента',
+      btnCopy: 'Копировать',
+      btnCopied: 'Скопировано!',
+      stepsGemini: [
+        'Откройте <a href="https://gemini.google.com/customize/connectors" target="_blank" rel="noreferrer">Настройки Gemini → Коннекторы</a>.',
+        'Нажмите <strong>Добавить коннектор</strong> и вставьте <em>SSE</em>-ссылку ниже.'
+      ],
+      stepsClaude: [
+        'Для Claude Web откройте <a href="https://claude.ai/settings/connectors" target="_blank" rel="noreferrer">Settings → Connectors</a> → <strong>Add custom connector</strong> и вставьте Streamable HTTP-ссылку.',
+        'Для Claude Desktop добавьте JSON ниже в <code>claude_desktop_config.json</code>.'
+      ],
+      stepsCursor: [
+        'Откройте настройки Cursor → <strong>MCP</strong> или файл <code>.cursor/mcp.json</code>.',
+        'Вставьте конфигурацию ниже и перезагрузите MCP-инструменты.'
+      ]
     }
   };
 
@@ -684,12 +732,16 @@ __CUSTOM_CLI_MODAL_HTML__
 
     document.querySelectorAll('[data-i18n]').forEach(el => {
       const key = el.getAttribute('data-i18n');
-      if (key) el.textContent = t(key);
+      if (!key) return;
+      if (key === 'connect2faBody') el.innerHTML = t(key);
+      else el.textContent = t(key);
     });
     document.querySelectorAll('[data-i18n-title]').forEach(el => {
       const key = el.getAttribute('data-i18n-title');
       if (key) el.setAttribute('title', t(key));
     });
+    if (typeof renderConnectSteps === 'function') renderConnectSteps();
+    if (typeof updateConnectModalContent === 'function') updateConnectModalContent();
   }
 
   function setLanguage(lang) {
@@ -2106,6 +2158,7 @@ __SHARED_UI_JS__
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeQrModal();
+      closeConnectModal();
       closeCustomCliModal();
     }
   });

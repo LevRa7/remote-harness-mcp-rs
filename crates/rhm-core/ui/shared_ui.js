@@ -4,6 +4,7 @@
   let _rhmQrMode = 'url';
   let _rhmLastInlineQrSvg = null;
   let _rhmLastModalQrSvg = null;
+  let _rhmActiveConnectClient = 'gemini';
 
   function _rhmT(key) {
     if (typeof t === 'function') return t(key);
@@ -120,6 +121,7 @@
 
     if (!s.visible) {
       closeQrModal();
+      closeConnectModal();
       return;
     }
 
@@ -142,6 +144,11 @@
     const modalEl = document.getElementById('qrModal');
     if (modalEl && !modalEl.classList.contains('hidden')) {
       renderQrModal();
+    }
+
+    const connectEl = document.getElementById('connectModal');
+    if (connectEl && !connectEl.classList.contains('hidden')) {
+      updateConnectModalContent();
     }
   }
   window.renderMcpCredentials = renderMcpCredentials;
@@ -210,3 +217,179 @@
     }
   }
   window.copyModalPayload = copyModalPayload;
+
+  function _rhmNormalizeConnectState() {
+    if (typeof appState !== 'undefined' && appState) {
+      return {
+        base: String(appState.baseUrl || window.location.origin).replace(/\/+$/, ''),
+        serverName: appState.serverName || 'remote-harness',
+        twoFactor: Boolean(appState.twoFactorEnabled),
+        noAuth: Boolean(appState.noAuth),
+        token: appState.token || ''
+      };
+    }
+    if (typeof state !== 'undefined' && state) {
+      const baseRaw = state.mcp_base_url
+        ? String(state.mcp_base_url).replace(/\/mcp\/?$/, '')
+        : (state.public_url || state.local_url || '');
+      return {
+        base: String(baseRaw).replace(/\/+$/, ''),
+        serverName: state.node_name || 'remote-harness',
+        twoFactor: Boolean(state.two_factor_enabled),
+        noAuth: Boolean(state.no_auth),
+        token: state.token || ''
+      };
+    }
+    return null;
+  }
+
+  function _rhmBindConnectLinks() {
+    const modal = document.getElementById('connectModal');
+    if (!modal || modal._rhmLinksBound) return;
+    modal._rhmLinksBound = true;
+    modal.addEventListener('click', function (e) {
+      const link = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+      if (!link) return;
+      const href = link.getAttribute('href') || '';
+      if ((href.startsWith('https://') || href.startsWith('http://')) && typeof send === 'function') {
+        e.preventDefault();
+        send({ cmd: 'open_url', url: href });
+      }
+    });
+  }
+
+  function renderConnectSteps() {
+    _rhmBindConnectLinks();
+    const pairs = [
+      ['stepsGemini', 'stepsGemini'],
+      ['stepsClaude', 'stepsClaude'],
+      ['stepsCursor', 'stepsCursor']
+    ];
+    for (let i = 0; i < pairs.length; i++) {
+      const id = pairs[i][0];
+      const key = pairs[i][1];
+      const ol = document.getElementById(id);
+      const items = _rhmT(key);
+      if (ol && Array.isArray(items)) {
+        ol.innerHTML = items.map(function (s) { return '<li>' + s + '</li>'; }).join('');
+      }
+    }
+  }
+  window.renderConnectSteps = renderConnectSteps;
+
+  function updateConnectModalContent() {
+    const cs = _rhmNormalizeConnectState();
+    if (!cs) return;
+    const base = cs.base;
+    const twoFa = cs.twoFactor;
+    const noAuth = cs.noAuth;
+    const tokenPart = noAuth ? '' : (twoFa ? '<token>:<password>' : (cs.token || '<token>'));
+    const httpUrl = noAuth ? (base + '/mcp') : (base + '/mcp?token=' + tokenPart);
+    const sseUrl = noAuth ? (base + '/sse') : (base + '/sse?token=' + tokenPart);
+
+    const notice = document.getElementById('connect2faNotice');
+    if (notice) notice.classList.toggle('hidden', !twoFa);
+
+    const setVal = function (id, v) {
+      const el = document.getElementById(id);
+      if (el) el.value = v;
+    };
+    const setText = function (id, v) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = v;
+    };
+
+    setVal('connectGeminiUrl', sseUrl);
+    setVal('connectClaudeUrl', httpUrl);
+    setVal('connectRawHttp', httpUrl);
+    setVal('connectRawSse', sseUrl);
+
+    const serverKey = (cs.serverName || 'remote-harness').toLowerCase().replace(/[^a-z0-9_-]+/g, '-') || 'remote-harness';
+    const headersObj = {};
+    if (!noAuth) {
+      headersObj['Authorization'] = 'Bearer ' + tokenPart;
+    }
+    if (twoFa) {
+      headersObj['X-RHM-Password'] = '<password>';
+    }
+
+    const claudeObj = { mcpServers: {} };
+    claudeObj.mcpServers[serverKey] = {
+      url: httpUrl,
+      headers: Object.keys(headersObj).length ? headersObj : undefined
+    };
+    const cursorObj = { mcpServers: {} };
+    cursorObj.mcpServers[serverKey] = {
+      url: httpUrl,
+      transport: 'streamable-http',
+      headers: Object.keys(headersObj).length ? headersObj : undefined
+    };
+    const rawObj = {
+      server: cs.serverName,
+      streamable_http: httpUrl,
+      sse: sseUrl,
+      health: base + '/health',
+      headers: Object.keys(headersObj).length ? headersObj : undefined
+    };
+
+    setText('connectClaudeJson', JSON.stringify(claudeObj, null, 2));
+    setText('connectCursorJson', JSON.stringify(cursorObj, null, 2));
+    setText('connectRawJson', JSON.stringify(rawObj, null, 2));
+  }
+  window.updateConnectModalContent = updateConnectModalContent;
+
+  function openConnectModal() {
+    renderConnectSteps();
+    updateConnectModalContent();
+    const modal = document.getElementById('connectModal');
+    if (modal) modal.classList.remove('hidden');
+  }
+  window.openConnectModal = openConnectModal;
+
+  function closeConnectModal() {
+    const modal = document.getElementById('connectModal');
+    if (modal) modal.classList.add('hidden');
+  }
+  window.closeConnectModal = closeConnectModal;
+
+  function onModalBackdropClick(e) {
+    if (e.target && e.target.id === 'connectModal') {
+      closeConnectModal();
+    }
+  }
+  window.onModalBackdropClick = onModalBackdropClick;
+
+  function switchConnectClient(client) {
+    _rhmActiveConnectClient = client;
+    document.querySelectorAll('.client-tab').forEach(function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-client') === client);
+    });
+    ['gemini', 'claude', 'cursor', 'raw'].forEach(function (name) {
+      const panel = document.getElementById('connect-panel-' + name);
+      if (panel) panel.classList.toggle('hidden', name !== client);
+    });
+  }
+  window.switchConnectClient = switchConnectClient;
+
+  function copyById(id, btn) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const text = el.value !== undefined ? el.value : el.textContent;
+    if (typeof send === 'function') {
+      send({ cmd: 'copy_text', label: '', text: text });
+    } else if (typeof copyTextWeb === 'function') {
+      copyTextWeb(text);
+    } else if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).catch(function () {});
+    }
+    if (btn) {
+      const copiedLabel = _rhmT('btnCopied');
+      const copyLabel = _rhmT('btnCopy');
+      btn.textContent = copiedLabel === 'btnCopied' ? _rhmT('copy') : copiedLabel;
+      if (btn._ct) clearTimeout(btn._ct);
+      btn._ct = setTimeout(function () {
+        btn.textContent = copyLabel === 'btnCopy' ? _rhmT('copy') : copyLabel;
+      }, 1500);
+    }
+  }
+  window.copyById = copyById;

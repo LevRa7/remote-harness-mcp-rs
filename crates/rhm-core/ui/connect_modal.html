@@ -1,0 +1,94 @@
+<!-- Connect MCP Client Modal Popup -->
+<div id="connectModal" class="modal-backdrop hidden" onclick="onModalBackdropClick(event)" role="dialog" aria-modal="true" aria-labelledby="connectModalTitle">
+  <div class="modal" onclick="event.stopPropagation()">
+    <div class="modal-head">
+      <div>
+        <h2 id="connectModalTitle" class="card-title" style="font-size:17px;" data-i18n="connectModalTitle">Connect MCP Client</h2>
+        <div class="card-sub" data-i18n="connectModalSub">Copy the endpoint URL or JSON config into your AI assistant</div>
+      </div>
+      <button type="button" class="modal-close" onclick="closeConnectModal()" aria-label="Close">&times;</button>
+    </div>
+
+    <div id="connect2faNotice" class="banner banner-warn__CONNECT_2FA_HIDDEN__">
+      <strong data-i18n="connect2faTitle">2FA Password Protection is active</strong>
+      <div id="connect2faBody" style="margin-top:4px;font-size:12.5px;" data-i18n="connect2faBody">
+        Use <code>&lt;token&gt;:&lt;password&gt;</code> in the URL/Bearer token or send the <code>X-RHM-Password</code> header.
+      </div>
+    </div>
+
+    <div class="client-tabs" role="tablist">
+      <button type="button" class="client-tab active" data-client="gemini" onclick="switchConnectClient('gemini')">Gemini</button>
+      <button type="button" class="client-tab" data-client="claude" onclick="switchConnectClient('claude')">Claude Desktop</button>
+      <button type="button" class="client-tab" data-client="cursor" onclick="switchConnectClient('cursor')">Cursor</button>
+      <button type="button" class="client-tab" data-client="raw" onclick="switchConnectClient('raw')" data-i18n="tabRawJson">Raw JSON &amp; URL</button>
+    </div>
+
+    <!-- Gemini Panel -->
+    <div id="connect-panel-gemini" class="connect-panel">
+      <ol class="steps" id="stepsGemini"></ol>
+      <div class="copy-box">
+        <div class="copy-box-head">
+          <span class="copy-box-label" data-i18n="labelSseUrl">SSE Endpoint URL (Gemini)</span>
+          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectGeminiUrl', this)" data-i18n="btnCopy">Copy</button>
+        </div>
+        <input id="connectGeminiUrl" class="input input-mono" readonly value="__CONNECT_SSE_URL__">
+      </div>
+    </div>
+
+    <!-- Claude Desktop Panel -->
+    <div id="connect-panel-claude" class="connect-panel hidden">
+      <ol class="steps" id="stepsClaude"></ol>
+      <div class="copy-box">
+        <div class="copy-box-head">
+          <span class="copy-box-label" data-i18n="labelHttpUrl">Streamable HTTP URL (Claude Web / Connectors)</span>
+          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectClaudeUrl', this)" data-i18n="btnCopy">Copy</button>
+        </div>
+        <input id="connectClaudeUrl" class="input input-mono" readonly value="__CONNECT_HTTP_URL__">
+      </div>
+      <div class="copy-box">
+        <div class="copy-box-head">
+          <span class="copy-box-label">claude_desktop_config.json</span>
+          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectClaudeJson', this)" data-i18n="btnCopy">Copy</button>
+        </div>
+        <pre id="connectClaudeJson" class="code-block"></pre>
+      </div>
+    </div>
+
+    <!-- Cursor Panel -->
+    <div id="connect-panel-cursor" class="connect-panel hidden">
+      <ol class="steps" id="stepsCursor"></ol>
+      <div class="copy-box">
+        <div class="copy-box-head">
+          <span class="copy-box-label">.cursor/mcp.json</span>
+          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectCursorJson', this)" data-i18n="btnCopy">Copy</button>
+        </div>
+        <pre id="connectCursorJson" class="code-block"></pre>
+      </div>
+    </div>
+
+    <!-- Raw JSON & URL Panel -->
+    <div id="connect-panel-raw" class="connect-panel hidden">
+      <div class="copy-box">
+        <div class="copy-box-head">
+          <span class="copy-box-label">Streamable HTTP URL</span>
+          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectRawHttp', this)" data-i18n="btnCopy">Copy</button>
+        </div>
+        <input id="connectRawHttp" class="input input-mono" readonly value="__CONNECT_HTTP_URL__">
+      </div>
+      <div class="copy-box">
+        <div class="copy-box-head">
+          <span class="copy-box-label">SSE URL</span>
+          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectRawSse', this)" data-i18n="btnCopy">Copy</button>
+        </div>
+        <input id="connectRawSse" class="input input-mono" readonly value="__CONNECT_SSE_URL__">
+      </div>
+      <div class="copy-box">
+        <div class="copy-box-head">
+          <span class="copy-box-label" data-i18n="labelRawJson">Raw MCP Client JSON</span>
+          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectRawJson', this)" data-i18n="btnCopy">Copy</button>
+        </div>
+        <pre id="connectRawJson" class="code-block"></pre>
+      </div>
+    </div>
+  </div>
+</div>
