@@ -490,6 +490,12 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
 
+            #[cfg(target_os = "macos")]
+            Event::Reopen { .. } => {
+                window.set_visible(true);
+                window.set_focus();
+            }
+
             _ => {}
         }
     });

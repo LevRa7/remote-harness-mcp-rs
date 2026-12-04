@@ -148,15 +148,26 @@ fn main() {
         println!("cargo:rustc-env=TSFUNNEL_DLL_PATH={}", dll_path.display());
     } else {
         let archive_path = out_dir.join("libtsfunnel.a");
-        let status = Command::new(go_bin)
-            .current_dir(&go_dir)
+        let mut cmd = Command::new(go_bin);
+        cmd.current_dir(&go_dir)
             .env("GOTMPDIR", &out_dir)
             .env("GOCACHE", &out_dir)
             .env("GOMODCACHE", &out_dir)
             .env("TMP", &out_dir)
             .env("TEMP", &out_dir)
             .env("PATH", new_path)
-            .env("CGO_ENABLED", "1")
+            .env("CGO_ENABLED", "1");
+
+        if target_os == "macos" {
+            let go_arch = match target_arch.as_str() {
+                "x86_64" => "amd64",
+                "aarch64" => "arm64",
+                other => other,
+            };
+            cmd.env("GOOS", "darwin").env("GOARCH", go_arch);
+        }
+
+        let status = cmd
             .args([
                 "build",
                 "-buildmode=c-archive",

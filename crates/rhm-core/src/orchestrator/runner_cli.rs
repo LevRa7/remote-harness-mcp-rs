@@ -799,10 +799,7 @@ fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
                             }
                         }
                         Some("tool_use") => {
-                            let name = item
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool");
+                            let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
                             let brief = brief_tool_args(item.get("input"));
                             if brief.is_empty() {
                                 out.push_str(&format!("▸ {name}\n"));
@@ -832,10 +829,7 @@ fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
             None
         }
         CliHarnessKind::OpenCode => {
-            let ev_type = val
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
             let part = val.get("part");
             let part_type = part
                 .and_then(|p| p.get("type"))

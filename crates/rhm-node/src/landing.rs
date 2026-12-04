@@ -411,7 +411,11 @@ pub fn render_web_app(ctx: &WebAppPageContext<'_>) -> String {
     };
 
     let two_factor_badge = if ctx.two_factor_enabled { "ON" } else { "OFF" };
-    let two_factor_badge_class = if ctx.two_factor_enabled { " online" } else { "" };
+    let two_factor_badge_class = if ctx.two_factor_enabled {
+        " online"
+    } else {
+        ""
+    };
 
     // Expand shared UI fragments first, then structural/boolean placeholders,
     // and user-supplied values last so user input can never trigger secondary

@@ -326,9 +326,57 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
 
+  build-macos:
+    name: Build macOS Universal (DMG + CLI)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      RHM_GDRIVE_CLIENT_ID: ${{ secrets.RHM_GDRIVE_CLIENT_ID }}
+      RHM_GDRIVE_CLIENT_SECRET: ${{ secrets.RHM_GDRIVE_CLIENT_SECRET }}
+      RHM_REQUIRE_GDRIVE_OAUTH: ${{ github.repository_owner == 'LevRa7' && '1' || '0' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin, aarch64-apple-darwin
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build rhm-node and rhm-desktop (x86_64 + aarch64)
+        run: |
+          cargo build --release --package rhm-node --package rhm-desktop --target x86_64-apple-darwin
+          cargo build --release --package rhm-node --package rhm-desktop --target aarch64-apple-darwin
+
+      - name: Stage macOS DMG and CLI binaries
+        shell: bash
+        run: |
+          chmod +x scripts/build-macos-dmg.sh
+          ./scripts/build-macos-dmg.sh \
+            --x64-dir target/x86_64-apple-darwin/release \
+            --arm64-dir target/aarch64-apple-darwin/release \
+            --out-dir dist
+          rm -f dist/SHA256SUMS-macos.txt
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: Publish release
-    needs: [build-windows, build-linux, build-android]
+    needs: [build-windows, build-linux, build-macos, build-android]
     runs-on: ubuntu-latest
     steps:
       - name: Download all build artifacts
@@ -342,7 +390,7 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
-          sha256sum *.exe *.zip *.apk *.deb rhm-*-linux-* > SHA256SUMS
+          sha256sum *.exe *.zip *.apk *.deb *.dmg rhm-*-linux-* rhm-*-macos-* > SHA256SUMS
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

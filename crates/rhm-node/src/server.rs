@@ -4864,7 +4864,10 @@ mod tests {
             .await
             .expect("read body");
         let body: Value = serde_json::from_slice(&bytes).expect("json body");
-        assert_eq!(body["mcp_endpoint"], "https://work.ts.net/mcp?token=tok-123");
+        assert_eq!(
+            body["mcp_endpoint"],
+            "https://work.ts.net/mcp?token=tok-123"
+        );
         let cfg: Value = serde_json::from_str(
             body["client_config_json"]
                 .as_str()

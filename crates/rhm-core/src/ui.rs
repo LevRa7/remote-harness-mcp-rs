@@ -48,7 +48,10 @@ mod tests {
             "__QR_MODAL_HTML__",
             "__SHARED_UI_JS__",
         ] {
-            assert!(!out.contains(placeholder), "leftover placeholder {placeholder}");
+            assert!(
+                !out.contains(placeholder),
+                "leftover placeholder {placeholder}"
+            );
         }
         assert!(out.contains("--primary: #80CBC4;"));
         assert!(out.contains("id=\"mcpCredentialsCard\""));

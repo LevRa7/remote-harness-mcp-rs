@@ -1939,7 +1939,7 @@ mod tests {
 
         let mut cfg = OrchestratorConfig {
             enabled: true,
-            max_parallel_runs: 99,     // should clamp to 8
+            max_parallel_runs: 99,        // should clamp to 8
             default_timeout_sec: 100_000, // should clamp to MAX_TIMEOUT_SEC_CAP (86400)
             custom_instructions: Some("Prefer fast models for triage.".to_string()),
             cli_harnesses: vec![sample_cli_harness("codex", CliHarnessKind::Codex)],

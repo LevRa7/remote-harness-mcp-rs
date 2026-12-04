@@ -8,12 +8,15 @@ REPO="LevRa7/remote-harness-mcp-rs"
 GITHUB_API_LATEST="https://api.github.com/repos/${REPO}/releases/latest"
 PATH_MARKER="# remote-harness-mcp"
 SERVICE_NAME="rhm-node.service"
+MACOS_LAUNCHD_LABEL="io.github.LevRa7.rhm"
 
 # ---------------------------------------------------------------------------
 # Defaults & CLI state
 # ---------------------------------------------------------------------------
 LANG_CODE=""
 BINARY_PATH=""
+DESKTOP_BINARY_PATH=""
+DESKTOP_APP_PATH=""
 FROM_SOURCE=0
 INSTALL_DIR=""
 PORT="18096"
@@ -124,14 +127,16 @@ Remote Harness MCP — Установщик для Linux / WSL / macOS / Termux
 
 Параметры:
   --binary <путь>                 Установить из локального бинарника rhm-node
-  --from-source                   Собрать из исходников (cargo build --release -p rhm-node)
+  --desktop-binary <путь>         Установить также локальный бинарник rhm-desktop (macOS)
+  --desktop-app <путь>            Установить готовый RemoteHarnessMCP.app (macOS)
+  --from-source                   Собрать из исходников (cargo build --release)
   --install-dir <каталог>         Целевой каталог установки (по умолчанию: ~/.local/bin или $PREFIX/bin в Termux)
   --port <порт>                   Порт узла (по умолчанию: 18096)
   --mode <funnel|cloudflare|localhost>
                                   Режим туннеля (в режиме --yes по умолчанию: localhost)
-  --no-service                    Не создавать пользовательский юнит systemd
+  --no-service                    Не создавать сервис автозапуска (systemd / LaunchAgent)
   -y, --yes                       Неинтерактивный режим без запросов ввода
-  --uninstall                     Удалить rhm-node, симлинк rhm и сервис systemd
+  --uninstall                     Удалить rhm-node, симлинк rhm, .app и сервис автозапуска
   --lang <en|ru>                  Язык интерфейса (en или ru)
   -h, --help                      Показать эту справку
 
@@ -150,14 +155,16 @@ Usage:
 
 Options:
   --binary <path>                 Install from an existing local rhm-node binary
-  --from-source                   Build from source (cargo build --release -p rhm-node)
+  --desktop-binary <path>         Also install a local rhm-desktop binary (macOS)
+  --desktop-app <path>            Install an existing RemoteHarnessMCP.app bundle (macOS)
+  --from-source                   Build from source (cargo build --release)
   --install-dir <dir>             Target bin directory (default: ~/.local/bin, or $PREFIX/bin on Termux)
   --port <port>                   Node listen port (default: 18096)
   --mode <funnel|cloudflare|localhost>
                                   Tunnel exposure mode (default in --yes mode: localhost)
-  --no-service                    Skip creating the systemd user service unit
+  --no-service                    Skip creating the autostart service (systemd / LaunchAgent)
   -y, --yes                       Non-interactive mode (no stdin prompts)
-  --uninstall                     Stop systemd service, remove rhm symlink and rhm-node binary
+  --uninstall                     Stop autostart service, remove rhm symlink, .app, and binaries
   --lang <en|ru>                  Output language (en or ru)
   -h, --help                      Show this help message
 
@@ -183,6 +190,24 @@ parse_args() {
         ;;
       --binary=*)
         BINARY_PATH="${1#--binary=}"
+        shift
+        ;;
+      --desktop-binary)
+        [[ $# -ge 2 ]] || die "$(msg "Missing value for --desktop-binary" "Не указано значение для --desktop-binary")"
+        DESKTOP_BINARY_PATH="$2"
+        shift 2
+        ;;
+      --desktop-binary=*)
+        DESKTOP_BINARY_PATH="${1#--desktop-binary=}"
+        shift
+        ;;
+      --desktop-app)
+        [[ $# -ge 2 ]] || die "$(msg "Missing value for --desktop-app" "Не указано значение для --desktop-app")"
+        DESKTOP_APP_PATH="$2"
+        shift 2
+        ;;
+      --desktop-app=*)
+        DESKTOP_APP_PATH="${1#--desktop-app=}"
         shift
         ;;
       --from-source)
@@ -268,6 +293,10 @@ validate_args() {
 
   if [[ -n "$BINARY_PATH" && "$FROM_SOURCE" -eq 1 ]]; then
     die "$(msg "Cannot combine --binary and --from-source" "Нельзя одновременно указывать --binary и --from-source")"
+  fi
+
+  if [[ -n "$DESKTOP_BINARY_PATH" && -n "$DESKTOP_APP_PATH" ]]; then
+    die "$(msg "Cannot combine --desktop-binary and --desktop-app" "Нельзя одновременно указывать --desktop-binary и --desktop-app")"
   fi
 }
 
@@ -392,10 +421,31 @@ has_systemd_user() {
 do_uninstall() {
   local removed_any=0
   local unit_file="${HOME}/.config/systemd/user/${SERVICE_NAME}"
+  local mac_plist="${HOME}/Library/LaunchAgents/${MACOS_LAUNCHD_LABEL}.plist"
   local bin_file="${INSTALL_DIR}/rhm-node"
+  local desktop_bin="${INSTALL_DIR}/rhm-desktop"
   local link_file="${INSTALL_DIR}/rhm"
 
   info "$(msg "Uninstalling Remote Harness MCP..." "Удаление Remote Harness MCP...")"
+
+  if [[ "$OS_TYPE" == "darwin" ]]; then
+    if [[ -f "$mac_plist" ]]; then
+      launchctl bootout "gui/$(id -u)" "$mac_plist" >/dev/null 2>&1 || \
+        launchctl unload -w "$mac_plist" >/dev/null 2>&1 || true
+      rm -f "$mac_plist"
+      ok "$(msg "Removed macOS LaunchAgent: $mac_plist" "Удалён агент автозапуска macOS: $mac_plist")"
+      removed_any=1
+    fi
+
+    local app_candidate
+    for app_candidate in "/Applications/RemoteHarnessMCP.app" "${HOME}/Applications/RemoteHarnessMCP.app"; do
+      if [[ -d "$app_candidate" ]]; then
+        rm -rf "$app_candidate"
+        ok "$(msg "Removed app bundle: $app_candidate" "Удалено приложение: $app_candidate")"
+        removed_any=1
+      fi
+    done
+  fi
 
   if has_systemd_user; then
     if systemctl --user list-unit-files "$SERVICE_NAME" >/dev/null 2>&1; then
@@ -421,6 +471,12 @@ do_uninstall() {
     removed_any=1
   fi
 
+  if [[ -L "$desktop_bin" || -f "$desktop_bin" ]]; then
+    rm -f "$desktop_bin"
+    ok "$(msg "Removed desktop binary/link: $desktop_bin" "Удалён бинарник/симлинк rhm-desktop: $desktop_bin")"
+    removed_any=1
+  fi
+
   if [[ -f "$bin_file" ]]; then
     rm -f "$bin_file"
     ok "$(msg "Removed binary: $bin_file" "Удалён бинарник: $bin_file")"
@@ -431,7 +487,7 @@ do_uninstall() {
   if [[ "$removed_any" -eq 1 ]]; then
     ok "$(msg "Remote Harness MCP has been uninstalled." "Remote Harness MCP успешно удалён.")"
   else
-    warn "$(msg "Nothing to remove in ${INSTALL_DIR} (no installed binary, symlink, or systemd unit found)." "Нечего удалять в ${INSTALL_DIR} (бинарник, симлинк и юнит systemd не найдены).")"
+    warn "$(msg "Nothing to remove in ${INSTALL_DIR} (no installed binary, symlink, or service found)." "Нечего удалять в ${INSTALL_DIR} (бинарник, симлинк и сервис не найдены).")"
   fi
 }
 
@@ -538,8 +594,16 @@ acquire_binary() {
     command -v cargo >/dev/null 2>&1 || \
       die "$(msg "cargo is not installed. Install Rust via https://rustup.rs first." "cargo не установлен. Сначала установите Rust через https://rustup.rs.")"
 
-    info "$(msg "Building rhm-node from source in ${repo_dir}..." "Сборка rhm-node из исходников в ${repo_dir}...")"
-    (cd "$repo_dir" && cargo build --release -p rhm-node)
+    if [[ "$OS_TYPE" == "darwin" ]]; then
+      info "$(msg "Building rhm-node and rhm-desktop from source in ${repo_dir}..." "Сборка rhm-node и rhm-desktop из исходников в ${repo_dir}...")"
+      (cd "$repo_dir" && cargo build --release -p rhm-node -p rhm-desktop)
+      if [[ -z "$DESKTOP_BINARY_PATH" && -z "$DESKTOP_APP_PATH" && -f "${repo_dir}/target/release/rhm-desktop" ]]; then
+        DESKTOP_BINARY_PATH="${repo_dir}/target/release/rhm-desktop"
+      fi
+    else
+      info "$(msg "Building rhm-node from source in ${repo_dir}..." "Сборка rhm-node из исходников в ${repo_dir}...")"
+      (cd "$repo_dir" && cargo build --release -p rhm-node)
+    fi
     resolved="${repo_dir}/target/release/rhm-node"
     [[ -f "$resolved" ]] || \
       die "$(msg "Build succeeded, but binary not found at ${resolved}" "Сборка завершилась, но бинарник не найден по пути ${resolved}")"
@@ -550,15 +614,21 @@ acquire_binary() {
 
   # 3. Pre-built ./target/release/rhm-node next to install.sh (or in current dir)
   local local_candidate=""
+  local local_desktop_candidate=""
   if [[ -n "$SCRIPT_DIR" && -f "${SCRIPT_DIR}/target/release/rhm-node" ]]; then
     local_candidate="${SCRIPT_DIR}/target/release/rhm-node"
+    [[ -f "${SCRIPT_DIR}/target/release/rhm-desktop" ]] && local_desktop_candidate="${SCRIPT_DIR}/target/release/rhm-desktop"
   elif [[ -f "${PWD}/target/release/rhm-node" ]]; then
     local_candidate="${PWD}/target/release/rhm-node"
+    [[ -f "${PWD}/target/release/rhm-desktop" ]] && local_desktop_candidate="${PWD}/target/release/rhm-desktop"
   fi
 
   if [[ -n "$local_candidate" ]]; then
     if prompt_yes_no "$(msg "Found local build at ${local_candidate}. Use it?" "Найден локально собранный бинарник ${local_candidate}. Использовать его?")" 1; then
       info "$(msg "Using local build: ${local_candidate}" "Используется локальная сборка: ${local_candidate}")"
+      if [[ "$OS_TYPE" == "darwin" && -z "$DESKTOP_BINARY_PATH" && -z "$DESKTOP_APP_PATH" && -n "$local_desktop_candidate" ]]; then
+        DESKTOP_BINARY_PATH="$local_desktop_candidate"
+      fi
       printf -v "$out_var" '%s' "$local_candidate"
       return 0
     fi
@@ -632,9 +702,118 @@ install_binary() {
 }
 
 # ---------------------------------------------------------------------------
+# macOS Desktop App (.app) installation
+# ---------------------------------------------------------------------------
+INSTALLED_MACOS_APP=""
+
+install_macos_desktop_app() {
+  [[ "$OS_TYPE" == "darwin" ]] || return 0
+
+  local target_apps_dir="/Applications"
+  if [[ ! -w "$target_apps_dir" ]]; then
+    target_apps_dir="${HOME}/Applications"
+    mkdir -p "$target_apps_dir"
+  fi
+  local dest_app="${target_apps_dir}/RemoteHarnessMCP.app"
+
+  if [[ -n "$DESKTOP_APP_PATH" ]]; then
+    [[ -d "$DESKTOP_APP_PATH" ]] || \
+      die "$(msg "Desktop app bundle not found: $DESKTOP_APP_PATH" "Пакет приложения не найден: $DESKTOP_APP_PATH")"
+    local src_abs dest_abs
+    src_abs="$(cd "$DESKTOP_APP_PATH" && pwd)"
+    dest_abs="$(mkdir -p "$target_apps_dir" && cd "$target_apps_dir" && pwd)/RemoteHarnessMCP.app"
+    if [[ "$src_abs" != "$dest_abs" ]]; then
+      rm -rf "$dest_app"
+      cp -R "$DESKTOP_APP_PATH" "$dest_app"
+    fi
+    INSTALLED_MACOS_APP="$dest_app"
+  elif [[ -n "$DESKTOP_BINARY_PATH" ]]; then
+    [[ -f "$DESKTOP_BINARY_PATH" ]] || \
+      die "$(msg "Desktop binary not found: $DESKTOP_BINARY_PATH" "Бинарник rhm-desktop не найден: $DESKTOP_BINARY_PATH")"
+    local repo_dir=""
+    repo_dir="$(find_repo_dir 2>/dev/null || true)"
+    local ver="0.2.3"
+    if [[ -n "$repo_dir" && -f "${repo_dir}/Cargo.toml" ]]; then
+      ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${repo_dir}/Cargo.toml" | head -n1)"
+      [[ -n "$ver" ]] || ver="0.2.3"
+    fi
+
+    local stage_app="${dest_app}.tmp.$$"
+    rm -rf "$stage_app"
+    mkdir -p "${stage_app}/Contents/MacOS" "${stage_app}/Contents/Resources"
+    cp "$DESKTOP_BINARY_PATH" "${stage_app}/Contents/MacOS/rhm-desktop"
+    chmod 0755 "${stage_app}/Contents/MacOS/rhm-desktop"
+    cp "${INSTALL_DIR}/rhm-node" "${stage_app}/Contents/MacOS/rhm-node"
+    chmod 0755 "${stage_app}/Contents/MacOS/rhm-node"
+    ln -sfn "rhm-node" "${stage_app}/Contents/MacOS/rhm"
+
+    if [[ -n "$repo_dir" && -f "${repo_dir}/assets/icons/rhm-app.icns" ]]; then
+      cp "${repo_dir}/assets/icons/rhm-app.icns" "${stage_app}/Contents/Resources/AppIcon.icns"
+    fi
+
+    cat > "${stage_app}/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Remote Harness MCP</string>
+    <key>CFBundleExecutable</key>
+    <string>rhm-desktop</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIdentifier</key>
+    <string>${MACOS_LAUNCHD_LABEL}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Remote Harness MCP</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${ver}</string>
+    <key>CFBundleVersion</key>
+    <string>${ver}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+    codesign --force --deep --sign - "$stage_app" >/dev/null 2>&1 || true
+    rm -rf "$dest_app"
+    mv "$stage_app" "$dest_app"
+    INSTALLED_MACOS_APP="$dest_app"
+  elif [[ -d "$dest_app" && -x "${dest_app}/Contents/MacOS/rhm-desktop" ]]; then
+    INSTALLED_MACOS_APP="$dest_app"
+  fi
+
+  if [[ -n "$INSTALLED_MACOS_APP" && -x "${INSTALLED_MACOS_APP}/Contents/MacOS/rhm-desktop" ]]; then
+    ln -sfn "${INSTALLED_MACOS_APP}/Contents/MacOS/rhm-desktop" "${INSTALL_DIR}/rhm-desktop"
+    ok "$(msg "Installed macOS app: ${INSTALLED_MACOS_APP}" "Установлено приложение macOS: ${INSTALLED_MACOS_APP}")"
+    ok "$(msg "Created symlink:     ${INSTALL_DIR}/rhm-desktop" "Создан симлинк:     ${INSTALL_DIR}/rhm-desktop")"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Idempotent PATH configuration
 # ---------------------------------------------------------------------------
 PATH_UPDATED_FILES=()
+
+path_already_in_rc() {
+  local rc="$1"
+  [[ -f "$rc" ]] || return 1
+  if grep -Fq "$PATH_MARKER" "$rc" 2>/dev/null || grep -Fq "$INSTALL_DIR" "$rc" 2>/dev/null; then
+    return 0
+  fi
+  if [[ "$INSTALL_DIR" == "${HOME}/.local/bin" ]] && grep -Eq '(\$HOME|\$\{HOME\}|~)/\.local/bin' "$rc" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
 
 ensure_path() {
   # On Termux, $PREFIX/bin is already in PATH by default
@@ -643,36 +822,206 @@ ensure_path() {
   fi
 
   local export_line="export PATH=\"${INSTALL_DIR}:\$PATH\" ${PATH_MARKER}"
-  local rc_files=("${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile")
+  local rc_files=()
   local any_existing=0
+  local already_configured=0
   local rc
 
-  for rc in "${rc_files[@]}"; do
-    if [[ -f "$rc" ]]; then
-      any_existing=1
-      if ! grep -Fq "$PATH_MARKER" "$rc" 2>/dev/null; then
-        printf '\n%s\n' "$export_line" >> "$rc"
-        PATH_UPDATED_FILES+=("$rc")
+  if [[ "$OS_TYPE" == "darwin" ]]; then
+    # macOS default interactive shell is zsh (~/.zshrc / ~/.zprofile)
+    rc_files=("${HOME}/.zshrc" "${HOME}/.zprofile" "${HOME}/.bash_profile" "${HOME}/.bashrc")
+    for rc in "${rc_files[@]}"; do
+      if [[ -f "$rc" ]]; then
+        any_existing=1
+        if path_already_in_rc "$rc"; then
+          already_configured=1
+        elif [[ "$rc" == "${HOME}/.zshrc" || "$rc" == "${HOME}/.bash_profile" || "$rc" == "${HOME}/.bashrc" ]]; then
+          printf '\n%s\n' "$export_line" >> "$rc"
+          PATH_UPDATED_FILES+=("$rc")
+        fi
+      fi
+    done
+    if [[ "$any_existing" -eq 0 || ( "$already_configured" -eq 0 && "${#PATH_UPDATED_FILES[@]}" -eq 0 ) ]]; then
+      if ! path_already_in_rc "${HOME}/.zshrc"; then
+        printf '\n%s\n' "$export_line" >> "${HOME}/.zshrc"
+        PATH_UPDATED_FILES+=("${HOME}/.zshrc")
       fi
     fi
-  done
-
-  if [[ "$any_existing" -eq 0 ]]; then
-    printf '%s\n' "$export_line" >> "${HOME}/.profile"
-    PATH_UPDATED_FILES+=("${HOME}/.profile")
+  else
+    rc_files=("${HOME}/.bashrc" "${HOME}/.zshrc" "${HOME}/.profile")
+    for rc in "${rc_files[@]}"; do
+      if [[ -f "$rc" ]]; then
+        any_existing=1
+        if path_already_in_rc "$rc"; then
+          already_configured=1
+        else
+          printf '\n%s\n' "$export_line" >> "$rc"
+          PATH_UPDATED_FILES+=("$rc")
+        fi
+      fi
+    done
+    if [[ "$any_existing" -eq 0 ]]; then
+      printf '%s\n' "$export_line" >> "${HOME}/.profile"
+      PATH_UPDATED_FILES+=("${HOME}/.profile")
+    fi
   fi
 
   if [[ "${#PATH_UPDATED_FILES[@]}" -gt 0 ]]; then
     ok "$(msg "Added ${INSTALL_DIR} to PATH in: ${PATH_UPDATED_FILES[*]}" "Добавлен ${INSTALL_DIR} в PATH в файлах: ${PATH_UPDATED_FILES[*]}")"
   else
-    info "$(msg "PATH entry already configured (${PATH_MARKER})." "Запись PATH уже настроена (${PATH_MARKER}).")"
+    info "$(msg "PATH entry already configured (${INSTALL_DIR})." "Запись PATH уже настроена (${INSTALL_DIR}).")"
   fi
 }
 
 # ---------------------------------------------------------------------------
-# Optional systemd user unit
+# Optional autostart service (systemd on Linux, LaunchAgent on macOS)
 # ---------------------------------------------------------------------------
 SERVICE_CREATED=""
+MACOS_LAUNCHD_PLIST=""
+
+seed_macos_desktop_config_if_missing() {
+  local cfg_dir="${HOME}/.config/RemoteHarnessMCP"
+  local cfg_file="${cfg_dir}/config.json"
+  [[ -f "$cfg_file" ]] && return 0
+
+  local tunnel_json="tailscale_funnel"
+  case "$MODE" in
+    cloudflare) tunnel_json="cloudflare" ;;
+    localhost)  tunnel_json="localhost" ;;
+    funnel|"")  tunnel_json="tailscale_funnel" ;;
+  esac
+
+  mkdir -p "$cfg_dir"
+  cat > "$cfg_file" <<JSON
+{
+  "port": ${PORT},
+  "tunnel_mode": "${tunnel_json}",
+  "auto_start": true,
+  "onboarding_completed": true,
+  "language": "${LANG_CODE}"
+}
+JSON
+}
+
+setup_macos_launch_agent() {
+  if [[ "$NO_SERVICE" -eq 1 ]]; then
+    info "$(msg "Skipping macOS LaunchAgent (--no-service)." "Создание агента автозапуска macOS пропущено (--no-service).")"
+    return 0
+  fi
+
+  local launch_dir="${HOME}/Library/LaunchAgents"
+  local plist_file="${launch_dir}/${MACOS_LAUNCHD_LABEL}.plist"
+  if ! prompt_yes_no "$(msg "Enable automatic startup at macOS login (${plist_file})?" "Включить автозапуск при входе в macOS (${plist_file})?")" 1; then
+    info "$(msg "Skipped macOS LaunchAgent." "Создание агента автозапуска macOS пропущено.")"
+    return 0
+  fi
+
+  mkdir -p "$launch_dir"
+  local log_dir="${HOME}/Library/Logs/RemoteHarnessMCP"
+  mkdir -p "$log_dir"
+
+  local path_env="${INSTALL_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  local mode_flag=""
+  case "$MODE" in
+    funnel)     mode_flag=" --funnel" ;;
+    cloudflare) mode_flag=" --cloudflare" ;;
+    localhost)  mode_flag="" ;;
+  esac
+
+  if [[ -n "$INSTALLED_MACOS_APP" && -x "${INSTALLED_MACOS_APP}/Contents/MacOS/rhm-desktop" ]]; then
+    seed_macos_desktop_config_if_missing
+    cat > "$plist_file" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${MACOS_LAUNCHD_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${INSTALLED_MACOS_APP}/Contents/MacOS/rhm-desktop</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>${path_env}</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>${log_dir}/rhm-desktop.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>${log_dir}/rhm-desktop.err.log</string>
+</dict>
+</plist>
+PLIST
+  else
+    local extra_arg=""
+    if [[ -n "$mode_flag" ]]; then
+      extra_arg="        <string>${mode_flag# }</string>"
+    fi
+    cat > "$plist_file" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>${MACOS_LAUNCHD_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${INSTALL_DIR}/rhm-node</string>
+        <string>start</string>
+        <string>--port</string>
+        <string>${PORT}</string>
+${extra_arg}
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>${path_env}</string>
+        <key>RUST_LOG</key>
+        <string>info</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>${log_dir}/rhm-node.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>${log_dir}/rhm-node.err.log</string>
+</dict>
+</plist>
+PLIST
+  fi
+
+  local uid_num
+  uid_num="$(id -u)"
+  launchctl bootout "gui/${uid_num}" "$plist_file" >/dev/null 2>&1 || \
+    launchctl unload -w "$plist_file" >/dev/null 2>&1 || true
+  if ! launchctl bootstrap "gui/${uid_num}" "$plist_file" >/dev/null 2>&1; then
+    launchctl load -w "$plist_file" >/dev/null 2>&1 || true
+  fi
+
+  SERVICE_CREATED="$plist_file"
+  MACOS_LAUNCHD_PLIST="$plist_file"
+  ok "$(msg "Enabled macOS LaunchAgent: ${plist_file}" "Включён автозапуск macOS LaunchAgent: ${plist_file}")"
+}
+
+setup_service() {
+  if [[ "$OS_TYPE" == "darwin" ]]; then
+    setup_macos_launch_agent
+  else
+    setup_systemd_service
+  fi
+}
 
 setup_systemd_service() {
   if [[ "$NO_SERVICE" -eq 1 ]]; then
@@ -749,6 +1098,9 @@ print_summary() {
   printf '  %-16s %s\n' "$(msg "Version:" "Версия:")" "$version_out"
   printf '  %-16s %s\n' "$(msg "Binary:" "Бинарник:")" "${INSTALL_DIR}/rhm-node"
   printf '  %-16s %s\n' "$(msg "Symlink:" "Симлинк:")" "${INSTALL_DIR}/rhm"
+  if [[ -n "$INSTALLED_MACOS_APP" ]]; then
+    printf '  %-16s %s\n' "$(msg "Desktop App:" "Приложение:")" "$INSTALLED_MACOS_APP"
+  fi
   printf '  %-16s %s (%s %s)\n' "$(msg "Config:" "Конфигурация:")" "$MODE" "$(msg "port" "порт")" "$PORT"
   if [[ -n "$SERVICE_CREATED" ]]; then
     printf '  %-16s %s\n' "$(msg "Service:" "Сервис:")" "$SERVICE_CREATED"
@@ -759,7 +1111,11 @@ print_summary() {
   printf '  rhm start --cloudflare\n'
   printf '  rhm status\n'
 
-  if [[ -n "$SERVICE_CREATED" ]]; then
+  if [[ -n "$MACOS_LAUNCHD_PLIST" ]]; then
+    printf '\n%s%s%s\n' "$C_BOLD" "$(msg "macOS LaunchAgent:" "Автозапуск macOS (LaunchAgent):")" "$C_RESET"
+    printf '  launchctl print gui/%s/%s\n' "$(id -u)" "$MACOS_LAUNCHD_LABEL"
+    printf '  launchctl bootout gui/%s %s\n' "$(id -u)" "$MACOS_LAUNCHD_PLIST"
+  elif [[ -n "$SERVICE_CREATED" ]]; then
     printf '\n%s%s%s\n' "$C_BOLD" "$(msg "Systemd user service:" "Сервис systemd:")" "$C_RESET"
     printf '  systemctl --user enable --now %s\n' "$SERVICE_NAME"
     printf '  systemctl --user status %s\n' "$SERVICE_NAME"
@@ -802,8 +1158,9 @@ main() {
   local src_binary=""
   acquire_binary src_binary
   install_binary "$src_binary"
+  install_macos_desktop_app
   ensure_path
-  setup_systemd_service
+  setup_service
   print_summary
 }
 
