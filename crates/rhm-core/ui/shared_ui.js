@@ -299,7 +299,7 @@
       if (el) el.textContent = v;
     };
 
-    setVal('connectGeminiUrl', sseUrl);
+    setVal('connectGeminiUrl', httpUrl);
     setVal('connectClaudeUrl', httpUrl);
     setVal('connectRawHttp', httpUrl);
     setVal('connectRawSse', sseUrl);

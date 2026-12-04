@@ -147,12 +147,12 @@ pub fn render_landing(public_base: &str, token: &str, lang: &str) -> String {
             warn_title,
             warn_body,
             "Адрес для MCP-клиента",
-            "Streamable HTTP (ChatGPT, Claude, большинство клиентов)",
-            "SSE (Gemini и клиенты со старым транспортом)",
+            "Streamable HTTP (Gemini, ChatGPT, Claude, большинство клиентов)",
+            "SSE (клиенты со старым транспортом)",
             "Копировать",
             "Скопировано!",
             "Куда вставить",
-            "<strong>Gemini</strong>: <a href=\"https://gemini.google.com/customize/connectors\" target=\"_blank\" rel=\"noreferrer\">Настройки → Коннекторы</a> → «Добавить коннектор» → вставьте <em>SSE</em>-ссылку.",
+            "<strong>Gemini</strong>: <a href=\"https://gemini.google.com/customize/connectors\" target=\"_blank\" rel=\"noreferrer\">Настройки → Коннекторы</a> → «Добавить коннектор» → вставьте <em>Streamable HTTP</em>-ссылку (<code>/mcp</code>).",
             "<strong>ChatGPT</strong>: <a href=\"https://chatgpt.com/#settings/Connectors\" target=\"_blank\" rel=\"noreferrer\">Настройки → Коннекторы</a> → включите режим разработчика → «Add custom connector» → вставьте <em>Streamable HTTP</em>-ссылку.",
             "<strong>Claude</strong>: <a href=\"https://claude.ai/settings/connectors\" target=\"_blank\" rel=\"noreferrer\">Settings → Connectors</a> → «Add custom connector» → <em>Streamable HTTP</em>-ссылка.",
             step_other,
@@ -186,12 +186,12 @@ pub fn render_landing(public_base: &str, token: &str, lang: &str) -> String {
             warn_title,
             warn_body,
             "MCP client URL",
-            "Streamable HTTP (ChatGPT, Claude, most clients)",
-            "SSE (Gemini and legacy-transport clients)",
+            "Streamable HTTP (Gemini, ChatGPT, Claude, most clients)",
+            "SSE (legacy-transport clients)",
             "Copy",
             "Copied!",
             "Where to paste",
-            "<strong>Gemini</strong>: <a href=\"https://gemini.google.com/customize/connectors\" target=\"_blank\" rel=\"noreferrer\">Settings → Connectors</a> → \"Add connector\" → paste the <em>SSE</em> URL.",
+            "<strong>Gemini</strong>: <a href=\"https://gemini.google.com/customize/connectors\" target=\"_blank\" rel=\"noreferrer\">Settings → Connectors</a> → \"Add connector\" → paste the <em>Streamable HTTP</em> (<code>/mcp</code>) URL.",
             "<strong>ChatGPT</strong>: <a href=\"https://chatgpt.com/#settings/Connectors\" target=\"_blank\" rel=\"noreferrer\">Settings → Connectors</a> → enable Developer Mode → \"Add custom connector\" → paste the <em>Streamable HTTP</em> URL.",
             "<strong>Claude</strong>: <a href=\"https://claude.ai/settings/connectors\" target=\"_blank\" rel=\"noreferrer\">Settings → Connectors</a> → \"Add custom connector\" → paste the <em>Streamable HTTP</em> URL.",
             step_other,
@@ -828,7 +828,7 @@ __CUSTOM_CLI_MODAL_HTML__
       connect2faTitle: "2FA Password Protection is active",
       connect2faBody: "Use <code>&lt;token&gt;:&lt;password&gt;</code> in the URL/Bearer token or send the <code>X-RHM-Password</code> header.",
       tabRawJson: "Raw JSON & URL",
-      labelSseUrl: "SSE Endpoint URL (Gemini)",
+      labelSseUrl: "MCP Endpoint URL (Gemini)",
       labelHttpUrl: "Streamable HTTP URL (Claude Web / Connectors)",
       labelRawJson: "Raw MCP Client JSON",
       loginHeadingDefault: "Sign in to Device Dashboard",
@@ -864,7 +864,7 @@ __CUSTOM_CLI_MODAL_HTML__
       statusPaused: "PAUSED",
       stepsGemini: [
         'Open <a href="https://gemini.google.com/customize/connectors" target="_blank" rel="noreferrer">Gemini Settings → Connectors</a>.',
-        'Click <strong>Add connector</strong> and paste the <em>SSE</em> URL below.'
+        'Click <strong>Add connector</strong> and paste the <em>MCP</em> URL below.'
       ],
       stepsClaude: [
         'For Claude Web, open <a href="https://claude.ai/settings/connectors" target="_blank" rel="noreferrer">Settings → Connectors</a> → <strong>Add custom connector</strong> and paste the Streamable HTTP URL.',
@@ -1018,7 +1018,7 @@ __CUSTOM_CLI_MODAL_HTML__
       connect2faTitle: "Включена защита паролем 2FA",
       connect2faBody: "Используйте <code>&lt;token&gt;:&lt;password&gt;</code> в URL/Bearer-токене или передавайте заголовок <code>X-RHM-Password</code>.",
       tabRawJson: "Raw JSON и URL",
-      labelSseUrl: "SSE-адрес (Gemini)",
+      labelSseUrl: "MCP-адрес (Gemini)",
       labelHttpUrl: "Streamable HTTP (Claude Web / Коннекторы)",
       labelRawJson: "Raw JSON для MCP-клиента",
       loginHeadingDefault: "Вход в панель устройства",
@@ -1054,7 +1054,7 @@ __CUSTOM_CLI_MODAL_HTML__
       statusPaused: "ПАУЗА",
       stepsGemini: [
         'Откройте <a href="https://gemini.google.com/customize/connectors" target="_blank" rel="noreferrer">Настройки Gemini → Коннекторы</a>.',
-        'Нажмите <strong>Добавить коннектор</strong> и вставьте <em>SSE</em>-ссылку ниже.'
+        'Нажмите <strong>Добавить коннектор</strong> и вставьте <em>MCP</em>-ссылку ниже.'
       ],
       stepsClaude: [
         'Для Claude Web откройте <a href="https://claude.ai/settings/connectors" target="_blank" rel="noreferrer">Settings → Connectors</a> → <strong>Add custom connector</strong> и вставьте Streamable HTTP-ссылку.',
