@@ -4,6 +4,12 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] — 2026-12-04 — DSH Multi-Provider Catalog Discovery, Visible-Only Select All & MCP Connect Help
+- **Fixed DSH Provider & Model Discovery (`crates/rhm-core/src/orchestrator/discovery.rs`, `runner_cli.rs`)**: added `locate_dsh_electron_asar` (including macOS `Contents/MacOS/DeepSeek Harness` + `Contents/Resources/app.asar` bundle layout) to query the bundled `@earendil-works/pi-ai` provider catalog via `ELECTRON_RUN_AS_NODE=1` across all `~/.dsh/profiles/*` profiles, detecting newly enabled providers such as `opencode-go` during `scan`.
+- **Fixed Filtered Model Selection (`crates/rhm-desktop`, `crates/rhm-node`)**: `Select All` now selects strictly the currently visible models matching active provider toggles and search filter (`new Set(visible)` with empty-filter guard).
+- **Added MCP Endpoint `?` Help Button & Shared Connect Modal (`crates/rhm-core/ui`, `crates/rhm-desktop`, `crates/rhm-node`)**: extracted `#connectModal` into shared `connect_modal.html` / `shared_ui.js` and added a circular `?` button next to `Copy` in `MCP Endpoint` opening the client setup popup in both Desktop and Web UI.
+- **Verified**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (434 passed, 0 failed).
+
 ## [0.3.0] — 2026-12-04 — Full macOS Support, Desktop GUI/Tray, Native Tools & Universal DMG Installer
 - **Added macOS Desktop GUI & Menu Bar Tray (`crates/rhm-desktop`)**: enabled `tao` + `wry` (`WKWebView`) + `tray-icon` (`NSStatusBar`) + `rfd` native folder picker + `arboard` clipboard + `open` browser links + Dock reopen (`Event::Reopen`) + close-to-tray persistence.
 - **Ported MCP Tools to macOS (`crates/rhm-core`)**:
