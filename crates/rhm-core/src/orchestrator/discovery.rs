@@ -42,6 +42,15 @@ fn dsh_electron_roots() -> Vec<PathBuf> {
     roots
 }
 
+#[cfg(target_os = "macos")]
+fn dsh_macos_app_roots() -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from("/Applications/DeepSeek Harness.app")];
+    if let Some(home) = home_dir() {
+        roots.push(home.join("Applications").join("DeepSeek Harness.app"));
+    }
+    roots
+}
+
 /// Result of probing a single built-in CLI harness.
 #[derive(Debug, Clone)]
 pub struct DiscoveredHarness {
@@ -449,6 +458,75 @@ fn probe_dsh() -> DiscoveredHarness {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        for app_root in dsh_macos_app_roots() {
+            let cli_wrapper = app_root
+                .join("Contents")
+                .join("Resources")
+                .join("runtime")
+                .join("cli")
+                .join("bin")
+                .join("dsh");
+            if cli_wrapper.is_file() {
+                let version = probe_version(&cli_wrapper, &["--version"], &[]);
+                let (providers, discovered_models) =
+                    discover_dsh_providers_and_models(Some(&cli_wrapper), None, &[]);
+                let default_model = select_dsh_default_model(&discovered_models);
+                let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
+                return DiscoveredHarness {
+                    kind: CliHarnessKind::Dsh,
+                    detected: true,
+                    command: cli_wrapper.to_string_lossy().into_owned(),
+                    version,
+                    args_template: Vec::new(),
+                    providers,
+                    discovered_models,
+                    models_updated_at_unix_ms: updated_at,
+                    default_model,
+                };
+            }
+            let electron = app_root
+                .join("Contents")
+                .join("MacOS")
+                .join("DeepSeek Harness");
+            let asar = app_root.join("Contents").join("Resources").join("app.asar");
+            if electron.is_file() && asar.is_file() {
+                let bin_js = asar
+                    .join("dsh")
+                    .join("node_modules")
+                    .join("@deepseek-ai")
+                    .join("dsh")
+                    .join("lib")
+                    .join("bin.js");
+                let bin_js_str = bin_js.to_string_lossy().into_owned();
+                let version = probe_version(
+                    &electron,
+                    &[&bin_js_str, "--version"],
+                    &[("ELECTRON_RUN_AS_NODE", "1")],
+                );
+                let (providers, discovered_models) = discover_dsh_providers_and_models(
+                    Some(&electron),
+                    Some(&bin_js_str),
+                    &[("ELECTRON_RUN_AS_NODE", "1")],
+                );
+                let default_model = select_dsh_default_model(&discovered_models);
+                let updated_at = (!discovered_models.is_empty()).then(now_unix_ms);
+                return DiscoveredHarness {
+                    kind: CliHarnessKind::Dsh,
+                    detected: true,
+                    command: electron.to_string_lossy().into_owned(),
+                    version,
+                    args_template: vec![bin_js_str],
+                    providers,
+                    discovered_models,
+                    models_updated_at_unix_ms: updated_at,
+                    default_model,
+                };
+            }
+        }
+    }
+
     empty_discovered(CliHarnessKind::Dsh)
 }
 
@@ -493,10 +571,22 @@ fn discover_dsh_providers_and_models(
         .or_else(|| home_dir().map(|h| h.join(".dsh")));
 
     if let Some(dsh_dir) = dsh_home {
-        // 2. Inspect profile cordis*.yml / cordis.patch.yml (non-secret provider/model keys only).
-        for profile in ["headless", "web", "tui", "desktop"] {
+        // 2. Inspect all profile cordis*.yml / cordis.patch.yml (non-secret provider/model keys only).
+        let mut profile_dirs: Vec<PathBuf> = ["headless", "web", "tui", "desktop"]
+            .into_iter()
+            .map(|p| dsh_dir.join("profiles").join(p))
+            .collect();
+        if let Ok(entries) = fs::read_dir(dsh_dir.join("profiles")) {
+            for entry in entries.filter_map(Result::ok) {
+                let path = entry.path();
+                if path.is_dir() && !profile_dirs.contains(&path) {
+                    profile_dirs.push(path);
+                }
+            }
+        }
+        for profile_dir in profile_dirs {
             for fname in ["cordis.patch.yml", "cordis.yml"] {
-                let p = dsh_dir.join("profiles").join(profile).join(fname);
+                let p = profile_dir.join(fname);
                 if let Ok(raw) = fs::read_to_string(&p) {
                     let (p_list, m_list) = parse_dsh_yaml_providers_models(&raw);
                     for prov in p_list {
@@ -642,9 +732,62 @@ fn locate_dsh_piai_data_dir(bin_path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Locate DSH's Electron binary and bundled `app.asar` `pi-ai` catalog dir
+/// starting from a `dsh` CLI wrapper or binary path.
+fn locate_dsh_electron_asar(bin_path: &Path) -> Option<(PathBuf, String)> {
+    let resolved = fs::canonicalize(bin_path).unwrap_or_else(|_| bin_path.to_path_buf());
+    for anc in resolved.ancestors() {
+        let candidates = [
+            (
+                anc.join("app.asar"),
+                anc.parent()
+                    .map(|p| p.join("MacOS").join("DeepSeek Harness")),
+            ),
+            (
+                anc.join("app.asar"),
+                anc.parent().map(|p| p.join("DeepSeek Harness.exe")),
+            ),
+            (
+                anc.join("app.asar"),
+                anc.parent().map(|p| p.join("deepseek-harness")),
+            ),
+            (
+                anc.join("resources").join("app.asar"),
+                Some(anc.join("DeepSeek Harness.exe")),
+            ),
+            (
+                anc.join("resources").join("app.asar"),
+                Some(anc.join("deepseek-harness")),
+            ),
+            (
+                anc.join("Contents").join("Resources").join("app.asar"),
+                Some(anc.join("Contents").join("MacOS").join("DeepSeek Harness")),
+            ),
+        ];
+        for (asar, exe_opt) in candidates {
+            if let Some(electron_exe) = exe_opt {
+                if asar.is_file() && electron_exe.is_file() {
+                    let data_dir = asar
+                        .join("dsh")
+                        .join("node_modules")
+                        .join("@earendil-works")
+                        .join("pi-ai")
+                        .join("dist")
+                        .join("providers")
+                        .join("data")
+                        .to_string_lossy()
+                        .into_owned();
+                    return Some((electron_exe, data_dir));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Query DSH's bundled `@earendil-works/pi-ai/dist/providers/data/<provider>.json`
 /// catalog via either DSH's Electron-as-Node runtime (reads `.asar` natively on
-/// Windows) or native `node` for npm-installed `dsh` on Linux/macOS.
+/// Windows/macOS/Linux) or native `node` for npm-installed `dsh`.
 fn query_dsh_piai_catalog(
     exe: &Path,
     bin_js: Option<&str>,
@@ -667,6 +810,8 @@ fn query_dsh_piai_catalog(
                 .to_string_lossy()
                 .into_owned();
             (exe.to_path_buf(), extra_env, data_dir)
+        } else if let Some((electron_exe, data_dir)) = locate_dsh_electron_asar(exe) {
+            (electron_exe, &[("ELECTRON_RUN_AS_NODE", "1")], data_dir)
         } else {
             let data_dir = locate_dsh_piai_data_dir(exe)?
                 .to_string_lossy()
@@ -2674,6 +2819,41 @@ plugins:
             find_executable_in_dirs("nonexistent-tool", &search_dirs),
             None
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn locate_dsh_electron_asar_finds_macos_app_bundle() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let root =
+            std::env::temp_dir().join(format!("rhm-dsh-asar-{}-{unique}", std::process::id()));
+        let app_contents = root.join("DeepSeek Harness.app").join("Contents");
+        let macos_bin = app_contents.join("MacOS").join("DeepSeek Harness");
+        let resources = app_contents.join("Resources");
+        let asar = resources.join("app.asar");
+        let cli_bin = resources
+            .join("runtime")
+            .join("cli")
+            .join("bin")
+            .join("dsh");
+
+        fs::create_dir_all(macos_bin.parent().unwrap()).expect("create MacOS dir");
+        fs::create_dir_all(cli_bin.parent().unwrap()).expect("create cli bin dir");
+        fs::write(&macos_bin, "electron").expect("write electron");
+        fs::write(&asar, "asar").expect("write app.asar");
+        fs::write(&cli_bin, "#!/bin/sh\n").expect("write dsh wrapper");
+
+        let found = locate_dsh_electron_asar(&cli_bin).expect("should find Electron + app.asar");
+        assert_eq!(
+            found.0,
+            fs::canonicalize(&macos_bin).unwrap_or_else(|_| macos_bin.clone())
+        );
+        assert!(found.1.contains("app.asar"));
+        assert!(found.1.contains("pi-ai"));
 
         let _ = fs::remove_dir_all(&root);
     }
