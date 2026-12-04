@@ -1445,6 +1445,36 @@ impl NodeController {
                 self.notify_changed();
                 CommandOutcome::Handled
             }
+            UiCommand::StartUpdate => {
+                let policy = {
+                    let cfg = lock(&self.config);
+                    NodePolicy {
+                        workspace: PathBuf::from(&cfg.workspace),
+                        read_only: cfg.read_only,
+                        server_name: cfg.server_name.clone(),
+                        ..NodePolicy::default()
+                    }
+                };
+                if let Err(err) = rhm_core::updater::start_update_download(&policy) {
+                    self.push_log("ERROR", format!("Update download failed: {err}"));
+                    self.push_orchestrator_toast(err);
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::RestartToUpdate => {
+                if let Err(err) = rhm_core::updater::trigger_restart_to_update() {
+                    self.push_log("ERROR", format!("Restart to update failed: {err}"));
+                    self.push_orchestrator_toast(err);
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::CheckUpdate => {
+                let _ = rhm_core::updater::trigger_update_check();
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
             UiCommand::QuitApp => CommandOutcome::QuitApp,
         }
     }
@@ -1568,6 +1598,7 @@ impl NodeController {
             orchestrator_runs,
             orchestrator_toast: view.orchestrator_toast.clone(),
             orchestrator_toast_seq: view.orchestrator_toast_seq,
+            update: rhm_core::updater::live_update_snapshot(),
         }
     }
 }

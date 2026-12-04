@@ -393,3 +393,242 @@
     }
   }
   window.copyById = copyById;
+
+  // Shared Telegram-style bottom update bar
+  window._rhmLastUpdateState = null;
+
+  const _RHM_UPDATE_ICONS = {
+    download: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7.5"/><path d="M4.75 7.25 8 10.5l3.25-3.25"/><path d="M3 13h10"/></svg>',
+    spinner: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="8" cy="8" r="5.5" stroke-opacity="0.28"/><path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5"/></svg>',
+    restart: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 2.5v2.75h-2.75"/></svg>',
+    error: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.75"/><path d="M8 5.1v3.4"/><circle cx="8" cy="11.1" r="0.6" fill="currentColor" stroke="none"/></svg>'
+  };
+
+  function _rhmGetUpdateLang() {
+    const raw = typeof currentLang === 'string'
+      ? currentLang
+      : (document.documentElement.lang || 'en');
+    return String(raw).toLowerCase().indexOf('ru') === 0 ? 'ru' : 'en';
+  }
+
+  function _rhmFormatUpdateVersion(u) {
+    const raw = u && (u.latest_version || u.available_version || u.version || u.tag || '');
+    const trimmed = String(raw).trim();
+    if (!trimmed) return '';
+    return trimmed.charAt(0) === 'v' ? trimmed : ('v' + trimmed);
+  }
+
+  function _rhmTruncateUpdateError(msg) {
+    const clean = String(msg || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return '';
+    return clean.length > 60 ? (clean.slice(0, 57) + '…') : clean;
+  }
+
+  function renderUpdateBar(rawState) {
+    const u = rawState && rawState.update
+      ? rawState.update
+      : (rawState && rawState.status ? rawState : null);
+    window._rhmLastUpdateState = u;
+
+    const bar = document.getElementById('updateBar');
+    if (!bar) return;
+
+    const shouldHide = !u ||
+      u.status === 'idle' ||
+      u.status === 'checking' ||
+      (u.status === 'available' && u.asset_available === false);
+
+    const stateClasses = [
+      'is-available',
+      'is-downloading',
+      'is-verifying',
+      'is-ready',
+      'is-restarting',
+      'is-error'
+    ];
+
+    if (shouldHide) {
+      bar.classList.add('hidden');
+      bar.disabled = false;
+      for (let i = 0; i < stateClasses.length; i++) {
+        bar.classList.remove(stateClasses[i]);
+      }
+      if (document.body) {
+        document.body.classList.remove('has-update-bar');
+      }
+      return;
+    }
+
+    const lang = _rhmGetUpdateLang();
+    const isRu = lang === 'ru';
+    const ver = _rhmFormatUpdateVersion(u);
+    const status = String(u.status || '');
+
+    let stateClass = '';
+    let progressPct = 0;
+    let iconSvg = _RHM_UPDATE_ICONS.download;
+    let spinning = false;
+    let text = '';
+    let meta = '';
+    let disabled = false;
+
+    if (status === 'available') {
+      stateClass = 'is-available';
+      iconSvg = _RHM_UPDATE_ICONS.download;
+      text = isRu
+        ? (ver ? ('Доступно обновление ' + ver) : 'Доступно обновление')
+        : (ver ? ('Update available ' + ver) : 'Update available');
+      meta = isRu ? 'Нажмите, чтобы скачать' : 'Click to download';
+    } else if (status === 'downloading') {
+      stateClass = 'is-downloading';
+      iconSvg = _RHM_UPDATE_ICONS.spinner;
+      spinning = true;
+      disabled = true;
+
+      const dlBytes = Number(u.downloaded_bytes) || 0;
+      const totBytes = Number(u.total_bytes) || 0;
+      if (totBytes > 0) {
+        progressPct = (dlBytes / totBytes) * 100;
+      } else if (typeof u.progress_pct === 'number' && isFinite(u.progress_pct)) { progressPct = u.progress_pct; } else if (typeof u.percent === 'number' && isFinite(u.percent)) {
+        progressPct = u.percent;
+      } else if (typeof u.progress === 'number' && isFinite(u.progress)) {
+        progressPct = (u.progress > 0 && u.progress < 1) ? (u.progress * 100) : u.progress;
+      }
+      progressPct = Math.max(0, Math.min(100, progressPct));
+      const pct = Math.round(progressPct);
+
+      text = isRu
+        ? ('Загрузка обновления… ' + pct + '%')
+        : ('Downloading update… ' + pct + '%');
+      if (totBytes > 0) {
+        const dlMb = (dlBytes / (1024 * 1024)).toFixed(1);
+        const totMb = (totBytes / (1024 * 1024)).toFixed(1);
+        meta = dlMb + ' / ' + totMb + (isRu ? ' МБ' : ' MB');
+      } else {
+        meta = '';
+      }
+    } else if (status === 'verifying') {
+      stateClass = 'is-verifying';
+      progressPct = 100;
+      iconSvg = _RHM_UPDATE_ICONS.spinner;
+      spinning = true;
+      disabled = true;
+      text = isRu ? 'Проверка обновления… 100%' : 'Verifying update… 100%';
+      meta = '';
+    } else if (status === 'ready') {
+      stateClass = 'is-ready';
+      iconSvg = _RHM_UPDATE_ICONS.restart;
+      text = isRu ? 'Запустить новую версию' : 'Launch new version';
+      meta = ver;
+    } else if (status === 'restarting') {
+      stateClass = 'is-restarting';
+      iconSvg = _RHM_UPDATE_ICONS.spinner;
+      spinning = true;
+      disabled = true;
+      text = isRu ? 'Запуск новой версии…' : 'Launching new version…';
+      meta = '';
+    } else if (status === 'error') {
+      stateClass = 'is-error';
+      iconSvg = _RHM_UPDATE_ICONS.error;
+      text = isRu ? 'Ошибка обновления — повторить' : 'Update failed — click to retry';
+      meta = _rhmTruncateUpdateError(u.error);
+    } else {
+      bar.classList.add('hidden');
+      bar.disabled = false;
+      for (let i = 0; i < stateClasses.length; i++) {
+        bar.classList.remove(stateClasses[i]);
+      }
+      if (document.body) {
+        document.body.classList.remove('has-update-bar');
+      }
+      return;
+    }
+
+    for (let i = 0; i < stateClasses.length; i++) {
+      bar.classList.toggle(stateClasses[i], stateClasses[i] === stateClass);
+    }
+    bar.classList.remove('hidden');
+    bar.disabled = disabled;
+    if (document.body) {
+      document.body.classList.add('has-update-bar');
+    }
+
+    const widthStr = progressPct.toFixed(1) + '%';
+    const progressEl = document.getElementById('updateBarProgress');
+    if (progressEl) {
+      progressEl.style.width = (status === 'downloading' || status === 'verifying') ? widthStr : '0%';
+    }
+    const topFillEl = document.getElementById('updateBarTopFill');
+    if (topFillEl) {
+      topFillEl.style.width = (status === 'downloading' || status === 'verifying') ? widthStr : '0%';
+    }
+
+    const iconEl = document.getElementById('updateBarIcon');
+    if (iconEl) {
+      iconEl.classList.toggle('is-spinning', spinning);
+      if (iconEl.getAttribute('data-icon-kind') !== status) {
+        iconEl.setAttribute('data-icon-kind', status);
+        iconEl.innerHTML = iconSvg;
+      }
+    }
+
+    const textEl = document.getElementById('updateBarText');
+    if (textEl) textEl.textContent = text;
+
+    const metaEl = document.getElementById('updateBarMeta');
+    if (metaEl) metaEl.textContent = meta;
+  }
+  window.renderUpdateBar = renderUpdateBar;
+
+  function onUpdateBarClick() {
+    const u = window._rhmLastUpdateState;
+    if (!u || !u.status) return;
+
+    if (u.status === 'available' || u.status === 'error') {
+      renderUpdateBar({
+        status: 'downloading',
+        latest_version: u.latest_version,
+        available_version: u.available_version,
+        version: u.version,
+        tag: u.tag,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        progress: 0
+      });
+      if (typeof send === 'function') {
+        send({ cmd: 'start_update' });
+      } else if (typeof postControl === 'function') {
+        postControl({ action: 'start_update' })
+          .then(function () {
+            if (typeof fetchState === 'function') fetchState(true);
+          })
+          .catch(function () {
+            if (typeof fetchState === 'function') fetchState(true);
+          });
+      }
+    } else if (u.status === 'ready') {
+      renderUpdateBar({
+        status: 'restarting',
+        latest_version: u.latest_version,
+        available_version: u.available_version,
+        version: u.version,
+        tag: u.tag
+      });
+      if (typeof send === 'function') {
+        send({ cmd: 'restart_to_update' });
+      } else if (typeof postControl === 'function') {
+        postControl({ action: 'restart_to_update' }).catch(function () {});
+        if (typeof window._rhmOnWebRestarting === 'function') {
+          window._rhmOnWebRestarting();
+        }
+      }
+    }
+  }
+  window.onUpdateBarClick = onUpdateBarClick;
+
+  function refreshUpdateBarLanguage() {
+    if (window._rhmLastUpdateState) {
+      renderUpdateBar(window._rhmLastUpdateState);
+    }
+  }
+  window.refreshUpdateBarLanguage = refreshUpdateBarLanguage;

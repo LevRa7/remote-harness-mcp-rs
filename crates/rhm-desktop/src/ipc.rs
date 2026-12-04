@@ -127,6 +127,9 @@ pub enum UiCommand {
         #[serde(default)]
         run_ids: Vec<String>,
     },
+    StartUpdate,
+    RestartToUpdate,
+    CheckUpdate,
     QuitApp,
 }
 
@@ -340,6 +343,18 @@ mod tests {
             UiCommand::SetExpandedRuns {
                 run_ids: vec!["run-1".to_string(), "run-2".to_string()]
             }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"start_update"}"#).unwrap(),
+            UiCommand::StartUpdate
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"restart_to_update"}"#).unwrap(),
+            UiCommand::RestartToUpdate
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"check_update"}"#).unwrap(),
+            UiCommand::CheckUpdate
         );
     }
 }

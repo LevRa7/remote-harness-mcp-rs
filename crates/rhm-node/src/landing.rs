@@ -656,6 +656,7 @@ __ORCHESTRATOR_HTML__
 __LOGS_HTML__
     </section>
   </main>
+__UPDATE_BAR_HTML__
 </div>
 
 <!-- Connect MCP Client Modal Popup -->
@@ -1105,6 +1106,8 @@ __CUSTOM_CLI_MODAL_HTML__
   let showUndetected = false;
   let pollTimer = null;
   let pollInFlight = false;
+  let updateFastPollTimer = null;
+  let restartPollTimer = null;
   let sigNode = "";
   let sigHarnesses = "";
   let sigEndpoints = "";
@@ -1211,6 +1214,7 @@ __CUSTOM_CLI_MODAL_HTML__
       btn.classList.toggle("active", btn.getAttribute("data-lang") === currentLang);
     });
     applyStaticI18n();
+    if (typeof window.refreshUpdateBarLanguage === "function") window.refreshUpdateBarLanguage();
     renderLoginGate();
     updateConnectModalContent();
     sigNode = "";
@@ -2825,6 +2829,17 @@ __SHARED_UI_JS__
       if (Array.isArray(data.recent_logs)) appState.recentLogs = data.recent_logs;
       else if (Array.isArray(data.logs)) appState.recentLogs = data.logs;
       renderAllDashboard();
+      if (typeof window.renderUpdateBar === "function") window.renderUpdateBar(data);
+      if (updateFastPollTimer) {
+        clearTimeout(updateFastPollTimer);
+        updateFastPollTimer = null;
+      }
+      if (data && data.update && (data.update.status === "downloading" || data.update.status === "verifying")) {
+        updateFastPollTimer = setTimeout(function () {
+          updateFastPollTimer = null;
+          fetchState(false);
+        }, 350);
+      }
     } catch (_) {
     } finally {
       pollInFlight = false;
@@ -2841,7 +2856,34 @@ __SHARED_UI_JS__
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    if (updateFastPollTimer) {
+      clearTimeout(updateFastPollTimer);
+      updateFastPollTimer = null;
+    }
   }
+
+  window._rhmOnWebRestarting = function () {
+    if (restartPollTimer) return;
+    stopPolling();
+    restartPollTimer = setInterval(async function () {
+      try {
+        const res = await fetch("/api/web/state", { cache: "no-store" });
+        if (res.status === 401) {
+          clearInterval(restartPollTimer);
+          restartPollTimer = null;
+          window.location.reload();
+          return;
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data || !data.update || data.update.status !== "restarting") {
+          clearInterval(restartPollTimer);
+          restartPollTimer = null;
+          window.location.reload();
+        }
+      } catch (_) {}
+    }, 1500);
+  };
 
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape") {
@@ -3090,6 +3132,7 @@ mod tests {
             "__MCP_CARD_HTML__",
             "__CONNECT_MODAL_HTML__",
             "__QR_MODAL_HTML__",
+            "__UPDATE_BAR_HTML__",
             "__SHARED_UI_JS__",
         ] {
             assert!(

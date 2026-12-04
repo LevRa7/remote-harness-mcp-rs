@@ -251,6 +251,7 @@ __ORCHESTRATOR_HTML__
 __LOGS_HTML__
     </section>
   </main>
+__UPDATE_BAR_HTML__
 </div>
 
 __CONNECT_MODAL_HTML__
@@ -742,6 +743,7 @@ __CUSTOM_CLI_MODAL_HTML__
     });
     if (typeof renderConnectSteps === 'function') renderConnectSteps();
     if (typeof updateConnectModalContent === 'function') updateConnectModalContent();
+    if (typeof window.refreshUpdateBarLanguage === 'function') window.refreshUpdateBarLanguage();
   }
 
   function setLanguage(lang) {
@@ -1950,6 +1952,8 @@ __SHARED_UI_JS__
     const btnPause = document.getElementById('btnPauseResume');
     btnPause.disabled = !(next.status === 'online' || next.status === 'paused');
     btnPause.textContent = next.paused ? t('resume') : t('pause');
+
+    if (typeof window.renderUpdateBar === 'function') window.renderUpdateBar(next);
 
     // Banners & Tunnel Setup Panels
     const errBanner = document.getElementById('errorBanner');

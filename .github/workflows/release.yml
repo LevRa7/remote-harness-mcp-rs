@@ -22,6 +22,7 @@ jobs:
       matrix:
         include:
           - arch: x64
+            updater_arch: x86_64
             target: x86_64-pc-windows-msvc
             os: windows-latest
             tsnet: true
@@ -30,6 +31,7 @@ jobs:
             msys2_pkg: ""
             cc: ""
           - arch: x86
+            updater_arch: x86
             target: i686-pc-windows-msvc
             os: windows-latest
             tsnet: true
@@ -38,6 +40,7 @@ jobs:
             msys2_pkg: mingw-w64-i686-gcc
             cc: gcc
           - arch: arm64
+            updater_arch: aarch64
             target: aarch64-pc-windows-msvc
             os: windows-11-arm
             tsnet: true
@@ -106,12 +109,25 @@ jobs:
           $dir = "dist/windows/${{ matrix.arch }}"
           $required = @(
             "$dir/rhm-installer-windows-${{ matrix.arch }}.exe",
+            "$dir/rhm-node-windows-${{ matrix.updater_arch }}.exe",
+            "$dir/rhm-desktop-windows-${{ matrix.updater_arch }}.exe",
             "$dir/RemoteHarnessMCP-Windows-${{ matrix.arch }}.zip",
             "$dir/SHA256SUMS-windows-${{ matrix.arch }}.txt"
           )
           foreach ($f in $required) {
             if (-not (Test-Path $f)) {
               throw "Missing required artifact: $f"
+            }
+          }
+          $unexpected = @(
+            "$dir/rhm-installer.exe",
+            "$dir/rhm-node.exe",
+            "$dir/rhm-desktop.exe",
+            "$dir/tsfunnel.dll"
+          )
+          foreach ($f in $unexpected) {
+            if (Test-Path $f) {
+              throw "Unexpected un-arch-scoped artifact in release directory: $f"
             }
           }
           Get-Content "$dir/SHA256SUMS-windows-${{ matrix.arch }}.txt"

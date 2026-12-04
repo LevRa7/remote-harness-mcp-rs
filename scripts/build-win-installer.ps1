@@ -37,6 +37,13 @@ try {
         }
     }
 
+    $UpdaterArch = switch ($ArchLabel) {
+        "x64"   { "x86_64" }
+        "x86"   { "x86" }
+        "arm64" { "aarch64" }
+        default { throw "Unsupported ArchLabel '$ArchLabel'" }
+    }
+
     $localTmp = Join-Path $repoRoot "target\tmp"
     New-Item -ItemType Directory -Force -Path $localTmp | Out-Null
     $env:TMP = $localTmp
@@ -48,6 +55,15 @@ try {
         Join-Path $repoRoot "dist\windows"
     }
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+    $stageDir = if ($isArchScoped) {
+        $dir = Join-Path $localTmp "stage-$ArchLabel"
+        if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $dir
+    } else {
+        $distDir
+    }
 
     $targetArgs = @()
     if (-not [string]::IsNullOrWhiteSpace($Target)) {
@@ -138,7 +154,7 @@ try {
     foreach ($bin in $bins) {
         $src = Join-Path $releaseDir $bin
         if (Test-Path $src) {
-            $dst = Join-Path $distDir $bin
+            $dst = Join-Path $stageDir $bin
             Copy-Item -Force $src $dst
             # Ensure staged binaries do not inherit a Low Mandatory Integrity Level
             # (e.g. when built inside a sandboxed folder), which would otherwise
@@ -150,10 +166,10 @@ try {
     }
 
     # Check go/ directory for prebuilt tsfunnel.dll only for default local x64 builds with tsnet enabled
-    if (-not $NoTsnet -and -not $isArchScoped -and -not (Test-Path (Join-Path $distDir "tsfunnel.dll"))) {
+    if (-not $NoTsnet -and -not $isArchScoped -and -not (Test-Path (Join-Path $stageDir "tsfunnel.dll"))) {
         $goDll = Get-ChildItem -Path (Join-Path $repoRoot "go") -Filter "tsfunnel.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($goDll) {
-            $dst = Join-Path $distDir "tsfunnel.dll"
+            $dst = Join-Path $stageDir "tsfunnel.dll"
             Copy-Item -Force $goDll.FullName $dst
             try { & icacls $dst /setintegritylevel Medium 2>&1 | Out-Null } catch {}
             $staged.Add($dst)
@@ -162,7 +178,15 @@ try {
     }
 
     if ($isArchScoped) {
-        $installerSrc = Join-Path $distDir "rhm-installer.exe"
+        # Ensure no loose un-arch-scoped binaries remain in dist/windows/<ArchLabel>/
+        foreach ($stale in @("rhm-installer.exe", "rhm-node.exe", "rhm-desktop.exe", "tsfunnel.dll")) {
+            $stalePath = Join-Path $distDir $stale
+            if (Test-Path $stalePath) {
+                Remove-Item -Force $stalePath
+            }
+        }
+
+        $installerSrc = Join-Path $stageDir "rhm-installer.exe"
         if (-not (Test-Path $installerSrc)) {
             throw "Expected staged installer at $installerSrc"
         }
@@ -170,6 +194,19 @@ try {
         Copy-Item -Force $installerSrc $namedInstaller
         try { & icacls $namedInstaller /setintegritylevel Medium 2>&1 | Out-Null } catch {}
         Write-Host "[STAGE] Created $namedInstaller" -ForegroundColor Green
+
+        foreach ($pair in @(
+            @{ Source = "rhm-node.exe";    Dest = "rhm-node-windows-$UpdaterArch.exe" },
+            @{ Source = "rhm-desktop.exe"; Dest = "rhm-desktop-windows-$UpdaterArch.exe" }
+        )) {
+            $binSrc = Join-Path $stageDir $pair.Source
+            if (Test-Path $binSrc) {
+                $namedBin = Join-Path $distDir $pair.Dest
+                Copy-Item -Force $binSrc $namedBin
+                try { & icacls $namedBin /setintegritylevel Medium 2>&1 | Out-Null } catch {}
+                Write-Host "[STAGE] Created $namedBin" -ForegroundColor Green
+            }
+        }
     }
 
     $zipName = if ($isArchScoped) {
@@ -190,11 +227,9 @@ try {
         $checksumPath = Join-Path $distDir $checksumName
         $checksumTargets = @(
             "rhm-installer-windows-$ArchLabel.exe",
-            $zipName,
-            "rhm-installer.exe",
-            "rhm-node.exe",
-            "rhm-desktop.exe",
-            "tsfunnel.dll"
+            "rhm-node-windows-$UpdaterArch.exe",
+            "rhm-desktop-windows-$UpdaterArch.exe",
+            $zipName
         )
         $lines = New-Object System.Collections.Generic.List[string]
         foreach ($name in $checksumTargets) {

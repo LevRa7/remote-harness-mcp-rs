@@ -4,6 +4,12 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-12-04 — Telegram-Style Shared Update Bar (Desktop & Web), Live Progress & Windows Release Asset Fix
+- **Added Shared Telegram-Style Bottom Update Bar (`crates/rhm-core/ui/update_bar.html`, `shared.css`, `shared_ui.js`, `crates/rhm-core/src/ui.rs`)**: identical blue bottom banner across Desktop and Web UI showing available updates, live chunked download progress (% and MB bar), SHA256 verification, and a **"Запустить новую версию" / "Launch new version"** button on completion (no forced auto-install).
+- **Extended Self-Updater State Machine (`crates/rhm-core/src/updater.rs`)**: added process-wide `UpdateStatusSnapshot`, background check-only polling, streaming download progress callbacks, pre-swap executable path capture + `.bak.<pid>` fallback on Windows, startup stale `.bak` cleanup, and optional `MESH_UPDATE_API_BASE` override.
+- **Wired Desktop & Web Update Controls (`crates/rhm-desktop`, `crates/rhm-node`)**: exposed `update` state in `GET /api/web/state`, added `start_update` / `restart_to_update` / `check_update` actions in both Web (`/api/web/control`) and Desktop IPC, adaptive 350ms Web progress polling + auto-reload on restart, and clean `shutdown_blocking()` + relaunch in `rhm-desktop`.
+- **Fixed Windows Release Asset Naming (`scripts/build-win-installer.ps1`, `.github/workflows/release.yml`)**: staged architecture-scoped `rhm-desktop-windows-{x86_64,x86,aarch64}.exe` and `rhm-node-windows-{x86_64,x86,aarch64}.exe` binaries into `SHA256SUMS` and eliminated cross-arch loose `.exe` collisions during `merge-multiple`.
+
 ## [0.3.1] — 2026-12-04 — DSH Multi-Provider Catalog Discovery, Visible-Only Select All & MCP Connect Help
 - **Fixed DSH Provider & Model Discovery (`crates/rhm-core/src/orchestrator/discovery.rs`, `runner_cli.rs`)**: added `locate_dsh_electron_asar` (including macOS `Contents/MacOS/DeepSeek Harness` + `Contents/Resources/app.asar` bundle layout) to query the bundled `@earendil-works/pi-ai` provider catalog via `ELECTRON_RUN_AS_NODE=1` across all `~/.dsh/profiles/*` profiles, detecting newly enabled providers such as `opencode-go` during `scan`.
 - **Fixed Filtered Model Selection (`crates/rhm-desktop`, `crates/rhm-node`)**: `Select All` now selects strictly the currently visible models matching active provider toggles and search filter (`new Set(visible)` with empty-filter guard).

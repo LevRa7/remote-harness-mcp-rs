@@ -405,6 +405,7 @@ pub async fn start_node(
     // Utility tools (`mesh_status`, `system_vitals`, ...) keep a process-wide
     // view too; `node_control` keeps it in sync with the shared request policy.
     node_tools::initialize_node_state(policy.clone());
+    rhm_core::updater::start_background_update_checker();
     let server_name = policy.server_name.clone();
 
     let explicit_token = token
@@ -1200,6 +1201,7 @@ fn two_factor_required_response(message: Option<&str>) -> Response {
     response
 }
 
+#[allow(clippy::result_large_err)]
 fn verify_token_and_optional_2fa(
     state: &AppState,
     headers: &HeaderMap,
@@ -2981,6 +2983,42 @@ async fn dispatch_control_action(state: &AppState, mut args: Value) -> Response 
             )
                 .into_response()
         }
+        Some("start_update") => {
+            let policy = lock_policy(&state.policy).clone();
+            match rhm_core::updater::start_update_download(&policy) {
+                Ok(snap) => {
+                    (StatusCode::OK, Json(json!({ "ok": true, "update": snap }))).into_response()
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                )
+                    .into_response(),
+            }
+        }
+        Some("restart_to_update") => {
+            if lock_policy(&state.policy).read_only {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "updates are blocked in read-only mode" })),
+                )
+                    .into_response();
+            }
+            match rhm_core::updater::trigger_restart_to_update() {
+                Ok(snap) => {
+                    (StatusCode::OK, Json(json!({ "ok": true, "update": snap }))).into_response()
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                )
+                    .into_response(),
+            }
+        }
+        Some("check_update") => {
+            let snap = rhm_core::updater::trigger_update_check();
+            (StatusCode::OK, Json(json!({ "ok": true, "update": snap }))).into_response()
+        }
         _ => {
             if let Some(obj) = args.as_object_mut() {
                 obj.insert("_origin".to_string(), json!("local"));
@@ -3017,6 +3055,7 @@ async fn local_control(
     dispatch_control_action(&state, args).await
 }
 
+#[allow(clippy::result_large_err)]
 fn authenticate_web_request(
     state: &AppState,
     headers: &HeaderMap,
@@ -3230,6 +3269,7 @@ async fn web_state(State(state): State<AppState>, headers: HeaderMap, uri: Uri) 
             "orchestrator": orchestrator,
             "recent_runs": recent_runs,
             "recent_logs": recent_logs,
+            "update": rhm_core::updater::live_update_snapshot(),
         })),
     )
         .into_response()

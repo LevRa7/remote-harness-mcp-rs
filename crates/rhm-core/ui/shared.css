@@ -2282,6 +2282,176 @@
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
   }
 
+  body.has-update-bar .toast,
+  body.has-update-bar .snackbar {
+    bottom: 60px;
+  }
+
+  /* Telegram-style Bottom Update Bar */
+  @keyframes rhmUpdateSpin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .update-bar {
+    flex-shrink: 0;
+    position: relative;
+    overflow: hidden;
+    width: 100%;
+    min-height: 44px;
+    padding: 0 18px;
+    border: none;
+    border-top: 1px solid rgba(255, 255, 255, 0.16);
+    background: #2AABEE;
+    color: #ffffff;
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 0.18s ease, opacity 0.18s ease;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .update-bar:focus-visible {
+    outline: 2px solid rgba(255, 255, 255, 0.85);
+    outline-offset: -3px;
+  }
+
+  .update-bar.hidden {
+    display: none;
+  }
+
+  .update-bar.is-available,
+  .update-bar.is-ready {
+    background: #2AABEE;
+  }
+
+  .update-bar:hover,
+  .update-bar.is-available:hover,
+  .update-bar.is-ready:hover {
+    background: #229ED9;
+  }
+
+  .update-bar:active,
+  .update-bar.is-available:active,
+  .update-bar.is-ready:active {
+    background: #1C8BC3;
+  }
+
+  .update-bar.is-downloading,
+  .update-bar.is-verifying {
+    background: #1B74B8;
+    cursor: default;
+  }
+
+  .update-bar.is-downloading:hover,
+  .update-bar.is-downloading:active,
+  .update-bar.is-verifying:hover,
+  .update-bar.is-verifying:active {
+    background: #1B74B8;
+  }
+
+  .update-bar.is-restarting {
+    background: #1E88C7;
+    cursor: wait;
+  }
+
+  .update-bar.is-restarting:hover,
+  .update-bar.is-restarting:active {
+    background: #1E88C7;
+  }
+
+  .update-bar.is-error {
+    background: #C93B47;
+  }
+
+  .update-bar.is-error:hover {
+    background: #B3323D;
+  }
+
+  .update-bar.is-error:active {
+    background: #9E2B35;
+  }
+
+  .update-bar-top-track {
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 2.5px;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .update-bar-top-fill {
+    display: block;
+    width: 0%;
+    height: 100%;
+    background: rgba(255, 255, 255, 0.72);
+    transition: width 0.22s ease;
+  }
+
+  .update-bar-progress {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 0%;
+    background: linear-gradient(90deg, #2496D8 0%, #2AABEE 100%);
+    transition: width 0.22s ease;
+    pointer-events: none;
+  }
+
+  .update-bar-content {
+    position: relative;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    max-width: 100%;
+  }
+
+  .update-bar-icon {
+    width: 16px;
+    height: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .update-bar-icon svg {
+    width: 16px;
+    height: 16px;
+    display: block;
+  }
+
+  .update-bar-icon.is-spinning svg {
+    animation: rhmUpdateSpin 0.9s linear infinite;
+  }
+
+  .update-bar-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .update-bar-meta {
+    font-size: 12px;
+    font-weight: 500;
+    opacity: 0.88;
+    white-space: nowrap;
+  }
+
+  .update-bar-meta:empty {
+    display: none;
+  }
+
   /* Responsive Viewport Height & Width Adaptation */
   @media (max-height: 760px) {
     :root {

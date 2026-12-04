@@ -101,6 +101,7 @@ pub struct DesktopStateSnapshot {
     pub orchestrator_runs: Vec<DesktopSubagentRun>,
     pub orchestrator_toast: Option<String>,
     pub orchestrator_toast_seq: u64,
+    pub update: rhm_core::updater::UpdateStatusSnapshot,
 }
 
 #[cfg(test)]

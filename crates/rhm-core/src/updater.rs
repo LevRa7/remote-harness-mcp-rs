@@ -34,7 +34,9 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::Client;
 use reqwest::StatusCode;
@@ -73,6 +75,7 @@ const USER_AGENT: &str = concat!(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdaterConfig {
     pub repo: String,
+    pub api_base: String,
     /// Normalized channel: `stable` or `prerelease`.
     pub channel: String,
     pub enabled: bool,
@@ -102,6 +105,9 @@ impl UpdaterConfig {
 
         Self {
             repo: env_string("MESH_UPDATE_REPO").unwrap_or_else(|| DEFAULT_REPO.to_string()),
+            api_base: env_string("MESH_UPDATE_API_BASE")
+                .map(|v| v.trim_end_matches('/').to_string())
+                .unwrap_or_else(|| API_BASE.to_string()),
             channel,
             enabled: env_flag("MESH_UPDATE_CHECK", true),
             auto: env_flag("MESH_UPDATE_AUTO", true),
@@ -789,11 +795,14 @@ fn fetch_release(config: &UpdaterConfig) -> Result<ReleaseInfo, String> {
     let repo = &config.repo;
     let (url, is_list) = if config.is_prerelease() {
         (
-            format!("{API_BASE}/repos/{repo}/releases?per_page=20"),
+            format!("{}/repos/{repo}/releases?per_page=20", config.api_base),
             true,
         )
     } else {
-        (format!("{API_BASE}/repos/{repo}/releases/latest"), false)
+        (
+            format!("{}/repos/{repo}/releases/latest", config.api_base),
+            false,
+        )
     };
 
     let client = http_client(HTTP_TIMEOUT)?;
@@ -1029,40 +1038,13 @@ fn apply_update(
         return Err(error);
     }
 
-    let checksums = if let Some(checksum) = &checked.checksum {
-        match download_checksums(&checksum.url, config.token.as_deref()) {
-            Ok(checksums) => Some(checksums),
-            Err(error) => {
-                remove_file_if_exists(&staged);
-                return Err(error);
-            }
-        }
-    } else {
-        None
-    };
-    let expected = checksums
-        .as_ref()
-        .and_then(|sums| sums.get(&checked.asset_name).map(String::as_str));
-    if expected.is_none() && !config.allow_unverified {
-        remove_file_if_exists(&staged);
-        let reason = if checked.checksum.is_some() {
-            format!(
-                "{} is not listed in {CHECKSUM_ASSET_NAME}",
-                checked.asset_name
-            )
-        } else {
-            format!(
-                "release {} does not publish {CHECKSUM_ASSET_NAME}",
-                checked.release.tag
-            )
-        };
-        return Err(format!(
-            "refusing an unverified update: {reason}; set MESH_UPDATE_ALLOW_UNVERIFIED=1 to \
-             override"
-        ));
-    }
-    let (verified, sha256) = match verify_sha256(&staged, expected, config.allow_unverified) {
-        Ok(hash) => (expected.is_some(), hash),
+    let (verified, sha256) = match verify_staged_asset(
+        &checked,
+        &staged,
+        config.allow_unverified,
+        config.token.as_deref(),
+    ) {
+        Ok(outcome) => outcome,
         Err(error) => {
             remove_file_if_exists(&staged);
             return Err(error);
@@ -1105,6 +1087,41 @@ fn apply_update(
         "asset_name": checked.asset_name.as_str(),
         "tag": checked.release.tag.as_str(),
     }))
+}
+
+fn verify_staged_asset(
+    checked: &CheckResult,
+    staged: &Path,
+    allow_unverified: bool,
+    token: Option<&str>,
+) -> Result<(bool, String), String> {
+    let checksums = if let Some(checksum) = &checked.checksum {
+        Some(download_checksums(&checksum.url, token)?)
+    } else {
+        None
+    };
+    let expected = checksums
+        .as_ref()
+        .and_then(|sums| sums.get(&checked.asset_name).map(String::as_str));
+    if expected.is_none() && !allow_unverified {
+        let reason = if checked.checksum.is_some() {
+            format!(
+                "{} is not listed in {CHECKSUM_ASSET_NAME}",
+                checked.asset_name
+            )
+        } else {
+            format!(
+                "release {} does not publish {CHECKSUM_ASSET_NAME}",
+                checked.release.tag
+            )
+        };
+        return Err(format!(
+            "refusing an unverified update: {reason}; set MESH_UPDATE_ALLOW_UNVERIFIED=1 to \
+             override"
+        ));
+    }
+    let sha256 = verify_sha256(staged, expected, allow_unverified)?;
+    Ok((expected.is_some(), sha256))
 }
 
 fn staged_path(directory: &Path, asset_name: &str) -> PathBuf {
@@ -1173,23 +1190,79 @@ fn download_limited(url: &str, token: Option<&str>, max_bytes: u64) -> Result<Ve
     Ok(body)
 }
 
+const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
+
+fn calculate_progress_pct(downloaded: u64, total: Option<u64>) -> u8 {
+    match total {
+        Some(total) if total > 0 => {
+            let pct = (downloaded as u128).saturating_mul(100) / (total as u128);
+            pct.min(100) as u8
+        }
+        _ => 0,
+    }
+}
+
+fn copy_with_progress<R, W, F>(
+    reader: &mut R,
+    writer: &mut W,
+    total_bytes: Option<u64>,
+    max_bytes: u64,
+    mut on_progress: F,
+) -> Result<u64, String>
+where
+    R: Read,
+    W: Write,
+    F: FnMut(u64, Option<u64>),
+{
+    let mut buffer = vec![0_u8; DOWNLOAD_CHUNK_SIZE];
+    let mut downloaded: u64 = 0;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let next = downloaded.saturating_add(read as u64);
+        if next > max_bytes {
+            return Err(format!("download exceeded {max_bytes} bytes; refusing"));
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|error| error.to_string())?;
+        downloaded = next;
+        on_progress(downloaded, total_bytes);
+    }
+    Ok(downloaded)
+}
+
 fn download_to_file(url: &str, destination: &Path, token: Option<&str>) -> Result<(), String> {
+    download_to_file_with_progress(url, destination, token, |_, _| {})
+}
+
+fn download_to_file_with_progress<F>(
+    url: &str,
+    destination: &Path,
+    token: Option<&str>,
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
     let client = http_client(DOWNLOAD_TIMEOUT)?;
     let mut request = client.get(url).header("Accept", "application/octet-stream");
     if let Some(token) = token.filter(|_| url.contains("api.github.com")) {
         request = request.bearer_auth(token);
     }
-    let response = request
+    let mut response = request
         .send()
         .map_err(|error| format!("download failed for {url}: {error}"))?;
     let status = response.status();
     if !status.is_success() {
         return Err(format!("download failed: HTTP {status} for {url}"));
     }
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_DOWNLOAD_BYTES)
-    {
+    let total_bytes = response.content_length();
+    if total_bytes.is_some_and(|length| length > MAX_DOWNLOAD_BYTES) {
         return Err(format!(
             "download from {url} exceeds {MAX_DOWNLOAD_BYTES} bytes; refusing"
         ));
@@ -1197,24 +1270,27 @@ fn download_to_file(url: &str, destination: &Path, token: Option<&str>) -> Resul
 
     let mut file = File::create(destination)
         .map_err(|error| format!("failed to create {}: {error}", destination.display()))?;
-    let mut limited = response.take(MAX_DOWNLOAD_BYTES + 1);
-    let copied = io::copy(&mut limited, &mut file).map_err(|error| {
-        format!(
-            "failed to download {url} to {}: {error}",
-            destination.display()
-        )
-    })?;
-    file.flush()
-        .map_err(|error| format!("failed to flush {}: {error}", destination.display()))?;
-    drop(file);
-
-    if copied > MAX_DOWNLOAD_BYTES {
-        remove_file_if_exists(destination);
-        return Err(format!(
-            "download from {url} exceeded {MAX_DOWNLOAD_BYTES} bytes; refusing"
-        ));
+    match copy_with_progress(
+        &mut response,
+        &mut file,
+        total_bytes,
+        MAX_DOWNLOAD_BYTES,
+        on_progress,
+    ) {
+        Ok(_) => {
+            file.flush()
+                .map_err(|error| format!("failed to flush {}: {error}", destination.display()))?;
+            Ok(())
+        }
+        Err(error) => {
+            drop(file);
+            remove_file_if_exists(destination);
+            Err(format!(
+                "failed to download {url} to {}: {error}",
+                destination.display()
+            ))
+        }
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,15 +1381,7 @@ pub fn swap_binary_atomic(current_exe: &Path, staged_new: &Path) -> Result<SwapO
         ));
     }
 
-    let backup_path = backup_path_for(current_exe);
-    if backup_path.exists() {
-        fs::remove_file(&backup_path).map_err(|error| {
-            format!(
-                "failed to remove the stale backup {}: {error}",
-                backup_path.display()
-            )
-        })?;
-    }
+    let backup_path = resolve_backup_path(current_exe)?;
     fs::rename(current_exe, &backup_path).map_err(|error| {
         format!(
             "failed to move {} to {}: {error}",
@@ -1346,6 +1414,38 @@ fn backup_path_for(current_exe: &Path) -> PathBuf {
     let mut backup = current_exe.as_os_str().to_os_string();
     backup.push(".bak");
     PathBuf::from(backup)
+}
+
+fn fallback_backup_path_for(current_exe: &Path, pid: u32, attempt: u32) -> PathBuf {
+    let mut backup = current_exe.as_os_str().to_os_string();
+    if attempt == 0 {
+        backup.push(format!(".bak.{pid}"));
+    } else {
+        backup.push(format!(".bak.{pid}.{attempt}"));
+    }
+    PathBuf::from(backup)
+}
+
+fn resolve_backup_path(current_exe: &Path) -> Result<PathBuf, String> {
+    let primary = backup_path_for(current_exe);
+    if !primary.exists() || fs::remove_file(&primary).is_ok() {
+        return Ok(primary);
+    }
+
+    // On Windows an older process may still hold a lock on `<exe>.bak`.
+    // Fall back to a unique `<exe>.bak.<pid>` path so the swap still succeeds.
+    let pid = std::process::id();
+    for attempt in 0..100_u32 {
+        let candidate = fallback_backup_path_for(current_exe, pid, attempt);
+        if !candidate.exists() || fs::remove_file(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(format!(
+        "failed to remove the stale backup {}",
+        primary.display()
+    ))
 }
 
 fn ensure_staged_readable(staged_new: &Path) -> Result<(), String> {
@@ -1415,6 +1515,501 @@ fn restore_backup(backup_path: &Path, current_exe: &Path) -> Result<(), String> 
 
 fn path_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Process-wide live update state machine
+// ---------------------------------------------------------------------------
+
+const BACKGROUND_STARTUP_DELAY: Duration = Duration::from_secs(3);
+const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(120);
+const RESTART_FLUSH_DELAY: Duration = Duration::from_millis(350);
+
+/// Snapshot of the process-wide self-update state shared by Desktop and Web UIs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct UpdateStatusSnapshot {
+    pub status: String,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub tag: Option<String>,
+    pub html_url: Option<String>,
+    pub asset_name: String,
+    pub asset_available: bool,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub progress_pct: u8,
+    pub error: Option<String>,
+}
+
+impl Default for UpdateStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            status: "idle".to_string(),
+            current_version: CURRENT_VERSION.to_string(),
+            latest_version: None,
+            tag: None,
+            html_url: None,
+            asset_name: current_asset_name(),
+            asset_available: false,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            progress_pct: 0,
+            error: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct LiveUpdateState {
+    snapshot: UpdateStatusSnapshot,
+    target_exe: Option<PathBuf>,
+}
+
+type UpdateListener = Arc<dyn Fn() + Send + Sync>;
+type RestartHandler = Arc<dyn Fn(PathBuf) + Send + Sync>;
+
+static LIVE_UPDATE_STATE: OnceLock<Mutex<LiveUpdateState>> = OnceLock::new();
+static UPDATE_LISTENERS: OnceLock<Mutex<Vec<UpdateListener>>> = OnceLock::new();
+static RESTART_HANDLER: OnceLock<Mutex<Option<RestartHandler>>> = OnceLock::new();
+static BACKGROUND_CHECKER_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn live_state() -> &'static Mutex<LiveUpdateState> {
+    LIVE_UPDATE_STATE.get_or_init(|| Mutex::new(LiveUpdateState::default()))
+}
+
+fn update_listeners() -> &'static Mutex<Vec<UpdateListener>> {
+    UPDATE_LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn restart_handler_slot() -> &'static Mutex<Option<RestartHandler>> {
+    RESTART_HANDLER.get_or_init(|| Mutex::new(None))
+}
+
+fn notify_update_listeners() {
+    let listeners = {
+        let guard = update_listeners()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clone()
+    };
+    for listener in listeners {
+        listener();
+    }
+}
+
+/// Return a snapshot of the current process-wide update state.
+pub fn live_update_snapshot() -> UpdateStatusSnapshot {
+    live_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .snapshot
+        .clone()
+}
+
+/// Register a listener invoked on update state transitions and throttled download progress.
+pub fn register_update_listener(cb: Arc<dyn Fn() + Send + Sync>) {
+    update_listeners()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(cb);
+}
+
+/// Register a handler invoked with the pre-swap executable path to relaunch after clean shutdown.
+pub fn register_restart_handler(cb: Arc<dyn Fn(PathBuf) + Send + Sync>) {
+    *restart_handler_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(cb);
+}
+
+/// Start the idempotent background update checker thread (check-only, never auto-applies).
+pub fn start_background_update_checker() {
+    if BACKGROUND_CHECKER_STARTED
+        .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let _ = std::thread::Builder::new()
+        .name("rhm-update-checker".to_string())
+        .spawn(|| {
+            cleanup_stale_backups();
+            if !UpdaterConfig::from_env().enabled {
+                return;
+            }
+
+            std::thread::sleep(BACKGROUND_STARTUP_DELAY);
+            if UpdaterConfig::from_env().enabled && can_start_background_check() {
+                run_check_transition();
+            }
+
+            loop {
+                std::thread::sleep(BACKGROUND_CHECK_INTERVAL);
+                if !UpdaterConfig::from_env().enabled {
+                    continue;
+                }
+                if can_start_background_check() {
+                    run_check_transition();
+                }
+            }
+        });
+}
+
+fn can_start_background_check() -> bool {
+    let guard = live_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    matches!(guard.snapshot.status.as_str(), "idle" | "error")
+}
+
+/// Trigger a one-shot background update check if no check or update is already active.
+pub fn trigger_update_check() -> UpdateStatusSnapshot {
+    let should_spawn = {
+        let mut guard = live_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(
+            guard.snapshot.status.as_str(),
+            "checking" | "downloading" | "verifying" | "ready" | "restarting"
+        ) {
+            return guard.snapshot.clone();
+        }
+        guard.snapshot.status = "checking".to_string();
+        guard.snapshot.error = None;
+        true
+    };
+
+    if should_spawn {
+        notify_update_listeners();
+        let _ = std::thread::Builder::new()
+            .name("rhm-update-check".to_string())
+            .spawn(execute_check_and_update_state);
+    }
+
+    live_update_snapshot()
+}
+
+fn run_check_transition() {
+    {
+        let mut guard = live_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !matches!(guard.snapshot.status.as_str(), "idle" | "error") {
+            return;
+        }
+        guard.snapshot.status = "checking".to_string();
+        guard.snapshot.error = None;
+    }
+    notify_update_listeners();
+    execute_check_and_update_state();
+}
+
+fn execute_check_and_update_state() {
+    let config = UpdaterConfig::from_env();
+    match perform_check(&config) {
+        Ok(checked) => {
+            let _ = persist_state(&config.state_file, &check_state(&checked));
+            let changed = {
+                let mut guard = live_state()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.snapshot.status != "checking" {
+                    false
+                } else {
+                    let asset_url_available =
+                        checked.asset.as_ref().is_some_and(|a| !a.url.is_empty());
+                    let is_available = checked.update_available && asset_url_available;
+                    guard.snapshot.status =
+                        if is_available { "available" } else { "idle" }.to_string();
+                    guard.snapshot.current_version = CURRENT_VERSION.to_string();
+                    guard.snapshot.latest_version = Some(checked.release.version_text.clone());
+                    guard.snapshot.tag = Some(checked.release.tag.clone());
+                    guard.snapshot.html_url = (!checked.release.html_url.is_empty())
+                        .then(|| checked.release.html_url.clone());
+                    if !checked.asset_name.is_empty() {
+                        guard.snapshot.asset_name = checked.asset_name.clone();
+                    }
+                    guard.snapshot.asset_available = asset_url_available;
+                    guard.snapshot.downloaded_bytes = 0;
+                    guard.snapshot.total_bytes = if is_available {
+                        checked.asset.as_ref().map(|a| a.size).filter(|&s| s > 0)
+                    } else {
+                        None
+                    };
+                    guard.snapshot.progress_pct = 0;
+                    guard.snapshot.error = None;
+                    true
+                }
+            };
+            if changed {
+                notify_update_listeners();
+            }
+        }
+        Err(error) => {
+            let changed = {
+                let mut guard = live_state()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.snapshot.status != "checking" {
+                    false
+                } else {
+                    guard.snapshot.status = "error".to_string();
+                    guard.snapshot.error = Some(error);
+                    true
+                }
+            };
+            if changed {
+                notify_update_listeners();
+            }
+        }
+    }
+}
+
+fn cleanup_stale_backups() {
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Some(exe_name) = exe.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    cleanup_stale_backups_in_dir(dir, exe_name);
+}
+
+fn cleanup_stale_backups_in_dir(dir: &Path, exe_name: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let primary_bak = format!("{exe_name}.bak");
+    let fallback_prefix = format!("{exe_name}.bak.");
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name == primary_bak || name.starts_with(&fallback_prefix) {
+            let path = entry.path();
+            if path.is_file() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Start a background download, checksum verification, and atomic swap of the latest release.
+pub fn start_update_download(policy: &NodePolicy) -> Result<UpdateStatusSnapshot, String> {
+    if policy.read_only {
+        return Err("updates are blocked in read-only mode".to_string());
+    }
+
+    let snapshot = {
+        let mut guard = live_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(
+            guard.snapshot.status.as_str(),
+            "downloading" | "verifying" | "ready" | "restarting"
+        ) {
+            return Ok(guard.snapshot.clone());
+        }
+        guard.snapshot.status = "downloading".to_string();
+        guard.snapshot.downloaded_bytes = 0;
+        guard.snapshot.progress_pct = 0;
+        guard.snapshot.error = None;
+        guard.snapshot.clone()
+    };
+
+    notify_update_listeners();
+
+    let _ = std::thread::Builder::new()
+        .name("rhm-update-download".to_string())
+        .spawn(|| {
+            if let Err(error) = run_download_verify_and_swap() {
+                {
+                    let mut guard = live_state()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.snapshot.status = "error".to_string();
+                    guard.snapshot.error = Some(error);
+                }
+                notify_update_listeners();
+            }
+        });
+
+    Ok(snapshot)
+}
+
+fn run_download_verify_and_swap() -> Result<(), String> {
+    if is_android_apk_mode() {
+        return Err("binary self-update is not supported for Android APK builds".to_string());
+    }
+
+    let config = UpdaterConfig::from_env();
+    let checked = perform_check(&config)?;
+    if !checked.update_available {
+        return Err(format!(
+            "no newer update is available (current version: {CURRENT_VERSION})"
+        ));
+    }
+
+    let asset = checked
+        .asset
+        .as_ref()
+        .filter(|asset| !asset.url.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "release {} does not publish asset {}",
+                checked.release.tag, checked.asset_name
+            )
+        })?;
+
+    {
+        let mut guard = live_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.snapshot.latest_version = Some(checked.release.version_text.clone());
+        guard.snapshot.tag = Some(checked.release.tag.clone());
+        guard.snapshot.html_url =
+            (!checked.release.html_url.is_empty()).then(|| checked.release.html_url.clone());
+        if !checked.asset_name.is_empty() {
+            guard.snapshot.asset_name = checked.asset_name.clone();
+        }
+        guard.snapshot.asset_available = true;
+        guard.snapshot.total_bytes = (asset.size > 0).then_some(asset.size);
+    }
+    notify_update_listeners();
+
+    // Capture the original executable path BEFORE renaming it aside so Windows
+    // never relaunches the renamed `.bak` file.
+    let target_exe = env::current_exe()
+        .map_err(|error| format!("cannot resolve the running executable: {error}"))?;
+    let staging_dir = target_exe
+        .parent()
+        .filter(|path| path.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(env::temp_dir);
+    let staged = staged_path(&staging_dir, &checked.asset_name);
+
+    let mut last_notify = Instant::now() - PROGRESS_NOTIFY_INTERVAL;
+    let mut last_pct: u8 = 0;
+    let asset_size = asset.size;
+
+    if let Err(error) = download_to_file_with_progress(
+        &asset.url,
+        &staged,
+        config.token.as_deref(),
+        |downloaded, content_length| {
+            let total = content_length.or_else(|| (asset_size > 0).then_some(asset_size));
+            let pct = calculate_progress_pct(downloaded, total);
+            let now = Instant::now();
+            if pct != last_pct || now.duration_since(last_notify) >= PROGRESS_NOTIFY_INTERVAL {
+                last_pct = pct;
+                last_notify = now;
+                {
+                    let mut guard = live_state()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.snapshot.downloaded_bytes = downloaded;
+                    guard.snapshot.total_bytes = total;
+                    guard.snapshot.progress_pct = pct;
+                }
+                notify_update_listeners();
+            }
+        },
+    ) {
+        remove_file_if_exists(&staged);
+        return Err(error);
+    }
+
+    {
+        let mut guard = live_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.snapshot.status = "verifying".to_string();
+        guard.snapshot.progress_pct = 100;
+        if let Ok(meta) = fs::metadata(&staged) {
+            guard.snapshot.downloaded_bytes = meta.len();
+            if guard.snapshot.total_bytes.is_none() {
+                guard.snapshot.total_bytes = Some(meta.len());
+            }
+        }
+    }
+    notify_update_listeners();
+
+    if let Err(error) = verify_staged_asset(
+        &checked,
+        &staged,
+        config.allow_unverified,
+        config.token.as_deref(),
+    ) {
+        remove_file_if_exists(&staged);
+        return Err(error);
+    }
+
+    if let Err(error) = swap_binary_atomic(&target_exe, &staged) {
+        remove_file_if_exists(&staged);
+        return Err(error);
+    }
+
+    {
+        let mut guard = live_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.target_exe = Some(target_exe);
+        guard.snapshot.status = "ready".to_string();
+        guard.snapshot.progress_pct = 100;
+        guard.snapshot.error = None;
+    }
+    notify_update_listeners();
+
+    Ok(())
+}
+
+/// Trigger a restart into the newly swapped binary once an update is `"ready"`.
+pub fn trigger_restart_to_update() -> Result<UpdateStatusSnapshot, String> {
+    let (snapshot, target_exe) = {
+        let mut guard = live_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.snapshot.status != "ready" {
+            return Err(format!(
+                "update is not ready to restart (status: {})",
+                guard.snapshot.status
+            ));
+        }
+        let target_exe = guard
+            .target_exe
+            .clone()
+            .or_else(|| env::current_exe().ok())
+            .ok_or_else(|| "cannot resolve target executable for restart".to_string())?;
+        guard.snapshot.status = "restarting".to_string();
+        guard.snapshot.error = None;
+        (guard.snapshot.clone(), target_exe)
+    };
+
+    notify_update_listeners();
+
+    let _ = std::thread::Builder::new()
+        .name("rhm-update-restart".to_string())
+        .spawn(move || {
+            std::thread::sleep(RESTART_FLUSH_DELAY);
+            let handler = restart_handler_slot()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Some(cb) = handler {
+                cb(target_exe);
+            } else {
+                let args: Vec<OsString> = env::args_os().skip(1).collect();
+                let _ = std::process::Command::new(&target_exe).args(&args).spawn();
+                std::process::exit(0);
+            }
+        });
+
+    Ok(snapshot)
 }
 
 // ---------------------------------------------------------------------------
@@ -1709,5 +2304,122 @@ mod tests {
         );
         assert!(!backup.exists());
         assert!(!staged.exists());
+    }
+
+    #[test]
+    fn update_status_snapshot_default_and_serde_roundtrip() {
+        let default = UpdateStatusSnapshot::default();
+        assert_eq!(default.status, "idle");
+        assert_eq!(default.current_version, CURRENT_VERSION);
+        assert_eq!(default.latest_version, None);
+        assert_eq!(default.tag, None);
+        assert_eq!(default.html_url, None);
+        assert_eq!(default.asset_name, current_asset_name());
+        assert!(!default.asset_available);
+        assert_eq!(default.downloaded_bytes, 0);
+        assert_eq!(default.total_bytes, None);
+        assert_eq!(default.progress_pct, 0);
+        assert_eq!(default.error, None);
+
+        let snapshot = UpdateStatusSnapshot {
+            status: "downloading".to_string(),
+            current_version: "0.3.1".to_string(),
+            latest_version: Some("0.4.0".to_string()),
+            tag: Some("v0.4.0".to_string()),
+            html_url: Some(
+                "https://github.com/LevRa7/remote-harness-mcp-rs/releases/tag/v0.4.0".to_string(),
+            ),
+            asset_name: "rhm-node-windows-x86_64.exe".to_string(),
+            asset_available: true,
+            downloaded_bytes: 512,
+            total_bytes: Some(1024),
+            progress_pct: 50,
+            error: None,
+        };
+        let json = serde_json::to_string(&snapshot).expect("serialize UpdateStatusSnapshot");
+        let parsed: UpdateStatusSnapshot =
+            serde_json::from_str(&json).expect("deserialize UpdateStatusSnapshot");
+        assert_eq!(parsed, snapshot);
+    }
+
+    #[test]
+    fn chunked_download_progress_calculation_and_stream_copy() {
+        assert_eq!(calculate_progress_pct(0, None), 0);
+        assert_eq!(calculate_progress_pct(1024, None), 0);
+        assert_eq!(calculate_progress_pct(1024, Some(0)), 0);
+        assert_eq!(calculate_progress_pct(0, Some(1000)), 0);
+        assert_eq!(calculate_progress_pct(250, Some(1000)), 25);
+        assert_eq!(calculate_progress_pct(1000, Some(1000)), 100);
+        assert_eq!(calculate_progress_pct(1500, Some(1000)), 100);
+        assert_eq!(calculate_progress_pct(u64::MAX / 2, Some(u64::MAX)), 49);
+
+        // Stream larger than 64 KiB to verify multi-chunk progress callbacks.
+        let payload = vec![0x5A_u8; DOWNLOAD_CHUNK_SIZE * 2 + 123];
+        let total = payload.len() as u64;
+        let mut reader = io::Cursor::new(&payload);
+        let mut writer = Vec::new();
+        let mut reports = Vec::new();
+
+        let copied = copy_with_progress(
+            &mut reader,
+            &mut writer,
+            Some(total),
+            MAX_DOWNLOAD_BYTES,
+            |downloaded, total_opt| {
+                reports.push((downloaded, calculate_progress_pct(downloaded, total_opt)));
+            },
+        )
+        .expect("chunked copy succeeds");
+
+        assert_eq!(copied, total);
+        assert_eq!(writer, payload);
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0].0, DOWNLOAD_CHUNK_SIZE as u64);
+        assert_eq!(reports[1].0, (DOWNLOAD_CHUNK_SIZE * 2) as u64);
+        assert_eq!(reports[2], (total, 100));
+
+        // Enforce max_bytes limit.
+        let mut small_reader = io::Cursor::new(vec![1_u8; 64]);
+        let mut sink = Vec::new();
+        let err = copy_with_progress(&mut small_reader, &mut sink, Some(64), 32, |_, _| {})
+            .expect_err("exceeding max_bytes must fail");
+        assert!(err.contains("exceeded 32 bytes"));
+    }
+
+    #[test]
+    fn swap_binary_atomic_falls_back_when_primary_backup_cannot_be_removed() {
+        let dir = TestDir::new();
+        let file_name = if cfg!(windows) {
+            "rhm-node.exe"
+        } else {
+            "rhm-node"
+        };
+        let current = dir.path.join(file_name);
+        let staged = dir.path.join(".staged-rhm-node");
+        let primary_bak = backup_path_for(&current);
+        fs::write(&current, b"old-binary").expect("write old binary");
+        fs::write(&staged, b"new-binary").expect("write new binary");
+
+        // A non-empty directory at `<exe>.bak` prevents `remove_file` on both Windows and Unix.
+        fs::create_dir_all(primary_bak.join("occupied")).expect("create blocking bak dir");
+
+        let outcome = swap_binary_atomic(&current, &staged).expect("swap with fallback bak");
+        let expected_fallback = fallback_backup_path_for(&current, std::process::id(), 0);
+        assert_eq!(outcome.backup_path, expected_fallback);
+        assert_eq!(
+            fs::read(&current).expect("read new binary"),
+            b"new-binary".to_vec()
+        );
+        assert_eq!(
+            fs::read(&outcome.backup_path).expect("read fallback backup"),
+            b"old-binary".to_vec()
+        );
+
+        // Verify cleanup_stale_backups_in_dir removes both `.bak` and `.bak.<pid>`.
+        let _ = fs::remove_dir_all(&primary_bak);
+        fs::write(&primary_bak, b"stale").expect("write primary bak for cleanup");
+        cleanup_stale_backups_in_dir(&dir.path, file_name);
+        assert!(!primary_bak.exists());
+        assert!(!expected_fallback.exists());
     }
 }

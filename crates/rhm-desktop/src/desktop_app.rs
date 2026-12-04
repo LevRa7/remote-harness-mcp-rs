@@ -38,6 +38,7 @@ enum UserEvent {
     TrayMenu(MenuId),
     TrayLeftClick,
     Toast(String),
+    RestartToUpdate(PathBuf),
 }
 
 pub fn run() -> anyhow::Result<()> {
@@ -70,6 +71,19 @@ pub fn run() -> anyhow::Result<()> {
         controller.set_on_change(Arc::new(move || {
             let _ = proxy.send_event(UserEvent::StateUpdated);
         }));
+    }
+
+    // Forward updater state changes and restart requests to the UI event loop.
+    {
+        let proxy_upd = proxy.clone();
+        rhm_core::updater::register_update_listener(Arc::new(move || {
+            let _ = proxy_upd.send_event(UserEvent::StateUpdated);
+        }));
+        let proxy_rst = proxy.clone();
+        rhm_core::updater::register_restart_handler(Arc::new(move |exe| {
+            let _ = proxy_rst.send_event(UserEvent::RestartToUpdate(exe));
+        }));
+        rhm_core::updater::start_background_update_checker();
     }
 
     // Background 1-second sync thread for live tool-call counts & remote node_control updates.
@@ -385,6 +399,12 @@ pub fn run() -> anyhow::Result<()> {
                     let script = format!("window.__rhmToast && window.__rhmToast({encoded});");
                     let _ = webview.evaluate_script(&script);
                 }
+            }
+
+            Event::UserEvent(UserEvent::RestartToUpdate(exe)) => {
+                controller.shutdown_blocking();
+                spawn_restarted_executable(&exe);
+                *control_flow = ControlFlow::Exit;
             }
 
             Event::UserEvent(UserEvent::IpcMessage(raw)) => match parse_command(&raw) {
@@ -825,6 +845,45 @@ fn compose_ui_html(base_html: &str, custom_css: Option<&str>) -> String {
     }
 }
 
+fn spawn_restarted_executable(exe: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(app_bundle) = macos_app_bundle_root(exe) {
+            match Command::new("open").arg("-n").arg(app_bundle).spawn() {
+                Ok(_) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        bundle = %app_bundle.display(),
+                        "Failed to relaunch via `open -n`, falling back to direct executable spawn"
+                    );
+                }
+            }
+        }
+    }
+    if let Err(err) = Command::new(exe).spawn() {
+        tracing::error!(
+            error = %err,
+            path = %exe.display(),
+            "Failed to launch updated executable"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_app_bundle_root(exe: &Path) -> Option<&Path> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|s| s.to_str()) != Some("Contents") {
+        return None;
+    }
+    let app_bundle = contents_dir.parent()?;
+    (app_bundle.extension().and_then(|s| s.to_str()) == Some("app")).then_some(app_bundle)
+}
+
 fn assemble_desktop_html(base_html: &str) -> String {
     rhm_core::ui::inject_shared_ui(base_html)
         .replace("__CONNECT_2FA_HIDDEN__", " hidden")
@@ -951,6 +1010,7 @@ mod tests {
             "__MCP_CARD_HTML__",
             "__CONNECT_MODAL_HTML__",
             "__QR_MODAL_HTML__",
+            "__UPDATE_BAR_HTML__",
             "__SHARED_UI_JS__",
             "__CONNECT_2FA_HIDDEN__",
             "__CONNECT_HTTP_URL__",
