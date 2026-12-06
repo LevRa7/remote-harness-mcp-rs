@@ -467,12 +467,16 @@ pub fn prune_orphan_worktrees(
 }
 
 fn git_command() -> Command {
-    let mut cmd = Command::new("git");
     #[cfg(windows)]
     {
+        let mut cmd = Command::new("git");
         cmd.creation_flags(crate::shell_tools::CREATE_NO_WINDOW);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        Command::new("git")
+    }
 }
 
 fn run_git<I, S>(args: I) -> Result<String, String>
