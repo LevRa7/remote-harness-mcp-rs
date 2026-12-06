@@ -15,7 +15,7 @@ use reqwest::redirect::Policy;
 use serde_json::Value;
 
 use crate::orchestrator::config::{
-    now_unix_ms, validate_endpoint_url, AgentRole, CliHarnessConfig, CliHarnessKind,
+    now_unix_ms, validate_endpoint_url, AgentRole, CliHarnessConfig, CliHarnessKind, HarnessSource,
 };
 use crate::shell_tools::{kill_process_tree, sanitize_output};
 
@@ -118,19 +118,24 @@ pub fn merge_discovered_harnesses(
             .iter_mut()
             .find(|h| !h.is_custom && h.kind == probe.kind)
         {
+            let is_manifest = entry.source == HarnessSource::Manifest;
             entry.detected = probe.detected;
             if probe.detected {
-                if !probe.command.is_empty() {
+                if !is_manifest && !probe.command.is_empty() {
                     entry.command = probe.command;
                 }
                 if probe.version.is_some() {
                     entry.version = probe.version;
                 }
-                entry.args_template = probe.args_template.clone();
+                if !is_manifest {
+                    entry.args_template = probe.args_template.clone();
+                }
             } else {
-                entry.command.clear();
+                if !is_manifest {
+                    entry.command.clear();
+                    entry.args_template.clear();
+                }
                 entry.version = None;
-                entry.args_template.clear();
             }
             if !probe.providers.is_empty() || !probe.detected {
                 entry.providers = probe.providers;
@@ -157,8 +162,10 @@ pub fn merge_discovered_harnesses(
                 version: probe.version,
                 detected: probe.detected,
                 is_custom: false,
+                source: HarnessSource::Builtin,
                 args_template: probe.args_template,
                 prompt_via_stdin: matches!(probe.kind, CliHarnessKind::Codex),
+                blocked_patterns: Vec::new(),
                 providers: probe.providers,
                 discovered_models: probe.discovered_models,
                 models_updated_at_unix_ms: probe.models_updated_at_unix_ms,
@@ -2545,8 +2552,10 @@ agents:
                 version: Some("1.0.0".to_string()),
                 detected: true,
                 is_custom: false,
+                source: HarnessSource::Builtin,
                 args_template: vec![r"D:\Programs\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh\lib\bin.js".to_string()],
                 prompt_via_stdin: false,
+                blocked_patterns: Vec::new(),
                 providers: vec!["deepseek".to_string()],
                 discovered_models: vec!["deepseek-chat".to_string()],
                 models_updated_at_unix_ms: Some(100),
@@ -2564,8 +2573,10 @@ agents:
                 version: Some("0.9.0".to_string()),
                 detected: true,
                 is_custom: false,
+                source: HarnessSource::Builtin,
                 args_template: vec!["--legacy".to_string()],
                 prompt_via_stdin: false,
+                blocked_patterns: Vec::new(),
                 providers: vec!["openai".to_string()],
                 discovered_models: vec!["openai/gpt-4o".to_string()],
                 models_updated_at_unix_ms: Some(100),

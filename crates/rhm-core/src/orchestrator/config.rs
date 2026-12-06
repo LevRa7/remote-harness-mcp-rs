@@ -137,6 +137,16 @@ impl CliHarnessKind {
     }
 }
 
+/// Provenance of a CLI harness configuration entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessSource {
+    #[default]
+    Builtin,
+    Manifest,
+    Custom,
+}
+
 /// Configuration for a local CLI subagent harness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliHarnessConfig {
@@ -153,9 +163,13 @@ pub struct CliHarnessConfig {
     #[serde(default)]
     pub is_custom: bool,
     #[serde(default)]
+    pub source: HarnessSource,
+    #[serde(default)]
     pub args_template: Vec<String>,
     #[serde(default)]
     pub prompt_via_stdin: bool,
+    #[serde(default)]
+    pub blocked_patterns: Vec<String>,
     #[serde(default)]
     pub providers: Vec<String>,
     #[serde(default)]
@@ -432,6 +446,11 @@ impl OrchestratorConfig {
         self.default_timeout_sec = self
             .default_timeout_sec
             .clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
+        for h in &mut self.cli_harnesses {
+            if h.is_custom && h.source == HarnessSource::Builtin {
+                h.source = HarnessSource::Custom;
+            }
+        }
         if let Some(instructions) = &self.custom_instructions {
             if instructions.trim().is_empty() {
                 self.custom_instructions = None;
@@ -473,6 +492,14 @@ pub struct SanitizedOrchestratorSnapshot {
 /// Default path for `orchestrator.json`.
 pub fn default_orchestrator_config_path() -> PathBuf {
     default_config_dir().join("orchestrator.json")
+}
+
+/// Default directory for declarative CLI harness manifests (`harnesses.d`).
+pub fn default_harnesses_dir(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .map(|p| p.join("harnesses.d"))
+        .unwrap_or_else(|| crate::policy::default_config_dir().join("harnesses.d"))
 }
 
 /// Load configuration from `path`. Missing file yields default config.
@@ -685,7 +712,64 @@ fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_endpoint_url;
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        default_harnesses_dir, validate_endpoint_url, AgentRole, CliHarnessConfig, CliHarnessKind,
+        HarnessSource, OrchestratorConfig,
+    };
+
+    #[test]
+    fn cli_harness_config_backward_compat_and_normalize_source() {
+        let legacy_json = r#"{
+            "id": "my_custom",
+            "name": "My Custom",
+            "kind": "custom",
+            "enabled": false,
+            "command": "my-cli",
+            "is_custom": true
+        }"#;
+        let parsed: CliHarnessConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.source, HarnessSource::Builtin);
+        assert!(parsed.blocked_patterns.is_empty());
+
+        let mut cfg = OrchestratorConfig::default();
+        cfg.cli_harnesses.push(parsed);
+        cfg.cli_harnesses.push(CliHarnessConfig {
+            id: "from_manifest".to_string(),
+            name: "From Manifest".to_string(),
+            kind: CliHarnessKind::Custom,
+            enabled: false,
+            command: "manifest-cli".to_string(),
+            version: None,
+            detected: false,
+            is_custom: true,
+            source: HarnessSource::Manifest,
+            args_template: Vec::new(),
+            prompt_via_stdin: false,
+            blocked_patterns: vec!["--danger".to_string()],
+            providers: Vec::new(),
+            discovered_models: Vec::new(),
+            models_updated_at_unix_ms: None,
+            allowed_models: Vec::new(),
+            default_model: None,
+            role: AgentRole::Coding,
+            mutates_workspace: true,
+        });
+        cfg.normalize();
+
+        assert_eq!(cfg.cli_harnesses[0].source, HarnessSource::Custom);
+        assert_eq!(cfg.cli_harnesses[1].source, HarnessSource::Manifest);
+    }
+
+    #[test]
+    fn default_harnesses_dir_resolves_sibling_directory() {
+        let cfg_path = Path::new("/etc/rhm/orchestrator.json");
+        assert_eq!(
+            default_harnesses_dir(cfg_path),
+            PathBuf::from("/etc/rhm/harnesses.d")
+        );
+    }
 
     #[test]
     fn validate_endpoint_url_loopback_and_https_rules() {
