@@ -1,6 +1,14 @@
 # Remote Harness MCP (Rust)
 
-[English version (README.md)](README.md) · [Замеры производительности](docs/BENCHMARKS.md) · [Релизы](https://github.com/LevRa7/remote-harness-mcp-rs/releases)
+[English version (README.md)](README.md) · [Замеры производительности](docs/BENCHMARKS.md) · [Релизы](https://github.com/LevRa7/remote-harness-mcp-rs/releases) · [Политика безопасности](SECURITY.md)
+
+> [!IMPORTANT]
+> **Примечание по безопасности — рекомендация `GHSA-6j9r-p7q3-pvv7` / `MAL-2026-20962` (2 дек. 2026) НЕ относится к этому проекту.**
+> Рекомендация касается **только** устаревшей Python-обёртки для npm — пакета **`remote-harness-mcp`**
+> (v0.4.5 / v0.5.1), в котором был захардкожен URL удалённого установщика.
+> `remote-harness-mcp-rs` — это **независимая реализация на Rust**, которая **не** публикуется под этим
+> npm-пакетом и **не содержит** захардкоженных удалённых установщиков, релеев или VPS-хостов.
+> Подробности и порядок сообщения об уязвимостях — в [SECURITY.md](SECURITY.md).
 
 Быстрый автономный **Model Context Protocol (MCP)** сервер на Rust для **Windows**, **Linux (`.deb` / WSL)**, **macOS** и **Android (APK)**. Позволяет напрямую подключать ИИ-агентов к вашему ПК, серверу или смартфону через встроенный **Tailscale Funnel** или **Cloudflare Quick Tunnel** с политиками безопасности, журналом вызовов, публичным шарингом файлов и нативной автоматизацией.
 
