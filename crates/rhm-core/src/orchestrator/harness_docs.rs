@@ -11,10 +11,15 @@ pub fn orchestrator_runtime_note() -> &'static str {
     "Runtime & parallelism rules: `read_only: true` is natively enforced only on `cli:dsh` \
      (`--permission-mode read-only`) and `cli:codex` (`--sandbox read-only`); non-sandboxed \
      harnesses reject per-task `read_only: true`. Blocking `wait_ms` is capped at `50_000` ms \
-     (default `45_000` ms); use `orchestrator_jobs` (`wait_all` / `wait_any`) for batch waiting under the 60s MCP timeout. `max_parallel_runs` is \
+     (default `45_000` ms) on both `orchestrator_dispatch` (atomic dispatch+wait) and \
+     `orchestrator_jobs` (`wait` / `wait_all` / `wait_any`) under the 60s MCP timeout; \
+     `timeout_sec` controls the subprocess kill deadline independently. `max_parallel_runs` is \
      live-editable (1-8) via the Desktop UI or `rhm orchestrator parallel <N>`. For parallel \
-     write agents, isolate each writer in its own `git worktree` (separate branch + `cwd`) \
-     instead of sharing a working tree. On Windows Electron `dsh` installs, `rhm-core` launches \
+     write agents, pass `worktree: true` (with optional `base_ref` and `keep_worktree`) on \
+     `orchestrator_dispatch` to isolate each writer in its own `.rhm-worktrees/` Git worktree \
+     and inspect/clean up via `orchestrator_jobs` (`worktree_diff`, `worktree_cleanup`, `mark_seen`). \
+     Declarative CLI manifests in `harnesses.d/*.toml` can be reloaded via `orchestrator_config` \
+     (`reload_manifests`). On Windows Electron `dsh` installs, `rhm-core` launches \
      `DeepSeek Harness.exe` with `ELECTRON_RUN_AS_NODE=1`, `ELECTRON_NO_ATTACH_CONSOLE=1`, and \
      `bin.js` (`DEEPSEEK_API_KEY` for DeepSeek models; `OPENCODE_API_KEY` auto-bridged for \
      `opencode-go/*`)."

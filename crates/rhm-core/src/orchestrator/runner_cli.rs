@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::orchestrator::config::{CliHarnessConfig, CliHarnessKind};
+use crate::orchestrator::config::{CliHarnessConfig, CliHarnessKind, HarnessSource};
 use crate::orchestrator::runs::{OutputCallback, RunStatus};
 use crate::shell_tools::{kill_process_tree, sanitize_output};
 
@@ -61,6 +61,129 @@ pub struct CliRunOutcome {
     pub stderr: String,
     pub truncated: bool,
     pub error: Option<String>,
+    pub blocked_reason: Option<String>,
+}
+
+const DEFAULT_BLOCKED_PATTERNS: &[&str] = &[
+    "permission denied",
+    "requires approval",
+    "approval required",
+    "not approved",
+    "tool call denied",
+    "waiting for user",
+    "interactive confirmation",
+    "authentication required",
+    "login required",
+    "api key missing",
+];
+
+/// Detect whether a CLI run's output or error indicates a soft-deny, approval gate,
+/// or authentication requirement rather than a normal execution failure.
+pub fn detect_blocked_reason(
+    raw_output: &str,
+    error: Option<&str>,
+    extra_patterns: &[String],
+) -> Option<String> {
+    let mut haystacks = Vec::with_capacity(2);
+    if let Some(err) = error.map(str::trim).filter(|s| !s.is_empty()) {
+        haystacks.push((err, err.to_ascii_lowercase()));
+    }
+    let out = raw_output.trim();
+    if !out.is_empty() {
+        haystacks.push((out, out.to_ascii_lowercase()));
+    }
+    if haystacks.is_empty() {
+        return None;
+    }
+
+    for pattern in DEFAULT_BLOCKED_PATTERNS {
+        for (orig, lower) in &haystacks {
+            if lower.contains(pattern) {
+                return Some(extract_matching_line(orig, pattern));
+            }
+        }
+    }
+
+    for raw_pat in extra_patterns {
+        let pat = raw_pat.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        let pat_lower = pat.to_ascii_lowercase();
+        for (orig, lower) in &haystacks {
+            if lower.contains(&pat_lower) {
+                return Some(extract_matching_line(orig, &pat_lower));
+            }
+        }
+    }
+
+    None
+}
+
+fn extract_matching_line(text: &str, pattern_lower: &str) -> String {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && trimmed.to_ascii_lowercase().contains(pattern_lower) {
+            return if trimmed.chars().count() > 240 {
+                format!("{}...", trimmed.chars().take(237).collect::<String>())
+            } else {
+                trimmed.to_string()
+            };
+        }
+    }
+    pattern_lower.to_string()
+}
+
+/// Build a direct `Command::new` invocation by rendering `harness.args_template`
+/// placeholders (`{prompt}`, `{model}`, `{cwd}` as well as `{{prompt}}`, `{{model}}`,
+/// `{{cwd}}`, `{{workspace}}`) without touching `Dsh` Electron resolution.
+pub fn build_template_cli_invocation(
+    harness: &CliHarnessConfig,
+    prompt: &str,
+    model: Option<&str>,
+    cwd: &Path,
+) -> Result<CliInvocation, String> {
+    let program = harness.command.trim();
+    if program.is_empty() {
+        return Err(format!("harness '{}' has an empty command", harness.id));
+    }
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let model_str = model.map(str::trim).filter(|m| !m.is_empty()).unwrap_or("");
+
+    let mut args = Vec::with_capacity(harness.args_template.len() + 1);
+    let mut prompt_injected = false;
+    for template in &harness.args_template {
+        if template.contains("{{prompt}}") || template.contains("{prompt}") {
+            prompt_injected = true;
+        }
+        let replaced = template
+            .replace("{{model}}", model_str)
+            .replace("{{workspace}}", &cwd_str)
+            .replace("{{cwd}}", &cwd_str)
+            .replace("{{prompt}}", prompt)
+            .replace("{model}", model_str)
+            .replace("{workspace}", &cwd_str)
+            .replace("{cwd}", &cwd_str)
+            .replace("{prompt}", prompt);
+        args.push(replaced);
+    }
+
+    let stdin_payload = if harness.prompt_via_stdin {
+        Some(prompt.to_string())
+    } else {
+        if !prompt_injected {
+            args.push(prompt.to_string());
+        }
+        None
+    };
+
+    Ok(CliInvocation {
+        program: program.to_string(),
+        args,
+        env: vec![("RHM_SUBAGENT_DEPTH".to_string(), "1".to_string())],
+        stdin_payload,
+        temp_files: Vec::new(),
+    })
 }
 
 /// Build the direct `Command::new` invocation for a built-in or custom CLI harness.
@@ -74,6 +197,18 @@ pub fn build_cli_invocation(
     let program = harness.command.trim();
     if program.is_empty() {
         return Err(format!("harness '{}' has an empty command", harness.id));
+    }
+    let is_dsh_electron_bin_js = harness.kind == CliHarnessKind::Dsh
+        && harness.args_template.len() == 1
+        && harness.args_template[0]
+            .trim()
+            .to_ascii_lowercase()
+            .ends_with("bin.js");
+    if harness.source == HarnessSource::Manifest
+        && !harness.args_template.is_empty()
+        && !is_dsh_electron_bin_js
+    {
+        return build_template_cli_invocation(harness, prompt, model, cwd);
     }
     let cwd_str = cwd.to_string_lossy().into_owned();
     let model_opt = model.map(str::trim).filter(|m| !m.is_empty());
@@ -581,6 +716,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
             stderr: String::new(),
             truncated: false,
             error: Some("cancelled before start".to_string()),
+            blocked_reason: None,
         };
     }
 
@@ -600,6 +736,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
                 stderr: String::new(),
                 truncated: false,
                 error: Some(err),
+                blocked_reason: None,
             };
         }
     };
@@ -642,6 +779,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
                 stderr: String::new(),
                 truncated: false,
                 error: Some(format!("failed to spawn '{}': {err}", inv.program)),
+                blocked_reason: None,
             };
         }
     };
@@ -664,6 +802,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
             stderr: String::new(),
             truncated: false,
             error: Some("failed to capture CLI stdout".to_string()),
+            blocked_reason: None,
         };
     };
     let Some(stderr) = child.stderr.take() else {
@@ -676,6 +815,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
             stderr: String::new(),
             truncated: false,
             error: Some("failed to capture CLI stderr".to_string()),
+            blocked_reason: None,
         };
     };
 
@@ -792,6 +932,31 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
             extracted
         };
 
+    let blocked_reason = if matches!(status, RunStatus::Succeeded | RunStatus::Failed) {
+        let combined_raw = if raw_stderr.is_empty() {
+            raw_stdout.clone()
+        } else if raw_stdout.is_empty() {
+            raw_stderr.clone()
+        } else {
+            format!("{raw_stdout}\n{raw_stderr}")
+        };
+        detect_blocked_reason(
+            &combined_raw,
+            error.as_deref(),
+            &req.harness.blocked_patterns,
+        )
+    } else {
+        None
+    };
+    if let Some(ref reason) = blocked_reason {
+        if status == RunStatus::Succeeded {
+            status = RunStatus::Failed;
+        }
+        if error.is_none() {
+            error = Some(reason.clone());
+        }
+    }
+
     CliRunOutcome {
         status,
         exit_code,
@@ -799,6 +964,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
         stderr: raw_stderr,
         truncated,
         error,
+        blocked_reason,
     }
 }
 
@@ -1404,8 +1570,10 @@ mod tests {
             version: None,
             detected: true,
             is_custom: false,
+            source: HarnessSource::Builtin,
             args_template,
             prompt_via_stdin: false,
+            blocked_patterns: Vec::new(),
             providers: Vec::new(),
             discovered_models: Vec::new(),
             models_updated_at_unix_ms: None,
@@ -1649,5 +1817,73 @@ refs:
         assert!(generated.contains("baseUrl: https://example.invalid/v1"));
         assert!(generated.contains("model: deepseek-v4.1-flash"));
         assert!(!generated.contains("test_secret_123"));
+    }
+
+    #[test]
+    fn detect_blocked_reason_matches_builtin_and_extra_patterns() {
+        assert_eq!(
+            detect_blocked_reason("Error: Permission Denied writing /etc/hosts", None, &[]),
+            Some("Error: Permission Denied writing /etc/hosts".to_string())
+        );
+        assert_eq!(
+            detect_blocked_reason("Step 1 ok\nTool call denied by policy\nDone", None, &[]),
+            Some("Tool call denied by policy".to_string())
+        );
+        assert_eq!(
+            detect_blocked_reason("", Some("CLI requires approval before running bash"), &[]),
+            Some("CLI requires approval before running bash".to_string())
+        );
+        assert_eq!(
+            detect_blocked_reason("AUTHENTICATION REQUIRED: run login", None, &[]),
+            Some("AUTHENTICATION REQUIRED: run login".to_string())
+        );
+        assert_eq!(
+            detect_blocked_reason(
+                "Custom gate: awaiting human sign-off",
+                None,
+                &["awaiting human sign-off".to_string()]
+            ),
+            Some("Custom gate: awaiting human sign-off".to_string())
+        );
+        assert_eq!(
+            detect_blocked_reason(
+                "All 42 unit tests passed successfully.",
+                None,
+                &["awaiting human sign-off".to_string()]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn build_template_cli_invocation_renders_placeholders_without_dsh_electron() {
+        let mut h = test_harness(
+            CliHarnessKind::Dsh,
+            r"Z:\nonexistent\DeepSeek Harness.exe",
+            vec![
+                "--cwd".to_string(),
+                "{cwd}".to_string(),
+                "--model".to_string(),
+                "{model}".to_string(),
+                "-p".to_string(),
+                "{prompt}".to_string(),
+            ],
+        );
+        let inv = build_template_cli_invocation(&h, "fix tests", Some("gpt-5"), Path::new("/repo"))
+            .expect("template invocation should not trigger Dsh Electron resolution");
+        assert_eq!(inv.program, r"Z:\nonexistent\DeepSeek Harness.exe");
+        assert_eq!(
+            inv.args,
+            vec!["--cwd", "/repo", "--model", "gpt-5", "-p", "fix tests"]
+        );
+        assert!(inv.stdin_payload.is_none());
+        assert!(!inv.env.iter().any(|(k, _)| k == "ELECTRON_RUN_AS_NODE"));
+
+        h.args_template = vec!["run".to_string()];
+        h.prompt_via_stdin = true;
+        let inv_stdin = build_template_cli_invocation(&h, "via stdin", None, Path::new("/repo"))
+            .expect("stdin template invocation should succeed");
+        assert_eq!(inv_stdin.args, vec!["run"]);
+        assert_eq!(inv_stdin.stdin_payload.as_deref(), Some("via stdin"));
     }
 }

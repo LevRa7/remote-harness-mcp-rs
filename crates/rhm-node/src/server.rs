@@ -1819,6 +1819,8 @@ async fn dispatch_rpc_async(
     let name_for_task = name.clone();
     let result = if name_for_task == "orchestrator_jobs" {
         tools::call_orchestrator_jobs_async(policy.as_ref(), &arguments).await
+    } else if name_for_task == "orchestrator_dispatch" {
+        tools::call_orchestrator_dispatch_async(policy.as_ref(), &arguments).await
     } else {
         tokio::task::spawn_blocking(move || {
             tools::call_tool_with_policy_lock(policy.as_ref(), &name_for_task, &arguments)
@@ -2617,6 +2619,7 @@ async fn handle_local_orchestrator_control(
                 version: None,
                 detected: true,
                 is_custom: true,
+                source: rhm_core::orchestrator::config::HarnessSource::Custom,
                 args_template,
                 prompt_via_stdin,
                 providers: Vec::new(),
@@ -2626,6 +2629,7 @@ async fn handle_local_orchestrator_control(
                 default_model,
                 role,
                 mutates_workspace,
+                blocked_patterns: Vec::new(),
             };
             let snap = rhm_core::orchestrator::add_custom_harness(cfg)?;
             state.notify_tools_list_changed();
@@ -2884,6 +2888,83 @@ async fn handle_local_orchestrator_control(
                 "runs": runs,
             }))
         }
+        "reload_manifests" => {
+            let report = tokio::task::spawn_blocking(rhm_core::orchestrator::reload_manifests)
+                .await
+                .map_err(|err| format!("orchestrator reload_manifests task failed: {err}"))??;
+            state.notify_tools_list_changed();
+            let snap = rhm_core::orchestrator::snapshot();
+            Ok(json!({
+                "ok": true,
+                "report": report,
+                "orchestrator": snap,
+            }))
+        }
+        "mark_runs_seen" => {
+            let run_ids = parse_opt_str_vec_field(args, "run_ids")?.unwrap_or_default();
+            let count = rhm_core::orchestrator::mark_runs_seen(&run_ids);
+            Ok(json!({
+                "ok": true,
+                "marked": count,
+            }))
+        }
+        "worktree_diff" => {
+            let job_id = args
+                .get("job_id")
+                .or_else(|| args.get("run_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing non-empty 'job_id' field".to_string())?
+                .to_string();
+            let max_chars = args
+                .get("max_chars")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(256, 256_000))
+                .unwrap_or(32_000);
+            let mut val = tokio::task::spawn_blocking(move || {
+                rhm_core::orchestrator::worktree_diff(&job_id, max_chars)
+            })
+            .await
+            .map_err(|err| format!("orchestrator worktree_diff task failed: {err}"))??;
+            if let Some(map) = val.as_object_mut() {
+                map.insert("ok".to_string(), json!(true));
+                Ok(val)
+            } else {
+                Ok(json!({
+                    "ok": true,
+                    "diff": val,
+                }))
+            }
+        }
+        "worktree_cleanup" => {
+            let job_id = parse_opt_str_field(args, "job_id")?
+                .or(parse_opt_str_field(args, "run_id")?)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let prune_orphans = parse_opt_bool_field(args, "prune_orphans")?.unwrap_or(false);
+            let repo_root = {
+                let ws = lock_policy(&state.policy).workspace.clone();
+                if ws.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(ws)
+                }
+            };
+            let res = tokio::task::spawn_blocking(move || {
+                rhm_core::orchestrator::worktree_cleanup(
+                    job_id.as_deref(),
+                    repo_root.as_deref(),
+                    prune_orphans,
+                )
+            })
+            .await
+            .map_err(|err| format!("orchestrator worktree_cleanup task failed: {err}"))??;
+            Ok(json!({
+                "ok": true,
+                "result": res,
+            }))
+        }
         "cancel" => {
             let run_id = args
                 .get("run_id")
@@ -2900,7 +2981,7 @@ async fn handle_local_orchestrator_control(
             }))
         }
         other => Err(format!(
-            "unknown orchestrator op '{other}'; expected get, status, set_enabled, set_settings, update_settings, update_harness, add_custom_harness, remove_custom_harness, upsert_api_endpoint, remove_api_endpoint, test_api_endpoint, fetch_endpoint_models, scan, list, tasks, list_runs, cancel, or clear_finished"
+            "unknown orchestrator op '{other}'; expected get, status, set_enabled, set_settings, update_settings, update_harness, add_custom_harness, remove_custom_harness, upsert_api_endpoint, remove_api_endpoint, test_api_endpoint, fetch_endpoint_models, scan, list, tasks, list_runs, cancel, clear_finished, reload_manifests, mark_runs_seen, worktree_diff, or worktree_cleanup"
         )),
     }
 }

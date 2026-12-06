@@ -1580,10 +1580,9 @@ fn parse_host_port(url: &str) -> Option<(String, u16)> {
     let trimmed = url.trim();
     let (default_port, rest) = if let Some(rest) = strip_ascii_prefix(trimmed, "https://") {
         (443_u16, rest)
-    } else if let Some(rest) = strip_ascii_prefix(trimmed, "http://") {
-        (80_u16, rest)
     } else {
-        return None;
+        let rest = strip_ascii_prefix(trimmed, "http://")?;
+        (80_u16, rest)
     };
 
     let authority = rest.split(['/', '?', '#']).next()?.trim();
@@ -1662,8 +1661,8 @@ fn proxy_target_for_scheme(is_https: bool) -> Option<(String, u16)> {
     };
     for name in vars {
         if let Some(raw) = env_string(name) {
-            if let Some(parsed) = parse_host_port(&raw)
-                .or_else(|| parse_host_port(&format!("http://{raw}")))
+            if let Some(parsed) =
+                parse_host_port(&raw).or_else(|| parse_host_port(&format!("http://{raw}")))
             {
                 return Some(parsed);
             }
@@ -1857,6 +1856,7 @@ fn can_start_background_check_in(state: &Mutex<LiveUpdateState>) -> bool {
     matches!(guard.snapshot.status.as_str(), "idle" | "error")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_background_checker_loop<CfgFn, ConnFn, CheckFn, NotifyFn, SleepFn, ContinueFn>(
     state: &Mutex<LiveUpdateState>,
     config_fn: CfgFn,

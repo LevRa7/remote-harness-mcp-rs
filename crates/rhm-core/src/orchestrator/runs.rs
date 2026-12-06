@@ -2,6 +2,7 @@
 //! cursor-paginated output retrieval, cancellation, and event hooks.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,12 +39,39 @@ pub struct WaitJobsResult {
     pub running: Vec<String>,
     pub completed: Vec<String>,
     pub failed: Vec<String>,
+    #[serde(default)]
+    pub blocked: Vec<String>,
     pub missing: Vec<String>,
     pub jobs: Vec<SubagentRunSnapshot>,
 }
 
 static RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 static BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// High-level semantic state of a subagent run for dashboards and orchestrators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Queued,
+    Working,
+    Blocked,
+    Done,
+    Idle,
+    Failed,
+}
+
+impl AgentState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Working => "working",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Idle => "idle",
+            Self::Failed => "failed",
+        }
+    }
+}
 
 /// Lifecycle status of a subagent run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +117,19 @@ pub struct SubagentRunSnapshot {
     pub prompt: String,
     pub prompt_summary: String,
     pub status: RunStatus,
+    pub agent_state: AgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub seen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
     pub started_at_unix_ms: u64,
     pub elapsed_ms: u64,
     pub exit_code: Option<i32>,
@@ -130,6 +171,12 @@ struct RunState {
     truncated: bool,
     error: Option<String>,
     finished_elapsed_ms: Option<u64>,
+    blocked_reason: Option<String>,
+    seen: bool,
+    worktree_path: Option<String>,
+    worktree_branch: Option<String>,
+    diff_stat: Option<String>,
+    changed_files: Vec<String>,
 }
 
 /// Handle to a single tracked run inside [`RunManager`].
@@ -158,10 +205,43 @@ impl RunEntry {
         self.cancel.load(Ordering::Acquire)
     }
 
+    pub fn set_worktree_info(&self, path: String, branch: String) {
+        let mut st = lock_or_recover(&self.state);
+        st.worktree_path = Some(path);
+        st.worktree_branch = Some(branch);
+    }
+
+    pub fn set_worktree_diff_summary(&self, diff_stat: String, changed_files: Vec<String>) {
+        let mut st = lock_or_recover(&self.state);
+        st.diff_stat = Some(diff_stat);
+        st.changed_files = changed_files;
+    }
+
+    pub fn set_blocked_reason(&self, reason: String) {
+        let mut st = lock_or_recover(&self.state);
+        let trimmed = reason.trim();
+        if !trimmed.is_empty() {
+            st.blocked_reason = Some(trimmed.to_string());
+        }
+    }
+
     fn snapshot_from_state(&self, st: &RunState) -> SubagentRunSnapshot {
         let elapsed_ms = st
             .finished_elapsed_ms
             .unwrap_or_else(|| self.started_at.elapsed().as_millis() as u64);
+        let agent_state = match st.status {
+            RunStatus::Queued => AgentState::Queued,
+            RunStatus::Running => AgentState::Working,
+            RunStatus::Succeeded => {
+                if st.seen {
+                    AgentState::Idle
+                } else {
+                    AgentState::Done
+                }
+            }
+            RunStatus::Failed if st.blocked_reason.is_some() => AgentState::Blocked,
+            RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled => AgentState::Failed,
+        };
         SubagentRunSnapshot {
             run_id: self.run_id.clone(),
             batch_id: self.batch_id.clone(),
@@ -172,6 +252,13 @@ impl RunEntry {
             prompt: self.prompt.clone(),
             prompt_summary: self.prompt_summary.clone(),
             status: st.status,
+            agent_state,
+            blocked_reason: st.blocked_reason.clone(),
+            seen: st.seen,
+            worktree_path: st.worktree_path.clone(),
+            worktree_branch: st.worktree_branch.clone(),
+            diff_stat: st.diff_stat.clone(),
+            changed_files: st.changed_files.clone(),
             started_at_unix_ms: self.started_at_unix_ms,
             elapsed_ms,
             exit_code: st.exit_code,
@@ -330,6 +417,12 @@ impl RunManager {
                 truncated: false,
                 error: None,
                 finished_elapsed_ms: None,
+                blocked_reason: None,
+                seen: false,
+                worktree_path: None,
+                worktree_branch: None,
+                diff_stat: None,
+                changed_files: Vec::new(),
             }),
             finished_cv: Condvar::new(),
         });
@@ -493,6 +586,7 @@ impl RunManager {
         let mut running = Vec::new();
         let mut completed = Vec::new();
         let mut failed = Vec::new();
+        let mut blocked = Vec::new();
         let mut missing = Vec::new();
         let mut jobs = Vec::new();
 
@@ -522,6 +616,9 @@ impl RunManager {
                     jobs.push(snap);
                 }
                 RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled => {
+                    if snap.agent_state == AgentState::Blocked {
+                        blocked.push(snap.run_id.clone());
+                    }
                     failed.push(snap.run_id.clone());
                     jobs.push(snap);
                 }
@@ -535,6 +632,7 @@ impl RunManager {
             running,
             completed,
             failed,
+            blocked,
             missing,
             jobs,
         }
@@ -571,6 +669,7 @@ impl RunManager {
                     unique_ids.is_empty()
                         || !snap.completed.is_empty()
                         || !snap.failed.is_empty()
+                        || !snap.blocked.is_empty()
                         || !snap.missing.is_empty()
                 }
             }
@@ -734,6 +833,51 @@ impl RunManager {
         // Wake any queued waiters so a queued run transitions to Cancelled promptly.
         self.slot_cv.notify_all();
         Ok(entry.snapshot())
+    }
+
+    pub fn mark_runs_seen(&self, run_ids: &[String]) -> usize {
+        let entries: Vec<Arc<RunEntry>> = {
+            let runs = lock_or_recover(&self.runs);
+            if run_ids.is_empty() {
+                runs.iter().map(Arc::clone).collect()
+            } else {
+                runs.iter()
+                    .filter(|r| run_ids.iter().any(|id| id == &r.run_id))
+                    .map(Arc::clone)
+                    .collect()
+            }
+        };
+        let mut changed = 0usize;
+        for entry in entries {
+            let mut st = lock_or_recover(&entry.state);
+            if run_ids.is_empty() {
+                if st.status == RunStatus::Succeeded && !st.seen {
+                    st.seen = true;
+                    changed += 1;
+                }
+            } else if !st.seen {
+                st.seen = true;
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    pub fn active_worktree_paths(&self) -> Vec<PathBuf> {
+        let entries: Vec<Arc<RunEntry>> = {
+            let runs = lock_or_recover(&self.runs);
+            runs.iter().map(Arc::clone).collect()
+        };
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                let st = lock_or_recover(&entry.state);
+                st.worktree_path
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+            })
+            .collect()
     }
 
     pub fn clear_finished_runs(&self) -> usize {
@@ -1336,5 +1480,175 @@ mod tests {
         );
         assert_eq!(snap.status, RunStatus::Succeeded);
         assert_eq!(snap.output_preview, "single done");
+    }
+
+    #[test]
+    fn agent_state_transitions_and_mark_runs_seen() {
+        let mgr = RunManager::new(2);
+        let entry = mgr
+            .register_run(
+                None,
+                "target-state".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "lifecycle test",
+            )
+            .expect("register entry");
+
+        assert_eq!(entry.snapshot().agent_state, AgentState::Queued);
+        assert_eq!(entry.snapshot().agent_state.as_str(), "queued");
+
+        let _slot = mgr.acquire_slot(&entry).expect("acquire slot");
+        assert_eq!(entry.snapshot().agent_state, AgentState::Working);
+        assert_eq!(entry.snapshot().agent_state.as_str(), "working");
+
+        mgr.finish_run(
+            &entry,
+            RunStatus::Succeeded,
+            Some(0),
+            1,
+            Some("ok".to_string()),
+            false,
+            None,
+        );
+        let done_snap = entry.snapshot();
+        assert_eq!(done_snap.agent_state, AgentState::Done);
+        assert_eq!(done_snap.agent_state.as_str(), "done");
+        assert!(!done_snap.seen);
+
+        // Empty slice marks all terminal Succeeded runs seen.
+        assert_eq!(mgr.mark_runs_seen(&[]), 1);
+        let idle_snap = entry.snapshot();
+        assert_eq!(idle_snap.agent_state, AgentState::Idle);
+        assert_eq!(idle_snap.agent_state.as_str(), "idle");
+        assert!(idle_snap.seen);
+
+        // Second call is a no-op.
+        assert_eq!(mgr.mark_runs_seen(&[]), 0);
+
+        // Explicit run_id list marks only matching runs.
+        let entry2 = mgr
+            .register_run(
+                None,
+                "target-state-2".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "second lifecycle test",
+            )
+            .expect("register entry2");
+        mgr.finish_run(&entry2, RunStatus::Succeeded, Some(0), 1, None, false, None);
+        assert_eq!(entry2.snapshot().agent_state, AgentState::Done);
+        assert_eq!(mgr.mark_runs_seen(std::slice::from_ref(&entry2.run_id)), 1);
+        assert_eq!(entry2.snapshot().agent_state, AgentState::Idle);
+    }
+
+    #[tokio::test]
+    async fn blocked_state_and_wait_jobs_result_blocked() {
+        let mgr = RunManager::new(2);
+        let blocked_entry = mgr
+            .register_run(
+                None,
+                "target-blocked".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "needs approval",
+            )
+            .expect("register blocked_entry");
+        let failed_entry = mgr
+            .register_run(
+                None,
+                "target-failed".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "hard failure",
+            )
+            .expect("register failed_entry");
+
+        blocked_entry.set_blocked_reason("Tool call denied: requires approval".to_string());
+        mgr.finish_run(
+            &blocked_entry,
+            RunStatus::Failed,
+            Some(1),
+            1,
+            None,
+            false,
+            Some("Tool call denied: requires approval".to_string()),
+        );
+        mgr.finish_run(
+            &failed_entry,
+            RunStatus::Failed,
+            Some(2),
+            1,
+            None,
+            false,
+            Some("compile error".to_string()),
+        );
+
+        let b_snap = blocked_entry.snapshot();
+        assert_eq!(b_snap.agent_state, AgentState::Blocked);
+        assert_eq!(b_snap.agent_state.as_str(), "blocked");
+        assert_eq!(
+            b_snap.blocked_reason.as_deref(),
+            Some("Tool call denied: requires approval")
+        );
+        assert_eq!(failed_entry.snapshot().agent_state, AgentState::Failed);
+
+        let wait = mgr
+            .wait_jobs(
+                &[blocked_entry.run_id.clone(), failed_entry.run_id.clone()],
+                WaitMode::All,
+                1_000,
+            )
+            .await;
+        assert!(wait.all_done);
+        assert!(!wait.timed_out);
+        assert_eq!(wait.blocked, vec![blocked_entry.run_id.clone()]);
+        assert_eq!(
+            wait.failed,
+            vec![blocked_entry.run_id.clone(), failed_entry.run_id.clone()]
+        );
+    }
+
+    #[test]
+    fn worktree_metadata_and_active_worktree_paths() {
+        let mgr = RunManager::new(2);
+        let entry = mgr
+            .register_run(
+                None,
+                "target-wt".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "worktree task",
+            )
+            .expect("register entry");
+
+        assert!(mgr.active_worktree_paths().is_empty());
+
+        entry.set_worktree_info("/tmp/wt/run-1".to_string(), "rhm/run-1".to_string());
+        entry.set_worktree_diff_summary(
+            "2 files changed, 14 insertions(+), 3 deletions(-)".to_string(),
+            vec!["src/lib.rs".to_string(), "src/main.rs".to_string()],
+        );
+
+        let snap = entry.snapshot();
+        assert_eq!(snap.worktree_path.as_deref(), Some("/tmp/wt/run-1"));
+        assert_eq!(snap.worktree_branch.as_deref(), Some("rhm/run-1"));
+        assert_eq!(
+            snap.diff_stat.as_deref(),
+            Some("2 files changed, 14 insertions(+), 3 deletions(-)")
+        );
+        assert_eq!(
+            snap.changed_files,
+            vec!["src/lib.rs".to_string(), "src/main.rs".to_string()]
+        );
+        assert_eq!(
+            mgr.active_worktree_paths(),
+            vec![PathBuf::from("/tmp/wt/run-1")]
+        );
     }
 }

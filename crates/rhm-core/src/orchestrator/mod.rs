@@ -5,16 +5,25 @@
 pub mod config;
 pub mod discovery;
 pub mod harness_docs;
+pub mod manifests;
 pub mod runner_cli;
 pub mod runner_http;
 pub mod runs;
+pub mod worktree;
+
+pub use config::HarnessSource;
+pub use manifests::{CliManifest, ManifestApplyReport};
+pub use runs::AgentState;
+pub use worktree::{WorktreeCleanupReport, WorktreeHandle, WorktreeSummary};
 
 use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -91,7 +100,11 @@ impl OrchestratorRuntime {
     }
 
     pub fn with_config_path(config_path: PathBuf) -> Self {
-        let cfg = load_config_from(&config_path).unwrap_or_default();
+        let mut cfg = load_config_from(&config_path).unwrap_or_default();
+        let harnesses_dir = config::default_harnesses_dir(&config_path);
+        let load_report = manifests::load_manifests_from_dir(&harnesses_dir);
+        let _ = manifests::apply_manifests_to_config(&mut cfg, &load_report);
+        cfg.normalize();
         let max_parallel = cfg.max_parallel_runs;
         Self {
             config: RwLock::new(cfg),
@@ -100,6 +113,15 @@ impl OrchestratorRuntime {
             refresh_in_flight: AtomicBool::new(false),
             run_manager: Arc::new(RunManager::new(max_parallel)),
         }
+    }
+
+    pub fn reload_manifests(&self) -> Result<ManifestApplyReport, String> {
+        let harnesses_dir = config::default_harnesses_dir(&self.config_path);
+        let load_report = manifests::load_manifests_from_dir(&harnesses_dir);
+        let mut cfg = self.write_cfg();
+        let apply_report = manifests::apply_manifests_to_config(&mut cfg, &load_report);
+        let _ = self.persist_and_snapshot(&mut cfg)?;
+        Ok(apply_report)
     }
 
     fn read_cfg(&self) -> RwLockReadGuard<'_, OrchestratorConfig> {
@@ -264,6 +286,7 @@ impl OrchestratorRuntime {
         }
         harness.kind = CliHarnessKind::Custom;
         harness.is_custom = true;
+        harness.source = HarnessSource::Custom;
         harness.detected = true;
 
         let mut cfg = self.write_cfg();
@@ -455,6 +478,94 @@ impl OrchestratorRuntime {
 
     pub fn list_runs(&self, limit: usize, batch_id: Option<&str>) -> Vec<SubagentRunSnapshot> {
         self.run_manager.list_runs(limit, batch_id)
+    }
+
+    pub fn mark_runs_seen(&self, run_ids: &[String]) -> usize {
+        self.run_manager.mark_runs_seen(run_ids)
+    }
+
+    pub fn worktree_diff(&self, job_id: &str, max_chars: usize) -> Result<Value, String> {
+        let entry = self
+            .run_manager
+            .get(job_id)
+            .ok_or_else(|| format!("subagent run not found: {job_id}"))?;
+        let snap = entry.snapshot();
+        let wt_path = snap
+            .worktree_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| format!("subagent run '{job_id}' has no worktree"))?;
+        let diff = worktree::worktree_diff(Path::new(wt_path), max_chars)?;
+        Ok(json!({
+            "job_id": job_id,
+            "worktree_path": wt_path,
+            "worktree_branch": snap.worktree_branch,
+            "diff": diff,
+        }))
+    }
+
+    pub fn worktree_cleanup(
+        &self,
+        job_id: Option<&str>,
+        repo_root: Option<&Path>,
+        prune_orphans: bool,
+    ) -> Result<Value, String> {
+        let job_id = job_id.map(str::trim).filter(|s| !s.is_empty());
+        if job_id.is_none() && !prune_orphans {
+            return Err(
+                "worktree_cleanup requires job_id (or run_id) and/or prune_orphans=true"
+                    .to_string(),
+            );
+        }
+
+        let mut removed_worktree: Option<String> = None;
+        let mut removed_branch: Option<String> = None;
+        let mut inferred_repo_root: Option<PathBuf> = None;
+
+        if let Some(jid) = job_id {
+            let entry = self
+                .run_manager
+                .get(jid)
+                .ok_or_else(|| format!("subagent run not found: {jid}"))?;
+            let snap = entry.snapshot();
+            let wt_path_str = snap
+                .worktree_path
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| format!("subagent run '{jid}' has no worktree"))?;
+            let wt_path = Path::new(wt_path_str);
+            let resolved_root = resolve_repo_root_for_cleanup(repo_root, Some(wt_path))
+                .ok_or_else(|| {
+                    format!(
+                        "could not resolve git repository root for worktree {}",
+                        wt_path.display()
+                    )
+                })?;
+            worktree::remove_worktree(&resolved_root, wt_path, snap.worktree_branch.as_deref())?;
+            removed_worktree = Some(wt_path_str.to_string());
+            removed_branch = snap.worktree_branch;
+            inferred_repo_root = Some(resolved_root);
+        }
+
+        let prune_report = if prune_orphans {
+            let root = inferred_repo_root
+                .or_else(|| resolve_repo_root_for_cleanup(repo_root, None))
+                .ok_or_else(|| {
+                    "could not resolve git repository root for prune_orphans".to_string()
+                })?;
+            let active = self.run_manager.active_worktree_paths();
+            Some(worktree::prune_orphan_worktrees(&root, &active))
+        } else {
+            None
+        };
+
+        Ok(json!({
+            "ok": true,
+            "job_id": job_id,
+            "removed_worktree": removed_worktree,
+            "removed_branch": removed_branch,
+            "prune_report": prune_report,
+        }))
     }
 
     pub fn build_initialize_instructions(&self, policy: &NodePolicy) -> Option<String> {
@@ -672,6 +783,14 @@ impl OrchestratorRuntime {
     }
 
     pub fn handle_dispatch(&self, policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+        block_on_orchestrator(self.handle_dispatch_async(policy, args))
+    }
+
+    pub async fn handle_dispatch_async(
+        &self,
+        policy: &NodePolicy,
+        args: &Value,
+    ) -> Result<Value, String> {
         if current_subagent_depth() >= 1 {
             return Err(
                 "nested orchestrator_dispatch is blocked (RHM_SUBAGENT_DEPTH >= 1)".to_string(),
@@ -685,11 +804,16 @@ impl OrchestratorRuntime {
 
         let default_cwd = resolve_cwd(policy, args)?;
         let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
-        let wait_timeout_sec = args
-            .get("timeout_sec")
-            .and_then(Value::as_u64)
-            .unwrap_or(cfg.default_timeout_sec)
-            .clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
+        let wait_ms = if let Some(raw) = args.get("wait_ms") {
+            let parsed = raw
+                .as_u64()
+                .ok_or_else(|| "wait_ms must be a non-negative integer".to_string())?;
+            clamp_wait_ms(Some(parsed))
+        } else if wait {
+            DEFAULT_WAIT_MS
+        } else {
+            0
+        };
 
         let task_specs = parse_dispatch_tasks(args, policy, &default_cwd, &cfg)?;
         let batch_id = if task_specs.len() > 1 {
@@ -701,6 +825,9 @@ impl OrchestratorRuntime {
         // Pre-validate every task against config & policy before launching any.
         let mut resolved_tasks = Vec::with_capacity(task_specs.len());
         for spec in task_specs {
+            if spec.worktree && (policy.read_only || spec.read_only) {
+                return Err("worktree=true is not allowed in read_only mode".to_string());
+            }
             let target = resolve_dispatch_target(&cfg, policy, &spec)?;
             resolved_tasks.push((spec, target));
         }
@@ -744,39 +871,51 @@ impl OrchestratorRuntime {
             self.spawn_run_worker(entry, target, spec, run_policy);
         }
 
-        if !wait {
+        if wait_ms == 0 {
             let snapshots: Vec<SubagentRunSnapshot> =
                 handles.iter().map(|h| h.snapshot()).collect();
             return Ok(json!({
                 "batch_id": batch_id,
                 "waited": false,
+                "wait_ms": 0,
                 "runs": snapshots,
             }));
         }
 
-        let effective_wait_sec = if wait_timeout_sec == 0 {
-            MAX_TIMEOUT_SEC_CAP
-        } else {
-            wait_timeout_sec
-        };
-        let deadline = std::time::Instant::now() + Duration::from_secs(effective_wait_sec);
-        let mut results = Vec::with_capacity(handles.len());
-        for entry in handles {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let _ = entry.wait_for_finish(remaining);
-            let page = entry.read_output_page(0, DEFAULT_OUTPUT_MAX_CHARS);
-            results.push(json!({
-                "run": page.run,
-                "output": page.output,
-                "next_cursor": page.next_cursor,
-                "truncated": page.truncated,
-            }));
+        let run_ids: Vec<String> = handles.iter().map(|h| h.run_id.clone()).collect();
+        let wait_res = self
+            .run_manager
+            .wait_jobs(&run_ids, WaitMode::All, wait_ms)
+            .await;
+
+        let mut results = Vec::new();
+        let mut runs_snapshots = Vec::with_capacity(handles.len());
+        for entry in &handles {
+            let snap = entry.snapshot();
+            if snap.status.is_terminal() {
+                let page = entry.read_output_page(0, DEFAULT_OUTPUT_MAX_CHARS);
+                results.push(json!({
+                    "run": page.run,
+                    "output": page.output,
+                    "next_cursor": page.next_cursor,
+                    "truncated": page.truncated,
+                }));
+            }
+            runs_snapshots.push(snap);
         }
 
         Ok(json!({
             "batch_id": batch_id,
             "waited": true,
+            "wait_ms": wait_ms,
+            "all_done": wait_res.all_done,
+            "timed_out": wait_res.timed_out,
+            "running": wait_res.running,
+            "completed": wait_res.completed,
+            "failed": wait_res.failed,
+            "blocked": wait_res.blocked,
             "results": results,
+            "runs": runs_snapshots,
         }))
     }
 
@@ -785,7 +924,7 @@ impl OrchestratorRuntime {
         entry: Arc<RunEntry>,
         target: ResolvedTarget,
         spec: DispatchTaskSpec,
-        run_policy: NodePolicy,
+        mut run_policy: NodePolicy,
     ) {
         let manager = Arc::clone(&self.run_manager);
         thread::spawn(move || {
@@ -799,18 +938,74 @@ impl OrchestratorRuntime {
                 cb_manager.append_output(&cb_entry, chunk);
             });
 
+            let mut effective_cwd = spec.cwd.clone();
+            let worktree_handle = if spec.worktree {
+                match worktree::create_worktree(&spec.cwd, &entry.run_id, spec.base_ref.as_deref())
+                {
+                    Ok(handle) => {
+                        entry.set_worktree_info(
+                            handle.worktree_root.to_string_lossy().into_owned(),
+                            handle.branch.clone(),
+                        );
+                        effective_cwd = handle.effective_cwd.clone();
+                        run_policy.workspace = handle.effective_cwd.clone();
+                        if !run_policy
+                            .write_roots
+                            .iter()
+                            .any(|r| r == &handle.worktree_root)
+                        {
+                            run_policy.write_roots.push(handle.worktree_root.clone());
+                        }
+                        Some(handle)
+                    }
+                    Err(err) => {
+                        manager.finish_run(
+                            &entry,
+                            runs::RunStatus::Failed,
+                            None,
+                            0,
+                            None,
+                            false,
+                            Some(format!("failed to create worktree: {err}")),
+                        );
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            let finalize_worktree = |entry: &RunEntry, handle: &WorktreeHandle, keep: bool| {
+                let summary = worktree::collect_worktree_summary(handle);
+                let is_clean = summary.changed_files.is_empty();
+                entry.set_worktree_diff_summary(summary.diff_stat, summary.changed_files);
+                if !keep && is_clean {
+                    let _ = worktree::remove_worktree(
+                        &handle.repo_root,
+                        &handle.worktree_root,
+                        Some(&handle.branch),
+                    );
+                }
+            };
+
             match target {
                 ResolvedTarget::Cli { harness, model } => {
                     let outcome = run_cli(CliRunRequest {
                         harness,
                         prompt: spec.prompt,
                         model,
-                        cwd: spec.cwd,
+                        cwd: effective_cwd,
                         read_only: run_policy.read_only,
                         timeout_sec: spec.timeout_sec,
                         cancel,
                         on_output: Some(on_output),
                     });
+                    if let Some(reason) = outcome.blocked_reason {
+                        entry.set_blocked_reason(reason);
+                    }
+                    if let Some(ref handle) = worktree_handle {
+                        finalize_worktree(&entry, handle, spec.keep_worktree);
+                    }
                     manager.finish_run(
                         &entry,
                         outcome.status,
@@ -834,6 +1029,9 @@ impl OrchestratorRuntime {
                         cancel,
                         on_output: Some(on_output),
                     });
+                    if let Some(ref handle) = worktree_handle {
+                        finalize_worktree(&entry, handle, spec.keep_worktree);
+                    }
                     manager.finish_run(
                         &entry,
                         outcome.status,
@@ -854,7 +1052,7 @@ impl OrchestratorRuntime {
 
     pub async fn handle_jobs_async(
         &self,
-        _policy: &NodePolicy,
+        policy: &NodePolicy,
         args: &Value,
     ) -> Result<Value, String> {
         let action = args
@@ -986,8 +1184,74 @@ impl OrchestratorRuntime {
                 let cleared = self.run_manager.clear_finished_runs();
                 Ok(json!({ "ok": true, "cleared": cleared }))
             }
+            "worktree_diff" => {
+                let job_id = args
+                    .get("job_id")
+                    .or_else(|| args.get("run_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "job_id (or run_id) is required for worktree_diff".to_string()
+                    })?;
+                let max_chars = args
+                    .get("max_chars")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_OUTPUT_MAX_CHARS as u64)
+                    .clamp(512, 128_000) as usize;
+                self.worktree_diff(job_id, max_chars)
+            }
+            "worktree_cleanup" => {
+                if policy.read_only {
+                    return Err(
+                        "server is in read-only mode; worktree_cleanup is blocked".to_string(),
+                    );
+                }
+                let job_id = args
+                    .get("job_id")
+                    .or_else(|| args.get("run_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let prune_orphans = args
+                    .get("prune_orphans")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.worktree_cleanup(job_id, Some(policy.workspace.as_path()), prune_orphans)
+            }
+            "mark_seen" => {
+                let ids: Vec<String> = if let Some(raw_ids) = args.get("job_ids") {
+                    let arr = raw_ids.as_array().ok_or_else(|| {
+                        "job_ids must be an array of run_id strings".to_string()
+                    })?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                "each entry in job_ids must be a non-empty string".to_string()
+                            })?;
+                        out.push(s.to_string());
+                    }
+                    out
+                } else if let Some(run_id) = args
+                    .get("job_id")
+                    .or_else(|| args.get("run_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    vec![run_id.to_string()]
+                } else {
+                    Vec::new()
+                };
+                let updated = self.mark_runs_seen(&ids);
+                Ok(json!({ "ok": true, "updated": updated }))
+            }
             other => Err(format!(
-                "unknown orchestrator_jobs action '{other}'; expected list, output, wait, wait_all, wait_any, cancel, or clear"
+                "unknown orchestrator_jobs action '{other}'; expected list, output, wait, wait_all, wait_any, cancel, clear, worktree_diff, worktree_cleanup, or mark_seen"
             )),
         }
     }
@@ -1095,8 +1359,10 @@ impl OrchestratorRuntime {
                     version: None,
                     detected: true,
                     is_custom: true,
+                    source: HarnessSource::Custom,
                     args_template,
                     prompt_via_stdin,
+                    blocked_patterns: Vec::new(),
                     providers: Vec::new(),
                     discovered_models: Vec::new(),
                     models_updated_at_unix_ms: None,
@@ -1177,8 +1443,16 @@ impl OrchestratorRuntime {
                     "snapshot": self.snapshot(),
                 }))
             }
+            "reload_manifests" => {
+                let report = self.reload_manifests()?;
+                Ok(json!({
+                    "ok": true,
+                    "report": report,
+                    "snapshot": self.snapshot(),
+                }))
+            }
             other => Err(format!(
-                "unknown orchestrator_config action '{other}'; expected get, set_enabled, update_settings, scan, update_harness, add_custom_harness, remove_custom_harness, upsert_api_endpoint, remove_api_endpoint, or test_api_endpoint"
+                "unknown orchestrator_config action '{other}'; expected get, set_enabled, update_settings, scan, reload_manifests, update_harness, add_custom_harness, remove_custom_harness, upsert_api_endpoint, remove_api_endpoint, or test_api_endpoint"
             )),
         }
     }
@@ -1197,6 +1471,9 @@ struct DispatchTaskSpec {
     cwd: PathBuf,
     timeout_sec: u64,
     read_only: bool,
+    worktree: bool,
+    base_ref: Option<String>,
+    keep_worktree: bool,
     execution_mode: HttpExecutionMode,
     max_turns: usize,
     system_prompt: Option<String>,
@@ -1230,16 +1507,23 @@ fn parse_dispatch_tasks(
         }
         let mut specs = Vec::with_capacity(tasks_val.len());
         for item in tasks_val {
-            specs.push(parse_single_task(item, policy, default_cwd, cfg)?);
+            specs.push(parse_single_task(item, args, policy, default_cwd, cfg)?);
         }
         Ok(specs)
     } else {
-        Ok(vec![parse_single_task(args, policy, default_cwd, cfg)?])
+        Ok(vec![parse_single_task(
+            args,
+            args,
+            policy,
+            default_cwd,
+            cfg,
+        )?])
     }
 }
 
 fn parse_single_task(
     obj: &Value,
+    top_args: &Value,
     policy: &NodePolicy,
     default_cwd: &Path,
     cfg: &OrchestratorConfig,
@@ -1283,6 +1567,23 @@ fn parse_single_task(
         .get("read_only")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let worktree = obj
+        .get("worktree")
+        .or_else(|| top_args.get("worktree"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let base_ref = obj
+        .get("base_ref")
+        .or_else(|| top_args.get("base_ref"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let keep_worktree = obj
+        .get("keep_worktree")
+        .or_else(|| top_args.get("keep_worktree"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let execution_mode = match obj
         .get("execution_mode")
         .and_then(Value::as_str)
@@ -1312,6 +1613,9 @@ fn parse_single_task(
         cwd,
         timeout_sec,
         read_only,
+        worktree,
+        base_ref,
+        keep_worktree,
         execution_mode,
         max_turns,
         system_prompt,
@@ -1588,6 +1892,10 @@ pub fn scan_harnesses() -> Result<SanitizedOrchestratorSnapshot, String> {
     global_runtime().scan_harnesses()
 }
 
+pub fn reload_manifests() -> Result<ManifestApplyReport, String> {
+    global_runtime().reload_manifests()
+}
+
 pub fn update_harness(
     id: &str,
     patch: HarnessUpdate,
@@ -1644,6 +1952,80 @@ pub fn list_runs(limit: usize, batch_id: Option<&str>) -> Vec<SubagentRunSnapsho
     global_runtime().list_runs(limit, batch_id)
 }
 
+pub fn mark_runs_seen(run_ids: &[String]) -> usize {
+    global_runtime().mark_runs_seen(run_ids)
+}
+
+pub fn worktree_diff(job_id: &str, max_chars: usize) -> Result<Value, String> {
+    global_runtime().worktree_diff(job_id, max_chars)
+}
+
+pub fn worktree_cleanup(
+    job_id: Option<&str>,
+    repo_root: Option<&Path>,
+    prune_orphans: bool,
+) -> Result<Value, String> {
+    global_runtime().worktree_cleanup(job_id, repo_root, prune_orphans)
+}
+
+fn run_git_query(cwd: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(cwd).args(args);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+fn resolve_repo_root_for_cleanup(
+    repo_root: Option<&Path>,
+    worktree_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(root) = repo_root {
+        if let Some(top) = run_git_query(root, &["rev-parse", "--show-toplevel"]) {
+            return Some(PathBuf::from(top));
+        }
+        if root.exists() {
+            return Some(root.to_path_buf());
+        }
+    }
+    if let Some(wt) = worktree_path {
+        if wt.exists() {
+            if let Some(common_raw) = run_git_query(wt, &["rev-parse", "--git-common-dir"]) {
+                let common = PathBuf::from(&common_raw);
+                let resolved_common = if common.is_absolute() {
+                    common
+                } else {
+                    wt.join(common)
+                };
+                if let Some(parent) = resolved_common.parent() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+        if let Some(parent) = wt.parent().and_then(Path::parent) {
+            return Some(parent.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(top) = run_git_query(&cwd, &["rev-parse", "--show-toplevel"]) {
+            return Some(PathBuf::from(top));
+        }
+    }
+    None
+}
+
 pub fn build_initialize_instructions(policy: &NodePolicy) -> Option<String> {
     global_runtime().build_initialize_instructions(policy)
 }
@@ -1670,6 +2052,7 @@ pub fn orchestrator_config_tool_definition() -> ToolDefinition {
                         "set_enabled",
                         "update_settings",
                         "scan",
+                        "reload_manifests",
                         "update_harness",
                         "add_custom_harness",
                         "remove_custom_harness",
@@ -1750,10 +2133,14 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
                     "cwd": { "type": "string" },
                     "timeout_sec": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Optional timeout in seconds (0 = unlimited, default 0)." },
                     "read_only": { "type": "boolean" },
+                    "worktree": { "type": "boolean", "description": "Isolate the run in its own sibling .rhm-worktrees/ Git worktree (blocked in read_only mode)." },
+                    "base_ref": { "type": "string", "description": "Optional Git ref/commit for the worktree base (defaults to HEAD)." },
+                    "keep_worktree": { "type": "boolean", "default": true, "description": "Keep the worktree after completion (when false, clean worktrees with no changes are auto-removed)." },
                     "execution_mode": { "type": "string", "enum": ["prompt_response", "tool_use"] },
                     "max_turns": { "type": "integer", "minimum": 1, "maximum": 16 },
                     "system_prompt": { "type": "string" },
                     "wait": { "type": "boolean" },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "Atomic MCP wait budget in milliseconds (clamped to 50_000 ms; decoupled from timeout_sec)." },
                     "tasks": {
                         "type": "array",
                         "items": {
@@ -1766,6 +2153,9 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
                                 "cwd": { "type": "string" },
                                 "timeout_sec": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Optional timeout in seconds (0 = unlimited, default 0)." },
                                 "read_only": { "type": "boolean" },
+                                "worktree": { "type": "boolean" },
+                                "base_ref": { "type": "string" },
+                                "keep_worktree": { "type": "boolean", "default": true },
                                 "execution_mode": { "type": "string", "enum": ["prompt_response", "tool_use"] },
                                 "max_turns": { "type": "integer", "minimum": 1, "maximum": 16 },
                                 "system_prompt": { "type": "string" }
@@ -1783,14 +2173,16 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "output", "wait", "wait_all", "wait_any", "cancel", "clear"] },
+                    "action": { "type": "string", "enum": ["list", "output", "wait", "wait_all", "wait_any", "cancel", "clear", "worktree_diff", "worktree_cleanup", "mark_seen"] },
                     "run_id": { "type": "string" },
+                    "job_id": { "type": "string" },
                     "batch_id": { "type": "string" },
                     "job_ids": { "type": "array", "items": { "type": "string" } },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 64 },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "default": DEFAULT_WAIT_MS },
                     "cursor": { "type": "integer", "minimum": 0 },
-                    "max_chars": { "type": "integer", "minimum": 1 }
+                    "max_chars": { "type": "integer", "minimum": 1 },
+                    "prune_orphans": { "type": "boolean", "description": "When true on worktree_cleanup, prune orphaned worktrees and rhm/* branches." }
                 },
                 "additionalProperties": false
             }),
@@ -1839,6 +2231,14 @@ pub fn tool_orchestrator_dispatch(policy: &NodePolicy, args: &Value) -> Result<V
     global_runtime().handle_dispatch(policy, args)
 }
 
+pub async fn tool_orchestrator_dispatch_async(
+    policy: &NodePolicy,
+    args: &Value,
+) -> Result<Value, String> {
+    maybe_refresh_stale_models_async();
+    global_runtime().handle_dispatch_async(policy, args).await
+}
+
 fn block_on_orchestrator<F: std::future::Future>(fut: F) -> F::Output {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
@@ -1874,6 +2274,7 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use super::*;
     use crate::orchestrator::config::{load_config_from, save_config_to, validate_endpoint_url};
@@ -1920,8 +2321,14 @@ mod tests {
             version: Some("1.0.0".to_string()),
             detected: true,
             is_custom: kind == CliHarnessKind::Custom,
+            source: if kind == CliHarnessKind::Custom {
+                HarnessSource::Custom
+            } else {
+                HarnessSource::Builtin
+            },
             args_template: Vec::new(),
             prompt_via_stdin: kind == CliHarnessKind::Codex,
+            blocked_patterns: Vec::new(),
             providers: Vec::new(),
             discovered_models: vec!["model-a".to_string(), "model-b".to_string()],
             models_updated_at_unix_ms: Some(now_unix_ms()),
@@ -2526,6 +2933,9 @@ mod tests {
             cwd: dir.path.clone(),
             timeout_sec: 60,
             read_only,
+            worktree: false,
+            base_ref: None,
+            keep_worktree: true,
             execution_mode: HttpExecutionMode::PromptResponse,
             max_turns: 4,
             system_prompt: None,
@@ -2775,6 +3185,7 @@ mod tests {
             json!({ "action": "update_settings", "max_parallel_runs": 2 }),
             json!({ "action": "add_custom_harness", "id": "x", "command": "x" }),
             json!({ "action": "upsert_api_endpoint", "id": "e", "base_url": "http://127.0.0.1:8000/v1" }),
+            json!({ "action": "reload_manifests" }),
         ] {
             let err = rt.handle_config(&ro_policy, &payload).unwrap_err();
             assert_eq!(
@@ -2782,5 +3193,187 @@ mod tests {
                 "server is in read-only mode; orchestrator_config mutation is blocked"
             );
         }
+    }
+
+    #[test]
+    fn startup_and_reload_manifests_apply_without_auto_enabling() {
+        let dir = TempDir::new("manifests");
+        let cfg_path = dir.path.join("orchestrator.json");
+        let harnesses_dir = config::default_harnesses_dir(&cfg_path);
+        fs::create_dir_all(&harnesses_dir).unwrap();
+        fs::write(
+            harnesses_dir.join("custom-tool.toml"),
+            r#"
+id = "custom-tool"
+name = "Custom Tool"
+command = "custom-bin"
+args_template = ["--model", "{{model}}", "{{prompt}}"]
+blocked_patterns = ["NEEDS_MANUAL_LOGIN"]
+"#,
+        )
+        .unwrap();
+
+        let rt = OrchestratorRuntime::with_config_path(cfg_path.clone());
+        let snap = rt.snapshot();
+        let entry = snap
+            .cli_harnesses
+            .iter()
+            .find(|h| h.id == "custom-tool")
+            .expect("manifest harness loaded on startup");
+        assert!(!entry.enabled);
+        assert_eq!(entry.source, HarnessSource::Manifest);
+        assert_eq!(entry.command, "custom-bin");
+        assert_eq!(
+            entry.blocked_patterns,
+            vec!["NEEDS_MANUAL_LOGIN".to_string()]
+        );
+
+        // Add a second manifest and reload via handle_config.
+        fs::write(
+            harnesses_dir.join("second-tool.toml"),
+            r#"
+id = "second-tool"
+command = "second-bin"
+"#,
+        )
+        .unwrap();
+        let rw_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+        let prev_rev = rt.state_revision();
+        let res = rt
+            .handle_config(&rw_policy, &json!({ "action": "reload_manifests" }))
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["report"]["added"], 1);
+        assert!(rt.state_revision() > prev_rev);
+        assert!(rt
+            .snapshot()
+            .cli_harnesses
+            .iter()
+            .any(|h| h.id == "second-tool" && h.source == HarnessSource::Manifest && !h.enabled));
+    }
+
+    #[test]
+    fn merge_discovered_preserves_manifest_command_and_args_template() {
+        let mut existing = vec![CliHarnessConfig {
+            id: "codex".to_string(),
+            name: "Codex Manifest".to_string(),
+            kind: CliHarnessKind::Codex,
+            enabled: true,
+            command: "/custom/codex-wrapper".to_string(),
+            version: None,
+            detected: false,
+            is_custom: false,
+            source: HarnessSource::Manifest,
+            args_template: vec!["--custom".to_string(), "{{prompt}}".to_string()],
+            prompt_via_stdin: false,
+            blocked_patterns: vec!["CUSTOM_BLOCK".to_string()],
+            providers: Vec::new(),
+            discovered_models: Vec::new(),
+            models_updated_at_unix_ms: None,
+            allowed_models: Vec::new(),
+            default_model: None,
+            role: AgentRole::Coding,
+            mutates_workspace: true,
+        }];
+
+        merge_discovered_harnesses(
+            &mut existing,
+            vec![discovery::DiscoveredHarness {
+                kind: CliHarnessKind::Codex,
+                detected: true,
+                command: "/usr/bin/codex".to_string(),
+                version: Some("2.0.0".to_string()),
+                args_template: vec!["--discovered".to_string()],
+                providers: vec!["openai".to_string()],
+                discovered_models: vec!["gpt-5".to_string()],
+                models_updated_at_unix_ms: Some(12345),
+                default_model: Some("gpt-5".to_string()),
+            }],
+        );
+
+        let entry = &existing[0];
+        assert!(entry.detected);
+        assert_eq!(entry.version.as_deref(), Some("2.0.0"));
+        assert_eq!(entry.providers, vec!["openai".to_string()]);
+        assert_eq!(entry.discovered_models, vec!["gpt-5".to_string()]);
+        // Manifest-owned fields must NOT be overwritten.
+        assert_eq!(entry.command, "/custom/codex-wrapper");
+        assert_eq!(
+            entry.args_template,
+            vec!["--custom".to_string(), "{{prompt}}".to_string()]
+        );
+    }
+
+    #[test]
+    fn dispatch_rejects_worktree_in_read_only_mode_and_jobs_mark_seen() {
+        let dir = TempDir::new("wt-ro");
+        let rt = OrchestratorRuntime::with_config_path(dir.path.join("orchestrator.json"));
+        rt.set_enabled(true).unwrap();
+        let rw_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+        let ro_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: true,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+
+        let err1 = rt
+            .handle_dispatch(
+                &ro_policy,
+                &json!({ "prompt": "edit file", "worktree": true }),
+            )
+            .unwrap_err();
+        assert!(err1.contains("worktree=true is not allowed in read_only mode"));
+
+        let err2 = rt
+            .handle_dispatch(
+                &rw_policy,
+                &json!({ "prompt": "edit file", "read_only": true, "worktree": true }),
+            )
+            .unwrap_err();
+        assert!(err2.contains("worktree=true is not allowed in read_only mode"));
+
+        // Register a succeeded run and verify mark_seen transitions Done -> Idle.
+        let entry = rt
+            .run_manager
+            .register_run(
+                None,
+                "codex".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "hello",
+            )
+            .unwrap();
+        rt.run_manager.finish_run(
+            &entry,
+            RunStatus::Succeeded,
+            Some(0),
+            1,
+            Some("ok".into()),
+            false,
+            None,
+        );
+        assert_eq!(entry.snapshot().agent_state, AgentState::Done);
+
+        let seen_res = rt
+            .handle_jobs(
+                &rw_policy,
+                &json!({ "action": "mark_seen", "job_ids": [entry.run_id] }),
+            )
+            .unwrap();
+        assert_eq!(seen_res["ok"], true);
+        assert_eq!(seen_res["updated"], 1);
+        assert_eq!(entry.snapshot().agent_state, AgentState::Idle);
     }
 }

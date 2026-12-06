@@ -380,6 +380,37 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
     inject_orchestrator_hint_if_needed(name, result, orchestrator::is_enabled(), subagent_depth())
 }
 
+/// Async entry point for `orchestrator_dispatch` so atomic `dispatch + wait_ms`
+/// can await `tokio::sync::Notify` directly without occupying a blocking thread.
+pub async fn call_orchestrator_dispatch_async(
+    policy_lock: &Mutex<NodePolicy>,
+    args: &Value,
+) -> Result<Value, String> {
+    let paused = node_tools::node_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .paused;
+    if paused {
+        return Err(
+            "node_paused: this node is paused; only node_control and mesh_status are \
+available (attempted 'orchestrator_dispatch'). Resume it at the machine (rhm) or in the cabinet."
+                .to_string(),
+        );
+    }
+
+    let policy = policy_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let result = tool_response(orchestrator::tool_orchestrator_dispatch_async(&policy, args).await);
+    inject_orchestrator_hint_if_needed(
+        "orchestrator_dispatch",
+        result,
+        orchestrator::is_enabled(),
+        subagent_depth(),
+    )
+}
+
 /// Async entry point for `orchestrator_jobs` so `wait` / `wait_all` / `wait_any`
 /// can await `tokio::sync::Notify` directly without occupying a blocking thread.
 pub async fn call_orchestrator_jobs_async(
