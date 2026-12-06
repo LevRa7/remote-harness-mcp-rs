@@ -59,6 +59,16 @@ pub struct DesktopSubagentRun {
     pub full_output: String,
 }
 
+/// Preview of a subagent worktree's `git diff` cached in the desktop snapshot
+/// so the WebView UI can display it in a modal/drawer without a separate IPC round-trip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeDiffPreview {
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub diff: String,
+}
+
 /// Complete state payload pushed to the WebView2 UI and used to refresh the
 /// Windows system tray menu.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +111,8 @@ pub struct DesktopStateSnapshot {
     pub orchestrator_runs: Vec<DesktopSubagentRun>,
     pub orchestrator_toast: Option<String>,
     pub orchestrator_toast_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_worktree_diff: Option<WorktreeDiffPreview>,
     pub update: rhm_core::updater::UpdateStatusSnapshot,
 }
 

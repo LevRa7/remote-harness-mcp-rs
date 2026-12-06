@@ -20,6 +20,7 @@
                 </label>
               </div>
               <button type="button" id="btnScanMachine" class="btn btn-tonal hidden" data-i18n="orchScanMachine" onclick="onScanHarnesses()">Scan Machine</button>
+              <button type="button" id="btnReloadManifests" class="btn btn-outlined hidden" data-i18n="orchReloadManifests" onclick="onReloadManifests()">Reload Manifests</button>
             </div>
           </div>
 
@@ -122,10 +123,28 @@
               <span class="card-title" data-i18n="orchRunsTitle">Live Subagent Monitor</span>
               <div class="input-row">
                 <span id="orchRunsCountBadge" class="brand-tag">0</span>
+                <button type="button" id="btnPruneWorktrees" class="btn btn-outlined btn-sm" data-i18n="orchPruneWorktrees" onclick="onPruneWorktrees()">Prune Worktrees</button>
                 <button type="button" id="btnClearFinishedRuns" class="btn btn-outlined btn-sm" data-i18n="orchClearFinished" onclick="onClearFinishedRuns()">Clear Finished</button>
               </div>
             </div>
             <div id="orchRunsList" class="run-list"></div>
+          <!-- Worktree Diff Modal -->
+          <div id="worktreeDiffModal" class="modal-backdrop hidden" onclick="if (event.target === this) closeWorktreeDiffModal()">
+            <div class="modal modal-diff">
+              <div class="modal-head">
+                <div class="modal-title-wrap">
+                  <div id="worktreeDiffTitle" class="modal-title" data-i18n="orchDiffModalTitle">Worktree Diff</div>
+                  <div id="worktreeDiffMeta" class="toggle-sub input-mono"></div>
+                </div>
+                <button type="button" class="modal-close" aria-label="Close" onclick="closeWorktreeDiffModal()">&times;</button>
+              </div>
+              <pre id="worktreeDiffBody" class="diff-viewer"></pre>
+              <div class="modal-actions">
+                <button type="button" class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyWorktreeDiff()">Copy</button>
+                <button type="button" class="btn btn-primary btn-sm" data-i18n="orchClose" onclick="closeWorktreeDiffModal()">Close</button>
+              </div>
+            </div>
+          </div>
           </div>
         </div>
       </div>

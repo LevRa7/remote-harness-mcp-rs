@@ -812,6 +812,27 @@ __CUSTOM_CLI_MODAL_HTML__
       run_failed: "FAILED",
       run_timed_out: "TIMED OUT",
       run_cancelled: "CANCELLED",
+      orchReloadManifests: "Reload Manifests",
+      orchReloadingManifests: "Reloading…",
+      orchManifestsReloaded: "Manifests reloaded",
+      orchManifestBadge: "Manifest",
+      orchPruneWorktrees: "Prune Worktrees",
+      orchWorktreesPruned: "Orphan worktrees pruned",
+      orchWorktreeCleaned: "Worktree cleaned up",
+      orchMarkSeen: "Mark Seen",
+      orchDiff: "Diff",
+      orchCleanup: "Cleanup",
+      orchDiffModalTitle: "Worktree Diff",
+      orchDiffEmpty: "(no changes in worktree)",
+      orchBlockedPrefix: "Blocked:",
+      orchFilesChanged: "files",
+      orchClose: "Close",
+      agent_queued: "QUEUED",
+      agent_working: "WORKING",
+      agent_blocked: "BLOCKED",
+      agent_done: "DONE",
+      agent_idle: "IDLE",
+      agent_failed: "FAILED",
       toastCliRequired: "Name and executable command are required.",
       toastApiRequired: "Name and Base URL are required.",
       toastModelsFetched: "Models fetched:",
@@ -1002,6 +1023,27 @@ __CUSTOM_CLI_MODAL_HTML__
       run_failed: "ОШИБКА",
       run_timed_out: "ТАЙМАУТ",
       run_cancelled: "ОТМЕНЁН",
+      orchReloadManifests: "Обновить манифесты",
+      orchReloadingManifests: "Обновление…",
+      orchManifestsReloaded: "Манифесты обновлены",
+      orchManifestBadge: "Манифест",
+      orchPruneWorktrees: "Очистить worktree",
+      orchWorktreesPruned: "Лишние worktree очищены",
+      orchWorktreeCleaned: "Worktree удалён",
+      orchMarkSeen: "Отметить просмотренным",
+      orchDiff: "Дифф",
+      orchCleanup: "Очистить",
+      orchDiffModalTitle: "Дифф worktree",
+      orchDiffEmpty: "(нет изменений в worktree)",
+      orchBlockedPrefix: "Заблокировано:",
+      orchFilesChanged: "ф.",
+      orchClose: "Закрыть",
+      agent_queued: "В ОЧЕРЕДИ",
+      agent_working: "В РАБОТЕ",
+      agent_blocked: "ЗАБЛОКИРОВАН",
+      agent_done: "ГОТОВО",
+      agent_idle: "ПРОСМОТРЕНО",
+      agent_failed: "ОШИБКА",
       toastCliRequired: "Укажите название и исполняемую команду.",
       toastApiRequired: "Укажите название и Base URL.",
       toastModelsFetched: "Загружено моделей:",
@@ -1112,6 +1154,7 @@ __CUSTOM_CLI_MODAL_HTML__
   let sigHarnesses = "";
   let sigEndpoints = "";
   let sigRuns = "";
+  let activeWorktreeDiff = null;
   let sigLogs = "";
   const openHarnesses = new Set();
   const openEndpoints = new Set();
@@ -1595,6 +1638,32 @@ __CUSTOM_CLI_MODAL_HTML__
   }
   window.onScanHarnesses = onScanHarnesses;
 
+  async function onReloadManifests() {
+    const btn = document.getElementById("btnReloadManifests");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = t("orchReloadingManifests");
+    }
+    try {
+      const res = await postControl({ action: "orchestrator", op: "reload_manifests" });
+      if (res && res.orchestrator) {
+        appState.orchestrator = res.orchestrator;
+        sigHarnesses = "";
+        renderOrchestrator();
+      }
+      showToast(t("orchManifestsReloaded"));
+      await fetchState(true);
+    } catch (e) {
+      showToast(e.message);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = t("orchReloadManifests");
+      }
+    }
+  }
+  window.onReloadManifests = onReloadManifests;
+
   async function sendHarnessUpdate(h, overrides) {
     if (!h) return;
     const payload = Object.assign({
@@ -2056,7 +2125,14 @@ __CUSTOM_CLI_MODAL_HTML__
 
   function toggleRunExpand(runId) {
     if (expandedRuns.has(runId)) expandedRuns.delete(runId);
-    else expandedRuns.add(runId);
+    else {
+      expandedRuns.add(runId);
+      const runs = Array.isArray(appState.recentRuns) ? appState.recentRuns : [];
+      const found = runs.find(function (r) { return String(r.run_id) === String(runId); });
+      if (found && String(found.agent_state || "").toLowerCase() === "done" && !found.seen) {
+        markRunSeen(runId);
+      }
+    }
     sigRuns = "";
     renderRuns();
   }
@@ -2082,6 +2158,105 @@ __CUSTOM_CLI_MODAL_HTML__
     return clearFinishedRuns();
   }
   window.onClearFinishedRuns = onClearFinishedRuns;
+
+  function formatDiffHtml(diffText) {
+    if (!diffText) return '<span class="diff-line-meta">' + escHtml(t("orchDiffEmpty")) + "</span>";
+    return String(diffText).split("\n").map(function (line) {
+      if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git") || line.startsWith("index ")) {
+        return '<span class="diff-line-meta">' + escHtml(line) + "</span>";
+      }
+      if (line.startsWith("@@")) {
+        return '<span class="diff-line-hunk">' + escHtml(line) + "</span>";
+      }
+      if (line.startsWith("+")) {
+        return '<span class="diff-line-add">' + escHtml(line) + "</span>";
+      }
+      if (line.startsWith("-")) {
+        return '<span class="diff-line-del">' + escHtml(line) + "</span>";
+      }
+      return escHtml(line);
+    }).join("\n");
+  }
+
+  function renderWorktreeDiffModal() {
+    const modal = document.getElementById("worktreeDiffModal");
+    if (!modal) return;
+    if (!activeWorktreeDiff) {
+      modal.classList.add("hidden");
+      return;
+    }
+    const metaEl = document.getElementById("worktreeDiffMeta");
+    const bodyEl = document.getElementById("worktreeDiffBody");
+    if (metaEl) {
+      const parts = [];
+      if (activeWorktreeDiff.branch) parts.push("git: " + activeWorktreeDiff.branch);
+      if (activeWorktreeDiff.job_id) parts.push(activeWorktreeDiff.job_id);
+      metaEl.textContent = parts.join(" · ");
+    }
+    if (bodyEl) {
+      bodyEl.innerHTML = formatDiffHtml(activeWorktreeDiff.diff || "");
+    }
+    modal.classList.remove("hidden");
+  }
+
+  async function markRunSeen(runId) {
+    try {
+      await postControl({ action: "orchestrator", op: "mark_runs_seen", run_ids: [runId] });
+      await fetchState(true);
+    } catch (e) { showToast(e.message); }
+  }
+  window.markRunSeen = markRunSeen;
+
+  async function openWorktreeDiff(runId) {
+    try {
+      const res = await postControl({ action: "orchestrator", op: "worktree_diff", job_id: runId });
+      activeWorktreeDiff = {
+        job_id: (res && res.job_id) || runId,
+        branch: (res && (res.worktree_branch || res.branch)) || "",
+        diff: (res && typeof res.diff === "string") ? res.diff : ""
+      };
+      sigRuns = "";
+      renderWorktreeDiffModal();
+      renderRuns();
+    } catch (e) { showToast(e.message); }
+  }
+  window.openWorktreeDiff = openWorktreeDiff;
+
+  function closeWorktreeDiffModal() {
+    activeWorktreeDiff = null;
+    const modal = document.getElementById("worktreeDiffModal");
+    if (modal) modal.classList.add("hidden");
+    sigRuns = "";
+  }
+  window.closeWorktreeDiffModal = closeWorktreeDiffModal;
+
+  function copyWorktreeDiff() {
+    if (!activeWorktreeDiff || !activeWorktreeDiff.diff) return;
+    copyTextWeb(activeWorktreeDiff.diff);
+    showToast(t("orchDiffModalTitle") + t("toastCopiedSuffix"));
+  }
+  window.copyWorktreeDiff = copyWorktreeDiff;
+
+  async function cleanupRunWorktree(runId) {
+    try {
+      await postControl({ action: "orchestrator", op: "worktree_cleanup", job_id: runId });
+      if (activeWorktreeDiff && activeWorktreeDiff.job_id === runId) {
+        closeWorktreeDiffModal();
+      }
+      showToast(t("orchWorktreeCleaned"));
+      await fetchState(true);
+    } catch (e) { showToast(e.message); }
+  }
+  window.cleanupRunWorktree = cleanupRunWorktree;
+
+  async function onPruneWorktrees() {
+    try {
+      await postControl({ action: "orchestrator", op: "worktree_cleanup", prune_orphans: true });
+      showToast(t("orchWorktreesPruned"));
+      await fetchState(true);
+    } catch (e) { showToast(e.message); }
+  }
+  window.onPruneWorktrees = onPruneWorktrees;
 
   function copyRunOutput(event, runId) {
     if (event) event.stopPropagation();
@@ -2218,6 +2393,7 @@ __CUSTOM_CLI_MODAL_HTML__
       return [
         h.id, h.name || "", h.command || "", h.version || "",
         h.detected ? 1 : 0, h.is_custom ? 1 : 0, h.enabled ? 1 : 0,
+        h.source || "",
         h.default_model || "",
         (h.providers || []).join(","),
         (h.discovered_models || []).join(","),
@@ -2244,8 +2420,12 @@ __CUSTOM_CLI_MODAL_HTML__
       const filterVal = harnessFilters[h.id] || "";
       const providers = Array.isArray(h.providers) ? h.providers : [];
       const badgeClass = h.detected ? "brand-tag online" : "brand-tag";
+      const source = String(h.source || (h.is_custom ? "custom" : "builtin")).toLowerCase();
+      const sourceBadgeHtml = source === "manifest"
+        ? '<span class="source-tag">' + escHtml(t("orchManifestBadge")) + "</span>"
+        : (source === "custom" ? '<span class="source-tag custom">' + escHtml(t("orchCustomBadge")) + "</span>" : "");
       const badgeText = h.is_custom
-        ? t("orchCustomBadge")
+        ? (h.detected ? (h.version ? h.version : t("orchDetected")) : t("orchNotFound"))
         : (h.detected ? (h.version ? h.version : t("orchDetected")) : t("orchNotFound"));
       const modelCountTag = models.length ? (allowedSet.size + "/" + models.length) : "";
       const cacheAge = formatCacheAge(h.models_updated_at_unix_ms);
@@ -2302,6 +2482,7 @@ __CUSTOM_CLI_MODAL_HTML__
               '<div class="acc-title-line">' +
                 '<span class="acc-name">' + escHtml(h.name || h.id) + "</span>" +
                 '<span class="' + badgeClass + '">' + escHtml(badgeText) + "</span>" +
+                sourceBadgeHtml +
                 (modelCountTag ? '<span class="provider-chip">' + escHtml(modelCountTag) + "</span>" : "") +
                 (cacheAge ? '<span class="provider-chip" style="opacity:0.75">' + escHtml(cacheAge) + "</span>" : "") +
               "</div>" +
@@ -2477,6 +2658,8 @@ __CUSTOM_CLI_MODAL_HTML__
 
     const scanBtn = document.getElementById("btnScanMachine");
     if (scanBtn) scanBtn.classList.toggle("hidden", !enabled);
+    const reloadBtn = document.getElementById("btnReloadManifests");
+    if (reloadBtn) reloadBtn.classList.toggle("hidden", !enabled);
 
     const maxParallelRow = document.getElementById("orchMaxParallelRow");
     if (maxParallelRow) maxParallelRow.classList.toggle("hidden", !enabled);
@@ -2675,7 +2858,14 @@ __CUSTOM_CLI_MODAL_HTML__
         r.run_id, r.status, r.elapsed_ms || 0, r.output_chars || 0,
         fullOut.length, fullOut.slice(-64),
         expandedRuns.has(String(r.run_id)) ? 1 : 0,
-        r.error || ""
+        r.error || "",
+        r.agent_state || "",
+        r.blocked_reason || "",
+        r.seen ? 1 : 0,
+        r.worktree_branch || "",
+        r.diff_stat || "",
+        Array.isArray(r.changed_files) ? r.changed_files.length : 0,
+        activeWorktreeDiff ? (String(activeWorktreeDiff.job_id || "") + ":" + String(activeWorktreeDiff.branch || "") + ":" + String((activeWorktreeDiff.diff || "").length)) : ""
       ].join("|");
     }).join("\n") + "|" + currentLang;
     if (nextSig === sigRuns) {
@@ -2699,23 +2889,54 @@ __CUSTOM_CLI_MODAL_HTML__
       const isActive = status === "running" || status === "queued";
       const expanded = expandedRuns.has(rid);
       const targetModel = r.model ? (r.target_id + " / " + r.model) : (r.target_id || "subagent");
-      const statusLabel = t("run_" + status) || status.toUpperCase();
+      const agentState = String(r.agent_state || (
+        status === "running" ? "working"
+        : status === "queued" ? "queued"
+        : status === "succeeded" ? (r.seen ? "idle" : "done")
+        : "failed"
+      )).toLowerCase();
+      const isUnreadDone = agentState === "done" && !r.seen;
+      const isBlocked = agentState === "blocked";
+      const statusLabel = t("agent_" + agentState) || t("run_" + status) || agentState.toUpperCase();
+      const changedFiles = Array.isArray(r.changed_files) ? r.changed_files : [];
+      const cardExtraCls = (isUnreadDone ? " run-unread" : "") + (isBlocked ? " run-blocked" : "");
+      const blockedHtml = (isBlocked && r.blocked_reason)
+        ? '<div class="run-blocked-banner"><strong>' + escHtml(t("orchBlockedPrefix")) + "</strong>" + escHtml(r.blocked_reason) + "</div>"
+        : "";
+      const worktreeStatText = r.diff_stat
+        ? r.diff_stat
+        : (changedFiles.length ? (changedFiles.length + " " + t("orchFilesChanged")) : "");
+      const worktreeHtml = r.worktree_branch
+        ? '<div class="run-worktree-row">' +
+            '<div class="run-worktree-info">' +
+              '<span class="worktree-pill" title="' + escHtml(r.worktree_path || r.worktree_branch) + '">git: ' + escHtml(r.worktree_branch) + "</span>" +
+              (worktreeStatText ? '<span class="worktree-stat">' + escHtml(worktreeStatText) + "</span>" : "") +
+            "</div>" +
+            '<div class="input-row">' +
+              '<button type="button" class="btn btn-outlined btn-sm" onclick="openWorktreeDiff(' + idJson + ')">' + escHtml(t("orchDiff")) + "</button>" +
+              '<button type="button" class="btn btn-outlined btn-sm" onclick="cleanupRunWorktree(' + idJson + ')">' + escHtml(t("orchCleanup")) + "</button>" +
+            "</div>" +
+          "</div>"
+        : "";
       const fullOut = r.full_output || r.output || r.output_preview || "";
       return (
-        '<div class="run-card" data-run-id="' + ridAttr + '">' +
+        '<div class="run-card' + cardExtraCls + '" data-run-id="' + ridAttr + '">' +
           '<div class="run-top">' +
             '<div class="run-meta">' +
-              '<span class="status-pill ' + escHtml(status) + '">' + escHtml(statusLabel) + "</span>" +
+              '<span class="status-pill ' + escHtml(agentState) + '">' + escHtml(statusLabel) + "</span>" +
               '<span class="brand-tag">' + escHtml(targetModel) + "</span>" +
               '<span class="provider-chip">' + escHtml(formatDuration(r.elapsed_ms)) + "</span>" +
             "</div>" +
             '<div class="input-row">' +
+              (isUnreadDone ? '<button type="button" class="btn btn-outlined btn-sm" onclick="markRunSeen(' + idJson + ')">' + escHtml(t("orchMarkSeen")) + "</button>" : "") +
               (expanded && fullOut ? '<button type="button" class="btn btn-outlined btn-sm" onclick="copyRunOutput(event, ' + idJson + ')">' + escHtml(t("copy")) + "</button>" : "") +
               '<button type="button" class="btn btn-outlined btn-sm" onclick="toggleRunExpand(' + idJson + ')">' + escHtml(expanded ? t("orchOutputHide") : t("orchOutputShow")) + "</button>" +
               (isActive ? '<button type="button" class="btn btn-danger btn-sm" onclick="cancelSubagentRun(' + idJson + ')">' + escHtml(t("orchCancelRun")) + "</button>" : "") +
             "</div>" +
           "</div>" +
+          blockedHtml +
           '<div class="run-prompt' + (expanded ? " expanded" : "") + '">' + escHtml(expanded ? (r.prompt || r.prompt_summary || rid) : (r.prompt_summary || rid)) + "</div>" +
+          worktreeHtml +
           (r.error ? '<div class="run-error">' + escHtml(r.error) + "</div>" : "") +
           (expanded ? '<div class="run-output">' + (fullOut ? formatRunOutputHtml(fullOut) : escHtml(t("orchNoOutputYet"))) + "</div>" : "") +
         "</div>"
@@ -3029,6 +3250,7 @@ __SHARED_UI_JS__
     if (e.key === "Escape") {
       closeQrModal();
       closeConnectModal();
+      closeWorktreeDiffModal();
       closeCustomCliModal();
     }
   });

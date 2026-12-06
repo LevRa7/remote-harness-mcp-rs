@@ -1129,7 +1129,10 @@ mod tests {
             .map(|h| h.join().expect("thread joined"))
             .filter(|&won| won)
             .count();
-        assert_eq!(winners, 1, "exactly one concurrent caller must win the lock");
+        assert_eq!(
+            winners, 1,
+            "exactly one concurrent caller must win the lock"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

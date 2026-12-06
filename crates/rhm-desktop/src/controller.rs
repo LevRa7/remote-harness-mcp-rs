@@ -17,7 +17,9 @@ use tokio::runtime::Runtime;
 use crate::config::{normalize_language, DesktopConfig, IsolationMode, TunnelMode};
 use crate::ipc::UiCommand;
 use crate::qr::{build_client_config_json, build_mcp_endpoint_url, render_qr_svg};
-use crate::state::{DesktopStateSnapshot, DesktopSubagentRun, LogEntry, NodeStatus};
+use crate::state::{
+    DesktopStateSnapshot, DesktopSubagentRun, LogEntry, NodeStatus, WorktreeDiffPreview,
+};
 
 const MAX_LOGS: usize = 400;
 
@@ -59,6 +61,7 @@ struct RuntimeView {
     last_orch_revision: u64,
     last_orch_output_notify: Option<Instant>,
     expanded_run_ids: HashSet<String>,
+    last_worktree_diff: Option<WorktreeDiffPreview>,
     qr_url_cache: Option<(String, String)>,
     qr_json_cache: Option<(String, String)>,
 }
@@ -1146,6 +1149,7 @@ impl NodeController {
                     version: None,
                     detected: true,
                     is_custom: true,
+                    source: rhm_core::orchestrator::config::HarnessSource::Custom,
                     args_template,
                     prompt_via_stdin,
                     providers: Vec::new(),
@@ -1155,6 +1159,7 @@ impl NodeController {
                     default_model,
                     role,
                     mutates_workspace: true,
+                    blocked_patterns: Vec::new(),
                 };
                 match orchestrator::add_custom_harness(cfg) {
                     Ok(_) => {
@@ -1445,6 +1450,131 @@ impl NodeController {
                 self.notify_changed();
                 CommandOutcome::Handled
             }
+            UiCommand::OrchestratorReloadManifests => {
+                let ctrl = Arc::clone(self);
+                std::thread::spawn(move || {
+                    match orchestrator::reload_manifests() {
+                        Ok(_report) => {
+                            ctrl.push_log("ORCH", "Reloaded orchestrator manifests");
+                            let msg = if ctrl.is_ru() {
+                                "Манифесты оркестратора перезагружены".to_string()
+                            } else {
+                                "Orchestrator manifests reloaded".to_string()
+                            };
+                            ctrl.push_orchestrator_toast(msg);
+                        }
+                        Err(err) => {
+                            ctrl.push_log(
+                                "WARN",
+                                format!("[ORCH] Failed to reload manifests: {err}"),
+                            );
+                            ctrl.push_orchestrator_toast(err);
+                        }
+                    }
+                    ctrl.notify_changed();
+                });
+                CommandOutcome::Handled
+            }
+            UiCommand::OrchestratorMarkRunsSeen { run_ids } => {
+                let _marked = orchestrator::mark_runs_seen(&run_ids);
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::OrchestratorWorktreeCleanup {
+                job_id,
+                prune_orphans,
+            } => {
+                let workspace = PathBuf::from(&lock(&self.config).workspace);
+                let ctrl = Arc::clone(self);
+                std::thread::spawn(move || {
+                    let repo_root = if workspace.as_os_str().is_empty() {
+                        None
+                    } else {
+                        Some(workspace)
+                    };
+                    match orchestrator::worktree_cleanup(
+                        job_id.as_deref(),
+                        repo_root.as_deref(),
+                        prune_orphans,
+                    ) {
+                        Ok(_res) => {
+                            {
+                                let mut view = lock(&ctrl.runtime);
+                                let should_clear_preview = match (&view.last_worktree_diff, &job_id)
+                                {
+                                    (Some(preview), Some(target)) => preview.job_id == *target,
+                                    (Some(_), None) => true,
+                                    (None, _) => false,
+                                };
+                                if should_clear_preview {
+                                    view.last_worktree_diff = None;
+                                }
+                            }
+                            let label = job_id.as_deref().unwrap_or("all");
+                            ctrl.push_log(
+                                "ORCH",
+                                format!(
+                                    "Worktree cleanup complete ({label}, prune_orphans={prune_orphans})"
+                                ),
+                            );
+                            let msg = if ctrl.is_ru() {
+                                "Очистка worktree завершена".to_string()
+                            } else {
+                                "Worktree cleanup complete".to_string()
+                            };
+                            ctrl.push_orchestrator_toast(msg);
+                        }
+                        Err(err) => {
+                            ctrl.push_log("WARN", format!("[ORCH] Worktree cleanup failed: {err}"));
+                            ctrl.push_orchestrator_toast(err);
+                        }
+                    }
+                    ctrl.notify_changed();
+                });
+                CommandOutcome::Handled
+            }
+            UiCommand::OrchestratorWorktreeDiff { job_id } => {
+                let ctrl = Arc::clone(self);
+                std::thread::spawn(move || {
+                    match orchestrator::worktree_diff(&job_id, 32_000) {
+                        Ok(val) => {
+                            let resolved_job_id = val
+                                .get("job_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&job_id)
+                                .to_string();
+                            let branch = val
+                                .get("branch")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            let diff = val
+                                .get("diff")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string();
+                            lock(&ctrl.runtime).last_worktree_diff = Some(WorktreeDiffPreview {
+                                job_id: resolved_job_id,
+                                branch,
+                                diff,
+                            });
+                        }
+                        Err(err) => {
+                            ctrl.push_log(
+                                "WARN",
+                                format!("[ORCH] Worktree diff failed for {job_id}: {err}"),
+                            );
+                            ctrl.push_orchestrator_toast(err);
+                        }
+                    }
+                    ctrl.notify_changed();
+                });
+                CommandOutcome::Handled
+            }
+            UiCommand::OrchestratorClearWorktreeDiff => {
+                lock(&self.runtime).last_worktree_diff = None;
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
             UiCommand::StartUpdate => {
                 let policy = {
                     let cfg = lock(&self.config);
@@ -1598,6 +1728,7 @@ impl NodeController {
             orchestrator_runs,
             orchestrator_toast: view.orchestrator_toast.clone(),
             orchestrator_toast_seq: view.orchestrator_toast_seq,
+            last_worktree_diff: view.last_worktree_diff.clone(),
             update: rhm_core::updater::live_update_snapshot(),
         }
     }

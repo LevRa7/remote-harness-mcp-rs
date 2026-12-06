@@ -127,6 +127,21 @@ pub enum UiCommand {
         #[serde(default)]
         run_ids: Vec<String>,
     },
+    OrchestratorReloadManifests,
+    OrchestratorMarkRunsSeen {
+        #[serde(default)]
+        run_ids: Vec<String>,
+    },
+    OrchestratorWorktreeCleanup {
+        #[serde(default)]
+        job_id: Option<String>,
+        #[serde(default)]
+        prune_orphans: bool,
+    },
+    OrchestratorWorktreeDiff {
+        job_id: String,
+    },
+    OrchestratorClearWorktreeDiff,
     StartUpdate,
     RestartToUpdate,
     CheckUpdate,
