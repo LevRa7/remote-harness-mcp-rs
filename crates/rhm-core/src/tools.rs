@@ -930,7 +930,7 @@ mod tests {
 
         let file = call_tool(&policy, "read_file", &json!({ "path": target_text })).unwrap();
         assert!(file["content"].as_str().unwrap().contains("world"));
-        assert!(file["lines"].is_array());
+        assert!(file["lines"].is_null());
 
         let read = call_tool(
             &policy,

@@ -384,28 +384,35 @@ fn read_file_with_limit(
         .and_then(Value::as_u64)
         .map(|value| value as usize);
 
-    let total_lines = content.lines().count();
+    let mut total_lines = 0usize;
+    let est_cap = if end.is_some() {
+        content.len().min(4096)
+    } else {
+        content.len().saturating_add(content.len() / 8)
+    };
+    let mut rendered = String::with_capacity(est_cap);
+    for (index, line) in content.lines().enumerate() {
+        let line_number = index + 1;
+        total_lines = line_number;
+        if line_number < start {
+            continue;
+        }
+        if let Some(limit) = end {
+            if line_number > limit {
+                continue;
+            }
+        }
+        if !rendered.is_empty() {
+            rendered.push('\n');
+        }
+        let _ =
+            std::fmt::Write::write_fmt(&mut rendered, format_args!("{line_number:>4} | {line}"));
+    }
     let end_line = end.unwrap_or(total_lines).min(total_lines);
-    let lines: Vec<String> = content
-        .lines()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            let line_number = index + 1;
-            if line_number < start {
-                return None;
-            }
-            if line_number > end_line {
-                return None;
-            }
-            Some(format!("{line_number:>4} | {line}"))
-        })
-        .collect();
-    let rendered = lines.join("\n");
 
     Ok(json!({
         "path": target.to_string_lossy(),
         "content": rendered,
-        "lines": lines,
         "start_line": start,
         "end_line": end_line,
         "total_lines": total_lines,
@@ -1134,8 +1141,11 @@ mod tests {
         assert!(listing["content"].as_array().is_none());
 
         let file = read_file(&policy, &json!({ "path": path_string(&target) })).unwrap();
-        assert!(file["content"].as_str().unwrap().contains("alpha"));
-        assert_eq!(file["lines"].as_array().unwrap().len(), 2);
+        let file_content = file["content"].as_str().unwrap();
+        assert!(file_content.contains("   1 | alpha"));
+        assert!(file_content.contains("   2 | beta"));
+        assert_eq!(file_content.lines().count(), 2);
+        assert!(file["lines"].is_null());
         assert_eq!(file["start_line"], 1);
         assert_eq!(file["end_line"], 2);
         assert_eq!(file["total_lines"], 2);

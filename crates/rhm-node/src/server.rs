@@ -1970,6 +1970,9 @@ const SECRET_PREFIXES: &[&str] = &["sk-", "ghp_", "oc_", "glpat-", "xoxb-"];
 /// follow it. Matching is done on char boundaries so multi-byte UTF-8 text is
 /// preserved intact.
 fn redact_secret_patterns(s: &str) -> String {
+    if SECRET_PREFIXES.iter().all(|prefix| !s.contains(prefix)) {
+        return s.to_string();
+    }
     let mut out = String::with_capacity(s.len());
     let mut copied_until = 0usize;
     let mut idx = 0usize;
@@ -2017,32 +2020,99 @@ fn redact_secret_patterns(s: &str) -> String {
 }
 
 const MAX_FULL_LOG_CHARS: usize = 16_000;
+const REDACT_BOUNDARY_SLACK_CHARS: usize = 128;
 
-fn redact_sensitive_json(val: &Value) -> Value {
+fn slice_prefix_chars(s: &str, max_chars: usize) -> (&str, bool) {
+    if s.len() <= max_chars {
+        return (s, false);
+    }
+    match s.char_indices().nth(max_chars) {
+        None => (s, false),
+        Some((byte_idx, _)) => (&s[..byte_idx], true),
+    }
+}
+
+fn redact_sensitive_json_capped(val: &Value, remaining: &mut usize, truncated: &mut bool) -> Value {
     match val {
         Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
+            let mut out = serde_json::Map::with_capacity(map.len().min(64));
             for (k, v) in map {
+                if *remaining == 0 {
+                    *truncated = true;
+                    break;
+                }
+                *remaining = remaining.saturating_sub(k.len().min(64) + 4);
                 if is_sensitive_arg_key(k) {
                     out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
                 } else {
-                    out.insert(k.clone(), redact_sensitive_json(v));
+                    out.insert(
+                        k.clone(),
+                        redact_sensitive_json_capped(v, remaining, truncated),
+                    );
                 }
             }
             Value::Object(out)
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(redact_sensitive_json).collect()),
-        Value::String(s) => Value::String(redact_secret_patterns(s)),
-        other => other.clone(),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len().min(64));
+            for item in arr {
+                if *remaining == 0 {
+                    *truncated = true;
+                    break;
+                }
+                *remaining = remaining.saturating_sub(2);
+                out.push(redact_sensitive_json_capped(item, remaining, truncated));
+            }
+            Value::Array(out)
+        }
+        Value::String(s) => {
+            if *remaining == 0 {
+                *truncated = true;
+                return Value::String(String::new());
+            }
+            let scan_limit = remaining.saturating_add(REDACT_BOUNDARY_SLACK_CHARS);
+            let (prefix, cut) = slice_prefix_chars(s, scan_limit);
+            let redacted = redact_secret_patterns(prefix);
+            let consumed = if cut {
+                *truncated = true;
+                *remaining
+            } else {
+                redacted.len().min(*remaining)
+            };
+            *remaining = remaining.saturating_sub(consumed);
+            Value::String(redacted)
+        }
+        other => {
+            *remaining = remaining.saturating_sub(4);
+            other.clone()
+        }
     }
 }
 
-fn cap_full_log_text(raw: String) -> String {
-    if raw.chars().count() <= MAX_FULL_LOG_CHARS {
-        raw
-    } else {
-        let head: String = raw.chars().take(MAX_FULL_LOG_CHARS).collect();
-        format!("{head}\n[...truncated at 16KB]")
+#[cfg(test)]
+fn redact_sensitive_json(val: &Value) -> Value {
+    let mut remaining = usize::MAX;
+    let mut truncated = false;
+    redact_sensitive_json_capped(val, &mut remaining, &mut truncated)
+}
+
+fn cap_full_log_text(raw: String, force_truncated: bool) -> String {
+    if raw.len() <= MAX_FULL_LOG_CHARS {
+        return if force_truncated {
+            format!("{raw}\n[...truncated at 16KB]")
+        } else {
+            raw
+        };
+    }
+    match raw.char_indices().nth(MAX_FULL_LOG_CHARS) {
+        None => {
+            if force_truncated {
+                format!("{raw}\n[...truncated at 16KB]")
+            } else {
+                raw
+            }
+        }
+        Some((byte_idx, _)) => format!("{}\n[...truncated at 16KB]", &raw[..byte_idx]),
     }
 }
 
@@ -2051,22 +2121,30 @@ fn format_tool_args_full(args: &Value) -> String {
         Value::Null => String::new(),
         Value::Object(map) if map.is_empty() => String::new(),
         _ => {
-            let redacted = redact_sensitive_json(args);
+            let mut remaining = MAX_FULL_LOG_CHARS;
+            let mut truncated = false;
+            let redacted = redact_sensitive_json_capped(args, &mut remaining, &mut truncated);
             let formatted =
                 serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| redacted.to_string());
-            cap_full_log_text(formatted)
+            cap_full_log_text(formatted, truncated)
         }
     }
 }
 
 fn format_tool_result_full(result: &Result<Value, String>) -> String {
     match result {
-        Err(e) => cap_full_log_text(redact_secret_patterns(e)),
+        Err(e) => {
+            let (prefix, cut) =
+                slice_prefix_chars(e, MAX_FULL_LOG_CHARS + REDACT_BOUNDARY_SLACK_CHARS);
+            cap_full_log_text(redact_secret_patterns(prefix), cut)
+        }
         Ok(v) => {
-            let redacted = redact_sensitive_json(v);
+            let mut remaining = MAX_FULL_LOG_CHARS;
+            let mut truncated = false;
+            let redacted = redact_sensitive_json_capped(v, &mut remaining, &mut truncated);
             let formatted =
                 serde_json::to_string_pretty(&redacted).unwrap_or_else(|_| redacted.to_string());
-            cap_full_log_text(formatted)
+            cap_full_log_text(formatted, truncated)
         }
     }
 }
