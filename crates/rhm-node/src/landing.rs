@@ -756,6 +756,10 @@ __CUSTOM_CLI_MODAL_HTML__
       subMaxParallel: "Concurrent subagent runs allowed (1–8, applies immediately)",
       orchMaxParallelTitle: "Max Parallel Runs",
       orchMaxParallelSub: "Concurrent subagent runs allowed (1–8, applies immediately)",
+      orchEnforcementTitle: "Enforcement Mode",
+      orchEnforcementSub: "Advisory warns on direct edits; Lease requires scoped subagent leases",
+      orchEnforcementAdvisory: "Advisory",
+      orchEnforcementLease: "Lease",
       orchZeroModelsWarn: "Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.",
       orchCliTitle: "Installed CLI Harnesses",
       labelShowUndetected: "Show undetected",
@@ -967,6 +971,10 @@ __CUSTOM_CLI_MODAL_HTML__
       subMaxParallel: "Одновременных субагентов (1–8, применяется сразу)",
       orchMaxParallelTitle: "Макс. параллельных запусков",
       orchMaxParallelSub: "Одновременных субагентов (1–8, применяется сразу)",
+      orchEnforcementTitle: "Режим контроля",
+      orchEnforcementSub: "Advisory предупреждает; Lease требует scoped lease для субагентов",
+      orchEnforcementAdvisory: "Advisory",
+      orchEnforcementLease: "Lease",
       orchZeroModelsWarn: "Оркестратор включён, но выбрано 0 моделей. Включите хотя бы один CLI-агент или API-эндпоинт с моделями ниже.",
       orchCliTitle: "Установленные CLI-агенты",
       labelShowUndetected: "Показать ненайденные",
@@ -1139,7 +1147,7 @@ __CUSTOM_CLI_MODAL_HTML__
     mcpEndpoint: "",
     clientConfigJson: "",
     qrSvg: "",
-    orchestrator: { enabled: false, max_parallel_runs: 4, cli_harnesses: [], api_endpoints: [] },
+    orchestrator: { enabled: false, enforcement_mode: "advisory", max_parallel_runs: 4, cli_harnesses: [], api_endpoints: [] },
     recentRuns: [],
     recentLogs: []
   };
@@ -1611,6 +1619,22 @@ __CUSTOM_CLI_MODAL_HTML__
     return setMaxParallel(sel.value);
   }
   window.commitOrchMaxParallel = commitOrchMaxParallel;
+
+  async function setEnforcementMode(val) {
+    const mode = val === "lease" ? "lease" : "advisory";
+    try {
+      await sendControl({ action: "orchestrator", op: "update_settings", enforcement_mode: mode });
+      await fetchState(true);
+    } catch (e) { showToast(e.message); }
+  }
+  window.setEnforcementMode = setEnforcementMode;
+
+  function commitOrchEnforcement() {
+    const sel = document.getElementById("selOrchEnforcement");
+    if (!sel) return;
+    return setEnforcementMode(sel.value);
+  }
+  window.commitOrchEnforcement = commitOrchEnforcement;
 
   async function scanHarnesses() {
     const btn = document.getElementById("btnScanMachine");
@@ -2614,7 +2638,7 @@ __CUSTOM_CLI_MODAL_HTML__
   }
 
   function renderOrchestrator() {
-    const orch = appState.orchestrator || { enabled: false, max_parallel_runs: 4, cli_harnesses: [], api_endpoints: [] };
+    const orch = appState.orchestrator || { enabled: false, enforcement_mode: "advisory", max_parallel_runs: 4, cli_harnesses: [], api_endpoints: [] };
     const runs = Array.isArray(appState.recentRuns) ? appState.recentRuns : [];
     const harnesses = Array.isArray(orch.cli_harnesses) ? orch.cli_harnesses : [];
     const endpoints = Array.isArray(orch.api_endpoints) ? orch.api_endpoints : [];
@@ -2668,6 +2692,14 @@ __CUSTOM_CLI_MODAL_HTML__
     if (sel && document.activeElement !== sel) {
       const val = Math.min(8, Math.max(1, Number(orch.max_parallel_runs || 4)));
       sel.value = String(val);
+    }
+
+    const enforcementRow = document.getElementById("orchEnforcementRow");
+    if (enforcementRow) enforcementRow.classList.toggle("hidden", !enabled);
+
+    const selEnforcement = document.getElementById("selOrchEnforcement");
+    if (selEnforcement && document.activeElement !== selEnforcement) {
+      selEnforcement.value = orch.enforcement_mode === "lease" ? "lease" : "advisory";
     }
 
     const zeroBanner = document.getElementById("orchZeroModelsBanner");

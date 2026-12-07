@@ -1017,7 +1017,7 @@ impl NodeController {
             }
             UiCommand::SetOrchestratorMaxParallelRuns { max_parallel_runs } => {
                 let clamped = max_parallel_runs.clamp(1, MAX_PARALLEL_RUNS_CAP);
-                match orchestrator::update_settings(Some(clamped), None, None) {
+                match orchestrator::update_settings(Some(clamped), None, None, None) {
                     Ok(snap) => {
                         lock(&self.runtime).last_orch_revision = snap.state_revision;
                         self.push_log(
@@ -1032,6 +1032,29 @@ impl NodeController {
                         self.push_log(
                             "WARN",
                             format!("[ORCH] Failed to update max_parallel_runs: {err}"),
+                        );
+                        self.push_orchestrator_toast(err);
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::SetOrchestratorEnforcementMode { enforcement_mode } => {
+                match orchestrator::update_settings(None, None, None, Some(enforcement_mode)) {
+                    Ok(snap) => {
+                        lock(&self.runtime).last_orch_revision = snap.state_revision;
+                        self.push_log(
+                            "ORCH",
+                            format!(
+                                "Orchestrator enforcement mode set to {}",
+                                snap.enforcement_mode.as_str()
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        self.push_log(
+                            "WARN",
+                            format!("[ORCH] Failed to update enforcement_mode: {err}"),
                         );
                         self.push_orchestrator_toast(err);
                     }
@@ -1755,6 +1778,7 @@ fn human_tool_label(tool: &str) -> &str {
         "orchestrator_dispatch" => "Dispatch subagents",
         "orchestrator_jobs" => "Subagent jobs",
         "orchestrator_config" => "Orchestrator config",
+        "orchestrator_lease" => "Write leases",
         "system_info" => "System info",
         "system_vitals" => "System vitals",
         "device_info" => "Device info",

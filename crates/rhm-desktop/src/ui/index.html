@@ -350,6 +350,10 @@ __CUSTOM_CLI_MODAL_HTML__
       orchScanning: 'Scanning…',
       orchMaxParallelTitle: 'Max Parallel Runs',
       orchMaxParallelSub: 'Concurrent subagent runs allowed (1–8, applies immediately)',
+      orchEnforcementTitle: 'Enforcement Mode',
+      orchEnforcementSub: 'Advisory warns on direct edits; Lease requires scoped subagent leases',
+      orchEnforcementAdvisory: 'Advisory',
+      orchEnforcementLease: 'Lease',
       orchZeroModelsWarn: 'Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.',
       orchCliTitle: 'Installed CLI Harnesses',
       orchAddCustomCli: '+ Add Custom CLI',
@@ -569,6 +573,10 @@ __CUSTOM_CLI_MODAL_HTML__
       orchScanning: 'Сканирование…',
       orchMaxParallelTitle: 'Макс. параллельных запусков',
       orchMaxParallelSub: 'Одновременных субагентов (1–8, применяется сразу)',
+      orchEnforcementTitle: 'Режим контроля',
+      orchEnforcementSub: 'Advisory предупреждает; Lease требует scoped lease для субагентов',
+      orchEnforcementAdvisory: 'Advisory',
+      orchEnforcementLease: 'Lease',
       orchZeroModelsWarn: 'Оркестратор включён, но выбрано 0 моделей. Включите хотя бы один CLI-агент или API-эндпоинт с моделями ниже.',
       orchCliTitle: 'Установленные CLI-агенты',
       orchAddCustomCli: '+ Добавить CLI',
@@ -2067,6 +2075,13 @@ __SHARED_UI_JS__
     }
   }
 
+  function commitOrchEnforcement() {
+    const sel = document.getElementById('selOrchEnforcement');
+    if (!sel) return;
+    const val = sel.value === 'lease' ? 'lease' : 'advisory';
+    send({ cmd: 'set_orchestrator_enforcement_mode', enforcement_mode: val });
+  }
+
   function renderOrchestrator(next) {
     const orch = next.orchestrator || { enabled: false, cli_harnesses: [], api_endpoints: [] };
     const runs = next.orchestrator_runs || [];
@@ -2122,6 +2137,18 @@ __SHARED_UI_JS__
       const target = String(curMax);
       if (selMaxParallel.value !== target) {
         selMaxParallel.value = target;
+      }
+    }
+
+    const enforcementRow = document.getElementById('orchEnforcementRow');
+    if (enforcementRow) {
+      enforcementRow.classList.toggle('hidden', !orch.enabled);
+    }
+    const selEnforcement = document.getElementById('selOrchEnforcement');
+    if (selEnforcement && document.activeElement !== selEnforcement) {
+      const targetMode = orch.enforcement_mode === 'lease' ? 'lease' : 'advisory';
+      if (selEnforcement.value !== targetMode) {
+        selEnforcement.value = targetMode;
       }
     }
 

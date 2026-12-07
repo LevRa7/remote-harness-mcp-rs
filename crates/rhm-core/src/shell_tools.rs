@@ -67,7 +67,11 @@ pub fn shell_tool_definitions() -> Vec<ToolDefinition> {
                     "cwd": { "type": "string" },
                     "timeout_sec": { "type": "integer", "minimum": 1, "maximum": 120 },
                     "max_chars": { "type": "integer", "minimum": 1 },
-                    "cursor": { "type": "integer", "minimum": 0 }
+                    "cursor": { "type": "integer", "minimum": 0 },
+                    "lease_id": {
+                        "type": "string",
+                        "description": "Optional scoped write lease ID issued via orchestrator_lease (required when enforcement_mode is 'lease')."
+                    }
                 },
                 "required": ["command"],
                 "additionalProperties": false
@@ -80,7 +84,11 @@ pub fn shell_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string" },
-                    "cwd": { "type": "string" }
+                    "cwd": { "type": "string" },
+                    "lease_id": {
+                        "type": "string",
+                        "description": "Optional scoped write lease ID issued via orchestrator_lease (required when enforcement_mode is 'lease')."
+                    }
                 },
                 "required": ["command"],
                 "additionalProperties": false

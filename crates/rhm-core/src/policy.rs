@@ -231,7 +231,7 @@ fn normalize_git_part(part: &str) -> String {
 }
 
 #[cfg(windows)]
-fn path_contains(root: &Path, candidate: &Path) -> bool {
+pub(crate) fn path_contains(root: &Path, candidate: &Path) -> bool {
     let root: Vec<String> = root.components().map(windows_component_key).collect();
     let candidate: Vec<String> = candidate.components().map(windows_component_key).collect();
 
@@ -239,7 +239,7 @@ fn path_contains(root: &Path, candidate: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn path_contains(root: &Path, candidate: &Path) -> bool {
+pub(crate) fn path_contains(root: &Path, candidate: &Path) -> bool {
     candidate == root || candidate.starts_with(root)
 }
 
@@ -273,7 +273,7 @@ fn windows_component_key(component: Component<'_>) -> String {
 
 /// Canonicalize as much of `path` as exists, then append the missing tail. This
 /// resolves symlinked parents for write targets that do not exist yet.
-fn canonicalize_lossy(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_lossy(path: &Path) -> PathBuf {
     if let Ok(canonical) = path.canonicalize() {
         return canonical;
     }

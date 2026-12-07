@@ -41,6 +41,17 @@
             </select>
           </div>
 
+          <div id="orchEnforcementRow" class="toggle-row hidden">
+            <div>
+              <div class="toggle-title" data-i18n="orchEnforcementTitle">Enforcement Mode</div>
+              <div class="toggle-sub" data-i18n="orchEnforcementSub">Advisory warns on direct edits; Lease requires scoped subagent leases</div>
+            </div>
+            <select id="selOrchEnforcement" class="select-input input-mono" style="width: auto; min-width: 120px;" aria-label="Enforcement Mode" onchange="commitOrchEnforcement()">
+              <option value="advisory" data-i18n="orchEnforcementAdvisory">Advisory</option>
+              <option value="lease" data-i18n="orchEnforcementLease">Lease</option>
+            </select>
+          </div>
+
           <div id="orchZeroModelsBanner" class="banner banner-warn hidden">
             <span data-i18n="orchZeroModelsWarn">Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.</span>
           </div>

@@ -531,7 +531,11 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
                             "error": format!("tool '{tool_name}' is not permitted for subagents")
                         })
                     } else {
-                        match crate::tools::call_tool(&subagent_policy, tool_name, &parsed_args) {
+                        match crate::tools::call_tool_for_dispatched_subagent(
+                            &subagent_policy,
+                            tool_name,
+                            &parsed_args,
+                        ) {
                             Ok(val) => val,
                             Err(err) => json!({ "error": err }),
                         }

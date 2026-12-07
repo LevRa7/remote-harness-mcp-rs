@@ -2063,6 +2063,7 @@ fn summarize_tool_args(args: &Value) -> String {
         "id",
         "job_id",
         "run_id",
+        "lease_id",
         "target_id",
         "harness",
         "endpoint",
@@ -2507,12 +2508,30 @@ async fn handle_local_orchestrator_control(
                         .to_string(),
                 )),
             };
+            let enforcement_mode = match args.get("enforcement_mode") {
+                None => None,
+                Some(v) => {
+                    let raw = v.as_str().ok_or_else(|| {
+                        "'enforcement_mode' must be a string ('advisory' or 'lease')".to_string()
+                    })?;
+                    let parsed =
+                        rhm_core::orchestrator::config::EnforcementMode::parse(raw).ok_or_else(
+                            || {
+                                format!(
+                                    "invalid 'enforcement_mode' value '{raw}'; expected 'advisory' or 'lease'"
+                                )
+                            },
+                        )?;
+                    Some(parsed)
+                }
+            };
             if max_parallel.is_none()
                 && default_timeout_sec.is_none()
                 && custom_instructions.is_none()
+                && enforcement_mode.is_none()
             {
                 return Err(
-                    "missing settings field: provide 'max_parallel_runs', 'default_timeout_sec', or 'custom_instructions'"
+                    "missing settings field: provide 'max_parallel_runs', 'default_timeout_sec', 'custom_instructions', or 'enforcement_mode'"
                         .to_string(),
                 );
             }
@@ -2520,15 +2539,17 @@ async fn handle_local_orchestrator_control(
                 max_parallel,
                 default_timeout_sec,
                 custom_instructions,
+                enforcement_mode,
             )?;
             state.notify_tools_list_changed();
             Ok(json!({
                 "max_parallel_runs": snap.max_parallel_runs,
                 "default_timeout_sec": snap.default_timeout_sec,
+                "enforcement_mode": snap.enforcement_mode,
                 "state_revision": snap.state_revision,
                 "message": format!(
-                    "Orchestrator settings updated (max_parallel_runs={}, default_timeout_sec={})",
-                    snap.max_parallel_runs, snap.default_timeout_sec
+                    "Orchestrator settings updated (max_parallel_runs={}, default_timeout_sec={}, enforcement_mode={})",
+                    snap.max_parallel_runs, snap.default_timeout_sec, snap.enforcement_mode.as_str()
                 ),
                 "snapshot": snap,
             }))
@@ -4249,6 +4270,7 @@ mod tests {
     struct OrchestratorEnabledGuard {
         _lock: MutexGuard<'static, ()>,
         previous: bool,
+        previous_mode: rhm_core::orchestrator::EnforcementMode,
     }
 
     impl OrchestratorEnabledGuard {
@@ -4257,15 +4279,20 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let previous = rhm_core::orchestrator::is_enabled();
+            let previous_mode = rhm_core::orchestrator::enforcement_mode();
             Self {
                 _lock: lock,
                 previous,
+                previous_mode,
             }
         }
     }
 
     impl Drop for OrchestratorEnabledGuard {
         fn drop(&mut self) {
+            rhm_core::orchestrator::leases().revoke_all();
+            let _ =
+                rhm_core::orchestrator::update_settings(None, None, None, Some(self.previous_mode));
             let _ = rhm_core::orchestrator::set_enabled(self.previous);
         }
     }
@@ -5006,5 +5033,131 @@ mod tests {
         let svg = body["qr_svg"].as_str().expect("qr_svg string");
         assert!(svg.starts_with("<svg "));
         assert!(svg.ends_with("</svg>"));
+    }
+
+    #[tokio::test]
+    async fn mcp_lease_mode_blocks_mutating_tools_with_is_error_and_allows_scoped_lease() {
+        let _guard = OrchestratorEnabledGuard::acquire();
+        let dir = TestDir::new();
+        fs::create_dir_all(dir.path.join("sub")).unwrap();
+        fs::write(dir.path.join("sub/existing.txt"), "hello").unwrap();
+
+        let state = AppState::new(
+            NodePolicy {
+                workspace: dir.path.clone(),
+                read_only: false,
+                allow_shell: true,
+                ..NodePolicy::default()
+            },
+            None,
+            true,
+        );
+
+        rhm_core::orchestrator::set_enabled(true).expect("enable orchestrator");
+        let ctrl_res = handle_local_orchestrator_control(
+            &state,
+            &json!({
+                "action": "orchestrator",
+                "op": "update_settings",
+                "enforcement_mode": "lease"
+            }),
+        )
+        .await
+        .expect("switch enforcement_mode to lease via control");
+        assert_eq!(ctrl_res["enforcement_mode"], "lease");
+
+        // Direct mutating tools without lease_id return isError: true with ORCHESTRATOR_LEASE_REQUIRED.
+        for (tool, args) in [
+            (
+                "write_file",
+                json!({ "path": "sub/new.txt", "content": "x" }),
+            ),
+            (
+                "edit_file",
+                json!({ "path": "sub/existing.txt", "old_string": "hello", "new_string": "world" }),
+            ),
+            (
+                "batch_edit",
+                json!({ "ops": [{ "op": "write", "path": "sub/b.txt", "content": "y" }] }),
+            ),
+            ("bash_exec", json!({ "command": "echo hi" })),
+            ("run_job", json!({ "command": "echo hi" })),
+        ] {
+            let res = call_tool_rpc(&state, tool, args);
+            assert_eq!(res["isError"], true, "{tool} should return isError: true");
+            let text = res["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                text.contains("ORCHESTRATOR_LEASE_REQUIRED"),
+                "{tool} error text missing ORCHESTRATOR_LEASE_REQUIRED: {text}"
+            );
+        }
+
+        // Read-only tools stay unblocked in lease mode.
+        let read_res = call_tool_rpc(&state, "read_file", json!({ "path": "sub/existing.txt" }));
+        assert_eq!(read_res["isError"], false, "{read_res}");
+        let list_res = call_tool_rpc(&state, "list_dir", json!({}));
+        assert_eq!(list_res["isError"], false, "{list_res}");
+
+        // Mint a scoped lease via MCP orchestrator_lease tool.
+        let created = call_tool_rpc(
+            &state,
+            "orchestrator_lease",
+            json!({
+                "action": "create",
+                "label": "mcp-subagent",
+                "scope_paths": ["sub"],
+                "allow_shell": false,
+                "ttl_sec": 300
+            }),
+        );
+        assert_eq!(created["isError"], false, "{created}");
+        let created_payload: Value =
+            serde_json::from_str(created["content"][0]["text"].as_str().unwrap()).unwrap();
+        let lease_id = created_payload["lease"]["lease_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Scoped write succeeds via MCP.
+        let ok_write = call_tool_rpc(
+            &state,
+            "write_file",
+            json!({ "path": "sub/new.txt", "content": "leased", "lease_id": lease_id }),
+        );
+        assert_eq!(ok_write["isError"], false, "{ok_write}");
+        assert_eq!(
+            fs::read_to_string(dir.path.join("sub/new.txt")).unwrap(),
+            "leased"
+        );
+
+        // Out-of-scope write fails with isError: true.
+        let bad_write = call_tool_rpc(
+            &state,
+            "write_file",
+            json!({ "path": "outside.txt", "content": "nope", "lease_id": lease_id }),
+        );
+        assert_eq!(bad_write["isError"], true, "{bad_write}");
+
+        // Audit summary preserves lease_id cleanly while redacting secrets.
+        let summary = summarize_tool_args(&json!({
+            "path": "sub/new.txt",
+            "lease_id": lease_id,
+            "api_key": "sk-secret-value-12345"
+        }));
+        assert!(summary.contains(&format!("lease_id=\"{lease_id}\"")));
+        assert!(!summary.contains("sk-secret-value-12345"));
+
+        // Switch back to advisory via control endpoint.
+        let adv_res = handle_local_orchestrator_control(
+            &state,
+            &json!({
+                "action": "orchestrator",
+                "op": "update_settings",
+                "enforcement_mode": "advisory"
+            }),
+        )
+        .await
+        .expect("switch back to advisory");
+        assert_eq!(adv_res["enforcement_mode"], "advisory");
     }
 }

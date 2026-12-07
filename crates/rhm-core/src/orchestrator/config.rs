@@ -46,6 +46,32 @@ fn default_true() -> bool {
     true
 }
 
+/// Enforcement policy for Orchestrator Mode direct mutating tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnforcementMode {
+    #[default]
+    Advisory,
+    Lease,
+}
+
+impl EnforcementMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Advisory => "advisory",
+            Self::Lease => "lease",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "advisory" => Some(Self::Advisory),
+            "lease" => Some(Self::Lease),
+            _ => None,
+        }
+    }
+}
+
 /// Functional role assigned to a CLI harness or HTTP API endpoint for routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -411,6 +437,8 @@ pub struct OrchestratorConfig {
     pub schema_version: u32,
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub enforcement_mode: EnforcementMode,
     #[serde(default = "default_max_parallel_runs")]
     pub max_parallel_runs: usize,
     #[serde(default = "default_timeout_sec")]
@@ -428,6 +456,7 @@ impl Default for OrchestratorConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             enabled: false,
+            enforcement_mode: EnforcementMode::default(),
             max_parallel_runs: DEFAULT_MAX_PARALLEL_RUNS,
             default_timeout_sec: DEFAULT_TIMEOUT_SEC,
             custom_instructions: None,
@@ -462,6 +491,7 @@ impl OrchestratorConfig {
         SanitizedOrchestratorSnapshot {
             schema_version: self.schema_version,
             enabled: self.enabled,
+            enforcement_mode: self.enforcement_mode,
             max_parallel_runs: self.max_parallel_runs,
             default_timeout_sec: self.default_timeout_sec,
             custom_instructions: self.custom_instructions.clone(),
@@ -486,6 +516,8 @@ pub struct SanitizedOrchestratorSnapshot {
     pub custom_instructions: Option<String>,
     pub cli_harnesses: Vec<CliHarnessConfig>,
     pub api_endpoints: Vec<ApiEndpointSnapshot>,
+    #[serde(default)]
+    pub enforcement_mode: EnforcementMode,
     pub state_revision: u64,
 }
 
@@ -716,7 +748,7 @@ mod tests {
 
     use super::{
         default_harnesses_dir, validate_endpoint_url, AgentRole, CliHarnessConfig, CliHarnessKind,
-        HarnessSource, OrchestratorConfig,
+        EnforcementMode, HarnessSource, OrchestratorConfig,
     };
 
     #[test]
@@ -817,5 +849,37 @@ mod tests {
         assert!(validate_endpoint_url("http://127.1:8080/v1").is_err());
         assert!(validate_endpoint_url("http://192.168.1.10:8000/v1").is_err());
         assert!(validate_endpoint_url("http://example.com/v1").is_err());
+    }
+
+    #[test]
+    fn enforcement_mode_defaults_to_advisory_and_deserializes_legacy_config() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "enabled": true,
+            "max_parallel_runs": 4,
+            "default_timeout_sec": 0
+        }"#;
+        let parsed: OrchestratorConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.enforcement_mode, EnforcementMode::Advisory);
+        assert_eq!(
+            parsed.to_sanitized_snapshot(1).enforcement_mode,
+            EnforcementMode::Advisory
+        );
+
+        let lease_json = r#"{
+            "enabled": true,
+            "enforcement_mode": "lease"
+        }"#;
+        let parsed_lease: OrchestratorConfig = serde_json::from_str(lease_json).unwrap();
+        assert_eq!(parsed_lease.enforcement_mode, EnforcementMode::Lease);
+        assert_eq!(
+            EnforcementMode::parse("LEASE"),
+            Some(EnforcementMode::Lease)
+        );
+        assert_eq!(
+            EnforcementMode::parse("advisory"),
+            Some(EnforcementMode::Advisory)
+        );
+        assert_eq!(EnforcementMode::parse("invalid"), None);
     }
 }

@@ -5,13 +5,15 @@
 pub mod config;
 pub mod discovery;
 pub mod harness_docs;
+pub mod leases;
 pub mod manifests;
 pub mod runner_cli;
 pub mod runner_http;
 pub mod runs;
 pub mod worktree;
 
-pub use config::HarnessSource;
+pub use config::{EnforcementMode, HarnessSource};
+pub use leases::{LeaseManager, WriteLease};
 pub use manifests::{CliManifest, ManifestApplyReport};
 pub use runs::AgentState;
 pub use worktree::{WorktreeCleanupReport, WorktreeHandle, WorktreeSummary};
@@ -35,6 +37,7 @@ use crate::orchestrator::config::{
     MAX_PARALLEL_RUNS_CAP, MAX_TIMEOUT_SEC_CAP, MIN_TIMEOUT_SEC,
 };
 use crate::orchestrator::discovery::merge_discovered_harnesses;
+use crate::orchestrator::leases::{MAX_LEASE_TTL_SEC, MIN_LEASE_TTL_SEC};
 use crate::orchestrator::runner_cli::{run_cli, CliRunRequest};
 use crate::orchestrator::runner_http::{
     run_http, HttpExecutionMode, HttpRunRequest, DEFAULT_TOOL_USE_MAX_TURNS, MAX_TOOL_USE_TURNS,
@@ -91,6 +94,7 @@ pub struct OrchestratorRuntime {
     state_revision: AtomicU64,
     refresh_in_flight: AtomicBool,
     run_manager: Arc<RunManager>,
+    leases: LeaseManager,
 }
 
 impl OrchestratorRuntime {
@@ -112,6 +116,7 @@ impl OrchestratorRuntime {
             state_revision: AtomicU64::new(1),
             refresh_in_flight: AtomicBool::new(false),
             run_manager: Arc::new(RunManager::new(max_parallel)),
+            leases: LeaseManager::new(),
         }
     }
 
@@ -156,6 +161,14 @@ impl OrchestratorRuntime {
         self.read_cfg().enabled
     }
 
+    pub fn enforcement_mode(&self) -> EnforcementMode {
+        self.read_cfg().enforcement_mode
+    }
+
+    pub fn leases(&self) -> &LeaseManager {
+        &self.leases
+    }
+
     pub fn state_revision(&self) -> u64 {
         self.state_revision.load(Ordering::Acquire)
     }
@@ -168,6 +181,9 @@ impl OrchestratorRuntime {
     pub fn set_enabled(&self, enabled: bool) -> Result<SanitizedOrchestratorSnapshot, String> {
         let mut cfg = self.write_cfg();
         cfg.enabled = enabled;
+        if !enabled {
+            self.leases.revoke_all();
+        }
         self.persist_and_snapshot(&mut cfg)
     }
 
@@ -176,6 +192,7 @@ impl OrchestratorRuntime {
         max_parallel_runs: Option<usize>,
         default_timeout_sec: Option<u64>,
         custom_instructions: Option<Option<String>>,
+        enforcement_mode: Option<EnforcementMode>,
     ) -> Result<SanitizedOrchestratorSnapshot, String> {
         let mut cfg = self.write_cfg();
         if let Some(p) = max_parallel_runs {
@@ -186,6 +203,12 @@ impl OrchestratorRuntime {
         }
         if let Some(instr) = custom_instructions {
             cfg.custom_instructions = instr.filter(|s| !s.trim().is_empty());
+        }
+        if let Some(mode) = enforcement_mode {
+            if cfg.enforcement_mode == EnforcementMode::Lease && mode == EnforcementMode::Advisory {
+                self.leases.revoke_all();
+            }
+            cfg.enforcement_mode = mode;
         }
         self.persist_and_snapshot(&mut cfg)
     }
@@ -666,6 +689,12 @@ impl OrchestratorRuntime {
                     .to_string(),
             );
         }
+        if cfg.enforcement_mode == EnforcementMode::Lease {
+            lines.push(
+                "ENFORCEMENT MODE: `lease` (Scoped Write-Lease enforcement is ACTIVE). Direct mutating calls (`write_file`, `edit_file`, `batch_edit`, `bash_exec`, `run_job`) without a valid `lease_id` are BLOCKED (`ORCHESTRATOR_LEASE_REQUIRED`). Either delegate via `orchestrator_dispatch`, or mint a scoped lease via `orchestrator_lease` (`label`, `scope_paths`, `allow_shell`, `ttl_sec`) and pass its `lease_id` ONLY to a native-model subagent. Read-only tools remain unblocked."
+                    .to_string(),
+            );
+        }
         if let Some(custom) = cfg.custom_instructions.as_deref().map(str::trim) {
             if !custom.is_empty() {
                 lines.push(format!("Custom orchestrator instructions:\n{custom}"));
@@ -686,6 +715,8 @@ impl OrchestratorRuntime {
         let api_enabled = cfg.api_endpoints.iter().filter(|e| e.enabled).count();
         json!({
             "enabled": cfg.enabled,
+            "enforcement_mode": cfg.enforcement_mode,
+            "active_leases": self.leases.active_count(),
             "state_revision": self.state_revision(),
             "max_parallel_runs": cfg.max_parallel_runs,
             "default_timeout_sec": cfg.default_timeout_sec,
@@ -764,6 +795,8 @@ impl OrchestratorRuntime {
 
         Ok(json!({
             "enabled": snap.enabled,
+            "enforcement_mode": snap.enforcement_mode,
+            "active_leases": self.leases.active_count(),
             "state_revision": snap.state_revision,
             "max_parallel_runs": snap.max_parallel_runs,
             "default_timeout_sec": snap.default_timeout_sec,
@@ -1306,10 +1339,25 @@ impl OrchestratorRuntime {
                     })?),
                 };
                 let custom_instructions = optional_nullable_str(args, "custom_instructions")?;
+                let enforcement_mode = match args.get("enforcement_mode") {
+                    None => None,
+                    Some(Value::String(raw)) => {
+                        Some(EnforcementMode::parse(raw).ok_or_else(|| {
+                            format!("invalid enforcement_mode '{raw}'; expected 'advisory' or 'lease'")
+                        })?)
+                    }
+                    Some(_) => {
+                        return Err(
+                            "enforcement_mode must be a string ('advisory' or 'lease')"
+                                .to_string(),
+                        )
+                    }
+                };
                 serialize_snap(self.update_settings(
                     max_parallel_runs,
                     default_timeout_sec,
                     custom_instructions,
+                    enforcement_mode,
                 )?)
             }
             "scan" => serialize_snap(self.scan_harnesses()?),
@@ -1453,6 +1501,91 @@ impl OrchestratorRuntime {
             }
             other => Err(format!(
                 "unknown orchestrator_config action '{other}'; expected get, set_enabled, update_settings, scan, reload_manifests, update_harness, add_custom_harness, remove_custom_harness, upsert_api_endpoint, remove_api_endpoint, or test_api_endpoint"
+            )),
+        }
+    }
+
+    pub fn handle_lease(&self, policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+        let action = required_str(args, "action")?.to_ascii_lowercase();
+        match action.as_str() {
+            "create" => {
+                if policy.read_only {
+                    return Err(
+                        "server is in read-only mode; orchestrator_lease creation is blocked"
+                            .to_string(),
+                    );
+                }
+                if current_subagent_depth() >= 1 {
+                    return Err(
+                        "nested orchestrator_lease mutation is blocked (RHM_SUBAGENT_DEPTH >= 1)"
+                            .to_string(),
+                    );
+                }
+                if !self.is_enabled() {
+                    return Err("Orchestrator Mode is disabled on this node".to_string());
+                }
+                let label = optional_str(args, "label")?
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "subagent".to_string());
+                let scope_paths = optional_str_vec(args, "scope_paths")?.unwrap_or_default();
+                let allow_shell = optional_bool(args, "allow_shell")?.unwrap_or(false);
+                let ttl_sec = match args.get("ttl_sec") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| {
+                        "ttl_sec must be a non-negative integer".to_string()
+                    })?),
+                };
+                let lease = self
+                    .leases
+                    .create(label, scope_paths, allow_shell, ttl_sec)?;
+                Ok(json!({
+                    "ok": true,
+                    "lease": lease,
+                    "active_leases": self.leases.active_count(),
+                }))
+            }
+            "list" => {
+                let leases = self.leases.list();
+                Ok(json!({
+                    "count": leases.len(),
+                    "leases": leases,
+                }))
+            }
+            "revoke" => {
+                if current_subagent_depth() >= 1 {
+                    return Err(
+                        "nested orchestrator_lease mutation is blocked (RHM_SUBAGENT_DEPTH >= 1)"
+                            .to_string(),
+                    );
+                }
+                let lease_id = required_str(args, "lease_id")?;
+                let revoked = self
+                    .leases
+                    .revoke(&lease_id)
+                    .ok_or_else(|| format!("write lease not found: {lease_id}"))?;
+                Ok(json!({
+                    "ok": true,
+                    "revoked": revoked,
+                    "active_leases": self.leases.active_count(),
+                }))
+            }
+            "revoke_all" => {
+                if current_subagent_depth() >= 1 {
+                    return Err(
+                        "nested orchestrator_lease mutation is blocked (RHM_SUBAGENT_DEPTH >= 1)"
+                            .to_string(),
+                    );
+                }
+                let revoked_count = self.leases.revoke_all();
+                Ok(json!({
+                    "ok": true,
+                    "revoked_count": revoked_count,
+                    "active_leases": 0,
+                }))
+            }
+            other => Err(format!(
+                "unknown orchestrator_lease action '{other}'; expected create, list, revoke, or revoke_all"
             )),
         }
     }
@@ -1868,6 +2001,14 @@ pub fn is_enabled() -> bool {
     global_runtime().is_enabled()
 }
 
+pub fn enforcement_mode() -> EnforcementMode {
+    global_runtime().enforcement_mode()
+}
+
+pub fn leases() -> &'static LeaseManager {
+    global_runtime().leases()
+}
+
 pub fn state_revision() -> u64 {
     global_runtime().state_revision()
 }
@@ -1884,8 +2025,14 @@ pub fn update_settings(
     max_parallel_runs: Option<usize>,
     default_timeout_sec: Option<u64>,
     custom_instructions: Option<Option<String>>,
+    enforcement_mode: Option<EnforcementMode>,
 ) -> Result<SanitizedOrchestratorSnapshot, String> {
-    global_runtime().update_settings(max_parallel_runs, default_timeout_sec, custom_instructions)
+    global_runtime().update_settings(
+        max_parallel_runs,
+        default_timeout_sec,
+        custom_instructions,
+        enforcement_mode,
+    )
 }
 
 pub fn scan_harnesses() -> Result<SanitizedOrchestratorSnapshot, String> {
@@ -2073,6 +2220,11 @@ pub fn orchestrator_config_tool_definition() -> ToolDefinition {
                     "maximum": MAX_TIMEOUT_SEC_CAP
                 },
                 "custom_instructions": { "type": ["string", "null"] },
+                "enforcement_mode": {
+                    "type": "string",
+                    "enum": ["advisory", "lease"],
+                    "description": "Enforcement policy for direct mutating tools while Orchestrator Mode is enabled ('advisory' = warn only, 'lease' = require scoped lease_id)."
+                },
                 "id": { "type": "string" },
                 "name": { "type": "string" },
                 "command": { "type": "string" },
@@ -2187,6 +2339,45 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "orchestrator_lease",
+            description: "Mint, list, or revoke short-lived scoped write leases for native-model subagents when enforcement_mode is 'lease'.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create", "list", "revoke", "revoke_all"]
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Short human-readable label for the subagent or task."
+                    },
+                    "scope_paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Allowed relative or absolute path prefixes (empty = entire workspace)."
+                    },
+                    "allow_shell": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Whether bash_exec/run_job are permitted under this lease (default false)."
+                    },
+                    "ttl_sec": {
+                        "type": "integer",
+                        "minimum": MIN_LEASE_TTL_SEC,
+                        "maximum": MAX_LEASE_TTL_SEC,
+                        "description": "Lease lifetime in seconds (default 600, clamped 30..=3600)."
+                    },
+                    "lease_id": {
+                        "type": "string",
+                        "description": "Lease ID to revoke (required for action='revoke')."
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+        },
     ]
 }
 
@@ -2219,6 +2410,10 @@ pub fn maybe_refresh_stale_models_async() {
 
 pub fn tool_orchestrator_config(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     global_runtime().handle_config(policy, args)
+}
+
+pub fn tool_orchestrator_lease(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    global_runtime().handle_lease(policy, args)
 }
 
 pub fn tool_orchestrator_status(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
@@ -2819,7 +3014,7 @@ mod tests {
         assert!(instr.contains("50_000"));
         assert!(instr.contains("read_only: true"));
 
-        let updated = rt.update_settings(Some(6), None, None).unwrap();
+        let updated = rt.update_settings(Some(6), None, None, None).unwrap();
         assert_eq!(updated.max_parallel_runs, 6);
         let instr_updated = rt.build_initialize_instructions(&policy).unwrap();
         assert!(instr_updated.contains("max_parallel_runs=6"));
@@ -3375,5 +3570,125 @@ command = "second-bin"
         assert_eq!(seen_res["ok"], true);
         assert_eq!(seen_res["updated"], 1);
         assert_eq!(entry.snapshot().agent_state, AgentState::Idle);
+    }
+
+    #[test]
+    fn orchestrator_lease_and_enforcement_mode_lifecycle() {
+        let dir = TempDir::new("lease-rt");
+        let cfg_path = dir.path.join("orchestrator.json");
+        let rt = OrchestratorRuntime::with_config_path(cfg_path.clone());
+        let rw_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+        let ro_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: true,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+
+        // Enable orchestrator mode and switch enforcement_mode to "lease".
+        rt.set_enabled(true).unwrap();
+        let rev_before = rt.state_revision();
+        let updated = rt
+            .handle_config(
+                &rw_policy,
+                &json!({ "action": "update_settings", "enforcement_mode": "lease" }),
+            )
+            .unwrap();
+        assert_eq!(updated["enforcement_mode"], "lease");
+        assert!(rt.state_revision() > rev_before);
+
+        // Persisted config reloads as `lease`.
+        let reloaded = load_config_from(&cfg_path).unwrap();
+        assert_eq!(reloaded.enforcement_mode, EnforcementMode::Lease);
+
+        // Initialize instructions mention enforcement_mode and orchestrator_lease in lease mode.
+        let instr = rt.build_initialize_instructions(&rw_policy).unwrap();
+        assert!(instr.contains("lease"));
+        assert!(instr.contains("orchestrator_lease"));
+
+        // Invalid enforcement_mode is rejected.
+        let bad = rt
+            .handle_config(
+                &rw_policy,
+                &json!({ "action": "update_settings", "enforcement_mode": "strict" }),
+            )
+            .unwrap_err();
+        assert!(bad.contains("advisory"));
+
+        // Create lease (read_only blocked for create).
+        assert!(rt
+            .handle_lease(&ro_policy, &json!({ "action": "create" }))
+            .is_err());
+
+        let created = rt
+            .handle_lease(
+                &rw_policy,
+                &json!({
+                    "action": "create",
+                    "label": "rust-worker",
+                    "scope_paths": ["crates/core"],
+                    "allow_shell": false,
+                    "ttl_sec": 120
+                }),
+            )
+            .unwrap();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["active_leases"], 1);
+        let lease_id = created["lease"]["lease_id"].as_str().unwrap().to_string();
+        assert!(lease_id.starts_with("lease-"));
+
+        // Status includes enforcement_mode and active_leases.
+        let status = rt.handle_status(&rw_policy, &json!({})).unwrap();
+        assert_eq!(status["enforcement_mode"], "lease");
+        assert_eq!(status["active_leases"], 1);
+
+        // List & revoke single lease.
+        let listed = rt
+            .handle_lease(&ro_policy, &json!({ "action": "list" }))
+            .unwrap();
+        assert_eq!(listed["count"], 1);
+
+        let revoked = rt
+            .handle_lease(
+                &rw_policy,
+                &json!({ "action": "revoke", "lease_id": lease_id }),
+            )
+            .unwrap();
+        assert_eq!(revoked["ok"], true);
+        assert_eq!(revoked["active_leases"], 0);
+
+        // Create two more leases and verify transitioning Lease -> Advisory revokes all.
+        rt.handle_lease(&rw_policy, &json!({ "action": "create", "label": "a" }))
+            .unwrap();
+        rt.handle_lease(&rw_policy, &json!({ "action": "create", "label": "b" }))
+            .unwrap();
+        assert_eq!(rt.leases().active_count(), 2);
+
+        rt.handle_config(
+            &rw_policy,
+            &json!({ "action": "update_settings", "enforcement_mode": "advisory" }),
+        )
+        .unwrap();
+        assert_eq!(rt.leases().active_count(), 0);
+
+        // Switch back to Lease, create leases again, and verify disabling orchestrator mode revokes all.
+        rt.handle_config(
+            &rw_policy,
+            &json!({ "action": "update_settings", "enforcement_mode": "lease" }),
+        )
+        .unwrap();
+        rt.handle_lease(&rw_policy, &json!({ "action": "create", "label": "c" }))
+            .unwrap();
+        rt.handle_lease(&rw_policy, &json!({ "action": "create", "label": "d" }))
+            .unwrap();
+        assert_eq!(rt.leases().active_count(), 2);
+
+        rt.set_enabled(false).unwrap();
+        assert_eq!(rt.leases().active_count(), 0);
     }
 }

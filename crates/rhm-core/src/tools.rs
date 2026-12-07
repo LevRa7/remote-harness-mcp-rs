@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
@@ -58,6 +59,10 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "mode": {
                         "type": ["string", "integer"],
                         "description": "Unix permission bits, as an octal string (e.g. \"0644\") or integer."
+                    },
+                    "lease_id": {
+                        "type": "string",
+                        "description": "Optional scoped write lease ID issued via orchestrator_lease (required when enforcement_mode is 'lease')."
                     }
                 },
                 "required": ["path", "content"],
@@ -74,7 +79,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "old_string": { "type": "string" },
                     "new_string": { "type": "string" },
                     "expected_sha256": { "type": "string" },
-                    "replace_all": { "type": "boolean" }
+                    "replace_all": { "type": "boolean" },
+                    "lease_id": {
+                        "type": "string",
+                        "description": "Optional scoped write lease ID issued via orchestrator_lease (required when enforcement_mode is 'lease')."
+                    }
                 },
                 "required": ["path", "old_string", "new_string"],
                 "additionalProperties": false
@@ -130,7 +139,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         }
                     },
                     "stop_on_error": { "type": "boolean" },
-                    "dry_run": { "type": "boolean" }
+                    "dry_run": { "type": "boolean" },
+                    "lease_id": {
+                        "type": "string",
+                        "description": "Optional scoped write lease ID issued via orchestrator_lease (required when enforcement_mode is 'lease')."
+                    }
                 },
                 "required": ["ops"],
                 "additionalProperties": false
@@ -242,7 +255,8 @@ pub fn tool_annotations(name: &str) -> ToolAnnotations {
             idempotent_hint: true,
             open_world_hint: false,
         },
-        "schedule" | "device_control" | "device_capture" | "orchestrator_jobs" => ToolAnnotations {
+        "schedule" | "device_control" | "device_capture" | "orchestrator_jobs"
+        | "orchestrator_lease" => ToolAnnotations {
             read_only_hint: false,
             destructive_hint: false,
             idempotent_hint: false,
@@ -282,6 +296,24 @@ pub fn call_tool_with_policy_lock(
     name: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    call_tool_with_policy_lock_inner(policy_lock, name, args, true)
+}
+
+pub(crate) fn call_tool_for_dispatched_subagent(
+    policy: &NodePolicy,
+    name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let lock = Mutex::new(policy.clone());
+    call_tool_with_policy_lock_inner(&lock, name, args, false)
+}
+
+fn call_tool_with_policy_lock_inner(
+    policy_lock: &Mutex<NodePolicy>,
+    name: &str,
+    args: &Value,
+    enforce_lease: bool,
+) -> Result<Value, String> {
     if name == "node_control" {
         return tool_response(node_tools::node_control(policy_lock, args));
     }
@@ -303,6 +335,9 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    if enforce_lease {
+        enforce_write_lease_gate(&policy, name, args)?;
+    }
     let result = match name {
         "list_dir" => tool_response(fs_tools::list_dir(&policy, args)),
         "read_file" => tool_response(fs_tools::read_file(&policy, args)),
@@ -344,6 +379,7 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
             tool_response(orchestrator::tool_orchestrator_dispatch(&policy, args))
         }
         "orchestrator_jobs" => tool_response(orchestrator::tool_orchestrator_jobs(&policy, args)),
+        "orchestrator_lease" => tool_response(orchestrator::tool_orchestrator_lease(&policy, args)),
         "device_info" => {
             if device_bridge::active_device_bridge().is_some() {
                 tool_response(
@@ -498,6 +534,99 @@ fn is_orchestrator_direct_tool(name: &str) -> bool {
         name,
         "write_file" | "edit_file" | "batch_edit" | "bash_exec" | "run_job"
     )
+}
+
+fn enforce_write_lease_gate(policy: &NodePolicy, name: &str, args: &Value) -> Result<(), String> {
+    if !is_orchestrator_direct_tool(name) {
+        return Ok(());
+    }
+    if !orchestrator::is_enabled()
+        || orchestrator::enforcement_mode() != orchestrator::EnforcementMode::Lease
+    {
+        return Ok(());
+    }
+
+    let lease_id = args
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "ORCHESTRATOR_LEASE_REQUIRED: Orchestrator Mode is in 'lease' enforcement mode; \
+                 direct '{name}' calls require a valid 'lease_id'. Either delegate the task \
+                 via `orchestrator_dispatch`, or mint a scoped lease via `orchestrator_lease` \
+                 for a native-model subagent."
+            )
+        })?;
+
+    let (target_paths, is_shell) = extract_lease_targets(policy, name, args)?;
+    orchestrator::leases()
+        .validate(lease_id, &target_paths, is_shell, &policy.workspace)
+        .map(|_| ())
+        .map_err(|err| {
+            format!(
+                "ORCHESTRATOR_LEASE_REQUIRED: {err}. Either delegate via `orchestrator_dispatch` \
+                 or mint a valid scoped lease via `orchestrator_lease` for a native-model subagent."
+            )
+        })
+}
+
+fn extract_lease_targets(
+    policy: &NodePolicy,
+    name: &str,
+    args: &Value,
+) -> Result<(Vec<PathBuf>, bool), String> {
+    match name {
+        "write_file" | "edit_file" => {
+            let paths = args
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|raw| vec![policy.resolve_path(raw)])
+                .unwrap_or_default();
+            Ok((paths, false))
+        }
+        "batch_edit" => {
+            let Some(ops) = args.get("ops").and_then(Value::as_array) else {
+                return Ok((Vec::new(), false));
+            };
+            if ops.is_empty() {
+                return Ok((Vec::new(), false));
+            }
+            let mut paths = Vec::with_capacity(ops.len());
+            for item in ops {
+                let raw = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        "ORCHESTRATOR_LEASE_REQUIRED: every batch_edit op requires a non-empty 'path' \
+                         for lease scope validation. Either delegate via `orchestrator_dispatch`, \
+                         or mint a valid scoped lease via `orchestrator_lease` for a native-model subagent."
+                            .to_string()
+                    })?;
+                paths.push(policy.resolve_path(raw));
+            }
+            Ok((paths, false))
+        }
+        "bash_exec" | "run_job" => {
+            let cwd =
+                match args.get("cwd") {
+                    None | Some(Value::Null) => policy.workspace.clone(),
+                    Some(Value::String(raw)) if !raw.trim().is_empty() => {
+                        policy.resolve_path(raw.trim())
+                    }
+                    Some(Value::String(_)) => policy.workspace.clone(),
+                    Some(_) => return Err(
+                        "ORCHESTRATOR_LEASE_REQUIRED: cwd must be a string for lease validation"
+                            .to_string(),
+                    ),
+                };
+            Ok((vec![cwd], true))
+        }
+        _ => Ok((Vec::new(), false)),
+    }
 }
 
 fn orchestrator_tool_description(
@@ -1037,5 +1166,372 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, "unknown tool: bash_exec");
+    }
+
+    struct OrchestratorLeaseTestGuard {
+        _state_lock: std::sync::MutexGuard<'static, ()>,
+        prev_enabled: bool,
+        prev_mode: orchestrator::EnforcementMode,
+    }
+
+    impl OrchestratorLeaseTestGuard {
+        fn acquire() -> Self {
+            let state_lock = node_tools::test_state_guard();
+            let prev_enabled = orchestrator::is_enabled();
+            let prev_mode = orchestrator::enforcement_mode();
+            orchestrator::leases().revoke_all();
+            Self {
+                _state_lock: state_lock,
+                prev_enabled,
+                prev_mode,
+            }
+        }
+    }
+
+    impl Drop for OrchestratorLeaseTestGuard {
+        fn drop(&mut self) {
+            orchestrator::leases().revoke_all();
+            let _ = orchestrator::update_settings(None, None, None, Some(self.prev_mode));
+            let _ = orchestrator::set_enabled(self.prev_enabled);
+        }
+    }
+
+    #[test]
+    fn lease_schemas_expose_optional_lease_id_and_orchestrator_lease_tool() {
+        let _guard = OrchestratorLeaseTestGuard::acquire();
+        orchestrator::set_enabled(true).unwrap();
+
+        let tools = list_tools();
+        let lease_tool = tools
+            .iter()
+            .find(|t| t.name == "orchestrator_lease")
+            .expect("orchestrator_lease should be listed when orchestrator is enabled");
+        assert_eq!(lease_tool.input_schema["required"], json!(["action"]));
+        assert_eq!(
+            lease_tool.input_schema["properties"]["action"]["enum"],
+            json!(["create", "list", "revoke", "revoke_all"])
+        );
+
+        for name in [
+            "write_file",
+            "edit_file",
+            "batch_edit",
+            "bash_exec",
+            "run_job",
+        ] {
+            let def = tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            assert_eq!(
+                def.input_schema["properties"]["lease_id"]["type"],
+                json!("string"),
+                "{name} schema should expose optional string lease_id"
+            );
+            let required = def.input_schema["required"].as_array().unwrap();
+            assert!(!required.contains(&json!("lease_id")));
+        }
+
+        let ann = tool_annotations("orchestrator_lease");
+        assert!(!ann.read_only_hint);
+        assert!(!ann.destructive_hint);
+    }
+
+    #[test]
+    fn advisory_mode_allows_direct_mutating_tools_without_lease() {
+        let _guard = OrchestratorLeaseTestGuard::acquire();
+        let dir = TestDir::new();
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            ..NodePolicy::default()
+        };
+
+        orchestrator::set_enabled(true).unwrap();
+        orchestrator::update_settings(
+            None,
+            None,
+            None,
+            Some(orchestrator::EnforcementMode::Advisory),
+        )
+        .unwrap();
+
+        let written = call_tool(
+            &policy,
+            "write_file",
+            &json!({ "path": "advisory.txt", "content": "ok" }),
+        )
+        .unwrap();
+        assert_eq!(written["ok"], true);
+        assert_eq!(
+            fs::read_to_string(dir.path.join("advisory.txt")).unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn lease_mode_blocks_mutating_tools_without_lease_and_allows_reads() {
+        let _guard = OrchestratorLeaseTestGuard::acquire();
+        let dir = TestDir::new();
+        fs::create_dir_all(dir.path.join("allowed")).unwrap();
+        fs::write(dir.path.join("allowed/note.txt"), "hello world").unwrap();
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            ..NodePolicy::default()
+        };
+
+        orchestrator::set_enabled(true).unwrap();
+        orchestrator::update_settings(None, None, None, Some(orchestrator::EnforcementMode::Lease))
+            .unwrap();
+
+        for (tool, args) in [
+            (
+                "write_file",
+                json!({ "path": "allowed/new.txt", "content": "hi" }),
+            ),
+            (
+                "edit_file",
+                json!({ "path": "allowed/note.txt", "old_string": "hello", "new_string": "bye" }),
+            ),
+            (
+                "batch_edit",
+                json!({ "ops": [{ "op": "write", "path": "allowed/b.txt", "content": "x" }] }),
+            ),
+            ("bash_exec", json!({ "command": "echo hi" })),
+            ("run_job", json!({ "command": "echo hi" })),
+        ] {
+            let err = call_tool(&policy, tool, &args).unwrap_err();
+            assert!(
+                err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"),
+                "{tool} expected ORCHESTRATOR_LEASE_REQUIRED, got: {err}"
+            );
+            assert!(err.contains("orchestrator_dispatch"));
+            assert!(err.contains("orchestrator_lease"));
+        }
+
+        // Neither write_file nor edit_file touched disk.
+        assert!(!dir.path.join("allowed/new.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dir.path.join("allowed/note.txt")).unwrap(),
+            "hello world"
+        );
+
+        // Read-only tools remain unblocked in lease mode.
+        let read = call_tool(&policy, "read_file", &json!({ "path": "allowed/note.txt" })).unwrap();
+        assert!(read["content"].as_str().unwrap().contains("hello world"));
+        assert!(call_tool(&policy, "list_dir", &json!({})).unwrap()["entries"].is_array());
+        assert!(call_tool(&policy, "glob_find", &json!({ "pattern": "**/*.txt" })).is_ok());
+        assert!(call_tool(
+            &policy,
+            "batch_read",
+            &json!({ "ops": [{ "tool": "read_file", "args": { "path": "allowed/note.txt" } }] })
+        )
+        .is_ok());
+        assert!(call_tool(&policy, "system_info", &json!({})).is_ok());
+    }
+
+    #[test]
+    fn lease_mode_enforces_scope_paths_batch_atomicity_shell_and_revocation() {
+        let _guard = OrchestratorLeaseTestGuard::acquire();
+        let dir = TestDir::new();
+        fs::create_dir_all(dir.path.join("allowed")).unwrap();
+        fs::create_dir_all(dir.path.join("outside")).unwrap();
+        fs::write(dir.path.join("allowed/a.txt"), "alpha").unwrap();
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            ..NodePolicy::default()
+        };
+
+        orchestrator::set_enabled(true).unwrap();
+        orchestrator::update_settings(None, None, None, Some(orchestrator::EnforcementMode::Lease))
+            .unwrap();
+
+        // Mint a scoped lease without shell permission.
+        let created = call_tool(
+            &policy,
+            "orchestrator_lease",
+            &json!({
+                "action": "create",
+                "label": "native-subagent",
+                "scope_paths": ["allowed"],
+                "allow_shell": false,
+                "ttl_sec": 120
+            }),
+        )
+        .unwrap();
+        let lease_id = created["lease"]["lease_id"].as_str().unwrap().to_string();
+
+        // In-scope write & edit succeed.
+        let w = call_tool(
+            &policy,
+            "write_file",
+            &json!({ "path": "allowed/created.txt", "content": "v1", "lease_id": lease_id }),
+        )
+        .unwrap();
+        assert_eq!(w["ok"], true);
+        let e = call_tool(
+            &policy,
+            "edit_file",
+            &json!({
+                "path": "allowed/a.txt",
+                "old_string": "alpha",
+                "new_string": "beta",
+                "lease_id": lease_id
+            }),
+        )
+        .unwrap();
+        assert_eq!(e["ok"], true);
+
+        // Out-of-scope and traversal writes fail with ORCHESTRATOR_LEASE_REQUIRED.
+        for bad_path in ["outside/x.txt", "allowed/../outside/x.txt", "../escape.txt"] {
+            let err = call_tool(
+                &policy,
+                "write_file",
+                &json!({ "path": bad_path, "content": "nope", "lease_id": lease_id }),
+            )
+            .unwrap_err();
+            assert!(err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"), "{err}");
+        }
+        assert!(!dir.path.join("outside/x.txt").exists());
+
+        // batch_edit validates ALL ops before executing ANY op.
+        let batch_err = call_tool(
+            &policy,
+            "batch_edit",
+            &json!({
+                "lease_id": lease_id,
+                "ops": [
+                    { "op": "write", "path": "allowed/should_not_exist.txt", "content": "bad" },
+                    { "op": "write", "path": "allowed/../outside/bad.txt", "content": "bad" }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(batch_err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"));
+        assert!(!dir.path.join("allowed/should_not_exist.txt").exists());
+
+        // Shell is blocked under allow_shell=false lease.
+        let shell_err = call_tool(
+            &policy,
+            "bash_exec",
+            &json!({ "command": "echo hi", "cwd": "allowed", "lease_id": lease_id }),
+        )
+        .unwrap_err();
+        assert!(shell_err.contains("allow_shell=false"));
+
+        // Shell-enabled lease scoped to `allowed` allows `cwd="allowed"`, rejects workspace root cwd.
+        let shell_created = call_tool(
+            &policy,
+            "orchestrator_lease",
+            &json!({
+                "action": "create",
+                "label": "shell-subagent",
+                "scope_paths": ["allowed"],
+                "allow_shell": true
+            }),
+        )
+        .unwrap();
+        let shell_lease_id = shell_created["lease"]["lease_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let root_cwd_err = call_tool(
+            &policy,
+            "bash_exec",
+            &json!({ "command": "echo hi", "lease_id": shell_lease_id }),
+        )
+        .unwrap_err();
+        assert!(root_cwd_err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"));
+
+        let ok_shell = call_tool(
+            &policy,
+            "bash_exec",
+            &json!({ "command": "echo ok", "cwd": "allowed", "lease_id": shell_lease_id }),
+        )
+        .unwrap();
+        assert_eq!(ok_shell["exit_code"], 0);
+
+        // Revoking the lease immediately blocks further use.
+        call_tool(
+            &policy,
+            "orchestrator_lease",
+            &json!({ "action": "revoke", "lease_id": lease_id }),
+        )
+        .unwrap();
+        let revoked_err = call_tool(
+            &policy,
+            "write_file",
+            &json!({ "path": "allowed/created.txt", "content": "v2", "lease_id": lease_id }),
+        )
+        .unwrap_err();
+        assert!(revoked_err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"));
+
+        // Disabling orchestrator mode revokes remaining active leases and lifts the gate.
+        assert_eq!(orchestrator::leases().active_count(), 1);
+        orchestrator::set_enabled(false).unwrap();
+        assert_eq!(orchestrator::leases().active_count(), 0);
+        let after_disable = call_tool(
+            &policy,
+            "write_file",
+            &json!({ "path": "outside/unblocked.txt", "content": "ok" }),
+        )
+        .unwrap();
+        assert_eq!(after_disable["ok"], true);
+    }
+
+    #[test]
+    fn lease_mode_rejects_leading_whitespace_path_bypass() {
+        let _guard = OrchestratorLeaseTestGuard::acquire();
+        let dir = TestDir::new();
+        fs::create_dir_all(dir.path.join("allowed")).unwrap();
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            ..NodePolicy::default()
+        };
+
+        orchestrator::set_enabled(true).unwrap();
+        orchestrator::update_settings(None, None, None, Some(orchestrator::EnforcementMode::Lease))
+            .unwrap();
+
+        let created = call_tool(
+            &policy,
+            "orchestrator_lease",
+            &json!({
+                "action": "create",
+                "label": "whitespace-test",
+                "scope_paths": ["allowed"],
+                "allow_shell": false
+            }),
+        )
+        .unwrap();
+        let lease_id = created["lease"]["lease_id"].as_str().unwrap().to_string();
+
+        let write_err = call_tool(
+            &policy,
+            "write_file",
+            &json!({ "path": " allowed/escape.txt", "content": "nope", "lease_id": lease_id }),
+        )
+        .unwrap_err();
+        assert!(
+            write_err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"),
+            "{write_err}"
+        );
+
+        let batch_err = call_tool(
+            &policy,
+            "batch_edit",
+            &json!({
+                "lease_id": lease_id,
+                "ops": [
+                    { "op": "write", "path": " allowed/escape.txt", "content": "nope" }
+                ]
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            batch_err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"),
+            "{batch_err}"
+        );
+        assert!(!dir.path.join(" allowed/escape.txt").exists());
     }
 }

@@ -1,6 +1,6 @@
 //! JSON IPC commands sent from the WebView2 frontend to the Rust host.
 
-use rhm_core::orchestrator::config::AgentRole;
+use rhm_core::orchestrator::config::{AgentRole, EnforcementMode};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{IsolationMode, TunnelMode};
@@ -62,6 +62,9 @@ pub enum UiCommand {
     },
     SetOrchestratorMaxParallelRuns {
         max_parallel_runs: usize,
+    },
+    SetOrchestratorEnforcementMode {
+        enforcement_mode: EnforcementMode,
     },
     ScanHarnesses,
     UpdateHarness {
@@ -265,6 +268,15 @@ mod tests {
                 .unwrap(),
             UiCommand::SetOrchestratorMaxParallelRuns {
                 max_parallel_runs: 6
+            }
+        );
+        assert_eq!(
+            parse_command(
+                r#"{"cmd":"set_orchestrator_enforcement_mode","enforcement_mode":"lease"}"#
+            )
+            .unwrap(),
+            UiCommand::SetOrchestratorEnforcementMode {
+                enforcement_mode: EnforcementMode::Lease
             }
         );
         assert_eq!(
