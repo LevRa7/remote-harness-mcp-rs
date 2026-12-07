@@ -1,0 +1,16 @@
+{
+  "name": "remote-harness-mcp-rs",
+  "owner": {
+    "name": "LevRa7"
+  },
+  "metadata": {
+    "description": "Claude plugin for Remote Harness MCP (Rust) nodes."
+  },
+  "plugins": [
+    {
+      "name": "remote-harness-mcp-rs",
+      "source": "./claude-plugin",
+      "description": "Orchestration and operating rules for driving a Remote Harness MCP (Rust) node from Claude."
+    }
+  ]
+}

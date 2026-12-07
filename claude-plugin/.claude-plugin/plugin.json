@@ -1,0 +1,17 @@
+{
+  "name": "remote-harness-mcp-rs",
+  "description": "Orchestration and operating rules for driving a Remote Harness MCP (Rust) node from Claude. This plugin ships no binary of its own: the Rust node itself is connected separately as an MCP connector (with its own URL and bearer token), and all tools described here are served by that node.",
+  "author": {
+    "name": "LevRa7"
+  },
+  "homepage": "https://github.com/LevRa7/remote-harness-mcp-rs",
+  "repository": "https://github.com/LevRa7/remote-harness-mcp-rs",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "remote",
+    "automation",
+    "orchestration",
+    "rust"
+  ]
+}
