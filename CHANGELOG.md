@@ -4,6 +4,16 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-07 — Isolated Worktrees, Harness Manifests, Agent State & Hosted Claude Plugin
+- **Isolated Git Worktree Engine (`crates/rhm-core/src/orchestrator/worktree.rs`)**: added per-agent worktrees with Windows long-path support, orphan pruning, and a non-Windows warning cleanup.
+- **Declarative Harness Manifests & Config Provenance (`crates/rhm-core/src/orchestrator/manifests.rs`, `config.rs`)**: added TOML harness manifests and provenance tracking for resolved configuration.
+- **Agent State & Async Wait (`crates/rhm-core/src/orchestrator/mod.rs`, `runs.rs`, `crates/rhm-core/src/tools.rs`)**: added blocked-state classification, worktree dispatch, and async `wait_ms`.
+- **Desktop & Web Orchestrator Controls (`crates/rhm-core/ui/orchestrator.html`, `crates/rhm-desktop/src/ui/index.html`, `crates/rhm-node/src/landing.rs`)**: added `agent_state` badges, worktree diff/cleanup controls, and manifest reload.
+- **DSH Headless Provider & Streaming (`crates/rhm-core/src/orchestrator/runner_cli.rs`, `crates/rhm-desktop/src/desktop_app.rs`)**: inherited provider env and credential references, streamed `dsh --json` without a sandbox, and added a single-instance desktop lock.
+- **macOS & Updater Fixes (`crates/rhm-core/src/updater.rs`, `install.sh`, `crates/rhm-desktop/src/desktop_app.rs`)**: fixed double launch on login and added an hourly online update check.
+- **Hosted Claude Plugin (`claude-plugin/`, `.claude-plugin/marketplace.json`)**: added the hosted plugin manifest, Rust orchestrator skill, and layout tests.
+- **Security Documentation (`SECURITY.md`)**: documented the security policy, clarified the legacy npm advisory, and removed the README advisory banner.
+
 ## [0.3.4] — 2026-12-04 — Detailed Live Subagent Actions & Auto-Scroll to Latest Entry
 - **Detailed Subagent Stream Formatting (`crates/rhm-desktop/src/ui/index.html`, `crates/rhm-node/src/landing.rs`, `crates/rhm-core/ui/shared.css`)**: parses structured tool args, results, status markers (`▸` / `✓` / `✕`), thoughts, and assistant text across both Desktop and Web monitors.
 - **Auto-Scroll to Latest Entry**: keeps `.run-output` scrolled to the bottom (`scrollTop = scrollHeight`) as new output arrives or during active runs instead of resetting to the top.
