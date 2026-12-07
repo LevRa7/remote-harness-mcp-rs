@@ -536,6 +536,12 @@ fn is_orchestrator_direct_tool(name: &str) -> bool {
     )
 }
 
+const ORCHESTRATOR_LEASE_GUIDANCE: &str = "This is an intentional Orchestrator Mode policy block, NOT a tool malfunction. \
+    Do NOT try to bypass it with `bash_exec`, `run_job`, `write_file`, `edit_file`, or `batch_edit` \
+    (all direct file and shell mutations are blocked without a valid `lease_id`). \
+    Either delegate the task via `orchestrator_dispatch`, or mint a scoped lease via `orchestrator_lease` \
+    and pass its `lease_id` to a native-model subagent.";
+
 fn enforce_write_lease_gate(policy: &NodePolicy, name: &str, args: &Value) -> Result<(), String> {
     if !is_orchestrator_direct_tool(name) {
         return Ok(());
@@ -554,9 +560,7 @@ fn enforce_write_lease_gate(policy: &NodePolicy, name: &str, args: &Value) -> Re
         .ok_or_else(|| {
             format!(
                 "ORCHESTRATOR_LEASE_REQUIRED: Orchestrator Mode is in 'lease' enforcement mode; \
-                 direct '{name}' calls require a valid 'lease_id'. Either delegate the task \
-                 via `orchestrator_dispatch`, or mint a scoped lease via `orchestrator_lease` \
-                 for a native-model subagent."
+                 direct '{name}' calls require a valid 'lease_id'. {ORCHESTRATOR_LEASE_GUIDANCE}"
             )
         })?;
 
@@ -564,12 +568,7 @@ fn enforce_write_lease_gate(policy: &NodePolicy, name: &str, args: &Value) -> Re
     orchestrator::leases()
         .validate(lease_id, &target_paths, is_shell, &policy.workspace)
         .map(|_| ())
-        .map_err(|err| {
-            format!(
-                "ORCHESTRATOR_LEASE_REQUIRED: {err}. Either delegate via `orchestrator_dispatch` \
-                 or mint a valid scoped lease via `orchestrator_lease` for a native-model subagent."
-            )
-        })
+        .map_err(|err| format!("ORCHESTRATOR_LEASE_REQUIRED: {err}. {ORCHESTRATOR_LEASE_GUIDANCE}"))
 }
 
 fn extract_lease_targets(
@@ -1306,6 +1305,8 @@ mod tests {
             );
             assert!(err.contains("orchestrator_dispatch"));
             assert!(err.contains("orchestrator_lease"));
+            assert!(err.contains("NOT a tool malfunction"));
+            assert!(err.contains("Do NOT try to bypass"));
         }
 
         // Neither write_file nor edit_file touched disk.
@@ -1390,6 +1391,8 @@ mod tests {
             )
             .unwrap_err();
             assert!(err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"), "{err}");
+            assert!(err.contains("NOT a tool malfunction"));
+            assert!(err.contains("Do NOT try to bypass"));
         }
         assert!(!dir.path.join("outside/x.txt").exists());
 
