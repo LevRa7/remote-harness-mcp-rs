@@ -385,9 +385,12 @@ pub fn build_cli_invocation(
                 args.push(patch_path.to_string_lossy().into_owned());
                 temp_files.push(patch_path);
             }
-            args.push("--json".to_string());
             args.push("--permission-mode".to_string());
-            args.push("danger-full-access".to_string());
+            args.push(if read_only {
+                "read-only".to_string()
+            } else {
+                "danger-full-access".to_string()
+            });
             args.push("--approval-policy".to_string());
             args.push("never".to_string());
             args.push("-".to_string());
@@ -1749,6 +1752,33 @@ mod tests {
         assert_eq!(
             inv_native.args.first().map(String::as_str),
             Some("--profile")
+        );
+        // Verify read_only=true enforces `--permission-mode read-only` and no duplicate `--json`.
+        let perm_idx = inv_native
+            .args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .expect("dsh must pass --permission-mode");
+        assert_eq!(
+            inv_native.args.get(perm_idx + 1).map(String::as_str),
+            Some("read-only")
+        );
+        assert_eq!(
+            inv_native.args.iter().filter(|a| a.as_str() == "--json").count(),
+            1,
+            "dsh must not pass duplicate --json flags"
+        );
+
+        let inv_rw = build_cli_invocation(&h_native, "hi", None, Path::new("."), false)
+            .expect("native dsh rw should build");
+        let rw_perm_idx = inv_rw
+            .args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .expect("dsh rw must pass --permission-mode");
+        assert_eq!(
+            inv_rw.args.get(rw_perm_idx + 1).map(String::as_str),
+            Some("danger-full-access")
         );
     }
 

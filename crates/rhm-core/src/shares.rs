@@ -5,19 +5,19 @@
 //! in the public URL is the credential, so it carries 64 bits of randomness and
 //! every request is re-checked against the canonical share root.
 
-use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -51,7 +51,6 @@ const BUILTIN_GDRIVE_CLIENT_SECRET: Option<&str> = option_env!("RHM_GDRIVE_CLIEN
 
 pub static SHARE_REGISTRY: OnceLock<Mutex<ShareRegistry>> = OnceLock::new();
 static PUBLIC_BASE_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static RANDOM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn public_base_slot() -> &'static Mutex<Option<String>> {
     PUBLIC_BASE_URL.get_or_init(|| Mutex::new(None))
@@ -1237,14 +1236,12 @@ fn random_hex(bytes: usize) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes * 2);
     while output.len() < bytes * 2 {
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u64(RANDOM_COUNTER.fetch_add(1, Ordering::Relaxed));
-        hasher.write_u32(std::process::id());
-        if let Ok(duration) = SystemTime::now().duration_since(UNIX_EPOCH) {
-            hasher.write_u128(duration.as_nanos());
-        }
-        let value = hasher.finish();
-        for byte in value.to_le_bytes() {
+        // Derive uniform CSPRNG bytes from OS-backed UUID v4 entropy via SHA-256.
+        let mut raw = [0u8; 32];
+        raw[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        raw[16..32].copy_from_slice(Uuid::new_v4().as_bytes());
+        let digest = Sha256::digest(raw);
+        for byte in digest {
             if output.len() >= bytes * 2 {
                 break;
             }

@@ -38,6 +38,9 @@ const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Hard ceiling for a background job. A wedged command must not keep a process
 /// (and its children) alive for the lifetime of the node.
 const MAX_JOB_RUNTIME: Duration = Duration::from_secs(60 * 60);
+/// Maximum time the reaper waits after killing a timed-out process before
+/// giving up and exiting so unkillable (e.g. D-state) processes don't leak threads.
+const REAPER_KILL_GRACE: Duration = Duration::from_secs(10);
 const READ_ONLY_ERROR: &str = "server is in read-only mode";
 const SHELL_DISABLED_ERROR: &str = "shell access is disabled on this node";
 
@@ -449,13 +452,18 @@ pub fn job_kill(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
 
     {
         let mut child = lock_or_recover(&job.child);
-        let already_exited = matches!(child.try_wait(), Ok(Some(_)));
-        if !already_exited {
-            kill_process_tree(job.pid, &mut child);
+        match child.try_wait() {
+            Ok(Some(exit_status)) => {
+                // Process already exited naturally before kill was invoked.
+                job.mark_finished(exit_status.code());
+            }
+            _ => {
+                kill_process_tree(job.pid, &mut child);
+                // Mark the job while the child lock is still held so the reaper cannot
+                // observe the exit first and report it as `done`.
+                job.mark_killed();
+            }
         }
-        // Mark the job while the child lock is still held so the reaper cannot
-        // observe the exit first and report it as `done`.
-        job.mark_killed();
     }
     let status = job.snapshot().status;
     Ok(json!({
@@ -629,7 +637,7 @@ impl Job {
 }
 
 fn reap(job: Arc<Job>) {
-    let mut timed_out = false;
+    let mut killed_at: Option<Instant> = None;
     loop {
         let polled = {
             let mut child = lock_or_recover(&job.child);
@@ -642,8 +650,14 @@ fn reap(job: Arc<Job>) {
                 return;
             }
             Ok(None) => {
-                if !timed_out && job.started.elapsed() >= MAX_JOB_RUNTIME {
-                    timed_out = true;
+                if let Some(ts) = killed_at {
+                    if ts.elapsed() >= REAPER_KILL_GRACE {
+                        job.wait_for_readers(READER_GRACE);
+                        job.mark_killed();
+                        return;
+                    }
+                } else if job.started.elapsed() >= MAX_JOB_RUNTIME {
+                    killed_at = Some(Instant::now());
                     let mut child = lock_or_recover(&job.child);
                     kill_process_tree(job.pid, &mut child);
                     drop(child);

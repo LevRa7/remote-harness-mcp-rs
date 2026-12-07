@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
+use axum::http::{header, Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -425,6 +425,8 @@ pub async fn start_node(
     let mut state =
         AppState::with_password_store(policy, effective_token.clone(), no_auth, password_store);
     state.on_event = on_event.clone();
+    state.trust_cf_headers = cloudflare;
+    state.trust_tailscale_headers = funnel;
     let auth_mode = if state.no_auth {
         "no-auth"
     } else if state.token.is_some() {
@@ -551,8 +553,9 @@ pub async fn start_node(
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let task_events = on_event;
     let join_handle = tokio::spawn(async move {
-        let serve_result = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
+        let serve_result =
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
             })
             .await;
@@ -684,6 +687,8 @@ struct AppState {
     password_store: Arc<PasswordStore>,
     web_sessions: Arc<WebSessionStore>,
     auth_rate_limiter: Arc<AuthRateLimiter>,
+    trust_cf_headers: bool,
+    trust_tailscale_headers: bool,
     recent_logs: Arc<Mutex<VecDeque<Value>>>,
 }
 
@@ -722,6 +727,8 @@ impl AppState {
             password_store,
             web_sessions: Arc::new(WebSessionStore::new()),
             auth_rate_limiter: Arc::new(AuthRateLimiter::new()),
+            trust_cf_headers: false,
+            trust_tailscale_headers: false,
             recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOGS))),
         }
     }
@@ -1147,11 +1154,29 @@ fn clear_session_cookie_header() -> HeaderValue {
     HeaderValue::from_static("rhm_web_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
 }
 
-fn client_rate_limit_key(headers: &HeaderMap) -> String {
-    first_header_token(headers, "cf-connecting-ip")
-        .or_else(|| first_header_token(headers, "x-forwarded-for"))
-        .or_else(|| first_header_token(headers, "tailscale-user-login"))
-        .unwrap_or_else(|| "direct".to_string())
+fn peer_addr_from_extensions(extensions: &Extensions) -> Option<SocketAddr> {
+    extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0)
+}
+
+fn client_rate_limit_key(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> String {
+    if state.trust_cf_headers {
+        if let Some(ip) = first_header_token(headers, "cf-connecting-ip") {
+            return ip;
+        }
+    }
+    if state.trust_tailscale_headers {
+        if let Some(user) = first_header_token(headers, "tailscale-user-login") {
+            return user;
+        }
+    }
+    if let Some(addr) = peer_addr {
+        return addr.ip().to_string();
+    }
+    "direct".to_string()
 }
 
 fn unauthorized_bearer_response() -> Response {
@@ -1202,10 +1227,11 @@ fn two_factor_required_response(message: Option<&str>) -> Response {
 }
 
 #[allow(clippy::result_large_err)]
-fn verify_token_and_optional_2fa(
+async fn verify_token_and_optional_2fa(
     state: &AppState,
     headers: &HeaderMap,
     query: Option<&str>,
+    peer_addr: Option<SocketAddr>,
     enforce_2fa: bool,
 ) -> Result<(), Response> {
     if !enforce_2fa {
@@ -1267,7 +1293,7 @@ fn verify_token_and_optional_2fa(
         return Err(unauthorized_bearer_response());
     }
 
-    let rl_key = client_rate_limit_key(headers);
+    let rl_key = client_rate_limit_key(state, headers, peer_addr);
     if let Err(retry_after) = state.auth_rate_limiter.check(&rl_key) {
         return Err(rate_limited_response(retry_after, true));
     }
@@ -1277,7 +1303,11 @@ fn verify_token_and_optional_2fa(
         return Err(two_factor_required_response(None));
     };
 
-    if state.password_store.verify(&password) {
+    let password_store = Arc::clone(&state.password_store);
+    let verified = tokio::task::spawn_blocking(move || password_store.verify(&password))
+        .await
+        .unwrap_or(false);
+    if verified {
         state.auth_rate_limiter.record_success(&rl_key);
         Ok(())
     } else if let Err(retry_after) = state.auth_rate_limiter.record_failure(&rl_key) {
@@ -1296,14 +1326,18 @@ async fn auth_middleware(State(state): State<AppState>, request: Request, next: 
         return next.run(request).await;
     }
 
+    let peer_addr = peer_addr_from_extensions(request.extensions());
     let enforce_2fa =
         state.password_store.is_enabled() && matches!(path, "/mcp" | "/sse" | "/messages");
     match verify_token_and_optional_2fa(
         &state,
         request.headers(),
         request.uri().query(),
+        peer_addr,
         enforce_2fa,
-    ) {
+    )
+    .await
+    {
         Ok(()) => next.run(request).await,
         Err(response) => response,
     }
@@ -3007,7 +3041,7 @@ async fn handle_local_orchestrator_control(
     }
 }
 
-fn handle_two_factor_control(state: &AppState, args: &Value) -> Result<Value, String> {
+async fn handle_two_factor_control(state: &AppState, args: &Value) -> Result<Value, String> {
     let op = args
         .get("op")
         .and_then(Value::as_str)
@@ -3023,8 +3057,12 @@ fn handle_two_factor_control(state: &AppState, args: &Value) -> Result<Value, St
             let password = args
                 .get("password")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "missing string 'password' field".to_string())?;
-            state.password_store.set_password(password)?;
+                .ok_or_else(|| "missing string 'password' field".to_string())?
+                .to_string();
+            let store = Arc::clone(&state.password_store);
+            tokio::task::spawn_blocking(move || store.set_password(&password))
+                .await
+                .map_err(|err| format!("password update task failed: {err}"))??;
             state.web_sessions.clear_all();
             Ok(json!({
                 "enabled": true,
@@ -3032,7 +3070,10 @@ fn handle_two_factor_control(state: &AppState, args: &Value) -> Result<Value, St
             }))
         }
         "clear" => {
-            state.password_store.clear_password()?;
+            let store = Arc::clone(&state.password_store);
+            tokio::task::spawn_blocking(move || store.clear_password())
+                .await
+                .map_err(|err| format!("password clear task failed: {err}"))??;
             state.web_sessions.clear_all();
             Ok(json!({
                 "enabled": false,
@@ -3055,7 +3096,7 @@ async fn dispatch_control_action(state: &AppState, mut args: Value) -> Response 
             )
                 .into_response(),
         },
-        Some("two_factor") => match handle_two_factor_control(state, &args) {
+        Some("two_factor") => match handle_two_factor_control(state, &args).await {
             Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
             Err(err) => (
                 StatusCode::BAD_REQUEST,
@@ -3158,25 +3199,34 @@ async fn local_control(
 }
 
 #[allow(clippy::result_large_err)]
-fn authenticate_web_request(
+async fn authenticate_web_request(
     state: &AppState,
     headers: &HeaderMap,
     query: Option<&str>,
+    peer_addr: Option<SocketAddr>,
 ) -> Result<(), Response> {
     if extract_cookie(headers, WEB_SESSION_COOKIE_NAME)
         .is_some_and(|sid| state.web_sessions.validate(&sid))
     {
         return Ok(());
     }
-    verify_token_and_optional_2fa(state, headers, query, state.password_store.is_enabled())
+    verify_token_and_optional_2fa(
+        state,
+        headers,
+        query,
+        peer_addr,
+        state.password_store.is_enabled(),
+    )
+    .await
 }
 
 async fn web_login(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: Extensions,
     Json(payload): Json<Value>,
 ) -> Response {
-    let rl_key = client_rate_limit_key(&headers);
+    let rl_key = client_rate_limit_key(&state, &headers, peer_addr_from_extensions(&extensions));
     let two_factor_enabled = state.password_store.is_enabled();
     if let Err(retry_after) = state.auth_rate_limiter.check(&rl_key) {
         return rate_limited_response(retry_after, two_factor_enabled);
@@ -3236,7 +3286,12 @@ async fn web_login(
         if effective_password.is_empty() {
             return two_factor_required_response(None);
         }
-        if !state.password_store.verify(effective_password) {
+        let password_store = Arc::clone(&state.password_store);
+        let candidate = effective_password.to_string();
+        let verified = tokio::task::spawn_blocking(move || password_store.verify(&candidate))
+            .await
+            .unwrap_or(false);
+        if !verified {
             return match state.auth_rate_limiter.record_failure(&rl_key) {
                 Err(retry_after) => rate_limited_response(retry_after, true),
                 Ok(()) => two_factor_required_response(Some("invalid 2FA password")),
@@ -3287,8 +3342,16 @@ fn read_run_output_for_web(run_id: &str) -> Option<String> {
         })
 }
 
-async fn web_state(State(state): State<AppState>, headers: HeaderMap, uri: Uri) -> Response {
-    if let Err(resp) = authenticate_web_request(&state, &headers, uri.query()) {
+async fn web_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
+) -> Response {
+    if let Err(resp) =
+        authenticate_web_request(&state, &headers, uri.query(), peer_addr_from_extensions(&extensions))
+            .await
+    {
         return resp;
     }
 
@@ -3381,9 +3444,13 @@ async fn web_control(
     State(state): State<AppState>,
     headers: HeaderMap,
     uri: Uri,
+    extensions: Extensions,
     Json(args): Json<Value>,
 ) -> Response {
-    if let Err(resp) = authenticate_web_request(&state, &headers, uri.query()) {
+    if let Err(resp) =
+        authenticate_web_request(&state, &headers, uri.query(), peer_addr_from_extensions(&extensions))
+            .await
+    {
         return resp;
     }
     dispatch_control_action(&state, args).await
@@ -3415,18 +3482,48 @@ async fn serve_public_share(slug: &str, raw_request_path: &str) -> Response {
         }
     };
 
-    match rhm_core::shares::resolve_share_http(slug, sub_path, raw_request_path) {
+    let slug_owned = slug.to_string();
+    let sub_path_owned = sub_path.to_string();
+    let raw_request_owned = raw_request_path.to_string();
+    let resolved = tokio::task::spawn_blocking(move || {
+        rhm_core::shares::resolve_share_http(&slug_owned, &sub_path_owned, &raw_request_owned)
+    })
+    .await
+    .unwrap_or(rhm_core::shares::ShareHttpResponse::NotFound);
+
+    match resolved {
         rhm_core::shares::ShareHttpResponse::File { path, content_type } => {
-            match tokio::fs::read(&path).await {
-                Ok(bytes) => (
-                    StatusCode::OK,
-                    [
-                        (header::CONTENT_TYPE, content_type),
-                        (header::CACHE_CONTROL, "no-store"),
-                    ],
-                    bytes,
-                )
-                    .into_response(),
+            match tokio::fs::File::open(&path).await {
+                Ok(file) => {
+                    let content_len = file.metadata().await.ok().map(|m| m.len());
+                    let body_stream = stream::unfold(file, |mut file| async move {
+                        use tokio::io::AsyncReadExt;
+                        let mut buf = vec![0u8; 64 * 1024];
+                        match file.read(&mut buf).await {
+                            Ok(0) => None,
+                            Ok(n) => {
+                                buf.truncate(n);
+                                Some((Ok::<Vec<u8>, io::Error>(buf), file))
+                            }
+                            Err(err) => Some((Err(err), file)),
+                        }
+                    });
+                    let mut response = (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, content_type),
+                            (header::CACHE_CONTROL, "no-store"),
+                        ],
+                        axum::body::Body::from_stream(body_stream),
+                    )
+                        .into_response();
+                    if let Some(len) = content_len {
+                        if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+                            response.headers_mut().insert(header::CONTENT_LENGTH, val);
+                        }
+                    }
+                    response
+                }
                 Err(_) => (
                     StatusCode::NOT_FOUND,
                     [(header::CACHE_CONTROL, "no-store")],
@@ -4902,6 +4999,7 @@ mod tests {
         let resp = web_login(
             State(state.clone()),
             headers.clone(),
+            Extensions::new(),
             Json(json!({ "token": "wrong" })),
         )
         .await;
@@ -4919,6 +5017,7 @@ mod tests {
         let resp = web_login(
             State(state.clone()),
             headers.clone(),
+            Extensions::new(),
             Json(json!({ "token": "secret-token" })),
         )
         .await;
@@ -4936,6 +5035,7 @@ mod tests {
         let resp = web_login(
             State(state.clone()),
             headers.clone(),
+            Extensions::new(),
             Json(json!({ "token": "secret-token", "password": "nope" })),
         )
         .await;
@@ -4953,10 +5053,33 @@ mod tests {
         let resp = web_login(
             State(state.clone()),
             headers,
+            Extensions::new(),
             Json(json!({ "token": "secret-token", "password": "my-2fa-pass" })),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // Rate-limit key ignores spoofed proxy headers when tunnels are not enabled.
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert("cf-connecting-ip", HeaderValue::from_static("1.2.3.4"));
+        spoofed.insert("x-forwarded-for", HeaderValue::from_static("5.6.7.8"));
+        spoofed.insert(
+            "tailscale-user-login",
+            HeaderValue::from_static("evil@example.com"),
+        );
+        let peer: SocketAddr = "127.0.0.1:54321".parse().expect("socket addr");
+        assert_eq!(client_rate_limit_key(&state, &spoofed, Some(peer)), "127.0.0.1");
+
+        let mut cf_state = state.clone();
+        cf_state.trust_cf_headers = true;
+        assert_eq!(client_rate_limit_key(&cf_state, &spoofed, Some(peer)), "1.2.3.4");
+
+        let mut ts_state = state.clone();
+        ts_state.trust_tailscale_headers = true;
+        assert_eq!(
+            client_rate_limit_key(&ts_state, &spoofed, Some(peer)),
+            "evil@example.com"
+        );
     }
 
     #[tokio::test]
@@ -5006,7 +5129,13 @@ mod tests {
             HeaderValue::from_static("Bearer tok-123"),
         );
 
-        let resp = web_state(State(state), headers, Uri::from_static("/api/web/state")).await;
+        let resp = web_state(
+            State(state),
+            headers,
+            Uri::from_static("/api/web/state"),
+            Extensions::new(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(resp.into_body(), 128 * 1024)
             .await

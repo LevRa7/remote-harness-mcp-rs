@@ -16,6 +16,8 @@ use crate::policy::NodePolicy;
 
 pub const BATCH_READ_MAX_OPS: usize = 16;
 pub const BATCH_EDIT_MAX_OPS: usize = 16;
+/// Maximum file size (in bytes) that `read_file` will load into RAM (10 MiB).
+pub const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
 const BATCH_READ_DEFAULT_BUDGET_MS: i64 = 18_000;
 const BATCH_READ_MAX_BUDGET_MS: i64 = 20_000;
@@ -351,8 +353,24 @@ pub fn list_dir(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
 
 /// `read_file` MCP tool implementation.
 pub fn read_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    read_file_with_limit(policy, args, MAX_READ_FILE_BYTES)
+}
+
+fn read_file_with_limit(
+    policy: &NodePolicy,
+    args: &Value,
+    max_bytes: u64,
+) -> Result<Value, String> {
     let raw_path = required_path(args, "path")?;
     let target = policy.resolve_path(&raw_path);
+    let metadata = fs::metadata(&target).map_err(|error| format!("read_file failed: {error}"))?;
+    if metadata.len() > max_bytes {
+        return Err(format!(
+            "read_file failed: file size ({} bytes) exceeds {} byte limit; inspect large files via read_media or bash_exec",
+            metadata.len(),
+            max_bytes
+        ));
+    }
     let raw = fs::read(&target).map_err(|error| format!("read_file failed: {error}"))?;
     let content = String::from_utf8_lossy(&raw);
 
@@ -1122,6 +1140,10 @@ mod tests {
         assert_eq!(file["end_line"], 2);
         assert_eq!(file["total_lines"], 2);
         assert!(file["content"].as_array().is_none());
+
+        let err = read_file_with_limit(&policy, &json!({ "path": path_string(&target) }), 4)
+            .unwrap_err();
+        assert!(err.contains("exceeds 4 byte limit"), "got: {err}");
     }
 
     #[test]
