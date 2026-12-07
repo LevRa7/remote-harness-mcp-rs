@@ -3256,7 +3256,7 @@ __CUSTOM_CLI_MODAL_HTML__
 
   const prevRunOutLen = new Map();
 
-  function syncRunOutputsToBottom(runs) {
+  function syncRunOutputsToBottom(runs, prevScrollState) {
     const activeIds = new Set((runs || []).map(function (r) { return String(r.run_id); }));
     for (const prevId of Array.from(prevRunOutLen.keys())) {
       if (!activeIds.has(prevId)) prevRunOutLen.delete(prevId);
@@ -3265,15 +3265,27 @@ __CUSTOM_CLI_MODAL_HTML__
     for (const r of (runs || [])) {
       const rid = String(r.run_id || "");
       const fullOut = r.full_output || r.output || r.output_preview || "";
-      const prevLen = prevRunOutLen.get(rid) || 0;
-      const hasNewOutput = fullOut.length > prevLen;
-      prevRunOutLen.set(rid, fullOut.length);
+      const actionsLen = Array.isArray(r.actions) ? r.actions.length : 0;
+      const curProgress = fullOut.length + actionsLen * 1024;
+      const prevLen = prevRunOutLen.get(rid);
+      const hasNewOutput = prevLen === undefined || curProgress > prevLen;
+      prevRunOutLen.set(rid, curProgress);
       if (!expandedRuns.has(rid)) continue;
       for (const card of cards) {
         if (card.getAttribute("data-run-id") === rid) {
           const outEl = card.querySelector(".run-output");
-          if (outEl && (hasNewOutput || r.status === "running" || r.status === "queued")) {
-            outEl.scrollTop = outEl.scrollHeight;
+          if (outEl) {
+            if (prevScrollState) {
+              const snap = prevScrollState.get(rid);
+              if (!snap || snap.atBottom) {
+                outEl.scrollTop = outEl.scrollHeight;
+              } else {
+                outEl.scrollTop = snap.scrollTop;
+              }
+            } else if (hasNewOutput) {
+              const atBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 40;
+              if (atBottom) outEl.scrollTop = outEl.scrollHeight;
+            }
           }
           break;
         }
@@ -3310,14 +3322,22 @@ __CUSTOM_CLI_MODAL_HTML__
       ].join("|");
     }).join("\n") + "|" + currentLang;
     if (nextSig === sigRuns) {
-      syncRunOutputsToBottom(runs);
+      syncRunOutputsToBottom(runs, null);
       return;
+    }
+    const listEl = document.getElementById("orchRunsList");
+    if (!listEl) return;
+    const prevScrollState = new Map();
+    for (const card of listEl.querySelectorAll(".run-card[data-run-id]")) {
+      const rid = card.getAttribute("data-run-id");
+      const outEl = card.querySelector(".run-output");
+      if (rid && outEl) {
+        const atBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 40;
+        prevScrollState.set(rid, { atBottom: atBottom, scrollTop: outEl.scrollTop });
+      }
     }
     sigRuns = nextSig;
     renderedRunActionEntries = new Map();
-
-    const listEl = document.getElementById("orchRunsList");
-    if (!listEl) return;
     if (!runs.length) {
       listEl.innerHTML = '<div class="empty-state">' + escHtml(t("orchNoRuns")) + "</div>";
       return;
@@ -3385,7 +3405,7 @@ __CUSTOM_CLI_MODAL_HTML__
         "</div>"
       );
     }).join("");
-    syncRunOutputsToBottom(runs);
+    syncRunOutputsToBottom(runs, prevScrollState);
   }
 
   function copyTextWeb(text) {

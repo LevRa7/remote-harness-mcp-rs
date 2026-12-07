@@ -2360,22 +2360,33 @@ __SHARED_UI_JS__
     }).join('');
   }
 
-  function syncRunOutputsToBottom(runs) {
+  function syncRunOutputsToBottom(runs, prevScrollState) {
     const activeIds = new Set((runs || []).map(r => r.run_id));
     for (const prevId of Array.from(prevRunOutputLengths.keys())) {
       if (!activeIds.has(prevId)) prevRunOutputLengths.delete(prevId);
     }
     for (const r of (runs || [])) {
       const fullOut = r.full_output || r.output_preview || '';
-      const prevLen = prevRunOutputLengths.get(r.run_id) || 0;
-      const hasNewOutput = fullOut.length > prevLen;
-      prevRunOutputLengths.set(r.run_id, fullOut.length);
+      const actionsLen = Array.isArray(r.actions) ? r.actions.length : 0;
+      const curProgress = fullOut.length + actionsLen * 1024;
+      const prevLen = prevRunOutputLengths.get(r.run_id);
+      const hasNewOutput = prevLen === undefined || curProgress > prevLen;
+      prevRunOutputLengths.set(r.run_id, curProgress);
       if (!openRuns.has(r.run_id)) continue;
       const safeId = r.run_id.replace(/"/g, '\\"');
       const card = document.querySelector(`.run-card[data-run-id="${safeId}"]`);
       const outEl = card ? card.querySelector('.run-output') : null;
-      if (outEl && (hasNewOutput || r.status === 'running' || r.status === 'queued')) {
-        outEl.scrollTop = outEl.scrollHeight;
+      if (!outEl) continue;
+      if (prevScrollState) {
+        const snap = prevScrollState.get(r.run_id);
+        if (!snap || snap.atBottom) {
+          outEl.scrollTop = outEl.scrollHeight;
+        } else {
+          outEl.scrollTop = snap.scrollTop;
+        }
+      } else if (hasNewOutput) {
+        const atBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 40;
+        if (atBottom) outEl.scrollTop = outEl.scrollHeight;
       }
     }
   }
@@ -2401,8 +2412,17 @@ __SHARED_UI_JS__
       '|' +
       currentLang;
     if (nextRunsSignature === lastRenderedRunsSignature) {
-      syncRunOutputsToBottom(runs);
+      syncRunOutputsToBottom(runs, null);
       return;
+    }
+    const prevScrollState = new Map();
+    for (const card of listEl.querySelectorAll('.run-card[data-run-id]')) {
+      const rid = card.getAttribute('data-run-id');
+      const outEl = card.querySelector('.run-output');
+      if (rid && outEl) {
+        const atBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 40;
+        prevScrollState.set(rid, { atBottom, scrollTop: outEl.scrollTop });
+      }
     }
     lastRenderedRunsSignature = nextRunsSignature;
     renderedRunActionEntries = new Map();
@@ -2470,7 +2490,7 @@ __SHARED_UI_JS__
         ${isExpanded ? `<div class="run-output">${(fullOut || hasActions) ? formatRunOutputHtml(fullOut, r.run_id, r.actions) : escapeHtml(t('orchNoOutputYet'))}</div>` : ''}
       </div>`;
     }).join('');
-    syncRunOutputsToBottom(runs);
+    syncRunOutputsToBottom(runs, prevScrollState);
   }
 
   function commitOrchMaxParallel() {
