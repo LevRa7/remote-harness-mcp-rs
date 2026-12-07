@@ -1141,8 +1141,8 @@ mod tests {
         assert_eq!(file["total_lines"], 2);
         assert!(file["content"].as_array().is_none());
 
-        let err = read_file_with_limit(&policy, &json!({ "path": path_string(&target) }), 4)
-            .unwrap_err();
+        let err =
+            read_file_with_limit(&policy, &json!({ "path": path_string(&target) }), 4).unwrap_err();
         assert!(err.contains("exceeds 4 byte limit"), "got: {err}");
     }
 

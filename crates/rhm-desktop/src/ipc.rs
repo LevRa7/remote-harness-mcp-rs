@@ -280,6 +280,15 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_command(
+                r#"{"cmd":"set_orchestrator_enforcement_mode","enforcement_mode":"advisory"}"#
+            )
+            .unwrap(),
+            UiCommand::SetOrchestratorEnforcementMode {
+                enforcement_mode: EnforcementMode::Advisory
+            }
+        );
+        assert_eq!(
             parse_command(r#"{"cmd":"scan_harnesses"}"#).unwrap(),
             UiCommand::ScanHarnesses
         );

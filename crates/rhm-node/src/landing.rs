@@ -756,10 +756,9 @@ __CUSTOM_CLI_MODAL_HTML__
       subMaxParallel: "Concurrent subagent runs allowed (1–8, applies immediately)",
       orchMaxParallelTitle: "Max Parallel Runs",
       orchMaxParallelSub: "Concurrent subagent runs allowed (1–8, applies immediately)",
-      orchEnforcementTitle: "Enforcement Mode",
-      orchEnforcementSub: "Advisory warns on direct edits; Lease requires scoped subagent leases",
-      orchEnforcementAdvisory: "Advisory",
-      orchEnforcementLease: "Lease",
+      orchEnforcementTitle: "Strict enforcement",
+      orchEnforcementSub: "Block direct edits & shell without a write lease — require orchestrator dispatch or orchestrator_lease",
+      orchEnforcementTooltip: "Blocks direct file edits and shell commands from the orchestrator without a write lease. Agents must delegate via orchestrator_dispatch or mint a scoped lease for a native subagent.",
       orchZeroModelsWarn: "Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.",
       orchCliTitle: "Installed CLI Harnesses",
       labelShowUndetected: "Show undetected",
@@ -971,10 +970,9 @@ __CUSTOM_CLI_MODAL_HTML__
       subMaxParallel: "Одновременных субагентов (1–8, применяется сразу)",
       orchMaxParallelTitle: "Макс. параллельных запусков",
       orchMaxParallelSub: "Одновременных субагентов (1–8, применяется сразу)",
-      orchEnforcementTitle: "Режим контроля",
-      orchEnforcementSub: "Advisory предупреждает; Lease требует scoped lease для субагентов",
-      orchEnforcementAdvisory: "Advisory",
-      orchEnforcementLease: "Lease",
+      orchEnforcementTitle: "Принудительный режим",
+      orchEnforcementSub: "Блокировать прямые правки и shell без мандата — требовать оркестратор или orchestrator_lease",
+      orchEnforcementTooltip: "Блокирует прямые правки файлов и shell-команды от оркестратора без мандата. Агенты обязаны делегировать задачи через оркестратор или выписывать временный lease для нативного субагента.",
       orchZeroModelsWarn: "Оркестратор включён, но выбрано 0 моделей. Включите хотя бы один CLI-агент или API-эндпоинт с моделями ниже.",
       orchCliTitle: "Установленные CLI-агенты",
       labelShowUndetected: "Показать ненайденные",
@@ -1147,7 +1145,7 @@ __CUSTOM_CLI_MODAL_HTML__
     mcpEndpoint: "",
     clientConfigJson: "",
     qrSvg: "",
-    orchestrator: { enabled: false, enforcement_mode: "advisory", max_parallel_runs: 4, cli_harnesses: [], api_endpoints: [] },
+    orchestrator: { enabled: false, enforcement_mode: "lease", max_parallel_runs: 4, cli_harnesses: [], api_endpoints: [] },
     recentRuns: [],
     recentLogs: []
   };
@@ -1621,20 +1619,21 @@ __CUSTOM_CLI_MODAL_HTML__
   window.commitOrchMaxParallel = commitOrchMaxParallel;
 
   async function setEnforcementMode(val) {
-    const mode = val === "lease" ? "lease" : "advisory";
+    const mode = val === "advisory" ? "advisory" : "lease";
     try {
       await sendControl({ action: "orchestrator", op: "update_settings", enforcement_mode: mode });
       await fetchState(true);
-    } catch (e) { showToast(e.message); }
+    } catch (e) {
+      showToast(e.message);
+      await fetchState(true);
+    }
   }
   window.setEnforcementMode = setEnforcementMode;
 
-  function commitOrchEnforcement() {
-    const sel = document.getElementById("selOrchEnforcement");
-    if (!sel) return;
-    return setEnforcementMode(sel.value);
+  function onOrchEnforcementChange(checked) {
+    return setEnforcementMode(checked ? "lease" : "advisory");
   }
-  window.commitOrchEnforcement = commitOrchEnforcement;
+  window.onOrchEnforcementChange = onOrchEnforcementChange;
 
   async function scanHarnesses() {
     const btn = document.getElementById("btnScanMachine");
@@ -2638,7 +2637,7 @@ __CUSTOM_CLI_MODAL_HTML__
   }
 
   function renderOrchestrator() {
-    const orch = appState.orchestrator || { enabled: false, enforcement_mode: "advisory", max_parallel_runs: 4, cli_harnesses: [], api_endpoints: [] };
+    const orch = appState.orchestrator || { enabled: false, enforcement_mode: "lease", max_parallel_runs: 4, cli_harnesses: [], api_endpoints: [] };
     const runs = Array.isArray(appState.recentRuns) ? appState.recentRuns : [];
     const harnesses = Array.isArray(orch.cli_harnesses) ? orch.cli_harnesses : [];
     const endpoints = Array.isArray(orch.api_endpoints) ? orch.api_endpoints : [];
@@ -2697,9 +2696,10 @@ __CUSTOM_CLI_MODAL_HTML__
     const enforcementRow = document.getElementById("orchEnforcementRow");
     if (enforcementRow) enforcementRow.classList.toggle("hidden", !enabled);
 
-    const selEnforcement = document.getElementById("selOrchEnforcement");
-    if (selEnforcement && document.activeElement !== selEnforcement) {
-      selEnforcement.value = orch.enforcement_mode === "lease" ? "lease" : "advisory";
+    const chkEnforcement = document.getElementById("chkOrchEnforcement");
+    if (chkEnforcement) {
+      const mode = orch.enforcement_mode || "lease";
+      chkEnforcement.checked = (mode === "lease");
     }
 
     const zeroBanner = document.getElementById("orchZeroModelsBanner");
@@ -3500,6 +3500,8 @@ mod tests {
         assert!(html.contains("id=\"orchRunsList\""));
         assert!(html.contains("id=\"customCliModal\""));
         assert!(html.contains("id=\"btnClearFinishedRuns\""));
+        assert!(html.contains("id=\"chkOrchEnforcement\""));
+        assert!(!html.contains("id=\"selOrchEnforcement\""));
         for op in [
             "set_enabled",
             "update_settings",
@@ -3544,6 +3546,7 @@ mod tests {
         assert!(html.contains("function openConnectModal"));
         for handler in [
             "onOrchEnabledChange",
+            "onOrchEnforcementChange",
             "onScanHarnesses",
             "onClearFinishedRuns",
             "commitOrchMaxParallel",

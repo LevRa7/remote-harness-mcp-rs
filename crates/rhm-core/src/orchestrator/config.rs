@@ -50,8 +50,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EnforcementMode {
-    #[default]
     Advisory,
+    #[default]
     Lease,
 }
 
@@ -852,7 +852,12 @@ mod tests {
     }
 
     #[test]
-    fn enforcement_mode_defaults_to_advisory_and_deserializes_legacy_config() {
+    fn enforcement_mode_defaults_to_lease_and_deserializes_explicit_modes() {
+        assert_eq!(
+            OrchestratorConfig::default().enforcement_mode,
+            EnforcementMode::Lease
+        );
+
         let legacy_json = r#"{
             "schema_version": 1,
             "enabled": true,
@@ -860,11 +865,18 @@ mod tests {
             "default_timeout_sec": 0
         }"#;
         let parsed: OrchestratorConfig = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(parsed.enforcement_mode, EnforcementMode::Advisory);
+        assert_eq!(parsed.enforcement_mode, EnforcementMode::Lease);
         assert_eq!(
             parsed.to_sanitized_snapshot(1).enforcement_mode,
-            EnforcementMode::Advisory
+            EnforcementMode::Lease
         );
+
+        let advisory_json = r#"{
+            "enabled": true,
+            "enforcement_mode": "advisory"
+        }"#;
+        let parsed_advisory: OrchestratorConfig = serde_json::from_str(advisory_json).unwrap();
+        assert_eq!(parsed_advisory.enforcement_mode, EnforcementMode::Advisory);
 
         let lease_json = r#"{
             "enabled": true,

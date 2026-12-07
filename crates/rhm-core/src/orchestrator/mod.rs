@@ -2188,7 +2188,7 @@ pub fn health_summary() -> Value {
 pub fn orchestrator_config_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "orchestrator_config",
-        description: "Inspect or configure Orchestrator Mode remotely: toggle enabled ON/OFF, list all providers/harnesses/models (including disabled/undetected), scan host harnesses, configure built-in/custom CLI harnesses, or add/update/test/remove API endpoints.",
+        description: "Inspect or configure Orchestrator Mode remotely: toggle enabled ON/OFF, update settings (including enforcement_mode), list all providers/harnesses/models (including disabled/undetected), scan host harnesses, configure built-in/custom CLI harnesses, or add/update/test/remove API endpoints.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -2222,8 +2222,8 @@ pub fn orchestrator_config_tool_definition() -> ToolDefinition {
                 "custom_instructions": { "type": ["string", "null"] },
                 "enforcement_mode": {
                     "type": "string",
-                    "enum": ["advisory", "lease"],
-                    "description": "Enforcement policy for direct mutating tools while Orchestrator Mode is enabled ('advisory' = warn only, 'lease' = require scoped lease_id)."
+                    "enum": ["lease", "advisory"],
+                    "description": "Enforcement policy for direct mutating tools while Orchestrator Mode is enabled ('lease' [default] = require scoped lease_id or orchestrator_dispatch; 'advisory' = warn only)."
                 },
                 "id": { "type": "string" },
                 "name": { "type": "string" },
@@ -3010,6 +3010,8 @@ mod tests {
         assert!(instr.contains("gemini-decision-1"));
         assert!(instr.contains("gemini-4-hydrogen-*"));
         assert!(instr.contains("deepseek-flash"));
+        assert!(instr.contains("ENFORCEMENT MODE: `lease`"));
+        assert!(instr.contains("orchestrator_lease"));
         assert!(instr.contains(&format!("max_parallel_runs={}", snap.max_parallel_runs)));
         assert!(instr.contains("50_000"));
         assert!(instr.contains("read_only: true"));
@@ -3216,6 +3218,10 @@ mod tests {
         let def = orchestrator_config_tool_definition();
         assert_eq!(def.name, "orchestrator_config");
         assert_eq!(def.input_schema["required"], json!(["action"]));
+        assert_eq!(
+            def.input_schema["properties"]["enforcement_mode"]["enum"],
+            json!(["lease", "advisory"])
+        );
 
         let dir = TempDir::new("config-tool");
         let rt = OrchestratorRuntime::with_config_path(dir.path.join("orchestrator.json"));
@@ -3237,6 +3243,7 @@ mod tests {
             .handle_config(&rw_policy, &json!({ "action": "get" }))
             .unwrap();
         assert_eq!(initial["enabled"], false);
+        assert_eq!(initial["enforcement_mode"], "lease");
         assert_eq!(initial["state_revision"], 1);
         assert!(rt
             .handle_config(&ro_policy, &json!({ "action": "get" }))
@@ -3590,8 +3597,30 @@ command = "second-bin"
             ..NodePolicy::default()
         };
 
-        // Enable orchestrator mode and switch enforcement_mode to "lease".
+        // Default enforcement_mode is `lease` even before explicit update_settings.
+        assert_eq!(rt.enforcement_mode(), EnforcementMode::Lease);
+
+        // Enable orchestrator mode and verify initialize instructions default to `lease`.
         rt.set_enabled(true).unwrap();
+        let instr = rt.build_initialize_instructions(&rw_policy).unwrap();
+        assert!(instr.contains("lease"));
+        assert!(instr.contains("orchestrator_lease"));
+
+        // Switch enforcement_mode to "advisory", then back to "lease" via handle_config.
+        let rev_before_adv = rt.state_revision();
+        let adv = rt
+            .handle_config(
+                &rw_policy,
+                &json!({ "action": "update_settings", "enforcement_mode": "advisory" }),
+            )
+            .unwrap();
+        assert_eq!(adv["enforcement_mode"], "advisory");
+        assert!(rt.state_revision() > rev_before_adv);
+        assert_eq!(
+            load_config_from(&cfg_path).unwrap().enforcement_mode,
+            EnforcementMode::Advisory
+        );
+
         let rev_before = rt.state_revision();
         let updated = rt
             .handle_config(
@@ -3605,11 +3634,6 @@ command = "second-bin"
         // Persisted config reloads as `lease`.
         let reloaded = load_config_from(&cfg_path).unwrap();
         assert_eq!(reloaded.enforcement_mode, EnforcementMode::Lease);
-
-        // Initialize instructions mention enforcement_mode and orchestrator_lease in lease mode.
-        let instr = rt.build_initialize_instructions(&rw_policy).unwrap();
-        assert!(instr.contains("lease"));
-        assert!(instr.contains("orchestrator_lease"));
 
         // Invalid enforcement_mode is rejected.
         let bad = rt

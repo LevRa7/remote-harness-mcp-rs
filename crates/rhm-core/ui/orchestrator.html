@@ -43,13 +43,16 @@
 
           <div id="orchEnforcementRow" class="toggle-row hidden">
             <div>
-              <div class="toggle-title" data-i18n="orchEnforcementTitle">Enforcement Mode</div>
-              <div class="toggle-sub" data-i18n="orchEnforcementSub">Advisory warns on direct edits; Lease requires scoped subagent leases</div>
+              <div class="toggle-title-row">
+                <span class="toggle-title" data-i18n="orchEnforcementTitle">Strict enforcement</span>
+                <span class="help-tip" tabindex="0" aria-describedby="orchEnforcementTip">?<span id="orchEnforcementTip" class="help-tip-bubble" role="tooltip" data-i18n="orchEnforcementTooltip">Blocks direct file edits and shell commands from the orchestrator without a write lease. Agents must delegate via orchestrator_dispatch or mint a scoped lease for a native subagent.</span></span>
+              </div>
+              <div class="toggle-sub" data-i18n="orchEnforcementSub">Block direct edits &amp; shell without a write lease — require orchestrator dispatch or orchestrator_lease</div>
             </div>
-            <select id="selOrchEnforcement" class="select-input input-mono" style="width: auto; min-width: 120px;" aria-label="Enforcement Mode" onchange="commitOrchEnforcement()">
-              <option value="advisory" data-i18n="orchEnforcementAdvisory">Advisory</option>
-              <option value="lease" data-i18n="orchEnforcementLease">Lease</option>
-            </select>
+            <label class="switch" title="Strict enforcement" data-i18n-title="orchEnforcementTitle">
+              <input id="chkOrchEnforcement" type="checkbox" onchange="onOrchEnforcementChange(this.checked)" />
+              <span class="slider"></span>
+            </label>
           </div>
 
           <div id="orchZeroModelsBanner" class="banner banner-warn hidden">

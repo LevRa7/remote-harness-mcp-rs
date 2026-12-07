@@ -1764,7 +1764,11 @@ mod tests {
             Some("read-only")
         );
         assert_eq!(
-            inv_native.args.iter().filter(|a| a.as_str() == "--json").count(),
+            inv_native
+                .args
+                .iter()
+                .filter(|a| a.as_str() == "--json")
+                .count(),
             1,
             "dsh must not pass duplicate --json flags"
         );

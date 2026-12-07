@@ -553,12 +553,14 @@ pub async fn start_node(
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let task_events = on_event;
     let join_handle = tokio::spawn(async move {
-        let serve_result =
-            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-                .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await;
+        let serve_result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.await;
+        })
+        .await;
 
         if funnel {
             crate::tailscale_ffi::stop_funnel();
@@ -3348,9 +3350,13 @@ async fn web_state(
     uri: Uri,
     extensions: Extensions,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_web_request(&state, &headers, uri.query(), peer_addr_from_extensions(&extensions))
-            .await
+    if let Err(resp) = authenticate_web_request(
+        &state,
+        &headers,
+        uri.query(),
+        peer_addr_from_extensions(&extensions),
+    )
+    .await
     {
         return resp;
     }
@@ -3447,9 +3453,13 @@ async fn web_control(
     extensions: Extensions,
     Json(args): Json<Value>,
 ) -> Response {
-    if let Err(resp) =
-        authenticate_web_request(&state, &headers, uri.query(), peer_addr_from_extensions(&extensions))
-            .await
+    if let Err(resp) = authenticate_web_request(
+        &state,
+        &headers,
+        uri.query(),
+        peer_addr_from_extensions(&extensions),
+    )
+    .await
     {
         return resp;
     }
@@ -5068,11 +5078,17 @@ mod tests {
             HeaderValue::from_static("evil@example.com"),
         );
         let peer: SocketAddr = "127.0.0.1:54321".parse().expect("socket addr");
-        assert_eq!(client_rate_limit_key(&state, &spoofed, Some(peer)), "127.0.0.1");
+        assert_eq!(
+            client_rate_limit_key(&state, &spoofed, Some(peer)),
+            "127.0.0.1"
+        );
 
         let mut cf_state = state.clone();
         cf_state.trust_cf_headers = true;
-        assert_eq!(client_rate_limit_key(&cf_state, &spoofed, Some(peer)), "1.2.3.4");
+        assert_eq!(
+            client_rate_limit_key(&cf_state, &spoofed, Some(peer)),
+            "1.2.3.4"
+        );
 
         let mut ts_state = state.clone();
         ts_state.trust_tailscale_headers = true;
@@ -5288,5 +5304,40 @@ mod tests {
         .await
         .expect("switch back to advisory");
         assert_eq!(adv_res["enforcement_mode"], "advisory");
+
+        // Also verify switching enforcement_mode via MCP orchestrator_config tool RPC.
+        let mcp_lease = call_tool_rpc(
+            &state,
+            "orchestrator_config",
+            json!({ "action": "update_settings", "enforcement_mode": "lease" }),
+        );
+        assert_eq!(mcp_lease["isError"], false, "{mcp_lease}");
+        let mcp_lease_payload: Value =
+            serde_json::from_str(mcp_lease["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(mcp_lease_payload["enforcement_mode"], "lease");
+
+        let blocked_again = call_tool_rpc(
+            &state,
+            "write_file",
+            json!({ "path": "sub/blocked_again.txt", "content": "nope" }),
+        );
+        assert_eq!(blocked_again["isError"], true, "{blocked_again}");
+
+        let mcp_adv = call_tool_rpc(
+            &state,
+            "orchestrator_config",
+            json!({ "action": "update_settings", "enforcement_mode": "advisory" }),
+        );
+        assert_eq!(mcp_adv["isError"], false, "{mcp_adv}");
+        let mcp_adv_payload: Value =
+            serde_json::from_str(mcp_adv["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(mcp_adv_payload["enforcement_mode"], "advisory");
+
+        let unblocked = call_tool_rpc(
+            &state,
+            "write_file",
+            json!({ "path": "sub/unblocked.txt", "content": "ok" }),
+        );
+        assert_eq!(unblocked["isError"], false, "{unblocked}");
     }
 }

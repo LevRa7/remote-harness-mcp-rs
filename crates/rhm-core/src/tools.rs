@@ -1201,6 +1201,15 @@ mod tests {
         orchestrator::set_enabled(true).unwrap();
 
         let tools = list_tools();
+        let config_tool = tools
+            .iter()
+            .find(|t| t.name == "orchestrator_config")
+            .expect("orchestrator_config should always be listed");
+        assert_eq!(
+            config_tool.input_schema["properties"]["enforcement_mode"]["enum"],
+            json!(["lease", "advisory"])
+        );
+
         let lease_tool = tools
             .iter()
             .find(|t| t.name == "orchestrator_lease")
@@ -1536,5 +1545,96 @@ mod tests {
             "{batch_err}"
         );
         assert!(!dir.path.join(" allowed/escape.txt").exists());
+    }
+
+    #[test]
+    fn orchestrator_config_update_settings_switches_enforcement_mode_via_mcp_dispatch() {
+        let _guard = OrchestratorLeaseTestGuard::acquire();
+        let dir = TestDir::new();
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            ..NodePolicy::default()
+        };
+
+        let enabled = call_tool(
+            &policy,
+            "orchestrator_config",
+            &json!({ "action": "set_enabled", "enabled": true }),
+        )
+        .unwrap();
+        assert_eq!(enabled["enabled"], true);
+
+        // Start from Lease mode, mint a lease, and verify direct write without lease fails.
+        let lease_res = call_tool(
+            &policy,
+            "orchestrator_config",
+            &json!({ "action": "update_settings", "enforcement_mode": "lease" }),
+        )
+        .unwrap();
+        assert_eq!(lease_res["enforcement_mode"], "lease");
+        let rev_lease = lease_res["state_revision"].as_u64().unwrap();
+
+        call_tool(
+            &policy,
+            "orchestrator_lease",
+            &json!({ "action": "create", "label": "mcp-dispatch-lease" }),
+        )
+        .unwrap();
+        assert_eq!(orchestrator::leases().active_count(), 1);
+
+        let blocked = call_tool(
+            &policy,
+            "write_file",
+            &json!({ "path": "blocked.txt", "content": "nope" }),
+        )
+        .unwrap_err();
+        assert!(
+            blocked.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"),
+            "{blocked}"
+        );
+
+        // Switch Lease -> Advisory via MCP orchestrator_config tool dispatch:
+        // bumps state_revision, revokes all active leases, returns enforcement_mode='advisory',
+        // and unblocks direct mutating tools without a lease.
+        let adv_res = call_tool(
+            &policy,
+            "orchestrator_config",
+            &json!({ "action": "update_settings", "enforcement_mode": "advisory" }),
+        )
+        .unwrap();
+        assert_eq!(adv_res["enforcement_mode"], "advisory");
+        let rev_adv = adv_res["state_revision"].as_u64().unwrap();
+        assert!(rev_adv > rev_lease);
+        assert_eq!(orchestrator::leases().active_count(), 0);
+
+        let allowed = call_tool(
+            &policy,
+            "write_file",
+            &json!({ "path": "advisory_mcp.txt", "content": "ok" }),
+        )
+        .unwrap();
+        assert_eq!(allowed["ok"], true);
+
+        // Switch Advisory -> Lease via MCP orchestrator_config tool dispatch:
+        // bumps state_revision, returns enforcement_mode='lease', and re-enforces lease gate.
+        let back_to_lease = call_tool(
+            &policy,
+            "orchestrator_config",
+            &json!({ "action": "update_settings", "enforcement_mode": "lease" }),
+        )
+        .unwrap();
+        assert_eq!(back_to_lease["enforcement_mode"], "lease");
+        assert!(back_to_lease["state_revision"].as_u64().unwrap() > rev_adv);
+
+        let reblocked = call_tool(
+            &policy,
+            "write_file",
+            &json!({ "path": "reblocked.txt", "content": "nope" }),
+        )
+        .unwrap_err();
+        assert!(
+            reblocked.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"),
+            "{reblocked}"
+        );
     }
 }
