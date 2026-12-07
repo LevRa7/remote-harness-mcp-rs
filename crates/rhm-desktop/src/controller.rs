@@ -1017,7 +1017,7 @@ impl NodeController {
             }
             UiCommand::SetOrchestratorMaxParallelRuns { max_parallel_runs } => {
                 let clamped = max_parallel_runs.clamp(1, MAX_PARALLEL_RUNS_CAP);
-                match orchestrator::update_settings(Some(clamped), None, None, None) {
+                match orchestrator::update_settings(Some(clamped), None, None, None, None) {
                     Ok(snap) => {
                         lock(&self.runtime).last_orch_revision = snap.state_revision;
                         self.push_log(
@@ -1040,7 +1040,8 @@ impl NodeController {
                 CommandOutcome::Handled
             }
             UiCommand::SetOrchestratorEnforcementMode { enforcement_mode } => {
-                match orchestrator::update_settings(None, None, None, Some(enforcement_mode)) {
+                match orchestrator::update_settings(None, None, None, None, Some(enforcement_mode))
+                {
                     Ok(snap) => {
                         lock(&self.runtime).last_orch_revision = snap.state_revision;
                         self.push_log(

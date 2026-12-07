@@ -1190,7 +1190,7 @@ mod tests {
     impl Drop for OrchestratorLeaseTestGuard {
         fn drop(&mut self) {
             orchestrator::leases().revoke_all();
-            let _ = orchestrator::update_settings(None, None, None, Some(self.prev_mode));
+            let _ = orchestrator::update_settings(None, None, None, None, Some(self.prev_mode));
             let _ = orchestrator::set_enabled(self.prev_enabled);
         }
     }
@@ -1259,6 +1259,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(orchestrator::EnforcementMode::Advisory),
         )
         .unwrap();
@@ -1288,8 +1289,14 @@ mod tests {
         };
 
         orchestrator::set_enabled(true).unwrap();
-        orchestrator::update_settings(None, None, None, Some(orchestrator::EnforcementMode::Lease))
-            .unwrap();
+        orchestrator::update_settings(
+            None,
+            None,
+            None,
+            None,
+            Some(orchestrator::EnforcementMode::Lease),
+        )
+        .unwrap();
 
         for (tool, args) in [
             (
@@ -1352,8 +1359,14 @@ mod tests {
         };
 
         orchestrator::set_enabled(true).unwrap();
-        orchestrator::update_settings(None, None, None, Some(orchestrator::EnforcementMode::Lease))
-            .unwrap();
+        orchestrator::update_settings(
+            None,
+            None,
+            None,
+            None,
+            Some(orchestrator::EnforcementMode::Lease),
+        )
+        .unwrap();
 
         // Mint a scoped lease without shell permission.
         let created = call_tool(
@@ -1502,8 +1515,14 @@ mod tests {
         };
 
         orchestrator::set_enabled(true).unwrap();
-        orchestrator::update_settings(None, None, None, Some(orchestrator::EnforcementMode::Lease))
-            .unwrap();
+        orchestrator::update_settings(
+            None,
+            None,
+            None,
+            None,
+            Some(orchestrator::EnforcementMode::Lease),
+        )
+        .unwrap();
 
         let created = call_tool(
             &policy,

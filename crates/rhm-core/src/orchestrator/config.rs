@@ -14,8 +14,10 @@ use crate::policy::default_config_dir;
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_MAX_PARALLEL_RUNS: usize = 4;
 pub const MAX_PARALLEL_RUNS_CAP: usize = 8;
-/// Default subagent timeout in seconds (`0` = unlimited; cancel manually if needed).
+/// Default subagent wall-clock timeout in seconds (`0` = unlimited; cancel manually if needed).
 pub const DEFAULT_TIMEOUT_SEC: u64 = 0;
+/// Default subagent inactivity timeout in seconds (`0` = disabled).
+pub const DEFAULT_IDLE_TIMEOUT_SEC: u64 = 180;
 pub const MIN_TIMEOUT_SEC: u64 = 0;
 /// Maximum explicit finite timeout (24 hours). `0` means unlimited.
 pub const MAX_TIMEOUT_SEC_CAP: u64 = 86_400;
@@ -40,6 +42,10 @@ fn default_max_parallel_runs() -> usize {
 
 fn default_timeout_sec() -> u64 {
     DEFAULT_TIMEOUT_SEC
+}
+
+fn default_idle_timeout_sec() -> u64 {
+    DEFAULT_IDLE_TIMEOUT_SEC
 }
 
 fn default_true() -> bool {
@@ -443,6 +449,8 @@ pub struct OrchestratorConfig {
     pub max_parallel_runs: usize,
     #[serde(default = "default_timeout_sec")]
     pub default_timeout_sec: u64,
+    #[serde(default = "default_idle_timeout_sec")]
+    pub idle_timeout_sec: u64,
     #[serde(default)]
     pub custom_instructions: Option<String>,
     #[serde(default)]
@@ -459,6 +467,7 @@ impl Default for OrchestratorConfig {
             enforcement_mode: EnforcementMode::default(),
             max_parallel_runs: DEFAULT_MAX_PARALLEL_RUNS,
             default_timeout_sec: DEFAULT_TIMEOUT_SEC,
+            idle_timeout_sec: DEFAULT_IDLE_TIMEOUT_SEC,
             custom_instructions: None,
             cli_harnesses: Vec::new(),
             api_endpoints: Vec::new(),
@@ -474,6 +483,9 @@ impl OrchestratorConfig {
         self.max_parallel_runs = self.max_parallel_runs.clamp(1, MAX_PARALLEL_RUNS_CAP);
         self.default_timeout_sec = self
             .default_timeout_sec
+            .clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
+        self.idle_timeout_sec = self
+            .idle_timeout_sec
             .clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
         for h in &mut self.cli_harnesses {
             if h.is_custom && h.source == HarnessSource::Builtin {
@@ -494,6 +506,7 @@ impl OrchestratorConfig {
             enforcement_mode: self.enforcement_mode,
             max_parallel_runs: self.max_parallel_runs,
             default_timeout_sec: self.default_timeout_sec,
+            idle_timeout_sec: self.idle_timeout_sec,
             custom_instructions: self.custom_instructions.clone(),
             cli_harnesses: self.cli_harnesses.clone(),
             api_endpoints: self
@@ -513,6 +526,8 @@ pub struct SanitizedOrchestratorSnapshot {
     pub enabled: bool,
     pub max_parallel_runs: usize,
     pub default_timeout_sec: u64,
+    #[serde(default = "default_idle_timeout_sec")]
+    pub idle_timeout_sec: u64,
     pub custom_instructions: Option<String>,
     pub cli_harnesses: Vec<CliHarnessConfig>,
     pub api_endpoints: Vec<ApiEndpointSnapshot>,
@@ -893,5 +908,38 @@ mod tests {
             Some(EnforcementMode::Advisory)
         );
         assert_eq!(EnforcementMode::parse("invalid"), None);
+    }
+
+    #[test]
+    fn timeout_defaults_and_legacy_idle_timeout_deserialization() {
+        let def = OrchestratorConfig::default();
+        assert_eq!(def.default_timeout_sec, 0);
+        assert_eq!(def.idle_timeout_sec, 180);
+
+        let snap = def.to_sanitized_snapshot(1);
+        assert_eq!(snap.default_timeout_sec, 0);
+        assert_eq!(snap.idle_timeout_sec, 180);
+
+        // Legacy JSON missing both timeout fields falls back to 0 wall-clock and 180s idle.
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "enabled": true,
+            "max_parallel_runs": 4
+        }"#;
+        let mut parsed: OrchestratorConfig = serde_json::from_str(legacy_json).unwrap();
+        parsed.normalize();
+        assert_eq!(parsed.default_timeout_sec, 0);
+        assert_eq!(parsed.idle_timeout_sec, 180);
+
+        // Explicit idle_timeout_sec=0 disables idle timeout; huge values clamp to 86400.
+        let zero_json = r#"{"idle_timeout_sec": 0}"#;
+        let mut zero_cfg: OrchestratorConfig = serde_json::from_str(zero_json).unwrap();
+        zero_cfg.normalize();
+        assert_eq!(zero_cfg.idle_timeout_sec, 0);
+
+        let over_json = r#"{"idle_timeout_sec": 999999}"#;
+        let mut over_cfg: OrchestratorConfig = serde_json::from_str(over_json).unwrap();
+        over_cfg.normalize();
+        assert_eq!(over_cfg.idle_timeout_sec, 86_400);
     }
 }

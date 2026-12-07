@@ -191,6 +191,7 @@ impl OrchestratorRuntime {
         &self,
         max_parallel_runs: Option<usize>,
         default_timeout_sec: Option<u64>,
+        idle_timeout_sec: Option<u64>,
         custom_instructions: Option<Option<String>>,
         enforcement_mode: Option<EnforcementMode>,
     ) -> Result<SanitizedOrchestratorSnapshot, String> {
@@ -200,6 +201,9 @@ impl OrchestratorRuntime {
         }
         if let Some(t) = default_timeout_sec {
             cfg.default_timeout_sec = t.clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
+        }
+        if let Some(idle) = idle_timeout_sec {
+            cfg.idle_timeout_sec = idle.clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
         }
         if let Some(instr) = custom_instructions {
             cfg.custom_instructions = instr.filter(|s| !s.trim().is_empty());
@@ -720,6 +724,7 @@ impl OrchestratorRuntime {
             "state_revision": self.state_revision(),
             "max_parallel_runs": cfg.max_parallel_runs,
             "default_timeout_sec": cfg.default_timeout_sec,
+            "idle_timeout_sec": cfg.idle_timeout_sec,
             "cli_harnesses_detected": cli_detected,
             "cli_harnesses_enabled": cli_enabled,
             "api_endpoints_enabled": api_enabled,
@@ -800,6 +805,7 @@ impl OrchestratorRuntime {
             "state_revision": snap.state_revision,
             "max_parallel_runs": snap.max_parallel_runs,
             "default_timeout_sec": snap.default_timeout_sec,
+            "idle_timeout_sec": snap.idle_timeout_sec,
             "custom_instructions": snap.custom_instructions,
             "policy": {
                 "workspace": policy.workspace.to_string_lossy(),
@@ -1030,6 +1036,7 @@ impl OrchestratorRuntime {
                         cwd: effective_cwd,
                         read_only: run_policy.read_only,
                         timeout_sec: spec.timeout_sec,
+                        idle_timeout_sec: spec.idle_timeout_sec,
                         cancel,
                         on_output: Some(on_output),
                     });
@@ -1338,6 +1345,12 @@ impl OrchestratorRuntime {
                         "default_timeout_sec must be a non-negative integer".to_string()
                     })?),
                 };
+                let idle_timeout_sec = match args.get("idle_timeout_sec") {
+                    None => None,
+                    Some(v) => Some(v.as_u64().ok_or_else(|| {
+                        "idle_timeout_sec must be a non-negative integer".to_string()
+                    })?),
+                };
                 let custom_instructions = optional_nullable_str(args, "custom_instructions")?;
                 let enforcement_mode = match args.get("enforcement_mode") {
                     None => None,
@@ -1356,6 +1369,7 @@ impl OrchestratorRuntime {
                 serialize_snap(self.update_settings(
                     max_parallel_runs,
                     default_timeout_sec,
+                    idle_timeout_sec,
                     custom_instructions,
                     enforcement_mode,
                 )?)
@@ -1603,6 +1617,7 @@ struct DispatchTaskSpec {
     model: Option<String>,
     cwd: PathBuf,
     timeout_sec: u64,
+    idle_timeout_sec: u64,
     read_only: bool,
     worktree: bool,
     base_ref: Option<String>,
@@ -1696,6 +1711,9 @@ fn parse_single_task(
         .and_then(Value::as_u64)
         .unwrap_or(cfg.default_timeout_sec)
         .clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
+    let idle_timeout_sec = cfg
+        .idle_timeout_sec
+        .clamp(MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC_CAP);
     let read_only = obj
         .get("read_only")
         .and_then(Value::as_bool)
@@ -1745,6 +1763,7 @@ fn parse_single_task(
         model,
         cwd,
         timeout_sec,
+        idle_timeout_sec,
         read_only,
         worktree,
         base_ref,
@@ -2024,12 +2043,14 @@ pub fn set_enabled(enabled: bool) -> Result<SanitizedOrchestratorSnapshot, Strin
 pub fn update_settings(
     max_parallel_runs: Option<usize>,
     default_timeout_sec: Option<u64>,
+    idle_timeout_sec: Option<u64>,
     custom_instructions: Option<Option<String>>,
     enforcement_mode: Option<EnforcementMode>,
 ) -> Result<SanitizedOrchestratorSnapshot, String> {
     global_runtime().update_settings(
         max_parallel_runs,
         default_timeout_sec,
+        idle_timeout_sec,
         custom_instructions,
         enforcement_mode,
     )
@@ -2219,6 +2240,12 @@ pub fn orchestrator_config_tool_definition() -> ToolDefinition {
                     "minimum": MIN_TIMEOUT_SEC,
                     "maximum": MAX_TIMEOUT_SEC_CAP
                 },
+                "idle_timeout_sec": {
+                    "type": "integer",
+                    "minimum": MIN_TIMEOUT_SEC,
+                    "maximum": MAX_TIMEOUT_SEC_CAP,
+                    "description": "Inactivity timeout in seconds for CLI subagents with no stdout/stderr output (0 = disabled, default 180)."
+                },
                 "custom_instructions": { "type": ["string", "null"] },
                 "enforcement_mode": {
                     "type": "string",
@@ -2283,7 +2310,7 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
                     "role": { "type": "string", "enum": ["fast", "coding", "review", "reasoning"] },
                     "model": { "type": "string" },
                     "cwd": { "type": "string" },
-                    "timeout_sec": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Optional timeout in seconds (0 = unlimited, default 0)." },
+                    "timeout_sec": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Optional hard wall-clock timeout in seconds (0 = unlimited, default 0). Omit unless you explicitly need a hard cutoff; hung processes are protected by idle_timeout_sec." },
                     "read_only": { "type": "boolean" },
                     "worktree": { "type": "boolean", "description": "Isolate the run in its own sibling .rhm-worktrees/ Git worktree (blocked in read_only mode)." },
                     "base_ref": { "type": "string", "description": "Optional Git ref/commit for the worktree base (defaults to HEAD)." },
@@ -2303,7 +2330,7 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
                                 "role": { "type": "string", "enum": ["fast", "coding", "review", "reasoning"] },
                                 "model": { "type": "string" },
                                 "cwd": { "type": "string" },
-                                "timeout_sec": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Optional timeout in seconds (0 = unlimited, default 0)." },
+                                "timeout_sec": { "type": "integer", "minimum": 0, "maximum": 86400, "description": "Optional hard wall-clock timeout in seconds (0 = unlimited, default 0). Omit unless you explicitly need a hard cutoff; hung processes are protected by idle_timeout_sec." },
                                 "read_only": { "type": "boolean" },
                                 "worktree": { "type": "boolean" },
                                 "base_ref": { "type": "string" },
@@ -2543,6 +2570,7 @@ mod tests {
             enabled: true,
             max_parallel_runs: 99,        // should clamp to 8
             default_timeout_sec: 100_000, // should clamp to MAX_TIMEOUT_SEC_CAP (86400)
+            idle_timeout_sec: 100_000,    // should clamp to MAX_TIMEOUT_SEC_CAP (86400)
             custom_instructions: Some("Prefer fast models for triage.".to_string()),
             cli_harnesses: vec![sample_cli_harness("codex", CliHarnessKind::Codex)],
             api_endpoints: vec![ApiEndpointConfig {
@@ -2580,6 +2608,7 @@ mod tests {
         assert!(loaded.enabled);
         assert_eq!(loaded.max_parallel_runs, MAX_PARALLEL_RUNS_CAP);
         assert_eq!(loaded.default_timeout_sec, MAX_TIMEOUT_SEC_CAP);
+        assert_eq!(loaded.idle_timeout_sec, MAX_TIMEOUT_SEC_CAP);
         assert_eq!(
             loaded.api_endpoints[0].api_key.as_deref(),
             Some("sk-super-secret-token-9876")
@@ -3016,7 +3045,7 @@ mod tests {
         assert!(instr.contains("50_000"));
         assert!(instr.contains("read_only: true"));
 
-        let updated = rt.update_settings(Some(6), None, None, None).unwrap();
+        let updated = rt.update_settings(Some(6), None, None, None, None).unwrap();
         assert_eq!(updated.max_parallel_runs, 6);
         let instr_updated = rt.build_initialize_instructions(&policy).unwrap();
         assert!(instr_updated.contains("max_parallel_runs=6"));
@@ -3129,6 +3158,7 @@ mod tests {
             model: None,
             cwd: dir.path.clone(),
             timeout_sec: 60,
+            idle_timeout_sec: 180,
             read_only,
             worktree: false,
             base_ref: None,
@@ -3244,6 +3274,8 @@ mod tests {
             .unwrap();
         assert_eq!(initial["enabled"], false);
         assert_eq!(initial["enforcement_mode"], "lease");
+        assert_eq!(initial["default_timeout_sec"], 0);
+        assert_eq!(initial["idle_timeout_sec"], 180);
         assert_eq!(initial["state_revision"], 1);
         assert!(rt
             .handle_config(&ro_policy, &json!({ "action": "get" }))
@@ -3267,16 +3299,33 @@ mod tests {
                     "action": "update_settings",
                     "max_parallel_runs": 6,
                     "default_timeout_sec": 240,
+                    "idle_timeout_sec": 300,
                     "custom_instructions": "Prefer fast models for scans."
                 }),
             )
             .unwrap();
         assert_eq!(updated["max_parallel_runs"], 6);
         assert_eq!(updated["default_timeout_sec"], 240);
+        assert_eq!(updated["idle_timeout_sec"], 300);
         assert_eq!(
             updated["custom_instructions"],
             "Prefer fast models for scans."
         );
+
+        let status = rt.handle_status(&rw_policy, &json!({})).unwrap();
+        assert_eq!(status["default_timeout_sec"], 240);
+        assert_eq!(status["idle_timeout_sec"], 300);
+
+        let clamped_idle = rt
+            .handle_config(
+                &rw_policy,
+                &json!({
+                    "action": "update_settings",
+                    "idle_timeout_sec": 999_999
+                }),
+            )
+            .unwrap();
+        assert_eq!(clamped_idle["idle_timeout_sec"], 86_400);
 
         let cleared = rt
             .handle_config(

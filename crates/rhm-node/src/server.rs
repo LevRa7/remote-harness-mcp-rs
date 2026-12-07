@@ -2535,6 +2535,12 @@ async fn handle_local_orchestrator_control(
                     "'default_timeout_sec' must be a non-negative integer".to_string()
                 })?),
             };
+            let idle_timeout_sec = match args.get("idle_timeout_sec") {
+                None => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| {
+                    "'idle_timeout_sec' must be a non-negative integer".to_string()
+                })?),
+            };
             let custom_instructions = match args.get("custom_instructions") {
                 None => None,
                 Some(Value::Null) => Some(None),
@@ -2563,17 +2569,19 @@ async fn handle_local_orchestrator_control(
             };
             if max_parallel.is_none()
                 && default_timeout_sec.is_none()
+                && idle_timeout_sec.is_none()
                 && custom_instructions.is_none()
                 && enforcement_mode.is_none()
             {
                 return Err(
-                    "missing settings field: provide 'max_parallel_runs', 'default_timeout_sec', 'custom_instructions', or 'enforcement_mode'"
+                    "missing settings field: provide 'max_parallel_runs', 'default_timeout_sec', 'idle_timeout_sec', 'custom_instructions', or 'enforcement_mode'"
                         .to_string(),
                 );
             }
             let snap = rhm_core::orchestrator::update_settings(
                 max_parallel,
                 default_timeout_sec,
+                idle_timeout_sec,
                 custom_instructions,
                 enforcement_mode,
             )?;
@@ -2581,11 +2589,12 @@ async fn handle_local_orchestrator_control(
             Ok(json!({
                 "max_parallel_runs": snap.max_parallel_runs,
                 "default_timeout_sec": snap.default_timeout_sec,
+                "idle_timeout_sec": snap.idle_timeout_sec,
                 "enforcement_mode": snap.enforcement_mode,
                 "state_revision": snap.state_revision,
                 "message": format!(
-                    "Orchestrator settings updated (max_parallel_runs={}, default_timeout_sec={}, enforcement_mode={})",
-                    snap.max_parallel_runs, snap.default_timeout_sec, snap.enforcement_mode.as_str()
+                    "Orchestrator settings updated (max_parallel_runs={}, default_timeout_sec={}, idle_timeout_sec={}, enforcement_mode={})",
+                    snap.max_parallel_runs, snap.default_timeout_sec, snap.idle_timeout_sec, snap.enforcement_mode.as_str()
                 ),
                 "snapshot": snap,
             }))
@@ -4398,8 +4407,13 @@ mod tests {
     impl Drop for OrchestratorEnabledGuard {
         fn drop(&mut self) {
             rhm_core::orchestrator::leases().revoke_all();
-            let _ =
-                rhm_core::orchestrator::update_settings(None, None, None, Some(self.previous_mode));
+            let _ = rhm_core::orchestrator::update_settings(
+                None,
+                None,
+                None,
+                None,
+                Some(self.previous_mode),
+            );
             let _ = rhm_core::orchestrator::set_enabled(self.previous);
         }
     }

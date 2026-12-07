@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,20 @@ pub struct CliInvocation {
     pub temp_files: Vec<PathBuf>,
 }
 
+fn monotonic_millis() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    start.elapsed().as_millis() as u64
+}
+
+fn is_idle_timed_out(now_ms: u64, last_activity_ms: u64, idle_timeout_sec: u64) -> bool {
+    if idle_timeout_sec == 0 {
+        return false;
+    }
+    let idle_timeout_ms = idle_timeout_sec.saturating_mul(1000);
+    now_ms.saturating_sub(last_activity_ms) >= idle_timeout_ms
+}
+
 /// Request parameters for executing a CLI harness.
 pub struct CliRunRequest {
     pub harness: CliHarnessConfig,
@@ -48,6 +62,7 @@ pub struct CliRunRequest {
     pub cwd: PathBuf,
     pub read_only: bool,
     pub timeout_sec: u64,
+    pub idle_timeout_sec: u64,
     pub cancel: Arc<AtomicBool>,
     pub on_output: Option<OutputCallback>,
 }
@@ -828,12 +843,14 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
     let stderr_done = Arc::new(AtomicBool::new(false));
     let stdout_overflow = Arc::new(AtomicBool::new(false));
     let stderr_overflow = Arc::new(AtomicBool::new(false));
+    let last_activity_ms = Arc::new(AtomicU64::new(monotonic_millis()));
 
     let stdout_pump = spawn_stream_pump(
         stdout,
         Arc::clone(&stdout_buf),
         Arc::clone(&stdout_done),
         Arc::clone(&stdout_overflow),
+        Arc::clone(&last_activity_ms),
         req.on_output.clone(),
         Some(req.harness.kind),
     );
@@ -842,6 +859,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
         Arc::clone(&stderr_buf),
         Arc::clone(&stderr_done),
         Arc::clone(&stderr_overflow),
+        Arc::clone(&last_activity_ms),
         None,
         None,
     );
@@ -874,6 +892,20 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
                 }
             }
             Ok(None) => {
+                let now_ms = monotonic_millis();
+                let last_ms = last_activity_ms.load(Ordering::Acquire);
+                if is_idle_timed_out(now_ms, last_ms, req.idle_timeout_sec) {
+                    kill_process_tree(pid, &mut child);
+                    let _ = child.wait();
+                    break (
+                        RunStatus::TimedOut,
+                        Some(124),
+                        Some(format!(
+                            "CLI timed out after {}s of inactivity (idle timeout)",
+                            req.idle_timeout_sec
+                        )),
+                    );
+                }
                 if timeout.is_some_and(|t| started.elapsed() >= t) {
                     kill_process_tree(pid, &mut child);
                     let _ = child.wait();
@@ -976,6 +1008,7 @@ fn spawn_stream_pump(
     buffer: Arc<Mutex<Vec<u8>>>,
     done: Arc<AtomicBool>,
     overflow: Arc<AtomicBool>,
+    last_activity_ms: Arc<AtomicU64>,
     on_output: Option<OutputCallback>,
     stream_kind: Option<CliHarnessKind>,
 ) -> thread::JoinHandle<()> {
@@ -990,6 +1023,9 @@ fn spawn_stream_pump(
             match reader.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if n > 0 {
+                        last_activity_ms.store(monotonic_millis(), Ordering::Release);
+                    }
                     let slice = &chunk[..n];
                     let captured = {
                         let mut guard = buffer
@@ -1919,5 +1955,59 @@ refs:
             .expect("stdin template invocation should succeed");
         assert_eq!(inv_stdin.args, vec!["run"]);
         assert_eq!(inv_stdin.stdin_payload.as_deref(), Some("via stdin"));
+    }
+
+    #[test]
+    fn idle_timeout_logic_respects_disabled_activity_reset_and_threshold() {
+        // 0 disables idle timeout regardless of elapsed inactivity.
+        assert!(!is_idle_timed_out(1_000_000, 0, 0));
+        assert!(!is_idle_timed_out(u64::MAX, 0, 0));
+
+        // 180s idle timeout = 180_000ms threshold.
+        assert!(!is_idle_timed_out(100_000, 100_000, 180));
+        assert!(!is_idle_timed_out(279_999, 100_000, 180));
+        assert!(is_idle_timed_out(280_000, 100_000, 180));
+        assert!(is_idle_timed_out(500_000, 100_000, 180));
+
+        // Activity resets last_activity_ms, preventing timeout.
+        let reset_activity_ms = 270_000;
+        assert!(!is_idle_timed_out(280_000, reset_activity_ms, 180));
+        assert!(!is_idle_timed_out(449_999, reset_activity_ms, 180));
+        assert!(is_idle_timed_out(450_000, reset_activity_ms, 180));
+    }
+
+    #[test]
+    fn stream_pump_updates_last_activity_ms_only_on_non_empty_chunks() {
+        let last_activity_ms = Arc::new(AtomicU64::new(u64::MAX));
+        let done = Arc::new(AtomicBool::new(false));
+        let overflow = Arc::new(AtomicBool::new(false));
+        let buf = Arc::new(Mutex::new(Vec::new()));
+
+        // Empty stream leaves last_activity_ms untouched.
+        let empty_handle = spawn_stream_pump(
+            io::Cursor::new(Vec::<u8>::new()),
+            Arc::clone(&buf),
+            Arc::clone(&done),
+            Arc::clone(&overflow),
+            Arc::clone(&last_activity_ms),
+            None,
+            None,
+        );
+        empty_handle.join().unwrap();
+        assert_eq!(last_activity_ms.load(Ordering::Acquire), u64::MAX);
+
+        // Non-empty chunk updates last_activity_ms to current monotonic millis.
+        let done2 = Arc::new(AtomicBool::new(false));
+        let non_empty_handle = spawn_stream_pump(
+            io::Cursor::new(b"stream output chunk\n".to_vec()),
+            Arc::clone(&buf),
+            Arc::clone(&done2),
+            Arc::clone(&overflow),
+            Arc::clone(&last_activity_ms),
+            None,
+            None,
+        );
+        non_empty_handle.join().unwrap();
+        assert!(last_activity_ms.load(Ordering::Acquire) < u64::MAX);
     }
 }
