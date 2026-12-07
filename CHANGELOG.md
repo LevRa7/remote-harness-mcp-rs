@@ -4,6 +4,12 @@ All notable changes to `remote-harness-mcp-rs` are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-08 — Scoped Write-Leases, Activity-Based Idle Timeouts, MCP-Style Subagent Logs & DSH Fix
+- **Scoped Write-Lease Enforcement (`crates/rhm-core/src/orchestrator/leases.rs`, `tools.rs`, `config.rs`)**: added `enforcement_mode` (`lease` | `advisory`, default `lease` ON) and the `orchestrator_lease` MCP tool so direct file/shell mutations require an active scoped lease, with a binary **"Strict enforcement" / "Принудительный режим"** toggle + `?` tooltip in Desktop & Web UI and `orchestrator_config` MCP support.
+- **Activity-Based Idle Timeout (`crates/rhm-core/src/orchestrator/runner_cli.rs`, `config.rs`)**: switched default wall-clock `default_timeout_sec` to `0` (unlimited) and introduced `idle_timeout_sec` (default `180`s) driven by monotonic stdout/stderr activity so long-running subagents no longer time out while actively working.
+- **MCP-Style Subagent Action Logs & Scroll Pinning (`runner_cli.rs`, `runs.rs`, `crates/rhm-desktop/src/ui/index.html`, `crates/rhm-node/src/landing.rs`)**: extracted `tool_info.parameters`, `output`/`error`, and `duration_seconds` from `agy` (and unified `ClaudeCode`, `OpenCode`, `Omp`, `Dsh`), collapsed paired `RUN` → `TOOL`/`ERR` updates into single expandable `.log-line` rows with copy buttons, and preserved/pinned scroll position across rerenders.
+- **DSH CLI Flag Ordering & Security/Perf Hardening (`runner_cli.rs`, `fs_tools.rs`, `server.rs`)**: moved `--json` after `--patch` so `dsh` launches cleanly without `unknown option '--patch'`, enforced `dsh` read-only mode, eliminated `read_file` line duplication, capped log redaction at 16 KB, offloaded 2FA hashing, and normalized CRLF in `claude_plugin.rs` for Windows CI.
+
 ## [0.4.0] — 2026-12-07 — Isolated Worktrees, Harness Manifests, Agent State & Hosted Claude Plugin
 - **Isolated Git Worktree Engine (`crates/rhm-core/src/orchestrator/worktree.rs`)**: added per-agent worktrees with Windows long-path support, orphan pruning, and a non-Windows warning cleanup.
 - **Declarative Harness Manifests & Config Provenance (`crates/rhm-core/src/orchestrator/manifests.rs`, `config.rs`)**: added TOML harness manifests and provenance tracking for resolved configuration.
