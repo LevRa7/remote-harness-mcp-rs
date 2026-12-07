@@ -1646,8 +1646,8 @@ impl NodeController {
         let orchestrator_runs: Vec<DesktopSubagentRun> = raw_runs
             .into_iter()
             .map(|run| {
-                let full_output = if view.expanded_run_ids.contains(&run.run_id) {
-                    orchestrator::global_runtime()
+                let (full_output, actions) = if view.expanded_run_ids.contains(&run.run_id) {
+                    let out = orchestrator::global_runtime()
                         .handle_jobs(
                             &default_policy,
                             &serde_json::json!({
@@ -1664,11 +1664,17 @@ impl NodeController {
                                 .map(str::to_string)
                         })
                         .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| run.output_preview.clone())
+                        .unwrap_or_else(|| run.output_preview.clone());
+                    let acts = orchestrator::read_run_actions(&run.run_id);
+                    (out, acts)
                 } else {
-                    String::new()
+                    (String::new(), Vec::new())
                 };
-                DesktopSubagentRun { run, full_output }
+                DesktopSubagentRun {
+                    run,
+                    full_output,
+                    actions,
+                }
             })
             .collect();
 

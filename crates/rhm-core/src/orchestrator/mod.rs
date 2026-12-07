@@ -43,8 +43,8 @@ use crate::orchestrator::runner_http::{
     run_http, HttpExecutionMode, HttpRunRequest, DEFAULT_TOOL_USE_MAX_TURNS, MAX_TOOL_USE_TURNS,
 };
 use crate::orchestrator::runs::{
-    clamp_wait_ms, OutputCallback, RunEntry, RunEventHook, RunManager, SubagentRunSnapshot,
-    WaitJobsResult, WaitMode, DEFAULT_WAIT_MS, MAX_WAIT_MS,
+    clamp_wait_ms, ActionCallback, OutputCallback, RunAction, RunEntry, RunEventHook, RunManager,
+    SubagentRunSnapshot, WaitJobsResult, WaitMode, DEFAULT_WAIT_MS, MAX_WAIT_MS,
 };
 use crate::policy::NodePolicy;
 use crate::protocol::ToolDefinition;
@@ -505,6 +505,10 @@ impl OrchestratorRuntime {
 
     pub fn list_runs(&self, limit: usize, batch_id: Option<&str>) -> Vec<SubagentRunSnapshot> {
         self.run_manager.list_runs(limit, batch_id)
+    }
+
+    pub fn read_run_actions(&self, run_id: &str) -> Vec<RunAction> {
+        self.run_manager.read_run_actions(run_id)
     }
 
     pub fn mark_runs_seen(&self, run_ids: &[String]) -> usize {
@@ -976,6 +980,11 @@ impl OrchestratorRuntime {
             let on_output: OutputCallback = Arc::new(move |chunk: &str| {
                 cb_manager.append_output(&cb_entry, chunk);
             });
+            let act_manager = Arc::clone(&manager);
+            let act_entry = Arc::clone(&entry);
+            let on_action: ActionCallback = Arc::new(move |action: RunAction| {
+                act_manager.record_action(&act_entry, action);
+            });
 
             let mut effective_cwd = spec.cwd.clone();
             let worktree_handle = if spec.worktree {
@@ -1039,6 +1048,7 @@ impl OrchestratorRuntime {
                         idle_timeout_sec: spec.idle_timeout_sec,
                         cancel,
                         on_output: Some(on_output),
+                        on_action: Some(on_action),
                     });
                     if let Some(reason) = outcome.blocked_reason {
                         entry.set_blocked_reason(reason);
@@ -2118,6 +2128,10 @@ pub fn set_event_hook(hook: Option<RunEventHook>) {
 
 pub fn list_runs(limit: usize, batch_id: Option<&str>) -> Vec<SubagentRunSnapshot> {
     global_runtime().list_runs(limit, batch_id)
+}
+
+pub fn read_run_actions(run_id: &str) -> Vec<RunAction> {
+    global_runtime().read_run_actions(run_id)
 }
 
 pub fn mark_runs_seen(run_ids: &[String]) -> usize {

@@ -1172,6 +1172,9 @@ __CUSTOM_CLI_MODAL_HTML__
   let fetchingModels = false;
   let testingEndpointId = "";
   const expandedRuns = new Set();
+  const expandedRunActionKeys = new Set();
+  const copiedRunActionTimers = new Map();
+  let renderedRunActionEntries = new Map();
   const expandedLogs = new Set();
   const copiedLogTimers = new Map();
   let renderedLogEntries = [];
@@ -2723,24 +2726,86 @@ __CUSTOM_CLI_MODAL_HTML__
     return Math.floor(n / 60000) + "m " + Math.round((n % 60000) / 1000) + "s";
   }
 
+  const LOG_COPY_ICON_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+
+  function humanSubagentToolLabel(tool) {
+    const key = String(tool || "").toLowerCase();
+    switch (key) {
+      case "read_file": case "view_file": case "read": return "Read file";
+      case "write_file": case "write_to_file": case "write": return "Write file";
+      case "edit_file": case "replace_file_content": case "multi_replace_file_content":
+      case "edit": case "multiedit": return "Edit file";
+      case "batch_read": return "Batch read";
+      case "batch_edit": return "Batch edit";
+      case "list_dir": case "ls": return "List dir";
+      case "glob_find": case "find_by_name": case "glob": return "Find files";
+      case "grep_search": case "grep": return "Search code";
+      case "bash_exec": case "run_command": case "bash": case "shell": case "execute": return "Run shell";
+      case "command_status": return "Command status";
+      case "send_command_input": return "Command input";
+      case "web_fetch": case "webfetch": case "read_url_content": return "Web fetch";
+      case "search_web": case "web_search": case "websearch": return "Search web";
+      case "invoke_subagent": case "agent": case "task": return "Subagent";
+      case "orchestrator_dispatch": return "Dispatch subagents";
+      case "orchestrator_jobs": return "Subagent jobs";
+      case "git_status": return "Git status";
+      case "git_diff": return "Git diff";
+      default: return String(tool || "tool");
+    }
+  }
+
   function briefToolArgsWithDetail(val) {
     if (val === undefined || val === null) return "";
     if (typeof val === "string") {
-      return val.trim().replace(/\s+/g, " ").slice(0, 140);
+      return val.trim().replace(/\s+/g, " ").slice(0, 120);
     }
     if (typeof val === "object") {
-      const keys = ["path", "file_path", "AbsolutePath", "TargetFile", "command", "CommandLine", "pattern", "query", "url", "args", "input"];
+      const groups = [
+        ["path", ["path", "file_path", "Path", "FilePath", "AbsolutePath", "TargetFile", "TargetDir", "DirectoryPath", "SearchPath"]],
+        ["command", ["command", "CommandLine", "cmd", "command_line"]],
+        ["cwd", ["cwd", "Cwd", "working_dir", "workdir"]],
+        ["query", ["query", "Query"]],
+        ["pattern", ["pattern", "Pattern", "glob", "regex"]],
+        ["url", ["url", "Url", "uri"]],
+        ["start_line", ["start_line", "StartLine"]],
+        ["end_line", ["end_line", "EndLine"]]
+      ];
       const parts = [];
-      for (const k of keys) {
-        if (val[k] !== undefined && val[k] !== null && val[k] !== "") {
-          const s = typeof val[k] === "string" ? val[k].trim() : JSON.stringify(val[k]);
-          if (s) {
-            parts.push(k === "path" || k === "file_path" || k === "AbsolutePath" || k === "TargetFile" || k === "command" || k === "CommandLine" ? s : (k + "=" + s));
+      for (const [canonical, aliases] of groups) {
+        for (const alias of aliases) {
+          const entry = val[alias];
+          if (entry === undefined || entry === null) continue;
+          if (typeof entry === "string" && !entry.trim()) continue;
+          let formatted;
+          if (typeof entry === "string") {
+            const clean = entry.trim().replace(/\s+/g, " ");
+            formatted = '"' + (clean.length > 64 ? clean.slice(0, 64) + "…" : clean) + '"';
+          } else if (Array.isArray(entry)) {
+            formatted = "[" + entry.length + " items]";
+          } else if (typeof entry === "object") {
+            formatted = "{" + Object.keys(entry).length + " keys}";
+          } else {
+            formatted = String(entry);
           }
-          if (parts.length >= 2) break;
+          parts.push(canonical + "=" + formatted);
+          break;
+        }
+        if (parts.length >= 3) break;
+      }
+      if (!parts.length) {
+        for (const k of Object.keys(val)) {
+          if (k.startsWith("_")) continue;
+          const entry = val[k];
+          if (entry === undefined || entry === null) continue;
+          if (typeof entry === "string" && !entry.trim()) continue;
+          const s = typeof entry === "string"
+            ? ('"' + entry.trim().replace(/\s+/g, " ").slice(0, 48) + '"')
+            : (typeof entry === "object" ? JSON.stringify(entry).slice(0, 48) : String(entry));
+          parts.push(k + "=" + s);
+          if (parts.length >= 3) break;
         }
       }
-      if (parts.length) return parts.join(" · ").replace(/\s+/g, " ").slice(0, 140);
+      if (parts.length) return parts.join(", ").slice(0, 180);
       try {
         return JSON.stringify(val).replace(/\s+/g, " ").slice(0, 140);
       } catch (_) {}
@@ -2770,13 +2835,215 @@ __CUSTOM_CLI_MODAL_HTML__
       s = String(resVal);
     }
     const clean = s.replace(/\s+/g, " ").trim();
-    if (!clean) return isError ? "error" : "ok";
-    return clean.length > 110 ? (clean.slice(0, 110) + "…") : clean;
+    if (!clean) return isError ? "error" : "";
+    return clean.length > 120 ? (clean.slice(0, 120) + "…") : clean;
   }
 
-  function formatRunOutputHtml(output) {
+  function formatActionFullDetail(v) {
+    if (v === undefined || v === null) return "";
+    if (typeof v === "string") return v.trim();
+    if (typeof v === "object") {
+      if (!Array.isArray(v) && Object.keys(v).length === 0) return "";
+      try { return JSON.stringify(v, null, 2); } catch (_) { return String(v); }
+    }
+    return String(v);
+  }
+
+  function buildRunActionMsg(item) {
+    let msg = item.toolLabel || item.toolName || "tool";
+    if (item.argsSummary) msg += " · " + item.argsSummary;
+    if (item.durationMs != null) msg += " [" + item.durationMs + "ms]";
+    if (item.resultSummary) msg += " → " + item.resultSummary;
+    return msg;
+  }
+
+  function buildRunActionDetails(item) {
+    const lines = [];
+    if (item.toolName) lines.push("Tool: " + item.toolName);
+    const statusText = item.level === "RUN"
+      ? "RUNNING"
+      : (item.level === "ERR"
+          ? ("ERROR" + (item.durationMs != null ? " (" + item.durationMs + "ms)" : ""))
+          : ("OK" + (item.durationMs != null ? " (" + item.durationMs + "ms)" : "")));
+    lines.push("Status: " + statusText);
+    const argsBlock = item.argsFull || item.argsSummary || "";
+    const resBlock = item.resultFull || item.resultSummary || "";
+    if (argsBlock) lines.push("", (t("argsLabel") || "Arguments") + ":\n" + argsBlock);
+    if (resBlock) lines.push("", (t("resultLabel") || "Result") + ":\n" + resBlock);
+    return lines.join("\n");
+  }
+
+  function findRunActionRowEl(domKey) {
+    const rows = document.querySelectorAll(".run-output .log-line[data-run-action-id]");
+    for (const el of rows) {
+      if (el.getAttribute("data-run-action-id") === domKey) return el;
+    }
+    return null;
+  }
+
+  function toggleRunActionRow(rowEl, domKey) {
+    const sel = window.getSelection && window.getSelection();
+    if (sel && sel.toString().length > 0) return;
+    const entry = renderedRunActionEntries.get(domKey);
+    const stableKey = entry ? entry.key : domKey;
+    if (expandedRunActionKeys.has(stableKey)) {
+      expandedRunActionKeys.delete(stableKey);
+      if (rowEl) {
+        rowEl.classList.remove("expanded");
+        rowEl.setAttribute("aria-expanded", "false");
+      }
+    } else {
+      expandedRunActionKeys.add(stableKey);
+      if (rowEl) {
+        rowEl.classList.add("expanded");
+        rowEl.setAttribute("aria-expanded", "true");
+      }
+    }
+  }
+  window.toggleRunActionRow = toggleRunActionRow;
+
+  function copyRunActionRow(event, domKey) {
+    if (event) event.stopPropagation();
+    const entry = renderedRunActionEntries.get(domKey);
+    if (!entry) return;
+    copyTextWeb(entry.fullText);
+    const stableKey = entry.key;
+    const prevTimer = copiedRunActionTimers.get(stableKey);
+    if (prevTimer) clearTimeout(prevTimer);
+    const btn = event && event.currentTarget;
+    if (btn) {
+      btn.classList.add("copied");
+      btn.textContent = "✓";
+    }
+    const timerId = setTimeout(function () {
+      copiedRunActionTimers.delete(stableKey);
+      const row = findRunActionRowEl(domKey);
+      const curBtn = row ? row.querySelector(".log-copy-btn") : null;
+      if (curBtn) {
+        curBtn.classList.remove("copied");
+        curBtn.innerHTML = LOG_COPY_ICON_SVG;
+      }
+    }, 1200);
+    copiedRunActionTimers.set(stableKey, timerId);
+  }
+  window.copyRunActionRow = copyRunActionRow;
+
+  function parseFormattedToolLine(rawLine) {
+    const m = rawLine.match(/^(▸|✓|✕)\s+(?:(\d{2}:\d{2}:\d{2})\s+)?\[(RUN|TOOL|ERR)\]\s+(.+)$/);
+    if (m) {
+      const ts = m[2] || "";
+      const level = m[3];
+      let body = m[4];
+      let resultSummary = "";
+      const arrowIdx = body.indexOf(" → ");
+      if (arrowIdx !== -1) {
+        resultSummary = body.slice(arrowIdx + 3).trim();
+        body = body.slice(0, arrowIdx);
+      }
+      let durationMs = null;
+      const durMatch = body.match(/\s+\[(\d+)ms\]$/);
+      if (durMatch) {
+        durationMs = parseInt(durMatch[1], 10);
+        body = body.slice(0, body.length - durMatch[0].length);
+      }
+      let toolLabel = body.trim();
+      let argsSummary = "";
+      const dotIdx = body.indexOf(" · ");
+      if (dotIdx !== -1) {
+        toolLabel = body.slice(0, dotIdx).trim();
+        argsSummary = body.slice(dotIdx + 3).trim();
+      }
+      return {
+        kind: "tool",
+        matchKey: "",
+        ts: ts,
+        level: level,
+        toolName: toolLabel,
+        toolLabel: toolLabel,
+        argsSummary: argsSummary,
+        argsFull: "",
+        resultSummary: resultSummary,
+        resultFull: "",
+        durationMs: durationMs,
+        running: level === "RUN"
+      };
+    }
+    if (rawLine.indexOf("▸ ") === 0 || rawLine.indexOf("✓ ") === 0 || rawLine.indexOf("✕ ") === 0) {
+      const level = rawLine.indexOf("✕ ") === 0 ? "ERR" : (rawLine.indexOf("✓ ") === 0 ? "TOOL" : "RUN");
+      let body = rawLine.slice(2).trim();
+      let resultSummary = "";
+      const arrowIdx = body.indexOf(" → ");
+      if (arrowIdx !== -1) {
+        resultSummary = body.slice(arrowIdx + 3).trim();
+        body = body.slice(0, arrowIdx);
+      }
+      const spIdx = body.indexOf(" ");
+      const toolName = spIdx === -1 ? body : body.slice(0, spIdx);
+      const argsSummary = spIdx === -1 ? "" : body.slice(spIdx + 1).trim();
+      return {
+        kind: "tool",
+        matchKey: "",
+        ts: "",
+        level: level,
+        toolName: toolName,
+        toolLabel: humanSubagentToolLabel(toolName),
+        argsSummary: argsSummary,
+        argsFull: "",
+        resultSummary: resultSummary,
+        resultFull: "",
+        durationMs: null,
+        running: level === "RUN"
+      };
+    }
+    return null;
+  }
+
+  function pushCollapsedToolItem(items, next) {
+    let matchIdx = -1;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.kind !== "tool") continue;
+      if (next.matchKey && it.matchKey && it.matchKey === next.matchKey) {
+        matchIdx = i;
+        break;
+      }
+      if (!next.running && it.running && it.toolLabel === next.toolLabel &&
+          (!next.argsSummary || !it.argsSummary || next.argsSummary === it.argsSummary)) {
+        matchIdx = i;
+        break;
+      }
+    }
+    if (matchIdx !== -1) {
+      const prev = items[matchIdx];
+      if (next.ts) prev.ts = next.ts;
+      prev.level = next.level;
+      prev.running = next.running;
+      if (next.argsSummary) prev.argsSummary = next.argsSummary;
+      if (next.argsFull) prev.argsFull = next.argsFull;
+      if (next.resultSummary) prev.resultSummary = next.resultSummary;
+      if (next.resultFull) prev.resultFull = next.resultFull;
+      if (next.durationMs != null) prev.durationMs = next.durationMs;
+      if (next.toolName && next.toolName !== prev.toolLabel) prev.toolName = next.toolName;
+    } else {
+      items.push(next);
+    }
+  }
+
+  function formatRunOutputHtml(output, runId, actions) {
+    const rid = String(runId || "run");
     const rawLines = String(output == null ? "" : output).split("\n");
     const items = [];
+    const pushText = function (txt) {
+      const clean = String(txt || "");
+      if (!clean.trim()) return;
+      const last = items[items.length - 1];
+      if (last && last.kind === "text") {
+        last.text += "\n" + clean;
+      } else {
+        items.push({ kind: "text", text: clean });
+      }
+    };
+
     for (const rawLine of rawLines) {
       const trimmed = rawLine.trim();
       if (!trimmed) continue;
@@ -2787,44 +3054,90 @@ __CUSTOM_CLI_MODAL_HTML__
             if (ev.event === "step_update" && ev.step_update && typeof ev.step_update === "object") {
               const su = ev.step_update;
               const stype = String(su.step_type || "").toLowerCase();
-              const toolName = su.tool_name || su.tool || su.name || "";
+              const info = (su.tool_info && typeof su.tool_info === "object") ? su.tool_info : null;
+              const toolName = su.tool_name || (info && info.name) || su.tool || su.name || "";
               if (stype.indexOf("thought") >= 0 || stype.indexOf("thinking") >= 0 || stype.indexOf("reasoning") >= 0) {
                 const txt = String(su.text_delta || su.thought || su.thinking || su.text || "").trim();
-                if (txt) items.push({ cls: "run-line-thought", text: "[thought] " + txt });
+                if (txt) items.push({ kind: "thought", text: "[thought] " + txt });
                 continue;
               }
-              if (stype.indexOf("tool") >= 0 || stype.indexOf("command") >= 0 || toolName) {
-                const argsBrief = briefToolArgsWithDetail(su.args || su.input || su.command_line);
+              if (stype.indexOf("tool") >= 0 || stype.indexOf("command") >= 0 || toolName || info) {
                 const stateStr = String(su.state || "").toUpperCase();
-                const isErr = stateStr === "ERROR" || stateStr === "FAILED" || Boolean(su.error);
+                if (stateStr === "DONE" && !toolName) continue;
+                const params = (info && info.parameters !== undefined) ? info.parameters : (su.args || su.input || su.command_line);
+                const rawErr = (info && info.error !== undefined) ? info.error : su.error;
+                const hasErr = Boolean(rawErr && rawErr !== false && (typeof rawErr !== "string" || rawErr.trim()));
+                const rawOut = (info && info.output !== undefined) ? info.output : ((info && info.result !== undefined) ? info.result : (su.output !== undefined ? su.output : su.result));
+                const isErr = stateStr === "ERROR" || stateStr === "FAILED" || stateStr === "DENIED" || hasErr;
                 const isDone = stateStr === "DONE" || stateStr === "COMPLETED" || stateStr === "SUCCESS";
-                const resBrief = summarizeToolResult(su.output || su.result || su.error, isErr);
-                const cls = isErr ? "run-line-tool-err" : (isDone ? "run-line-tool-done" : "run-line-tool");
-                const prefix = isErr ? "✕ " : (isDone ? "✓ " : "▸ ");
-                const line = prefix + (toolName || stype || "tool") + (argsBrief ? (" " + argsBrief) : "") + (resBrief ? (" → " + resBrief) : "");
-                items.push({ cls: cls, text: line });
+                const level = isErr ? "ERR" : (isDone ? "TOOL" : "RUN");
+                const durMs = su.duration_seconds != null
+                  ? Math.max(0, Math.round(Number(su.duration_seconds) * 1000))
+                  : (su.duration_ms != null ? Number(su.duration_ms) : null);
+                const resolvedName = toolName || stype || "tool";
+                const resVal = isErr ? (rawErr || rawOut) : (isDone ? rawOut : null);
+                pushCollapsedToolItem(items, {
+                  kind: "tool",
+                  matchKey: su.step_index != null ? ("step:" + su.step_index) : "",
+                  ts: "",
+                  level: level,
+                  toolName: resolvedName,
+                  toolLabel: humanSubagentToolLabel(resolvedName),
+                  argsSummary: briefToolArgsWithDetail(params),
+                  argsFull: formatActionFullDetail(params),
+                  resultSummary: level === "RUN" ? "" : summarizeToolResult(resVal, isErr),
+                  resultFull: level === "RUN" ? "" : formatActionFullDetail(resVal),
+                  durationMs: Number.isFinite(durMs) ? durMs : null,
+                  running: level === "RUN"
+                });
                 continue;
               }
               if (stype === "agent_response" && su.text_delta) {
-                items.push({ cls: "run-line-text", text: String(su.text_delta).trim() });
+                pushText(String(su.text_delta).trim());
                 continue;
               }
             }
-            if (ev.type === "assistant" && ev.message && Array.isArray(ev.message.content)) {
+            if ((ev.type === "assistant" || ev.type === "user") && ev.message && Array.isArray(ev.message.content)) {
               for (const c of ev.message.content) {
                 if (!c || typeof c !== "object") continue;
                 if ((c.type === "thinking" || c.type === "reasoning") && (c.thinking || c.text)) {
-                  items.push({ cls: "run-line-thought", text: "[thought] " + String(c.thinking || c.text).trim() });
+                  items.push({ kind: "thought", text: "[thought] " + String(c.thinking || c.text).trim() });
                 } else if (c.type === "tool_use" || c.type === "tool_call") {
                   const name = c.name || c.tool || "tool";
-                  const argsBrief = briefToolArgsWithDetail(c.input || c.args);
-                  items.push({ cls: "run-line-tool", text: "▸ " + name + (argsBrief ? (" " + argsBrief) : "") });
+                  const params = c.input || c.args;
+                  pushCollapsedToolItem(items, {
+                    kind: "tool",
+                    matchKey: c.id ? ("call:" + c.id) : "",
+                    ts: "",
+                    level: "RUN",
+                    toolName: name,
+                    toolLabel: humanSubagentToolLabel(name),
+                    argsSummary: briefToolArgsWithDetail(params),
+                    argsFull: formatActionFullDetail(params),
+                    resultSummary: "",
+                    resultFull: "",
+                    durationMs: null,
+                    running: true
+                  });
                 } else if (c.type === "tool_result") {
                   const isErr = Boolean(c.is_error);
-                  const resBrief = summarizeToolResult(c.content, isErr);
-                  items.push({ cls: isErr ? "run-line-tool-err" : "run-line-tool-done", text: (isErr ? "✕ " : "✓ ") + (c.name || "result") + (resBrief ? (" → " + resBrief) : "") });
-                } else if (c.type === "text" && c.text) {
-                  items.push({ cls: "run-line-text", text: String(c.text).trim() });
+                  const name = c.name || "tool";
+                  pushCollapsedToolItem(items, {
+                    kind: "tool",
+                    matchKey: c.tool_use_id ? ("call:" + c.tool_use_id) : "",
+                    ts: "",
+                    level: isErr ? "ERR" : "TOOL",
+                    toolName: name,
+                    toolLabel: humanSubagentToolLabel(name),
+                    argsSummary: "",
+                    argsFull: "",
+                    resultSummary: summarizeToolResult(c.content, isErr),
+                    resultFull: formatActionFullDetail(c.content),
+                    durationMs: null,
+                    running: false
+                  });
+                } else if (c.type === "text" && c.text && ev.type === "assistant") {
+                  pushText(String(c.text).trim());
                 }
               }
               continue;
@@ -2833,17 +3146,112 @@ __CUSTOM_CLI_MODAL_HTML__
         } catch (_) {}
       }
       if (rawLine.indexOf("[thought]") === 0) {
-        items.push({ cls: "run-line-thought", text: rawLine });
-      } else if (rawLine.indexOf("▸ ") === 0 || rawLine.indexOf("✓ ") === 0 || rawLine.indexOf("✕ ") === 0) {
-        const cls = rawLine.indexOf("✕ ") === 0 ? "run-line-tool-err" : (rawLine.indexOf("✓ ") === 0 ? "run-line-tool-done" : "run-line-tool");
-        items.push({ cls: cls, text: rawLine });
+        items.push({ kind: "thought", text: rawLine });
       } else {
-        items.push({ cls: "run-line-text", text: rawLine });
+        const parsedTool = parseFormattedToolLine(rawLine);
+        if (parsedTool) {
+          pushCollapsedToolItem(items, parsedTool);
+        } else {
+          pushText(rawLine);
+        }
       }
     }
-    return items
-      .map(function (it) { return '<span class="run-stream-line ' + it.cls + '">' + escHtml(it.text) + "</span>"; })
-      .join("");
+
+    const structuredActions = Array.isArray(actions) ? actions : [];
+    const hasToolItems = items.some(function (it) { return it.kind === "tool"; });
+    if (structuredActions.length > 0) {
+      if (hasToolItems) {
+        let actionCursor = 0;
+        for (const it of items) {
+          if (it.kind !== "tool") continue;
+          let matched = null;
+          if (it.matchKey) {
+            matched = structuredActions.find(function (a) { return a.key === it.matchKey; }) || null;
+          }
+          if (!matched) {
+            for (let j = actionCursor; j < structuredActions.length; j++) {
+              const cand = structuredActions[j];
+              if (cand.tool_label === it.toolLabel || cand.tool_name === it.toolName) {
+                matched = cand;
+                actionCursor = j + 1;
+                break;
+              }
+            }
+          }
+          if (matched) {
+            if (matched.tool_name) it.toolName = matched.tool_name;
+            if (matched.args_full) it.argsFull = matched.args_full;
+            if (matched.result_full) it.resultFull = matched.result_full;
+            if (matched.duration_ms != null && it.durationMs == null) it.durationMs = matched.duration_ms;
+            if (matched.key) it.matchKey = matched.key;
+          }
+        }
+      } else {
+        const actionItems = structuredActions.map(function (a) {
+          return {
+            kind: "tool",
+            matchKey: a.key || "",
+            ts: a.timestamp || "",
+            level: a.level || (a.running ? "RUN" : "TOOL"),
+            toolName: a.tool_name || a.tool_label || "tool",
+            toolLabel: a.tool_label || humanSubagentToolLabel(a.tool_name),
+            argsSummary: a.args_summary || "",
+            argsFull: a.args_full || "",
+            resultSummary: a.result_summary || "",
+            resultFull: a.result_full || "",
+            durationMs: a.duration_ms != null ? a.duration_ms : null,
+            running: Boolean(a.running)
+          };
+        });
+        items.unshift.apply(items, actionItems);
+      }
+    }
+
+    const copyTitle = escHtml(t("copy"));
+    let toolIdx = 0;
+    return items.map(function (it) {
+      if (it.kind === "thought") {
+        return '<span class="run-stream-line run-line-thought">' + escHtml(it.text) + "</span>";
+      }
+      if (it.kind === "text") {
+        return '<div class="run-text-block">' + escHtml(it.text) + "</div>";
+      }
+      const curIdx = toolIdx++;
+      const stableKey = rid + "::" + (it.matchKey || ("row-" + curIdx));
+      const domKey = rid + "::" + curIdx;
+      const domKeyJson = escHtml(JSON.stringify(domKey));
+      const msg = buildRunActionMsg(it);
+      const details = buildRunActionDetails(it);
+      const head = (it.ts ? ("[" + it.ts + "] ") : "") + "[" + it.level + "] " + msg;
+      const fullText = details ? (head + "\n" + details) : head;
+      renderedRunActionEntries.set(domKey, { key: stableKey, fullText: fullText });
+
+      const isExpanded = expandedRunActionKeys.has(stableKey);
+      const isCopied = copiedRunActionTimers.has(stableKey);
+      const hasDetails = Boolean(details && details.length > 0);
+      const isExpandable = hasDetails || msg.length > 85;
+      const lvlHtml = it.level === "RUN"
+        ? '<span class="log-lvl RUN"><span class="log-run-dot"></span>RUN</span>'
+        : '<span class="log-lvl ' + escHtml(it.level) + '">[' + escHtml(it.level) + "]</span>";
+
+      return (
+        '<div class="log-line' + (isExpanded ? " expanded" : "") + (it.running ? " running" : "") + '" data-run-action-id="' + escHtml(domKey) + '" ' +
+        'role="button" tabindex="0" aria-expanded="' + (isExpanded ? "true" : "false") + '" ' +
+        'onclick="toggleRunActionRow(this, ' + domKeyJson + ')" ' +
+        'onkeydown="if(event.target===this&&(event.key===\'Enter\'||event.key===\' \')){event.preventDefault();toggleRunActionRow(this, ' + domKeyJson + ');}">' +
+          '<div class="log-row-main">' +
+            '<span class="log-chevron' + (isExpandable ? "" : " empty") + '" aria-hidden="true">▸</span>' +
+            (it.ts ? '<span class="log-ts">' + escHtml(it.ts) + "</span>" : "") +
+            lvlHtml +
+            '<span class="log-msg">' + escHtml(msg) + "</span>" +
+            '<button type="button" class="log-copy-btn' + (isCopied ? " copied" : "") + '" ' +
+            'title="' + copyTitle + '" aria-label="' + copyTitle + '" ' +
+            'onclick="copyRunActionRow(event, ' + domKeyJson + ')">' + (isCopied ? "✓" : LOG_COPY_ICON_SVG) + "</button>" +
+          "</div>" +
+          (hasDetails ? '<pre class="log-details" onclick="event.stopPropagation()">' + escHtml(details) + "</pre>" : "") +
+        "</div>"
+      );
+    }).join("");
   }
 
   const prevRunOutLen = new Map();
@@ -2889,6 +3297,7 @@ __CUSTOM_CLI_MODAL_HTML__
       return [
         r.run_id, r.status, r.elapsed_ms || 0, r.output_chars || 0,
         fullOut.length, fullOut.slice(-64),
+        Array.isArray(r.actions) ? r.actions.map(function (a) { return a.key + ":" + a.level + ":" + (a.duration_ms != null ? a.duration_ms : "") + ":" + (a.result_summary || ""); }).join(",") : "",
         expandedRuns.has(String(r.run_id)) ? 1 : 0,
         r.error || "",
         r.agent_state || "",
@@ -2905,6 +3314,7 @@ __CUSTOM_CLI_MODAL_HTML__
       return;
     }
     sigRuns = nextSig;
+    renderedRunActionEntries = new Map();
 
     const listEl = document.getElementById("orchRunsList");
     if (!listEl) return;
@@ -2951,6 +3361,7 @@ __CUSTOM_CLI_MODAL_HTML__
           "</div>"
         : "";
       const fullOut = r.full_output || r.output || r.output_preview || "";
+      const hasActions = Array.isArray(r.actions) && r.actions.length > 0;
       return (
         '<div class="run-card' + cardExtraCls + '" data-run-id="' + ridAttr + '">' +
           '<div class="run-top">' +
@@ -2970,14 +3381,12 @@ __CUSTOM_CLI_MODAL_HTML__
           '<div class="run-prompt' + (expanded ? " expanded" : "") + '">' + escHtml(expanded ? (r.prompt || r.prompt_summary || rid) : (r.prompt_summary || rid)) + "</div>" +
           worktreeHtml +
           (r.error ? '<div class="run-error">' + escHtml(r.error) + "</div>" : "") +
-          (expanded ? '<div class="run-output">' + (fullOut ? formatRunOutputHtml(fullOut) : escHtml(t("orchNoOutputYet"))) + "</div>" : "") +
+          (expanded ? '<div class="run-output">' + ((fullOut || hasActions) ? formatRunOutputHtml(fullOut, rid, r.actions) : escHtml(t("orchNoOutputYet"))) + "</div>" : "") +
         "</div>"
       );
     }).join("");
     syncRunOutputsToBottom(runs);
   }
-
-  const LOG_COPY_ICON_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
 
   function copyTextWeb(text) {
     const fallbackCopy = function () {

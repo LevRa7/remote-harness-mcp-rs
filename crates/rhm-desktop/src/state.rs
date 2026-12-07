@@ -1,7 +1,7 @@
 //! UI state snapshot types serialized across the Rust -> WebView2 IPC bridge.
 
 use rhm_core::orchestrator::config::SanitizedOrchestratorSnapshot;
-use rhm_core::orchestrator::runs::SubagentRunSnapshot;
+use rhm_core::orchestrator::runs::{RunAction, SubagentRunSnapshot};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{IsolationMode, TunnelMode};
@@ -57,6 +57,8 @@ pub struct DesktopSubagentRun {
     pub run: SubagentRunSnapshot,
     #[serde(default)]
     pub full_output: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<RunAction>,
 }
 
 /// Preview of a subagent worktree's `git diff` cached in the desktop snapshot

@@ -142,7 +142,8 @@ fn orchestrator_skill_has_valid_frontmatter_and_core_tools() {
     let skill = read_text(
         &root,
         "claude-plugin/skills/remote-harness-orchestrator/SKILL.md",
-    );
+    )
+    .replace("\r\n", "\n");
 
     let body = skill
         .strip_prefix("---\n")

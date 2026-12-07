@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::orchestrator::config::{CliHarnessConfig, CliHarnessKind, HarnessSource};
-use crate::orchestrator::runs::{OutputCallback, RunStatus};
+use crate::orchestrator::runs::{ActionCallback, OutputCallback, RunAction, RunStatus};
 use crate::shell_tools::{kill_process_tree, sanitize_output};
 
 const STREAM_CAPTURE_CAP: usize = 2 * 1024 * 1024;
@@ -65,6 +65,7 @@ pub struct CliRunRequest {
     pub idle_timeout_sec: u64,
     pub cancel: Arc<AtomicBool>,
     pub on_output: Option<OutputCallback>,
+    pub on_action: Option<ActionCallback>,
 }
 
 /// Final outcome of a CLI harness execution.
@@ -333,7 +334,6 @@ pub fn build_cli_invocation(
             }
             args.push("--profile".to_string());
             args.push("headless".to_string());
-            args.push("--json".to_string());
             if let Some(m) = model_opt {
                 let (provider, model_name) = match m.split_once('/') {
                     Some((p, name)) if !p.trim().is_empty() && !name.trim().is_empty() => {
@@ -400,6 +400,10 @@ pub fn build_cli_invocation(
                 args.push(patch_path.to_string_lossy().into_owned());
                 temp_files.push(patch_path);
             }
+            // Launcher flags (`--profile`, `--patch`) must precede app flags (`--json`,
+            // `--permission-mode`, etc.), because `dsh` stops parsing launcher options at
+            // the first unrecognized flag and forwards the remainder to the profile app.
+            args.push("--json".to_string());
             args.push("--permission-mode".to_string());
             args.push(if read_only {
                 "read-only".to_string()
@@ -852,6 +856,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
         Arc::clone(&stdout_overflow),
         Arc::clone(&last_activity_ms),
         req.on_output.clone(),
+        req.on_action.clone(),
         Some(req.harness.kind),
     );
     let stderr_pump = spawn_stream_pump(
@@ -860,6 +865,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
         Arc::clone(&stderr_done),
         Arc::clone(&stderr_overflow),
         Arc::clone(&last_activity_ms),
+        None,
         None,
         None,
     );
@@ -1003,6 +1009,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_stream_pump(
     mut reader: impl Read + Send + 'static,
     buffer: Arc<Mutex<Vec<u8>>>,
@@ -1010,15 +1017,41 @@ fn spawn_stream_pump(
     overflow: Arc<AtomicBool>,
     last_activity_ms: Arc<AtomicU64>,
     on_output: Option<OutputCallback>,
+    on_action: Option<ActionCallback>,
     stream_kind: Option<CliHarnessKind>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let json_stream = match (on_output.as_ref(), stream_kind) {
-            (Some(_), Some(kind)) if is_json_cli_harness(kind) => Some(kind),
+        let json_stream = match (on_output.is_some() || on_action.is_some(), stream_kind) {
+            (true, Some(kind)) if is_json_cli_harness(kind) => Some(kind),
             _ => None,
         };
         let mut pending = Vec::new();
         let mut chunk = [0u8; 8192];
+        let mut last_ended_with_newline = true;
+        let emit_parsed_line = |kind: CliHarnessKind, line: &str, last_nl: &mut bool| {
+            let ts = format_wall_clock();
+            let (formatted_opt, actions) = parse_stream_json_events(kind, line, &ts);
+            if let Some(cb) = &on_action {
+                for act in actions {
+                    cb(act);
+                }
+            }
+            if let Some(cb) = &on_output {
+                if let Some(formatted) = formatted_opt.filter(|s| !s.is_empty()) {
+                    let needs_leading_nl = !*last_nl
+                        && (formatted.starts_with("▸ ")
+                            || formatted.starts_with("✓ ")
+                            || formatted.starts_with("✕ ")
+                            || formatted.starts_with("[thought]"));
+                    if needs_leading_nl {
+                        cb(&format!("\n{formatted}"));
+                    } else {
+                        cb(&formatted);
+                    }
+                    *last_nl = formatted.ends_with('\n');
+                }
+            }
+        };
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) => break,
@@ -1044,41 +1077,29 @@ fn spawn_stream_pump(
                             take
                         }
                     };
-                    match (&on_output, json_stream) {
-                        (Some(cb), Some(kind)) => {
-                            pending.extend_from_slice(&slice[..captured]);
-                            while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
-                                let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
-                                let line = String::from_utf8_lossy(&line_bytes);
-                                if let Some(formatted) =
-                                    format_stream_json_line(kind, &line).filter(|s| !s.is_empty())
-                                {
-                                    cb(&formatted);
-                                }
-                            }
+                    if let Some(kind) = json_stream {
+                        pending.extend_from_slice(&slice[..captured]);
+                        while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
+                            let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                            let line = String::from_utf8_lossy(&line_bytes);
+                            emit_parsed_line(kind, &line, &mut last_ended_with_newline);
                         }
-                        (Some(cb), None) => {
-                            let text =
-                                sanitize_output(&String::from_utf8_lossy(&slice[..captured]));
-                            if !text.is_empty() {
-                                cb(&text);
-                            }
+                    } else if let Some(cb) = &on_output {
+                        let text = sanitize_output(&String::from_utf8_lossy(&slice[..captured]));
+                        if !text.is_empty() {
+                            last_ended_with_newline = text.ends_with('\n');
+                            cb(&text);
                         }
-                        _ => {}
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        if let (Some(cb), Some(kind)) = (&on_output, json_stream) {
+        if let Some(kind) = json_stream {
             if !pending.is_empty() {
                 let line = String::from_utf8_lossy(&pending);
-                if let Some(formatted) =
-                    format_stream_json_line(kind, &line).filter(|s| !s.is_empty())
-                {
-                    cb(&formatted);
-                }
+                emit_parsed_line(kind, &line, &mut last_ended_with_newline);
             }
         }
         done.store(true, Ordering::Release);
@@ -1107,68 +1128,395 @@ fn is_json_cli_harness(kind: CliHarnessKind) -> bool {
     )
 }
 
-fn brief_tool_args(val: Option<&Value>) -> String {
-    let Some(v) = val else {
-        return String::new();
+#[cfg(windows)]
+fn format_wall_clock() -> String {
+    #[repr(C)]
+    struct SystemTimeWin {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+    }
+
+    let mut st = std::mem::MaybeUninit::<SystemTimeWin>::zeroed();
+    // SAFETY: `GetLocalTime` populates the entire `SYSTEMTIME` struct.
+    let st = unsafe {
+        GetLocalTime(st.as_mut_ptr());
+        st.assume_init()
     };
-    let raw = match v {
-        Value::Null => return String::new(),
-        Value::String(s) => s.trim().to_string(),
-        Value::Object(map) => {
-            for key in [
-                "path",
-                "file_path",
-                "AbsolutePath",
-                "TargetFile",
-                "command",
-                "CommandLine",
-                "pattern",
-                "query",
-                "url",
-            ] {
-                if let Some(s) = map.get(key).and_then(Value::as_str) {
-                    let t = s.trim();
-                    if !t.is_empty() {
-                        return if t.chars().count() > 90 {
-                            format!("{}…", t.chars().take(90).collect::<String>())
-                        } else {
-                            t.to_string()
-                        };
-                    }
-                }
+    format!("{:02}:{:02}:{:02}", st.w_hour, st.w_minute, st.w_second)
+}
+
+#[cfg(all(unix, target_pointer_width = "64"))]
+fn format_wall_clock() -> String {
+    extern "C" {
+        fn time(tloc: *mut i64) -> i64;
+        fn localtime_r(timep: *const i64, result: *mut u8) -> *mut u8;
+        fn strftime(s: *mut u8, max: usize, format: *const u8, tm: *const u8) -> usize;
+    }
+
+    let now = unsafe { time(std::ptr::null_mut()) };
+    let mut tm_buf = [0_u64; 16];
+    let tm_ptr = unsafe { localtime_r(&now, tm_buf.as_mut_ptr().cast::<u8>()) };
+    if !tm_ptr.is_null() {
+        let mut out = [0_u8; 16];
+        let fmt = b"%H:%M:%S\0";
+        let len = unsafe { strftime(out.as_mut_ptr(), out.len(), fmt.as_ptr(), tm_ptr) };
+        if len == 8 {
+            if let Ok(s) = std::str::from_utf8(&out[..len]) {
+                return s.to_string();
             }
-            v.to_string()
         }
-        other => other.to_string(),
-    };
-    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single.chars().count() > 90 {
-        format!("{}…", single.chars().take(90).collect::<String>())
+    }
+    format_wall_clock_utc()
+}
+
+#[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
+fn format_wall_clock() -> String {
+    format_wall_clock_utc()
+}
+
+#[cfg(not(windows))]
+fn format_wall_clock_utc() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn human_subagent_tool_label(tool: &str) -> &str {
+    match tool.to_ascii_lowercase().as_str() {
+        "read_file" | "view_file" | "read" => "Read file",
+        "write_file" | "write_to_file" | "write" => "Write file",
+        "edit_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "edit"
+        | "multiedit" => "Edit file",
+        "batch_read" => "Batch read",
+        "batch_edit" => "Batch edit",
+        "list_dir" | "ls" => "List dir",
+        "glob_find" | "find_by_name" | "glob" => "Find files",
+        "grep_search" | "grep" => "Search code",
+        "bash_exec" | "run_command" | "bash" | "shell" | "execute" => "Run shell",
+        "command_status" => "Command status",
+        "send_command_input" => "Command input",
+        "web_fetch" | "webfetch" | "read_url_content" => "Web fetch",
+        "search_web" | "web_search" | "websearch" => "Search web",
+        "invoke_subagent" | "agent" | "task" => "Subagent",
+        "orchestrator_dispatch" => "Dispatch subagents",
+        "orchestrator_jobs" => "Subagent jobs",
+        "git_status" => "Git status",
+        "git_diff" => "Git diff",
+        _ => tool,
+    }
+}
+
+fn truncate_single_line(s: &str, max_chars: usize) -> String {
+    let single: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() > max_chars {
+        format!("{}…", single.chars().take(max_chars).collect::<String>())
     } else {
         single
     }
 }
 
-/// Format a single NDJSON stdout line from a streaming JSON CLI harness
-/// (`agy`, `claude`, `opencode`, `omp`) into human-readable live progress
-/// (`[thought] ...`, `▸ tool ...`, or streamed assistant text).
-fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
+fn format_arg_value(val: &Value, max_chars: usize) -> String {
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("\"{}\"", truncate_single_line(s, max_chars)),
+        Value::Array(arr) => format!("[{} items]", arr.len()),
+        Value::Object(map) => format!("{{{} keys}}", map.len()),
+    }
+}
+
+fn brief_tool_args(val: Option<&Value>) -> String {
+    let Some(v) = val else {
+        return String::new();
+    };
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => {
+            let clean = truncate_single_line(s, 96);
+            if clean.is_empty() {
+                String::new()
+            } else {
+                clean
+            }
+        }
+        Value::Object(map) => {
+            const KEY_GROUPS: &[(&str, &[&str])] = &[
+                (
+                    "path",
+                    &[
+                        "path",
+                        "file_path",
+                        "filePath",
+                        "Path",
+                        "FilePath",
+                        "AbsolutePath",
+                        "TargetFile",
+                        "TargetDir",
+                        "DirectoryPath",
+                        "SearchPath",
+                    ],
+                ),
+                (
+                    "command",
+                    &["command", "CommandLine", "cmd", "command_line"],
+                ),
+                ("cwd", &["cwd", "Cwd", "working_dir", "workdir"]),
+                ("query", &["query", "Query"]),
+                ("pattern", &["pattern", "Pattern", "glob", "regex"]),
+                ("url", &["url", "Url", "uri"]),
+                ("start_line", &["start_line", "StartLine"]),
+                ("end_line", &["end_line", "EndLine"]),
+            ];
+            let mut parts: Vec<String> = Vec::new();
+            for (canonical, aliases) in KEY_GROUPS {
+                for alias in *aliases {
+                    if let Some(entry) = map.get(*alias) {
+                        if entry.is_null() {
+                            continue;
+                        }
+                        if entry.as_str().is_some_and(|s| s.trim().is_empty()) {
+                            continue;
+                        }
+                        parts.push(format!("{canonical}={}", format_arg_value(entry, 64)));
+                        break;
+                    }
+                }
+                if parts.len() >= 3 {
+                    break;
+                }
+            }
+            if parts.is_empty() {
+                for (k, entry) in map {
+                    if k.starts_with('_') || entry.is_null() {
+                        continue;
+                    }
+                    if entry.as_str().is_some_and(|s| s.trim().is_empty()) {
+                        continue;
+                    }
+                    parts.push(format!("{k}={}", format_arg_value(entry, 48)));
+                    if parts.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+            truncate_single_line(&parts.join(", "), 180)
+        }
+        other => truncate_single_line(&other.to_string(), 96),
+    }
+}
+
+fn summarize_tool_result_text(val: Option<&Value>, is_err: bool) -> String {
+    let Some(v) = val else {
+        return if is_err {
+            "error".to_string()
+        } else {
+            String::new()
+        };
+    };
+    let extracted = match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.trim().to_string(),
+        Value::Object(map) => {
+            let mut found = None;
+            for key in ["error", "message", "output", "result", "text", "content"] {
+                if let Some(val) = map.get(key) {
+                    if let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        found = Some(s.to_string());
+                        break;
+                    }
+                }
+            }
+            found.unwrap_or_else(|| v.to_string())
+        }
+        Value::Array(arr) => {
+            let joined: Vec<&str> = arr
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if joined.is_empty() {
+                format!("[{} items]", arr.len())
+            } else {
+                joined.join(" ")
+            }
+        }
+        other => other.to_string(),
+    };
+    let clean = truncate_single_line(&extracted, 120);
+    if clean.is_empty() && is_err {
+        "error".to_string()
+    } else {
+        clean
+    }
+}
+
+fn format_full_detail_value(val: Option<&Value>) -> String {
+    const MAX_DETAIL_CHARS: usize = 16_384;
+    let Some(v) = val else {
+        return String::new();
+    };
+    let raw = match v {
+        Value::Null => return String::new(),
+        Value::Object(map) if map.is_empty() => return String::new(),
+        Value::String(s) => s.trim().to_string(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    };
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.chars().count() > MAX_DETAIL_CHARS {
+        let prefix: String = raw.chars().take(MAX_DETAIL_CHARS).collect();
+        format!("{prefix}\n[...truncated]")
+    } else {
+        raw
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolEventState {
+    Running,
+    Done,
+    Error,
+}
+
+fn format_tool_event_line(
+    ts: &str,
+    state: ToolEventState,
+    tool_name: &str,
+    args_summary: &str,
+    result_summary: &str,
+    duration_ms: Option<u64>,
+) -> String {
+    let label = human_subagent_tool_label(tool_name);
+    let (prefix, level) = match state {
+        ToolEventState::Running => ("▸", "RUN"),
+        ToolEventState::Done => ("✓", "TOOL"),
+        ToolEventState::Error => ("✕", "ERR"),
+    };
+    let mut line = format!("{prefix} {ts} [{level}] {label}");
+    if !args_summary.is_empty() {
+        line.push_str(" · ");
+        line.push_str(args_summary);
+    }
+    if let Some(ms) = duration_ms {
+        line.push_str(&format!(" [{ms}ms]"));
+    }
+    if !result_summary.is_empty() {
+        line.push_str(" → ");
+        line.push_str(result_summary);
+    }
+    line.push('\n');
+    line
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_run_action(
+    key: String,
+    ts: &str,
+    state: ToolEventState,
+    tool_name: &str,
+    args_val: Option<&Value>,
+    result_val: Option<&Value>,
+    duration_ms: Option<u64>,
+) -> (String, RunAction) {
+    let args_summary = brief_tool_args(args_val);
+    let result_summary = match state {
+        ToolEventState::Running => String::new(),
+        ToolEventState::Done => summarize_tool_result_text(result_val, false),
+        ToolEventState::Error => summarize_tool_result_text(result_val, true),
+    };
+    let line = format_tool_event_line(
+        ts,
+        state,
+        tool_name,
+        &args_summary,
+        &result_summary,
+        duration_ms,
+    );
+    let level = match state {
+        ToolEventState::Running => "RUN",
+        ToolEventState::Done => "TOOL",
+        ToolEventState::Error => "ERR",
+    };
+    let action = RunAction {
+        key,
+        timestamp: ts.to_string(),
+        level: level.to_string(),
+        tool_name: tool_name.to_string(),
+        tool_label: human_subagent_tool_label(tool_name).to_string(),
+        args_summary,
+        args_full: format_full_detail_value(args_val),
+        result_summary,
+        result_full: if state == ToolEventState::Running {
+            String::new()
+        } else {
+            format_full_detail_value(result_val)
+        },
+        duration_ms,
+        running: state == ToolEventState::Running,
+    };
+    (line, action)
+}
+
+fn is_non_empty_error_val(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    }
+}
+
+fn parse_stream_json_events(
+    kind: CliHarnessKind,
+    line: &str,
+    ts: &str,
+) -> (Option<String>, Vec<RunAction>) {
     let trimmed = line.trim();
     if !trimmed.starts_with('{') {
-        return None;
+        return (None, Vec::new());
     }
-    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return (None, Vec::new());
+    };
 
-    match kind {
+    let mut actions = Vec::new();
+    let formatted = match kind {
         CliHarnessKind::Agy => {
             if val.get("event").and_then(Value::as_str) == Some("step_update") {
-                let su = val.get("step_update")?;
+                let Some(su) = val.get("step_update") else {
+                    return (None, actions);
+                };
                 let step_type = su
                     .get("step_type")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let state = su
+                let state_str = su
                     .get("state")
                     .and_then(Value::as_str)
                     .unwrap_or("")
@@ -1185,45 +1533,90 @@ fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
                         .or_else(|| su.get("text"))
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())?;
-                    return Some(format!("[thought] {txt}\n"));
+                        .filter(|s| !s.is_empty());
+                    return (txt.map(|t| format!("[thought] {t}\n")), actions);
                 }
 
                 if step_type.contains("tool")
                     || step_type.contains("command")
                     || su.get("tool_name").is_some()
                     || su.get("tool").is_some()
+                    || su.get("tool_info").is_some()
                 {
-                    if state == "DONE" && su.get("tool_name").is_none() && su.get("tool").is_none()
-                    {
-                        return None;
-                    }
-                    let tool_name = su
+                    let explicit_name = su
                         .get("tool_name")
+                        .or_else(|| su.pointer("/tool_info/name"))
                         .or_else(|| su.get("tool"))
                         .or_else(|| su.get("name"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(if step_type.is_empty() {
-                            "tool"
-                        } else {
-                            step_type.as_str()
-                        });
-                    let brief = brief_tool_args(
-                        su.get("args")
-                            .or_else(|| su.get("input"))
-                            .or_else(|| su.get("command_line")),
-                    );
-                    return if brief.is_empty() {
-                        Some(format!("▸ {tool_name}\n"))
+                        .and_then(Value::as_str);
+                    if state_str == "DONE" && explicit_name.is_none() {
+                        return (None, actions);
+                    }
+                    let tool_name = explicit_name.unwrap_or(if step_type.is_empty() {
+                        "tool"
                     } else {
-                        Some(format!("▸ {tool_name} {brief}\n"))
+                        step_type.as_str()
+                    });
+                    let params = su
+                        .pointer("/tool_info/parameters")
+                        .or_else(|| su.get("args"))
+                        .or_else(|| su.get("input"))
+                        .or_else(|| su.get("command_line"));
+                    let err_val = su
+                        .pointer("/tool_info/error")
+                        .or_else(|| su.get("error"))
+                        .filter(|v| is_non_empty_error_val(v));
+                    let out_val = su
+                        .pointer("/tool_info/output")
+                        .or_else(|| su.pointer("/tool_info/result"))
+                        .or_else(|| su.get("output"))
+                        .or_else(|| su.get("result"));
+                    let duration_ms = su
+                        .get("duration_seconds")
+                        .and_then(Value::as_f64)
+                        .map(|s| (s * 1000.0).round().max(0.0) as u64)
+                        .or_else(|| su.get("duration_ms").and_then(Value::as_u64));
+                    let event_state = if state_str == "ERROR"
+                        || state_str == "FAILED"
+                        || state_str == "DENIED"
+                        || err_val.is_some()
+                    {
+                        ToolEventState::Error
+                    } else if state_str == "DONE"
+                        || state_str == "COMPLETED"
+                        || state_str == "SUCCESS"
+                    {
+                        ToolEventState::Done
+                    } else {
+                        ToolEventState::Running
                     };
+                    let res_val = match event_state {
+                        ToolEventState::Error => err_val.or(out_val),
+                        ToolEventState::Done => out_val,
+                        ToolEventState::Running => None,
+                    };
+                    let key = su
+                        .get("step_index")
+                        .and_then(Value::as_u64)
+                        .map(|idx| format!("step:{idx}"))
+                        .unwrap_or_default();
+                    let (line_text, action) = build_run_action(
+                        key,
+                        ts,
+                        event_state,
+                        tool_name,
+                        params,
+                        res_val,
+                        duration_ms,
+                    );
+                    actions.push(action);
+                    return (Some(line_text), actions);
                 }
 
                 if step_type == "agent_response" {
                     if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
                         if !delta.is_empty() {
-                            return Some(delta.to_string());
+                            return (Some(delta.to_string()), actions);
                         }
                     }
                 }
@@ -1231,8 +1624,11 @@ fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
             None
         }
         CliHarnessKind::ClaudeCode => {
-            if val.get("type").and_then(Value::as_str) == Some("assistant") {
-                let items = val.pointer("/message/content").and_then(Value::as_array)?;
+            let ev_type = val.get("type").and_then(Value::as_str);
+            if matches!(ev_type, Some("assistant") | Some("user")) {
+                let Some(items) = val.pointer("/message/content").and_then(Value::as_array) else {
+                    return (None, actions);
+                };
                 let mut out = String::new();
                 for item in items {
                     match item.get("type").and_then(Value::as_str) {
@@ -1249,14 +1645,52 @@ fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
                         }
                         Some("tool_use") => {
                             let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
-                            let brief = brief_tool_args(item.get("input"));
-                            if brief.is_empty() {
-                                out.push_str(&format!("▸ {name}\n"));
-                            } else {
-                                out.push_str(&format!("▸ {name} {brief}\n"));
-                            }
+                            let key = item
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(|id| format!("call:{id}"))
+                                .unwrap_or_default();
+                            let (line_text, action) = build_run_action(
+                                key,
+                                ts,
+                                ToolEventState::Running,
+                                name,
+                                item.get("input"),
+                                None,
+                                None,
+                            );
+                            actions.push(action);
+                            out.push_str(&line_text);
                         }
-                        Some("text") => {
+                        Some("tool_result") => {
+                            let is_err = item
+                                .get("is_error")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            let key = item
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .map(|id| format!("call:{id}"))
+                                .unwrap_or_default();
+                            let state = if is_err {
+                                ToolEventState::Error
+                            } else {
+                                ToolEventState::Done
+                            };
+                            let (line_text, action) = build_run_action(
+                                key,
+                                ts,
+                                state,
+                                name,
+                                None,
+                                item.get("content"),
+                                None,
+                            );
+                            actions.push(action);
+                            out.push_str(&line_text);
+                        }
+                        Some("text") if ev_type == Some("assistant") => {
                             if let Some(t) = item
                                 .get("text")
                                 .and_then(Value::as_str)
@@ -1272,10 +1706,13 @@ fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
                     }
                 }
                 if !out.is_empty() {
-                    return Some(out);
+                    Some(out)
+                } else {
+                    None
                 }
+            } else {
+                None
             }
-            None
         }
         CliHarnessKind::OpenCode => {
             let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1292,8 +1729,8 @@ fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
                         .or_else(|| val.get("text"))
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())?;
-                    Some(format!("[thought] {t}\n"))
+                        .filter(|s| !s.is_empty());
+                    t.map(|s| format!("[thought] {s}\n"))
                 }
                 "tool" | "tool_use" => {
                     let name = part
@@ -1301,78 +1738,193 @@ fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
                         .or_else(|| val.get("tool"))
                         .and_then(Value::as_str)
                         .unwrap_or("tool");
-                    let brief = brief_tool_args(
-                        part.and_then(|p| p.pointer("/state/input").or_else(|| p.get("input")))
-                            .or_else(|| val.get("input")),
-                    );
-                    if brief.is_empty() {
-                        Some(format!("▸ {name}\n"))
-                    } else {
-                        Some(format!("▸ {name} {brief}\n"))
-                    }
+                    let params = part
+                        .and_then(|p| p.pointer("/state/input").or_else(|| p.get("input")))
+                        .or_else(|| val.get("input"));
+                    let state_str = part
+                        .and_then(|p| p.pointer("/state/status"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let err_val = part
+                        .and_then(|p| p.pointer("/state/error"))
+                        .filter(|v| is_non_empty_error_val(v));
+                    let out_val = part.and_then(|p| p.pointer("/state/output"));
+                    let duration_ms = part.and_then(|p| {
+                        let start = p.pointer("/state/time/start").and_then(Value::as_u64)?;
+                        let end = p.pointer("/state/time/end").and_then(Value::as_u64)?;
+                        end.checked_sub(start)
+                    });
+                    let event_state =
+                        if state_str == "error" || state_str == "failed" || err_val.is_some() {
+                            ToolEventState::Error
+                        } else if state_str == "completed"
+                            || state_str == "success"
+                            || state_str == "done"
+                        {
+                            ToolEventState::Done
+                        } else {
+                            ToolEventState::Running
+                        };
+                    let res_val = match event_state {
+                        ToolEventState::Error => err_val.or(out_val),
+                        ToolEventState::Done => out_val,
+                        ToolEventState::Running => None,
+                    };
+                    let key = part
+                        .and_then(|p| p.get("callID").or_else(|| p.get("id")))
+                        .and_then(Value::as_str)
+                        .map(|id| format!("call:{id}"))
+                        .unwrap_or_default();
+                    let (line_text, action) =
+                        build_run_action(key, ts, event_state, name, params, res_val, duration_ms);
+                    actions.push(action);
+                    Some(line_text)
                 }
                 "text" => {
                     let t = part
                         .and_then(|p| p.get("text"))
                         .or_else(|| val.get("text"))
                         .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())?;
-                    if t.ends_with('\n') {
-                        Some(t.to_string())
-                    } else {
-                        Some(format!("{t}\n"))
-                    }
+                        .filter(|s| !s.is_empty());
+                    t.map(|s| {
+                        if s.ends_with('\n') {
+                            s.to_string()
+                        } else {
+                            format!("{s}\n")
+                        }
+                    })
                 }
                 _ => None,
             }
         }
-        CliHarnessKind::Omp => {
-            if val.get("type").and_then(Value::as_str) == Some("message_update") {
-                let ev = val.get("assistantMessageEvent")?;
+        CliHarnessKind::Omp => match val.get("type").and_then(Value::as_str) {
+            Some("message_update") => {
+                let Some(ev) = val.get("assistantMessageEvent") else {
+                    return (None, actions);
+                };
                 match ev.get("type").and_then(Value::as_str) {
-                    Some("thinking_delta") => {
-                        let d = ev.get("delta").and_then(Value::as_str)?;
-                        (!d.is_empty()).then(|| format!("[thought] {d}"))
-                    }
+                    Some("thinking_delta") => ev
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .filter(|d| !d.is_empty())
+                        .map(|d| format!("[thought] {d}")),
                     Some("toolcall_start") => {
                         let name = ev
                             .get("toolName")
                             .or_else(|| ev.pointer("/partial/name"))
                             .and_then(Value::as_str)
                             .unwrap_or("tool");
-                        Some(format!("▸ {name}\n"))
+                        let key = ev
+                            .get("toolCallId")
+                            .or_else(|| ev.pointer("/partial/id"))
+                            .and_then(Value::as_str)
+                            .map(|id| format!("call:{id}"))
+                            .unwrap_or_default();
+                        let (line_text, action) = build_run_action(
+                            key,
+                            ts,
+                            ToolEventState::Running,
+                            name,
+                            ev.pointer("/partial/arguments"),
+                            None,
+                            None,
+                        );
+                        actions.push(action);
+                        Some(line_text)
                     }
-                    Some("text_delta") => {
-                        let d = ev.get("delta").and_then(Value::as_str)?;
-                        (!d.is_empty()).then(|| d.to_string())
-                    }
+                    Some("text_delta") => ev
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .filter(|d| !d.is_empty())
+                        .map(str::to_string),
                     _ => None,
                 }
-            } else {
-                None
             }
-        }
-        CliHarnessKind::Dsh => match val.get("type").and_then(Value::as_str) {
-            Some("thinking") => {
-                let t = val
-                    .get("text")
+            Some("tool_execution_start") => {
+                let name = val
+                    .get("toolName")
+                    .or_else(|| val.get("name"))
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?;
-                Some(format!("[thought] {t}\n"))
+                    .unwrap_or("tool");
+                let key = val
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .map(|id| format!("call:{id}"))
+                    .unwrap_or_default();
+                let (line_text, action) = build_run_action(
+                    key,
+                    ts,
+                    ToolEventState::Running,
+                    name,
+                    val.get("args"),
+                    None,
+                    None,
+                );
+                actions.push(action);
+                Some(line_text)
             }
+            Some("tool_execution_end") => {
+                let name = val
+                    .get("toolName")
+                    .or_else(|| val.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let is_err = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                let key = val
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .map(|id| format!("call:{id}"))
+                    .unwrap_or_default();
+                let state = if is_err {
+                    ToolEventState::Error
+                } else {
+                    ToolEventState::Done
+                };
+                let (line_text, action) = build_run_action(
+                    key,
+                    ts,
+                    state,
+                    name,
+                    None,
+                    val.get("result"),
+                    val.get("durationMs").and_then(Value::as_u64),
+                );
+                actions.push(action);
+                Some(line_text)
+            }
+            _ => None,
+        },
+        CliHarnessKind::Dsh => match val.get("type").and_then(Value::as_str) {
+            Some("thinking") => val
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|t| format!("[thought] {t}\n")),
             Some("tool_call") => {
                 let name = val
                     .get("tool")
                     .or_else(|| val.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
-                let brief = brief_tool_args(val.get("input").or_else(|| val.get("args")));
-                if brief.is_empty() {
-                    Some(format!("▸ {name}\n"))
-                } else {
-                    Some(format!("▸ {name} {brief}\n"))
-                }
+                let key = val
+                    .get("call_id")
+                    .or_else(|| val.get("id"))
+                    .and_then(Value::as_str)
+                    .map(|id| format!("call:{id}"))
+                    .unwrap_or_default();
+                let (line_text, action) = build_run_action(
+                    key,
+                    ts,
+                    ToolEventState::Running,
+                    name,
+                    val.get("input").or_else(|| val.get("args")),
+                    None,
+                    None,
+                );
+                actions.push(action);
+                Some(line_text)
             }
             Some("tool_result") => {
                 let status = val
@@ -1380,37 +1932,70 @@ fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                let err_val = val.get("error").filter(|v| is_non_empty_error_val(v));
                 let is_err = status == "error"
                     || status == "failed"
                     || status == "denied"
-                    || val.get("error").is_some_and(|v| !v.is_null());
-                let raw_res = val
-                    .get("error")
+                    || err_val.is_some();
+                let raw_res = err_val
                     .or_else(|| val.get("result"))
                     .or_else(|| val.get("output"));
-                let brief = brief_tool_args(raw_res);
-                let prefix = if is_err { "✕" } else { "✓" };
-                if brief.is_empty() {
-                    Some(format!("{prefix} result\n"))
-                } else {
-                    Some(format!("{prefix} {brief}\n"))
-                }
-            }
-            Some("text") => {
-                let t = val
-                    .get("text")
+                let name = val
+                    .get("tool")
+                    .or_else(|| val.get("name"))
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())?;
-                if t.ends_with('\n') {
-                    Some(t.to_string())
+                    .unwrap_or("tool");
+                let key = val
+                    .get("call_id")
+                    .or_else(|| val.get("id"))
+                    .and_then(Value::as_str)
+                    .map(|id| format!("call:{id}"))
+                    .unwrap_or_default();
+                let duration_ms = val.get("duration_ms").and_then(Value::as_u64).or_else(|| {
+                    val.get("duration_seconds")
+                        .and_then(Value::as_f64)
+                        .map(|s| (s * 1000.0).round().max(0.0) as u64)
+                });
+                let state = if is_err {
+                    ToolEventState::Error
                 } else {
-                    Some(format!("{t}\n"))
-                }
+                    ToolEventState::Done
+                };
+                let (line_text, action) =
+                    build_run_action(key, ts, state, name, None, raw_res, duration_ms);
+                actions.push(action);
+                Some(line_text)
             }
+            Some("text") => val
+                .get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|t| {
+                    if t.ends_with('\n') {
+                        t.to_string()
+                    } else {
+                        format!("{t}\n")
+                    }
+                }),
             _ => None,
         },
         _ => None,
-    }
+    };
+
+    (formatted, actions)
+}
+
+/// Format a single NDJSON stdout line from a streaming JSON CLI harness
+/// (`agy`, `claude`, `opencode`, `omp`, `dsh`) into human-readable live progress
+/// (`[thought] ...`, `▸ HH:MM:SS [RUN] ...`, `✓ HH:MM:SS [TOOL] ...`, `✕ HH:MM:SS [ERR] ...`,
+/// or streamed assistant text).
+fn format_stream_json_line(kind: CliHarnessKind, line: &str) -> Option<String> {
+    let ts = format_wall_clock();
+    format_stream_json_line_with_ts(kind, line, &ts)
+}
+
+fn format_stream_json_line_with_ts(kind: CliHarnessKind, line: &str, ts: &str) -> Option<String> {
+    parse_stream_json_events(kind, line, ts).0
 }
 
 /// Inspect JSON (or NDJSON) stdout from JSON-formatted CLI harnesses for
@@ -1627,24 +2212,62 @@ mod tests {
     fn format_stream_json_extracts_thoughts_tools_and_text_deltas() {
         let agy_thought = r#"{"event":"step_update","step_update":{"step_type":"thinking","state":"ACTIVE","text_delta":"Checking config"}}"#;
         assert_eq!(
-            format_stream_json_line(CliHarnessKind::Agy, agy_thought),
+            format_stream_json_line_with_ts(CliHarnessKind::Agy, agy_thought, "01:02:03"),
             Some("[thought] Checking config\n".to_string())
         );
-        let agy_tool = r#"{"event":"step_update","step_update":{"step_type":"tool_call","state":"ACTIVE","tool_name":"view_file","args":{"path":"Cargo.toml"}}}"#;
+
+        let agy_tool_active = r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"EndLine":1,"Path":"D:\\repo\\Cargo.toml","StartLine":1}}}}"#;
         assert_eq!(
-            format_stream_json_line(CliHarnessKind::Agy, agy_tool),
-            Some("▸ view_file Cargo.toml\n".to_string())
+            format_stream_json_line_with_ts(CliHarnessKind::Agy, agy_tool_active, "01:02:03"),
+            Some("▸ 01:02:03 [RUN] Read file · path=\"D:\\repo\\Cargo.toml\", start_line=1, end_line=1\n".to_string())
         );
+
+        let agy_tool_done = r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.263224,"tool_info":{"name":"read_file","parameters":{"EndLine":1,"Path":"D:\\repo\\Cargo.toml","StartLine":1},"output":"48 lines, 1456 bytes"}}}"#;
+        assert_eq!(
+            format_stream_json_line_with_ts(CliHarnessKind::Agy, agy_tool_done, "01:02:04"),
+            Some("✓ 01:02:04 [TOOL] Read file · path=\"D:\\repo\\Cargo.toml\", start_line=1, end_line=1 [263ms] → 48 lines, 1456 bytes\n".to_string())
+        );
+
+        let agy_tool_err = r#"{"event":"step_update","step_update":{"step_index":3,"state":"ERROR","step_type":"tool","tool_name":"run_command","duration_seconds":0.12,"tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test","Cwd":"D:\\repo"},"error":"exit code 1"}}}"#;
+        assert_eq!(
+            format_stream_json_line_with_ts(CliHarnessKind::Agy, agy_tool_err, "01:02:05"),
+            Some("✕ 01:02:05 [ERR] Run shell · command=\"cargo test\", cwd=\"D:\\repo\" [120ms] → exit code 1\n".to_string())
+        );
+
         let agy_text = r#"{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"Done!"}}"#;
         assert_eq!(
-            format_stream_json_line(CliHarnessKind::Agy, agy_text),
+            format_stream_json_line_with_ts(CliHarnessKind::Agy, agy_text, "01:02:05"),
             Some("Done!".to_string())
         );
-        let claude_ev = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspecting"},{"type":"tool_use","name":"Read","input":{"file_path":"src/lib.rs"}},{"type":"text","text":"All good"}]}}"#;
+
+        let claude_ev = r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"Inspecting"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"src/lib.rs"}},{"type":"text","text":"All good"}]}}"#;
         assert_eq!(
-            format_stream_json_line(CliHarnessKind::ClaudeCode, claude_ev),
-            Some("[thought] Inspecting\n▸ Read src/lib.rs\nAll good\n".to_string())
+            format_stream_json_line_with_ts(CliHarnessKind::ClaudeCode, claude_ev, "01:02:06"),
+            Some("[thought] Inspecting\n▸ 01:02:06 [RUN] Read file · path=\"src/lib.rs\"\nAll good\n".to_string())
         );
+
+        let opencode_ev = r#"{"type":"tool_use","part":{"type":"tool","callID":"c1","tool":"read","state":{"status":"completed","input":{"filePath":"Cargo.toml"},"output":"ok","time":{"start":1000,"end":1045}}}}"#;
+        assert_eq!(
+            format_stream_json_line_with_ts(CliHarnessKind::OpenCode, opencode_ev, "01:02:07"),
+            Some("✓ 01:02:07 [TOOL] Read file · path=\"Cargo.toml\" [45ms] → ok\n".to_string())
+        );
+
+        let dsh_call = r#"{"type":"tool_call","call_id":"d1","tool":"grep_search","input":{"query":"RunAction"}}"#;
+        assert_eq!(
+            format_stream_json_line_with_ts(CliHarnessKind::Dsh, dsh_call, "01:02:08"),
+            Some("▸ 01:02:08 [RUN] Search code · query=\"RunAction\"\n".to_string())
+        );
+        let dsh_res = r#"{"type":"tool_result","call_id":"d1","tool":"grep_search","status":"ok","output":"3 matches"}"#;
+        assert_eq!(
+            format_stream_json_line_with_ts(CliHarnessKind::Dsh, dsh_res, "01:02:09"),
+            Some("✓ 01:02:09 [TOOL] Search code → 3 matches\n".to_string())
+        );
+
+        let wall_formatted = format_stream_json_line(CliHarnessKind::Agy, agy_tool_done)
+            .expect("live wall clock line");
+        assert!(wall_formatted.starts_with("✓ "));
+        assert!(wall_formatted.contains(" [TOOL] Read file · "));
+
         let agy_ndjson = "{\"event\":\"init\"}\n{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"Hi\"}}\n{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"Final answer\"}}\n";
         assert_eq!(
             extract_cli_output(CliHarnessKind::Agy, agy_ndjson),
@@ -1820,6 +2443,37 @@ mod tests {
             inv_rw.args.get(rw_perm_idx + 1).map(String::as_str),
             Some("danger-full-access")
         );
+
+        // Launcher flags (`--profile`, `--patch`) must precede app flags (`--json`, `--permission-mode`, ...).
+        let inv_with_model = build_cli_invocation(
+            &h_native,
+            "hi",
+            Some("deepseek/deepseek-chat"),
+            Path::new("."),
+            true,
+        )
+        .expect("native dsh with model should build");
+        let _cleanup = TempFilesGuard(inv_with_model.temp_files.clone());
+        let patch_idx = inv_with_model
+            .args
+            .iter()
+            .position(|a| a == "--patch")
+            .expect("dsh with model must pass --patch");
+        let json_idx = inv_with_model
+            .args
+            .iter()
+            .position(|a| a == "--json")
+            .expect("dsh with model must pass --json");
+        let perm_idx2 = inv_with_model
+            .args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .expect("dsh with model must pass --permission-mode");
+        assert!(
+            patch_idx < json_idx && json_idx < perm_idx2,
+            "launcher flag --patch ({patch_idx}) must come before app flags --json ({json_idx}) and --permission-mode ({perm_idx2}): {:?}",
+            inv_with_model.args
+        );
     }
 
     #[test]
@@ -1992,6 +2646,7 @@ refs:
             Arc::clone(&last_activity_ms),
             None,
             None,
+            None,
         );
         empty_handle.join().unwrap();
         assert_eq!(last_activity_ms.load(Ordering::Acquire), u64::MAX);
@@ -2004,6 +2659,7 @@ refs:
             Arc::clone(&done2),
             Arc::clone(&overflow),
             Arc::clone(&last_activity_ms),
+            None,
             None,
             None,
         );

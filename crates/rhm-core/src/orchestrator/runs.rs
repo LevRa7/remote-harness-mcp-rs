@@ -14,6 +14,7 @@ use crate::orchestrator::config::{AgentRole, DEFAULT_MAX_PARALLEL_RUNS, MAX_PARA
 
 pub const MAX_RUNS: usize = 64;
 pub const MAX_OUTPUT_CHARS_STORED: usize = 2 * 1024 * 1024;
+pub const MAX_RUN_ACTIONS_STORED: usize = 500;
 pub const DEFAULT_WAIT_MS: u64 = 45_000;
 pub const MAX_WAIT_MS: u64 = 50_000;
 const PREVIEW_MAX_CHARS: usize = 240;
@@ -151,6 +152,25 @@ pub enum RunEvent {
 
 pub type RunEventHook = Arc<dyn Fn(RunEvent) + Send + Sync>;
 pub type OutputCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub type ActionCallback = Arc<dyn Fn(RunAction) + Send + Sync>;
+
+/// Structured tool action emitted by a subagent run for UI rendering in the
+/// Subagent Monitor (matching the MCP event log row format and expandable details).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAction {
+    pub key: String,
+    pub timestamp: String,
+    pub level: String,
+    pub tool_name: String,
+    pub tool_label: String,
+    pub args_summary: String,
+    pub args_full: String,
+    pub result_summary: String,
+    pub result_full: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub running: bool,
+}
 
 /// Paginated slice of a run's captured output.
 #[derive(Debug, Clone, Serialize)]
@@ -177,6 +197,7 @@ struct RunState {
     worktree_branch: Option<String>,
     diff_stat: Option<String>,
     changed_files: Vec<String>,
+    actions: Vec<RunAction>,
 }
 
 /// Handle to a single tracked run inside [`RunManager`].
@@ -286,6 +307,10 @@ impl RunEntry {
             st
         };
         self.snapshot_from_state(&st)
+    }
+
+    pub fn read_actions(&self) -> Vec<RunAction> {
+        lock_or_recover(&self.state).actions.clone()
     }
 
     pub fn read_output_page(&self, cursor: usize, max_chars: usize) -> RunOutputPage {
@@ -423,6 +448,7 @@ impl RunManager {
                 worktree_branch: None,
                 diff_stat: None,
                 changed_files: Vec::new(),
+                actions: Vec::new(),
             }),
             finished_cv: Condvar::new(),
         });
@@ -511,6 +537,49 @@ impl RunManager {
         });
     }
 
+    /// Record or update a structured subagent tool action, collapsing paired
+    /// `RUN` -> `TOOL`/`ERR` events into a single row while preserving full args/results.
+    pub fn record_action(&self, entry: &RunEntry, action: RunAction) {
+        let mut st = lock_or_recover(&entry.state);
+        let existing_idx = if !action.key.is_empty() {
+            st.actions.iter().rposition(|a| a.key == action.key)
+        } else if !action.running {
+            st.actions.iter().rposition(|a| {
+                a.running
+                    && a.tool_name == action.tool_name
+                    && (action.args_summary.is_empty()
+                        || a.args_summary.is_empty()
+                        || a.args_summary == action.args_summary)
+            })
+        } else {
+            None
+        };
+
+        if let Some(idx) = existing_idx {
+            let existing = &mut st.actions[idx];
+            existing.timestamp = action.timestamp;
+            existing.level = action.level;
+            existing.running = action.running;
+            if !action.args_summary.is_empty() {
+                existing.args_summary = action.args_summary;
+            }
+            if !action.args_full.is_empty() {
+                existing.args_full = action.args_full;
+            }
+            if !action.result_summary.is_empty() {
+                existing.result_summary = action.result_summary;
+            }
+            if !action.result_full.is_empty() {
+                existing.result_full = action.result_full;
+            }
+            if action.duration_ms.is_some() {
+                existing.duration_ms = action.duration_ms;
+            }
+        } else if st.actions.len() < MAX_RUN_ACTIONS_STORED {
+            st.actions.push(action);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn finish_run(
         &self,
@@ -546,6 +615,18 @@ impl RunManager {
             st.truncated = st.truncated || truncated;
             st.error = error;
             st.finished_elapsed_ms = Some(entry.started_at.elapsed().as_millis() as u64);
+            for act in &mut st.actions {
+                if act.running {
+                    act.running = false;
+                    if act.level == "RUN" {
+                        act.level = if status == RunStatus::Succeeded {
+                            "TOOL".to_string()
+                        } else {
+                            "ERR".to_string()
+                        };
+                    }
+                }
+            }
             drop(st);
             entry.finished_cv.notify_all();
             if status.is_terminal() {
@@ -823,6 +904,12 @@ impl RunManager {
             .get(run_id)
             .ok_or_else(|| format!("subagent run not found: {run_id}"))?;
         Ok(entry.read_output_page(cursor, max_chars))
+    }
+
+    pub fn read_run_actions(&self, run_id: &str) -> Vec<RunAction> {
+        self.get(run_id)
+            .map(|entry| entry.read_actions())
+            .unwrap_or_default()
     }
 
     pub fn cancel_run(&self, run_id: &str) -> Result<SubagentRunSnapshot, String> {

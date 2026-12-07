@@ -3490,9 +3490,15 @@ async fn web_state(
         .map(|run| {
             let full_output =
                 read_run_output_for_web(&run.run_id).unwrap_or_else(|| run.output_preview.clone());
+            let actions = rhm_core::orchestrator::read_run_actions(&run.run_id);
             let mut value = serde_json::to_value(&run).unwrap_or_else(|_| json!({}));
             if let Value::Object(ref mut map) = value {
                 map.insert("full_output".to_string(), Value::String(full_output));
+                if !actions.is_empty() {
+                    if let Ok(acts_val) = serde_json::to_value(&actions) {
+                        map.insert("actions".to_string(), acts_val);
+                    }
+                }
             }
             value
         })

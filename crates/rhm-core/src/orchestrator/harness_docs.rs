@@ -41,7 +41,7 @@ pub fn harness_usage_note(kind: CliHarnessKind) -> &'static str {
             "DeepSeek Harness (`cli:dsh`): pass `deepseek-flash` / `deepseek-v4-pro` / \
              `deepseek-chat` / `deepseek-reasoner` or `provider/model` (e.g. \
              `opencode-go/deepseek-v4.1-flash`, `opencode-go/kimi-k3`). Runs via \
-             `dsh --profile headless --patch <overlay.yml> --permission-mode <preset> \
+             `dsh --profile headless --patch <overlay.yml> --json --permission-mode <preset> \
              --approval-policy never -` (stdin prompt) and natively supports `read_only: true` \
              (`--permission-mode read-only`). On Windows Electron installs, launches with \
              `ELECTRON_RUN_AS_NODE=1` + `ELECTRON_NO_ATTACH_CONSOLE=1` + `bin.js`. Headless \
