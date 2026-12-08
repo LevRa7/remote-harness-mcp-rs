@@ -2168,6 +2168,7 @@ __CUSTOM_CLI_MODAL_HTML__
   function toggleRunExpand(runId) {
     if (expandedRuns.has(runId)) expandedRuns.delete(runId);
     else {
+      expandedRuns.clear();
       expandedRuns.add(runId);
       const runs = Array.isArray(appState.recentRuns) ? appState.recentRuns : [];
       const found = runs.find(function (r) { return String(r.run_id) === String(runId); });
@@ -2333,7 +2334,7 @@ __CUSTOM_CLI_MODAL_HTML__
 
   function toggleLogExpand(key) {
     if (expandedLogs.has(key)) expandedLogs.delete(key);
-    else expandedLogs.add(key);
+    else { expandedLogs.clear(); expandedLogs.add(key); }
     sigLogs = "";
     renderLogs();
   }
@@ -2904,6 +2905,11 @@ __CUSTOM_CLI_MODAL_HTML__
         rowEl.setAttribute("aria-expanded", "false");
       }
     } else {
+      expandedRunActionKeys.clear();
+      for (const prev of document.querySelectorAll("#orchRunsList .log-line.expanded")) {
+        prev.classList.remove("expanded");
+        prev.setAttribute("aria-expanded", "false");
+      }
       expandedRunActionKeys.add(stableKey);
       if (rowEl) {
         rowEl.classList.add("expanded");
@@ -3612,6 +3618,11 @@ __SHARED_UI_JS__
         row.setAttribute("aria-expanded", "false");
       }
     } else {
+      expandedLogs.clear();
+      for (const prev of document.querySelectorAll("#logsList .log-line.expanded")) {
+        prev.classList.remove("expanded");
+        prev.setAttribute("aria-expanded", "false");
+      }
       expandedLogs.add(entry.key);
       if (row) {
         row.classList.add("expanded");

@@ -976,6 +976,11 @@ __CUSTOM_CLI_MODAL_HTML__
         row.setAttribute('aria-expanded', 'false');
       }
     } else {
+      expandedLogKeys.clear();
+      for (const prev of document.querySelectorAll('#logsList .log-line.expanded')) {
+        prev.classList.remove('expanded');
+        prev.setAttribute('aria-expanded', 'false');
+      }
       expandedLogKeys.add(entry.key);
       if (row) {
         row.classList.add('expanded');
@@ -1525,6 +1530,7 @@ __SHARED_UI_JS__
   function toggleRunOpen(runId) {
     if (openRuns.has(runId)) openRuns.delete(runId);
     else {
+      openRuns.clear();
       openRuns.add(runId);
       const runs = (state && state.orchestrator_runs) || [];
       const found = runs.find(r => r.run_id === runId);
@@ -2010,6 +2016,11 @@ __SHARED_UI_JS__
         rowEl.setAttribute('aria-expanded', 'false');
       }
     } else {
+      expandedRunActionKeys.clear();
+      for (const prev of document.querySelectorAll('#orchRunsList .log-line.expanded')) {
+        prev.classList.remove('expanded');
+        prev.setAttribute('aria-expanded', 'false');
+      }
       expandedRunActionKeys.add(stableKey);
       if (rowEl) {
         rowEl.classList.add('expanded');
