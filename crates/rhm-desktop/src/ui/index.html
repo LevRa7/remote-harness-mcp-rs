@@ -472,7 +472,6 @@ __CUSTOM_CLI_MODAL_HTML__
       tunnelStoppedUrl: 'Node stopped',
       cfConnectingTitle: 'Connecting Cloudflare Quick Tunnel',
       cfConnectingDesc: 'Establishing encrypted QUIC tunnel… Your MCP endpoint, Bearer token, and QR code will appear once verified.',
-      orchShowUndetected: 'Show undetected',
       orchNotFoundInPath: 'Not found in PATH',
       mcpConnectHelpTitle: 'How to connect MCP client',
       connectModalTitle: 'Connect MCP Client',
@@ -705,7 +704,6 @@ __CUSTOM_CLI_MODAL_HTML__
       tunnelStoppedUrl: 'Узел остановлен',
       cfConnectingTitle: 'Подключение Cloudflare Quick Tunnel',
       cfConnectingDesc: 'Устанавливаем защищённый QUIC-туннель… MCP-эндпоинт, токен и QR-код появятся после проверки.',
-      orchShowUndetected: 'Показать ненайденные',
       orchNotFoundInPath: 'Не найден в PATH',
       mcpConnectHelpTitle: 'Как подключить MCP-клиент',
       connectModalTitle: 'Подключить MCP-клиент',
@@ -756,7 +754,6 @@ __CUSTOM_CLI_MODAL_HTML__
   let lastWorktreeDiffSig = '';
   let lastRenderedHarnessesSignature = null;
   let lastRenderedEndpointsSignature = null;
-  let showUndetectedHarnesses = false;
   const harnessFilters = {};
   const harnessDisabledProviders = {};
   let formSelectedModels = new Set();
@@ -906,12 +903,6 @@ __CUSTOM_CLI_MODAL_HTML__
 
   function onClearLogs() {
     send({ cmd: 'clear_logs' });
-  }
-
-  function toggleShowUndetected(checked) {
-    showUndetectedHarnesses = !!checked;
-    lastRenderedHarnessesSignature = null;
-    if (state) renderHarnessesList(state.orchestrator);
   }
 
   function commitWorkspace() {
@@ -1587,12 +1578,8 @@ __SHARED_UI_JS__
     const listEl = document.getElementById('orchHarnessesList');
     const allHarnesses = (orch && orch.cli_harnesses) ? orch.cli_harnesses : [];
     const detectedCount = allHarnesses.filter(h => h.detected || h.is_custom).length;
-    const harnesses = showUndetectedHarnesses
-      ? allHarnesses
-      : allHarnesses.filter(h => h.detected || h.is_custom);
-    document.getElementById('orchCliCountBadge').textContent = showUndetectedHarnesses
-      ? `${detectedCount}/${allHarnesses.length}`
-      : String(detectedCount);
+    const harnesses = allHarnesses.filter(h => h.detected || h.is_custom);
+    document.getElementById('orchCliCountBadge').textContent = String(detectedCount);
 
     const nextHarnessesSignature =
       harnesses
@@ -1620,8 +1607,6 @@ __SHARED_UI_JS__
           ].join('|');
         })
         .join('\n') +
-      '|' +
-      (showUndetectedHarnesses ? 1 : 0) +
       '|' +
       currentLang;
 

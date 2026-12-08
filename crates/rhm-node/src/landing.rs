@@ -761,8 +761,6 @@ __CUSTOM_CLI_MODAL_HTML__
       orchEnforcementTooltip: "Blocks direct file edits and shell commands from the orchestrator without a write lease. Agents must delegate via orchestrator_dispatch or mint a scoped lease for a native subagent.",
       orchZeroModelsWarn: "Orchestrator is ON, but 0 models are enabled. Enable at least one CLI harness or API endpoint with models below.",
       orchCliTitle: "Installed CLI Harnesses",
-      labelShowUndetected: "Show undetected",
-      orchShowUndetected: "Show undetected",
       orchAddCustomCli: "+ Add Custom CLI",
       orchCustomCliModalTitle: "Add Custom CLI Harness",
       orchCommandLabel: "Executable / Path",
@@ -986,8 +984,6 @@ __CUSTOM_CLI_MODAL_HTML__
       orchEnforcementTooltip: "Блокирует прямые правки файлов и shell-команды от оркестратора без мандата. Агенты обязаны делегировать задачи через оркестратор или выписывать временный lease для нативного субагента.",
       orchZeroModelsWarn: "Оркестратор включён, но выбрано 0 моделей. Включите хотя бы один CLI-агент или API-эндпоинт с моделями ниже.",
       orchCliTitle: "Установленные CLI-агенты",
-      labelShowUndetected: "Показать ненайденные",
-      orchShowUndetected: "Показать ненайденные",
       orchAddCustomCli: "+ Добавить CLI",
       orchCustomCliModalTitle: "Добавить свой CLI-агент",
       orchCommandLabel: "Команда / путь к файлу",
@@ -1173,7 +1169,6 @@ __CUSTOM_CLI_MODAL_HTML__
   };
 
   let activeTab = "node";
-  let showUndetected = false;
   let pollTimer = null;
   let pollInFlight = false;
   let updateFastPollTimer = null;
@@ -1737,13 +1732,6 @@ __CUSTOM_CLI_MODAL_HTML__
       await fetchState(true);
     }
   }
-
-  function toggleShowUndetected(checked) {
-    showUndetected = Boolean(checked);
-    sigHarnesses = "";
-    renderHarnessesList();
-  }
-  window.toggleShowUndetected = toggleShowUndetected;
 
   function toggleHarnessOpen(id) {
     if (openHarnesses.has(id)) openHarnesses.delete(id);
@@ -2429,12 +2417,10 @@ __CUSTOM_CLI_MODAL_HTML__
     const orch = appState.orchestrator || { cli_harnesses: [] };
     const allHarnesses = Array.isArray(orch.cli_harnesses) ? orch.cli_harnesses : [];
     const detectedCount = allHarnesses.filter(function (h) { return h.detected || h.is_custom; }).length;
-    const harnesses = showUndetected
-      ? allHarnesses
-      : allHarnesses.filter(function (h) { return h.detected || h.is_custom; });
+    const harnesses = allHarnesses.filter(function (h) { return h.detected || h.is_custom; });
     const countBadge = document.getElementById("orchCliCountBadge");
     if (countBadge) {
-      countBadge.textContent = showUndetected ? (detectedCount + "/" + allHarnesses.length) : String(detectedCount);
+      countBadge.textContent = String(detectedCount);
     }
 
     const nextSig = harnesses.map(function (h) {
@@ -2453,7 +2439,7 @@ __CUSTOM_CLI_MODAL_HTML__
         openHarnesses.has(h.id) ? 1 : 0,
         disabledProvs
       ].join("|");
-    }).join("\n") + "|" + (showUndetected ? 1 : 0) + "|" + currentLang;
+    }).join("\n") + "|" + currentLang;
 
     if (nextSig === sigHarnesses) return;
     sigHarnesses = nextSig;
