@@ -344,7 +344,14 @@
 
   #dashboardView .main {
     width: 100%;
-    max-width: 1080px;
+    max-width: 1380px;
+    margin: 0 auto;
+  }
+
+  .main:has(#view-orchestrator.active),
+  #dashboardView .main:has(#tab-orchestrator:not(.hidden)) {
+    max-width: 1440px;
+    width: 100%;
     margin: 0 auto;
   }
 
@@ -1724,6 +1731,195 @@
     gap: 14px;
   }
 
+  .orch-workspace-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr);
+    gap: 18px;
+    align-items: start;
+  }
+
+  .orch-sources-col {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .orch-monitor-col {
+    min-width: 0;
+  }
+
+  .monitor-panel {
+    position: sticky;
+    top: 0;
+    display: flex;
+    flex-direction: column;
+    background: linear-gradient(180deg, rgba(14, 36, 31, 0.94) 0%, rgba(11, 24, 22, 0.98) 100%);
+    border: 1px solid rgba(52, 211, 153, 0.24);
+    border-radius: var(--radius-lg);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  }
+
+  .monitor-header {
+    padding: 14px 16px 12px;
+    border-bottom: 1px solid rgba(52, 211, 153, 0.14);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .monitor-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .monitor-title-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .monitor-live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--offline);
+    flex-shrink: 0;
+    transition: background-color 150ms ease-out, box-shadow 150ms ease-out;
+  }
+
+  .monitor-live-dot.live {
+    background: #34D399;
+    box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.22);
+  }
+
+  .monitor-title {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #ECFDF5;
+  }
+
+  .monitor-stream-pill {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(143, 168, 164, 0.10);
+    border: 1px solid rgba(143, 168, 164, 0.22);
+    color: var(--text-muted);
+    transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
+  }
+
+  .monitor-stream-pill.live {
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(52, 211, 153, 0.42);
+    color: #6EE7B7;
+  }
+
+  .monitor-count-pill {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(52, 211, 153, 0.10);
+    border: 1px solid rgba(52, 211, 153, 0.24);
+    color: #A7F3D0;
+    flex-shrink: 0;
+  }
+
+  .monitor-sub {
+    font-size: 12px;
+    color: #93B8AF;
+    padding-left: 16px;
+  }
+
+  .monitor-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 16px;
+    background: rgba(8, 20, 18, 0.45);
+    border-bottom: 1px solid rgba(52, 211, 153, 0.14);
+    flex-shrink: 0;
+  }
+
+  .monitor-toolbar-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .monitor-toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .monitor-stat-pill {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(143, 168, 164, 0.18);
+    color: var(--text-muted);
+    transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out;
+  }
+
+  .monitor-stat-pill.has-active {
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(52, 211, 153, 0.34);
+    color: #6EE7B7;
+  }
+
+  .monitor-scroll-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: visible;
+    padding: 12px 16px;
+  }
+
+  .monitor-panel .empty-state {
+    background: rgba(15, 31, 28, 0.55);
+    border: 1px dashed rgba(52, 211, 153, 0.22);
+  }
+
+  .monitor-footer.autoscroll-off {
+    color: var(--text-muted);
+  }
+
+  @media (max-width: 980px) {
+    .orch-workspace-grid {
+      grid-template-columns: 1fr;
+    }
+    .monitor-panel {
+      position: static;
+      max-height: none;
+    }
+    .monitor-scroll-body {
+      overflow-y: visible;
+    }
+  }
+
   .orch-hero-right {
     display: flex;
     align-items: center;
@@ -2227,6 +2423,144 @@
   }
   .run-card.run-blocked {
     border-left: 3px solid #FBBF24;
+  }
+
+  /* Dedicated Monitor Panel Timeline & Run States */
+  .monitor-timeline.has-runs {
+    position: relative;
+    padding-left: 28px;
+  }
+
+  .monitor-timeline.has-runs::before {
+    content: "";
+    position: absolute;
+    left: 9px;
+    top: 18px;
+    bottom: 18px;
+    width: 2px;
+    border-radius: 999px;
+    background: linear-gradient(180deg, rgba(52, 211, 153, 0.35), rgba(52, 211, 153, 0.12));
+  }
+
+  .monitor-panel .run-card {
+    position: relative;
+    background: rgba(15, 31, 28, 0.88);
+    border: 1px solid rgba(52, 211, 153, 0.16);
+    border-left: 3px solid rgba(52, 211, 153, 0.35);
+    transition: border-color 150ms ease-out, background-color 150ms ease-out;
+  }
+
+  .monitor-panel .run-card.run-state-running,
+  .monitor-panel .run-card.run-state-done {
+    border-left: 3px solid var(--online);
+  }
+
+  .monitor-panel .run-card.run-state-queued,
+  .monitor-panel .run-card.run-state-blocked {
+    border-left: 3px solid var(--warn);
+  }
+
+  .monitor-panel .run-card.run-state-failed {
+    border-left: 3px solid var(--error);
+  }
+
+  .monitor-panel .run-card.run-state-cancelled {
+    border-left: 3px solid var(--offline);
+  }
+
+  .monitor-timeline.has-runs .run-card::before {
+    content: "";
+    position: absolute;
+    left: -26px;
+    top: 14px;
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    background: #0B1816;
+    border: 2px solid rgba(52, 211, 153, 0.4);
+    box-sizing: border-box;
+    z-index: 1;
+  }
+
+  .monitor-timeline.has-runs .run-card.run-state-running::before {
+    background: radial-gradient(circle, #34D399 0%, #34D399 42%, #0B1816 48%);
+    border-color: var(--online);
+    box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.20);
+  }
+
+  .monitor-timeline.has-runs .run-card.run-state-done::before {
+    content: "\2713";
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 9.5px;
+    font-weight: 600;
+    line-height: 1;
+    color: #4ADE80;
+    background: #0E2B23;
+    border-color: var(--online);
+  }
+
+  .monitor-timeline.has-runs .run-card.run-state-queued::before,
+  .monitor-timeline.has-runs .run-card.run-state-blocked::before {
+    background: radial-gradient(circle, #FBBF24 0%, #FBBF24 42%, #0B1816 48%);
+    border-color: var(--warn);
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.18);
+  }
+
+  .monitor-timeline.has-runs .run-card.run-state-failed::before {
+    background: radial-gradient(circle, var(--error) 0%, var(--error) 42%, #0B1816 48%);
+    border-color: var(--error);
+    box-shadow: 0 0 0 3px rgba(255, 180, 171, 0.16);
+  }
+
+  .monitor-timeline.has-runs .run-card.run-state-cancelled::before {
+    background: radial-gradient(circle, var(--offline) 0%, var(--offline) 42%, #0B1816 48%);
+    border-color: var(--offline);
+  }
+
+  .run-progress-track {
+    order: 99;
+    width: 100%;
+    height: 2px;
+    margin-top: 2px;
+    border-radius: 999px;
+    background: rgba(52, 211, 153, 0.12);
+    overflow: hidden;
+    position: relative;
+  }
+
+  .run-progress-fill {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 38%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, transparent, #34D399, transparent);
+    animation: runProgressSlide 1.6s ease-in-out infinite;
+  }
+
+  .run-state-queued .run-progress-track {
+    background: rgba(245, 158, 11, 0.12);
+  }
+
+  .run-state-queued .run-progress-fill {
+    background: linear-gradient(90deg, transparent, #FBBF24, transparent);
+  }
+
+  @keyframes runProgressSlide {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(280%); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .run-progress-fill {
+      animation: none;
+      width: 100%;
+      transform: none;
+      opacity: 0.45;
+    }
   }
 
   .run-blocked-banner {

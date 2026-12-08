@@ -61,104 +61,128 @@
         </div>
 
         <!-- 2-4. Orchestrator Body (hidden while Orchestrator Mode is OFF) -->
-        <div id="orchEnabledBody" class="orch-stack hidden">
-          <!-- 2. Installed CLI Harnesses Accordion Card -->
-          <div class="card">
-            <div class="card-title-row">
-              <span class="card-title" data-i18n="orchCliTitle">Installed CLI Harnesses</span>
-              <div class="input-row" style="flex-wrap: wrap;">
-                <label class="orch-toggle-chip">
-                  <input id="chkShowUndetected" type="checkbox" onchange="toggleShowUndetected(this.checked)" />
-                  <span data-i18n="orchShowUndetected">Show undetected</span>
-                </label>
-                <span id="orchCliCountBadge" class="brand-tag">0</span>
-                <button type="button" class="btn btn-outlined btn-sm" data-i18n="orchAddCustomCli" onclick="openCustomCliModal()">+ Add Custom CLI</button>
+        <div id="orchEnabledBody" class="orch-workspace-grid hidden">
+          <!-- Left Column: Sources (Harnesses & Endpoints) -->
+          <div class="orch-sources-col">
+            <!-- 2. Installed CLI Harnesses Accordion Card -->
+            <div class="card">
+              <div class="card-title-row">
+                <span class="card-title" data-i18n="orchCliTitle">Installed CLI Harnesses</span>
+                <div class="input-row" style="flex-wrap: wrap;">
+                  <label class="orch-toggle-chip">
+                    <input id="chkShowUndetected" type="checkbox" onchange="toggleShowUndetected(this.checked)" />
+                    <span data-i18n="orchShowUndetected">Show undetected</span>
+                  </label>
+                  <span id="orchCliCountBadge" class="brand-tag">0</span>
+                  <button type="button" class="btn btn-outlined btn-sm" data-i18n="orchAddCustomCli" onclick="openCustomCliModal()">+ Add Custom CLI</button>
+                </div>
               </div>
-            </div>
-            <div id="orchHarnessesList" class="accordion-list"></div>
-          </div>
-
-          <!-- 3. Custom API Endpoints Card -->
-          <div class="card">
-            <div class="card-title-row">
-              <span class="card-title" data-i18n="orchApiTitle">Custom API Endpoints</span>
-              <span id="orchApiCountBadge" class="brand-tag">0</span>
+              <div id="orchHarnessesList" class="accordion-list"></div>
             </div>
 
-            <div class="api-form">
-              <div class="card-title-row" style="margin-bottom: 8px;">
-                <span id="apiFormHeading" class="field-label" style="font-weight: 600; color: var(--text);" data-i18n="orchAddEndpointTitle">Add OpenAI-Compatible Endpoint</span>
-                <button type="button" id="btnApiFormReset" class="btn btn-icon btn-sm hidden" data-i18n="orchCancelEdit" onclick="resetApiForm()">Cancel Edit</button>
-              </div>
-              <input id="apiEditId" type="hidden" value="" />
-              <div class="api-form-grid">
-                <div class="field-group" style="margin-top: 0;">
-                  <label class="field-label" for="apiName" data-i18n="orchNameLabel">Name</label>
-                  <input id="apiName" class="input" type="text" placeholder="Local Ollama / OpenRouter" />
-                </div>
-                <div class="field-group" style="margin-top: 0;">
-                  <label class="field-label" for="apiBaseUrl" data-i18n="orchBaseUrlLabel">Base URL</label>
-                  <input id="apiBaseUrl" class="input input-mono" type="text" placeholder="https://api.openai.com/v1 or http://127.0.0.1:11434/v1" />
-                </div>
+            <!-- 3. Custom API Endpoints Card -->
+            <div class="card">
+              <div class="card-title-row">
+                <span class="card-title" data-i18n="orchApiTitle">Custom API Endpoints</span>
+                <span id="orchApiCountBadge" class="brand-tag">0</span>
               </div>
 
-              <div class="field-group">
-                <label class="field-label" for="apiKey" data-i18n="orchApiKeyLabel">API Key (optional for localhost)</label>
-                <div class="input-row">
-                  <input id="apiKey" class="input input-mono" type="password" placeholder="sk-..." autocomplete="off" />
-                  <button id="btnToggleApiKey" class="btn btn-outlined btn-sm" type="button" onclick="toggleApiKeyVis()" data-i18n="reveal">Reveal</button>
+              <div class="api-form">
+                <div class="card-title-row" style="margin-bottom: 8px;">
+                  <span id="apiFormHeading" class="field-label" style="font-weight: 600; color: var(--text);" data-i18n="orchAddEndpointTitle">Add OpenAI-Compatible Endpoint</span>
+                  <button type="button" id="btnApiFormReset" class="btn btn-icon btn-sm hidden" data-i18n="orchCancelEdit" onclick="resetApiForm()">Cancel Edit</button>
                 </div>
-              </div>
-
-              <div id="apiFetchedModelsWrap" class="field-group hidden">
-                <div class="model-toolbar">
-                  <span class="field-label" data-i18n="orchAllowedModelsLabel">Allowed Models</span>
-                  <div class="input-row">
-                    <button type="button" class="btn btn-outlined btn-sm" data-i18n="orchSelectAll" onclick="setFormModelsAll(true)">Select All</button>
-                    <button type="button" class="btn btn-outlined btn-sm" data-i18n="orchClearSel" onclick="setFormModelsAll(false)">Clear</button>
+                <input id="apiEditId" type="hidden" value="" />
+                <div class="api-form-grid">
+                  <div class="field-group" style="margin-top: 0;">
+                    <label class="field-label" for="apiName" data-i18n="orchNameLabel">Name</label>
+                    <input id="apiName" class="input" type="text" placeholder="Local Ollama / OpenRouter" />
+                  </div>
+                  <div class="field-group" style="margin-top: 0;">
+                    <label class="field-label" for="apiBaseUrl" data-i18n="orchBaseUrlLabel">Base URL</label>
+                    <input id="apiBaseUrl" class="input input-mono" type="text" placeholder="https://api.openai.com/v1 or http://127.0.0.1:11434/v1" />
                   </div>
                 </div>
-                <div id="apiFormModelsBox" class="model-chips-box"></div>
-              </div>
 
-              <div class="input-row" style="margin-top: 12px; flex-wrap: wrap;">
-                <button id="btnFetchFormModels" type="button" class="btn btn-outlined btn-sm" data-i18n="orchFetchModels" onclick="fetchFormEndpointModels()">Fetch Models (GET /models)</button>
-                <button id="btnTestFormEndpoint" type="button" class="btn btn-outlined btn-sm hidden" data-i18n="orchTestEndpoint" onclick="testEditedEndpoint()">Test</button>
-                <button type="button" class="btn btn-primary btn-sm" data-i18n="orchSaveEndpoint" onclick="saveApiEndpointForm()">Save</button>
-              </div>
-            </div>
-
-            <div id="orchEndpointsList" class="accordion-list"></div>
-          </div>
-
-          <!-- 4. Live Subagent Monitor Card -->
-          <div class="card">
-            <div class="card-title-row">
-              <span class="card-title" data-i18n="orchRunsTitle">Live Subagent Monitor</span>
-              <div class="input-row">
-                <span id="orchRunsCountBadge" class="brand-tag">0</span>
-                <button type="button" id="btnPruneWorktrees" class="btn btn-outlined btn-sm" data-i18n="orchPruneWorktrees" onclick="onPruneWorktrees()">Prune Worktrees</button>
-                <button type="button" id="btnClearFinishedRuns" class="btn btn-outlined btn-sm" data-i18n="orchClearFinished" onclick="onClearFinishedRuns()">Clear Finished</button>
-              </div>
-            </div>
-            <div id="orchRunsList" class="run-list"></div>
-          <!-- Worktree Diff Modal -->
-          <div id="worktreeDiffModal" class="modal-backdrop hidden" onclick="if (event.target === this) closeWorktreeDiffModal()">
-            <div class="modal modal-diff">
-              <div class="modal-head">
-                <div class="modal-title-wrap">
-                  <div id="worktreeDiffTitle" class="modal-title" data-i18n="orchDiffModalTitle">Worktree Diff</div>
-                  <div id="worktreeDiffMeta" class="toggle-sub input-mono"></div>
+                <div class="field-group">
+                  <label class="field-label" for="apiKey" data-i18n="orchApiKeyLabel">API Key (optional for localhost)</label>
+                  <div class="input-row">
+                    <input id="apiKey" class="input input-mono" type="password" placeholder="sk-..." autocomplete="off" />
+                    <button id="btnToggleApiKey" class="btn btn-outlined btn-sm" type="button" onclick="toggleApiKeyVis()" data-i18n="reveal">Reveal</button>
+                  </div>
                 </div>
-                <button type="button" class="modal-close" aria-label="Close" onclick="closeWorktreeDiffModal()">&times;</button>
+
+                <div id="apiFetchedModelsWrap" class="field-group hidden">
+                  <div class="model-toolbar">
+                    <span class="field-label" data-i18n="orchAllowedModelsLabel">Allowed Models</span>
+                    <div class="input-row">
+                      <button type="button" class="btn btn-outlined btn-sm" data-i18n="orchSelectAll" onclick="setFormModelsAll(true)">Select All</button>
+                      <button type="button" class="btn btn-outlined btn-sm" data-i18n="orchClearSel" onclick="setFormModelsAll(false)">Clear</button>
+                    </div>
+                  </div>
+                  <div id="apiFormModelsBox" class="model-chips-box"></div>
+                </div>
+
+                <div class="input-row" style="margin-top: 12px; flex-wrap: wrap;">
+                  <button id="btnFetchFormModels" type="button" class="btn btn-outlined btn-sm" data-i18n="orchFetchModels" onclick="fetchFormEndpointModels()">Fetch Models (GET /models)</button>
+                  <button id="btnTestFormEndpoint" type="button" class="btn btn-outlined btn-sm hidden" data-i18n="orchTestEndpoint" onclick="testEditedEndpoint()">Test</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-i18n="orchSaveEndpoint" onclick="saveApiEndpointForm()">Save</button>
+                </div>
               </div>
-              <pre id="worktreeDiffBody" class="diff-viewer"></pre>
-              <div class="modal-actions">
-                <button type="button" class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyWorktreeDiff()">Copy</button>
-                <button type="button" class="btn btn-primary btn-sm" data-i18n="orchClose" onclick="closeWorktreeDiffModal()">Close</button>
-              </div>
+
+              <div id="orchEndpointsList" class="accordion-list"></div>
             </div>
           </div>
+
+          <!-- Right Column: Dedicated Live Subagent Monitor -->
+          <div class="orch-monitor-col">
+            <div class="monitor-panel">
+              <div class="monitor-header">
+                <div class="monitor-title-row">
+                  <div class="monitor-title-left">
+                    <span id="orchMonitorDot" class="monitor-live-dot" aria-hidden="true"></span>
+                    <span class="monitor-title" data-i18n="orchRunsTitle">Live Subagent Monitor</span>
+                    <span id="orchLiveStreamPill" class="monitor-stream-pill" data-i18n="orchStandby">STANDBY</span>
+                  </div>
+                  <span class="monitor-count-pill"><span id="orchRunsCountBadge">0</span> <span data-i18n="orchSubagentsUnit">SUBAGENTS</span></span>
+                </div>
+                <div class="monitor-sub" data-i18n="orchRunsSub">Real-time task execution log</div>
+              </div>
+
+              <div class="monitor-toolbar">
+                <div class="monitor-toolbar-left">
+                  <span id="orchActiveCountPill" class="monitor-stat-pill"><span data-i18n="orchActiveLabel">Active</span>: <span id="orchActiveCountVal">0</span></span>
+                  <span id="orchCompletedCountPill" class="monitor-stat-pill"><span data-i18n="orchCompletedLabel">Completed</span>: <span id="orchCompletedCountVal">0</span></span>
+                </div>
+                <div class="monitor-toolbar-right">
+                  <button type="button" id="btnPruneWorktrees" class="btn btn-outlined btn-sm" data-i18n="orchPruneWorktrees" onclick="onPruneWorktrees()">Prune Worktrees</button>
+                  <button type="button" id="btnClearFinishedRuns" class="btn btn-outlined btn-sm" data-i18n="orchClearFinished" onclick="onClearFinishedRuns()">Clear Finished</button>
+                </div>
+              </div>
+
+              <div class="monitor-scroll-body">
+                <div id="orchRunsList" class="run-list monitor-timeline"></div>
+              </div>
+
+            </div>
+          </div>
+        </div>
+
+        <!-- Worktree Diff Modal (outside .monitor-panel so sticky stacking never traps fixed backdrop) -->
+        <div id="worktreeDiffModal" class="modal-backdrop hidden" onclick="if (event.target === this) closeWorktreeDiffModal()">
+          <div class="modal modal-diff">
+            <div class="modal-head">
+              <div class="modal-title-wrap">
+                <div id="worktreeDiffTitle" class="modal-title" data-i18n="orchDiffModalTitle">Worktree Diff</div>
+                <div id="worktreeDiffMeta" class="toggle-sub input-mono"></div>
+              </div>
+              <button type="button" class="modal-close" aria-label="Close" onclick="closeWorktreeDiffModal()">&times;</button>
+            </div>
+            <pre id="worktreeDiffBody" class="diff-viewer"></pre>
+            <div class="modal-actions">
+              <button type="button" class="btn btn-outlined btn-sm" data-i18n="copy" onclick="copyWorktreeDiff()">Copy</button>
+              <button type="button" class="btn btn-primary btn-sm" data-i18n="orchClose" onclick="closeWorktreeDiffModal()">Close</button>
+            </div>
           </div>
         </div>
       </div>

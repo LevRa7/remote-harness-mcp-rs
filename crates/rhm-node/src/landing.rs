@@ -803,6 +803,17 @@ __CUSTOM_CLI_MODAL_HTML__
       orchUntested: "Untested",
       orchTestFail: "Failed",
       orchRunsTitle: "Live Subagent Monitor",
+      orchRunsSub: "Real-time task execution log",
+      orchSourcesTitle: "Harnesses & Endpoints",
+      orchSourcesSub: "Configured harnesses & APIs",
+      orchLiveStreaming: "LIVE STREAMING",
+      orchStandby: "STANDBY",
+      orchSubagentsUnit: "SUBAGENTS",
+      orchActiveLabel: "Active",
+      orchCompletedLabel: "Completed",
+      orchAutoScroll: "Auto-scroll",
+      orchMonitorFooterOn: "• Connected to Orchestrator • Auto-scrolling to bottom •",
+      orchMonitorFooterOff: "• Connected to Orchestrator • Auto-scroll paused •",
       orchClearFinished: "Clear Finished",
       orchNoRuns: "No subagent runs yet. Dispatch tasks via MCP orchestrator_dispatch.",
       orchCancelRun: "Cancel",
@@ -1017,6 +1028,17 @@ __CUSTOM_CLI_MODAL_HTML__
       orchUntested: "Не проверен",
       orchTestFail: "Ошибка",
       orchRunsTitle: "Монитор субагентов",
+      orchRunsSub: "Журнал выполнения задач в реальном времени",
+      orchSourcesTitle: "Агенты и эндпоинты",
+      orchSourcesSub: "Настроенные CLI-агенты и API",
+      orchLiveStreaming: "АКТИВНЫЙ ПОТОК",
+      orchStandby: "ОЖИДАНИЕ",
+      orchSubagentsUnit: "СУБАГЕНТОВ",
+      orchActiveLabel: "Активно",
+      orchCompletedLabel: "Завершено",
+      orchAutoScroll: "Автопрокрутка",
+      orchMonitorFooterOn: "• Подключено к оркестратору • Автопрокрутка вниз •",
+      orchMonitorFooterOff: "• Подключено к оркестратору • Автопрокрутка приостановлена •",
       orchClearFinished: "Очистить завершённые",
       orchNoRuns: "Запусков субагентов пока нет. Отправляйте задачи через MCP orchestrator_dispatch.",
       orchCancelRun: "Отменить",
@@ -1173,6 +1195,7 @@ __CUSTOM_CLI_MODAL_HTML__
   const expandedRuns = new Set();
   const runScrollPrefs = new Map();
   let suppressScrollTrack = false;
+  let orchAutoScroll = true;
   const expandedRunActionKeys = new Set();
   const copiedRunActionTimers = new Map();
   let renderedRunActionEntries = new Map();
@@ -1296,6 +1319,9 @@ __CUSTOM_CLI_MODAL_HTML__
     });
     if (typeof renderConnectSteps === "function") {
       renderConnectSteps();
+    }
+    if (typeof updateOrchMonitorFooter === "function") {
+      updateOrchMonitorFooter();
     }
   }
 
@@ -3271,13 +3297,38 @@ __CUSTOM_CLI_MODAL_HTML__
     }, { passive: true });
   }
 
+  function updateOrchMonitorFooter() {
+    const footerEl = document.getElementById("orchMonitorFooter");
+    if (!footerEl) return;
+    footerEl.textContent = orchAutoScroll ? t("orchMonitorFooterOn") : t("orchMonitorFooterOff");
+    footerEl.classList.toggle("autoscroll-off", !orchAutoScroll);
+  }
+
+  function onOrchAutoScrollChange(checked) {
+    orchAutoScroll = Boolean(checked);
+    const chk = document.getElementById("chkOrchAutoScroll");
+    if (chk && chk.checked !== orchAutoScroll) chk.checked = orchAutoScroll;
+    updateOrchMonitorFooter();
+    if (orchAutoScroll) {
+      for (const [rid, pref] of runScrollPrefs.entries()) {
+        runScrollPrefs.set(rid, { pinnedToBottom: true, scrollTop: pref ? pref.scrollTop : 0 });
+      }
+      syncRunOutputsToBottom();
+    }
+  }
+  window.onOrchAutoScrollChange = onOrchAutoScrollChange;
+
   function applyRunOutputScroll(outEl, rid) {
     if (!outEl) return;
     const writeScroll = function () {
       if (!outEl.isConnected || outEl.clientHeight === 0) return;
       const pref = runScrollPrefs.get(rid);
       suppressScrollTrack = true;
-      if (!pref || pref.pinnedToBottom) {
+      if (!orchAutoScroll) {
+        if (pref && typeof pref.scrollTop === "number") {
+          outEl.scrollTop = pref.scrollTop;
+        }
+      } else if (!pref || pref.pinnedToBottom) {
         outEl.scrollTop = outEl.scrollHeight;
       } else {
         outEl.scrollTop = pref.scrollTop;
@@ -3289,6 +3340,7 @@ __CUSTOM_CLI_MODAL_HTML__
   }
 
   function syncRunOutputsToBottom() {
+    if (!orchAutoScroll) return;
     const listEl = document.getElementById("orchRunsList");
     if (!listEl) return;
     for (const card of listEl.querySelectorAll(".run-card[data-run-id]")) {
@@ -3302,8 +3354,34 @@ __CUSTOM_CLI_MODAL_HTML__
 
   function renderRuns() {
     const runs = Array.isArray(appState.recentRuns) ? appState.recentRuns : [];
+    const activeCount = runs.filter(function (r) {
+      const st = String(r.status || "").toLowerCase();
+      return st === "running" || st === "queued";
+    }).length;
+    const completedCount = runs.length - activeCount;
+
     const countBadge = document.getElementById("orchRunsCountBadge");
     if (countBadge) countBadge.textContent = String(runs.length);
+
+    const activePill = document.getElementById("orchActiveCountPill");
+    const activeVal = document.getElementById("orchActiveCountVal");
+    if (activeVal) activeVal.textContent = String(activeCount);
+    if (activePill) activePill.classList.toggle("has-active", activeCount > 0);
+
+    const completedVal = document.getElementById("orchCompletedCountVal");
+    if (completedVal) completedVal.textContent = String(completedCount);
+
+    const streamPill = document.getElementById("orchLiveStreamPill");
+    if (streamPill) {
+      streamPill.textContent = activeCount > 0 ? t("orchLiveStreaming") : t("orchStandby");
+      streamPill.classList.toggle("live", activeCount > 0);
+    }
+
+    const monitorDot = document.getElementById("orchMonitorDot");
+    if (monitorDot) monitorDot.classList.toggle("live", activeCount > 0);
+
+    updateOrchMonitorFooter();
+
     const hasFinished = runs.some(function (r) {
       const st = String(r.status || "").toLowerCase();
       return st !== "running" && st !== "queued";
@@ -3318,6 +3396,8 @@ __CUSTOM_CLI_MODAL_HTML__
     for (const prevId of Array.from(runScrollPrefs.keys())) {
       if (!activeIds.has(prevId)) runScrollPrefs.delete(prevId);
     }
+
+    listEl.classList.toggle("has-runs", runs.length > 0);
 
     if (!runs.length) {
       renderedRunActionEntries.clear();
@@ -3365,6 +3445,12 @@ __CUSTOM_CLI_MODAL_HTML__
       )).toLowerCase();
       const isUnreadDone = agentState === "done" && !r.seen;
       const isBlocked = agentState === "blocked";
+      const runStateCls = isBlocked ? "run-state-blocked"
+        : (status === "cancelled") ? "run-state-cancelled"
+        : (status === "queued" || agentState === "queued") ? "run-state-queued"
+        : (status === "running" || agentState === "working") ? "run-state-running"
+        : (status === "succeeded" || agentState === "done" || agentState === "idle") ? "run-state-done"
+        : "run-state-failed";
       const statusLabel = t("agent_" + agentState) || t("run_" + status) || agentState.toUpperCase();
       const changedFiles = Array.isArray(r.changed_files) ? r.changed_files : [];
       const cardExtraCls = (isUnreadDone ? " run-unread" : "") + (isBlocked ? " run-blocked" : "");
@@ -3414,7 +3500,7 @@ __CUSTOM_CLI_MODAL_HTML__
       const existingOutEl = card.querySelector(".run-output");
       if (card.dataset.metaSig !== metaSig) {
         card.dataset.metaSig = metaSig;
-        card.className = "run-card" + cardExtraCls;
+        card.className = "run-card " + runStateCls + cardExtraCls;
         for (const child of Array.from(card.children)) {
           if (child !== existingOutEl) card.removeChild(child);
         }
@@ -3436,6 +3522,9 @@ __CUSTOM_CLI_MODAL_HTML__
               "</div>" +
             "</div>"
           : "";
+        const progressHtml = isActive
+          ? '<div class="run-progress-track" aria-hidden="true"><div class="run-progress-fill"></div></div>'
+          : "";
         const headerHtml =
           '<div class="run-top">' +
             '<div class="run-meta">' +
@@ -3453,7 +3542,8 @@ __CUSTOM_CLI_MODAL_HTML__
           blockedHtml +
           '<div class="run-prompt' + (expanded ? " expanded" : "") + '">' + escHtml(expanded ? (r.prompt || r.prompt_summary || rid) : (r.prompt_summary || rid)) + "</div>" +
           worktreeHtml +
-          (r.error ? '<div class="run-error">' + escHtml(r.error) + "</div>" : "");
+          (r.error ? '<div class="run-error">' + escHtml(r.error) + "</div>" : "") +
+          progressHtml;
         card.insertAdjacentHTML("afterbegin", headerHtml);
       } else {
         const chip = card.querySelector(".run-top .provider-chip");
