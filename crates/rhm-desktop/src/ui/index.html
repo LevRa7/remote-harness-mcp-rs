@@ -721,6 +721,8 @@ __CUSTOM_CLI_MODAL_HTML__
   const openHarnesses = new Set();
   const openEndpoints = new Set();
   const openRuns = new Set();
+  const runScrollPrefs = new Map();
+  let suppressScrollTrack = false;
   const expandedRunActionKeys = new Set();
   const copiedRunActionTimers = new Map();
   let renderedRunActionEntries = new Map();
@@ -728,7 +730,6 @@ __CUSTOM_CLI_MODAL_HTML__
   const copiedLogTimers = new Map();
   let renderedLogEntries = [];
   let lastRenderedLogsSignature = '';
-  let lastRenderedRunsSignature = null;
   let lastWorktreeDiffSig = '';
   let lastRenderedHarnessesSignature = null;
   let lastRenderedEndpointsSignature = null;
@@ -831,6 +832,8 @@ __CUSTOM_CLI_MODAL_HTML__
     if (tab === 'logs') {
       const list = document.getElementById('logsList');
       list.scrollTop = list.scrollHeight;
+    } else if (tab === 'orchestrator') {
+      requestAnimationFrame(() => syncRunOutputsToBottom());
     }
   }
 
@@ -2360,83 +2363,103 @@ __SHARED_UI_JS__
     }).join('');
   }
 
-  function syncRunOutputsToBottom(runs, prevScrollState) {
-    const activeIds = new Set((runs || []).map(r => r.run_id));
-    for (const prevId of Array.from(prevRunOutputLengths.keys())) {
-      if (!activeIds.has(prevId)) prevRunOutputLengths.delete(prevId);
+  function clearRunActionEntries(rid) {
+    const prefix = rid + '::';
+    for (const key of Array.from(renderedRunActionEntries.keys())) {
+      if (key.startsWith(prefix)) renderedRunActionEntries.delete(key);
     }
-    for (const r of (runs || [])) {
-      const fullOut = r.full_output || r.output_preview || '';
-      const actionsLen = Array.isArray(r.actions) ? r.actions.length : 0;
-      const curProgress = fullOut.length + actionsLen * 1024;
-      const prevLen = prevRunOutputLengths.get(r.run_id);
-      const hasNewOutput = prevLen === undefined || curProgress > prevLen;
-      prevRunOutputLengths.set(r.run_id, curProgress);
-      if (!openRuns.has(r.run_id)) continue;
-      const safeId = r.run_id.replace(/"/g, '\\"');
-      const card = document.querySelector(`.run-card[data-run-id="${safeId}"]`);
-      const outEl = card ? card.querySelector('.run-output') : null;
-      if (!outEl) continue;
-      if (prevScrollState) {
-        const snap = prevScrollState.get(r.run_id);
-        if (!snap || snap.atBottom) {
-          outEl.scrollTop = outEl.scrollHeight;
-        } else {
-          outEl.scrollTop = snap.scrollTop;
-        }
-      } else if (hasNewOutput) {
-        const atBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 40;
-        if (atBottom) outEl.scrollTop = outEl.scrollHeight;
+  }
+
+  function bindRunOutputScroll(outEl, rid) {
+    if (!outEl || outEl.dataset.scrollBound === '1') return;
+    outEl.dataset.scrollBound = '1';
+    outEl.addEventListener('scroll', () => {
+      if (suppressScrollTrack) return;
+      if (outEl.clientHeight === 0) return;
+      const atBottom = (outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight) <= 36;
+      runScrollPrefs.set(rid, { pinnedToBottom: atBottom, scrollTop: outEl.scrollTop });
+    }, { passive: true });
+  }
+
+  function applyRunOutputScroll(outEl, rid) {
+    if (!outEl) return;
+    const writeScroll = () => {
+      if (!outEl.isConnected || outEl.clientHeight === 0) return;
+      const pref = runScrollPrefs.get(rid);
+      suppressScrollTrack = true;
+      if (!pref || pref.pinnedToBottom) {
+        outEl.scrollTop = outEl.scrollHeight;
+      } else {
+        outEl.scrollTop = pref.scrollTop;
+      }
+      suppressScrollTrack = false;
+    };
+    writeScroll();
+    requestAnimationFrame(writeScroll);
+  }
+
+  function syncRunOutputsToBottom() {
+    const listEl = document.getElementById('orchRunsList');
+    if (!listEl) return;
+    for (const card of listEl.querySelectorAll('.run-card[data-run-id]')) {
+      const rid = card.getAttribute('data-run-id');
+      const outEl = card.querySelector('.run-output');
+      if (rid && outEl) {
+        applyRunOutputScroll(outEl, rid);
       }
     }
   }
 
   function renderRunsList(runs, lastWorktreeDiff) {
     const listEl = document.getElementById('orchRunsList');
-    document.getElementById('orchRunsCountBadge').textContent = String(runs.length);
+    if (!listEl) return;
+    const runList = Array.isArray(runs) ? runs : [];
+    document.getElementById('orchRunsCountBadge').textContent = String(runList.length);
 
-    const hasFinished = runs.some(r => r.status !== 'running' && r.status !== 'queued');
+    const hasFinished = runList.some(r => r.status !== 'running' && r.status !== 'queued');
     document.getElementById('btnClearFinishedRuns').disabled = !hasFinished;
 
-    const nextRunsSignature =
-      runs
-        .map(r => {
-          const fullOut = r.full_output || r.output_preview || '';
-          const changedLen = Array.isArray(r.changed_files) ? r.changed_files.length : 0;
-          const diffSig = lastWorktreeDiff
-            ? `${lastWorktreeDiff.job_id || ''}:${lastWorktreeDiff.branch || ''}:${(lastWorktreeDiff.diff || '').length}`
-            : '';
-          return `${r.run_id}|${r.status}|${r.agent_state || ''}|${r.blocked_reason || ''}|${r.seen ? 1 : 0}|${r.worktree_branch || ''}|${r.diff_stat || ''}|${changedLen}|${diffSig}|${r.elapsed_ms || 0}|${r.output_chars || 0}|${fullOut.length}|${fullOut.slice(-64)}|${Array.isArray(r.actions) ? r.actions.map(a => `${a.key}:${a.level}:${a.duration_ms ?? ''}:${a.result_summary || ''}`).join(',') : ''}|${openRuns.has(r.run_id) ? 1 : 0}|${r.error || ''}`;
-        })
-        .join('\n') +
-      '|' +
-      currentLang;
-    if (nextRunsSignature === lastRenderedRunsSignature) {
-      syncRunOutputsToBottom(runs, null);
+    const activeIds = new Set(runList.map((r, idx) => String(r.run_id || ('run-' + idx))));
+    for (const prevId of Array.from(runScrollPrefs.keys())) {
+      if (!activeIds.has(prevId)) runScrollPrefs.delete(prevId);
+    }
+
+    if (!runList.length) {
+      renderedRunActionEntries.clear();
+      if (
+        listEl.children.length !== 1 ||
+        !listEl.firstElementChild ||
+        !listEl.firstElementChild.classList.contains('empty-state') ||
+        listEl.dataset.emptyLang !== currentLang
+      ) {
+        listEl.innerHTML = `<div class="empty-state">${escapeHtml(t('orchNoRuns'))}</div>`;
+        listEl.dataset.emptyLang = currentLang;
+      }
       return;
     }
-    const prevScrollState = new Map();
-    for (const card of listEl.querySelectorAll('.run-card[data-run-id]')) {
-      const rid = card.getAttribute('data-run-id');
-      const outEl = card.querySelector('.run-output');
-      if (rid && outEl) {
-        const atBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 40;
-        prevScrollState.set(rid, { atBottom, scrollTop: outEl.scrollTop });
+    delete listEl.dataset.emptyLang;
+
+    const existingById = new Map();
+    for (const child of Array.from(listEl.children)) {
+      if (child.classList.contains('run-card')) {
+        const existingId = child.getAttribute('data-run-id');
+        if (existingId && activeIds.has(existingId) && !existingById.has(existingId)) {
+          existingById.set(existingId, child);
+        } else {
+          if (existingId) clearRunActionEntries(existingId);
+          child.remove();
+        }
+      } else {
+        child.remove();
       }
     }
-    lastRenderedRunsSignature = nextRunsSignature;
-    renderedRunActionEntries = new Map();
 
-    if (!runs.length) {
-      listEl.innerHTML = `<div class="empty-state">${escapeHtml(t('orchNoRuns'))}</div>`;
-      return;
-    }
-
-    listEl.innerHTML = runs.map(r => {
-      const idJson = escapeAttr(JSON.stringify(r.run_id));
-      const runIdAttr = escapeAttr(r.run_id);
+    for (let idx = 0; idx < runList.length; idx++) {
+      const r = runList[idx];
+      const rid = String(r.run_id || ('run-' + idx));
+      const idJson = escapeAttr(JSON.stringify(rid));
       const isActive = r.status === 'running' || r.status === 'queued';
-      const isExpanded = openRuns.has(r.run_id);
+      const isExpanded = openRuns.has(rid);
       const targetModel = r.model ? `${r.target_id} / ${r.model}` : r.target_id;
       const agentState = String(r.agent_state || (
         r.status === 'running' ? 'working'
@@ -2449,48 +2472,107 @@ __SHARED_UI_JS__
       const statusLabel = t('agent_' + agentState) || t('run_' + r.status) || agentState.toUpperCase();
       const changedFiles = Array.isArray(r.changed_files) ? r.changed_files : [];
       const cardExtraCls = (isUnreadDone ? ' run-unread' : '') + (isBlocked ? ' run-blocked' : '');
-      const blockedHtml = (isBlocked && r.blocked_reason)
-        ? `<div class="run-blocked-banner"><strong>${escapeHtml(t('orchBlockedPrefix'))}</strong>${escapeHtml(r.blocked_reason)}</div>`
-        : '';
-      const worktreeStatText = r.diff_stat
-        ? r.diff_stat
-        : (changedFiles.length ? `${changedFiles.length} ${t('orchFilesChanged')}` : '');
-      const worktreeHtml = r.worktree_branch
-        ? `<div class="run-worktree-row">
-            <div class="run-worktree-info">
-              <span class="worktree-pill" title="${escapeAttr(r.worktree_path || r.worktree_branch)}">git: ${escapeHtml(r.worktree_branch)}</span>
-              ${worktreeStatText ? `<span class="worktree-stat">${escapeHtml(worktreeStatText)}</span>` : ''}
-            </div>
-            <div class="input-row">
-              <button type="button" class="btn btn-outlined btn-sm" onclick="openWorktreeDiff(${idJson})">${escapeHtml(t('orchDiff'))}</button>
-              <button type="button" class="btn btn-outlined btn-sm" onclick="cleanupRunWorktree(${idJson})">${escapeHtml(t('orchCleanup'))}</button>
-            </div>
-          </div>`
-        : '';
       const fullOut = r.full_output || r.output_preview || '';
       const hasActions = Array.isArray(r.actions) && r.actions.length > 0;
-      return `<div class="run-card${cardExtraCls}" data-run-id="${runIdAttr}">
-        <div class="run-top">
-          <div class="run-meta">
-            <span class="status-pill ${escapeAttr(agentState)}">${escapeHtml(statusLabel)}</span>
-            <span class="brand-tag">${escapeHtml(targetModel)}</span>
-            <span class="provider-chip">${escapeHtml(formatElapsedMs(r.elapsed_ms))}</span>
-          </div>
-          <div class="input-row">
-            ${isUnreadDone ? `<button type="button" class="btn btn-outlined btn-sm" onclick="markRunSeen(${idJson})">${escapeHtml(t('orchMarkSeen'))}</button>` : ''}
-            ${isExpanded && fullOut ? `<button type="button" class="btn btn-outlined btn-sm" onclick="copyRunOutput(event, ${idJson})">${escapeHtml(t('copy'))}</button>` : ''}
-            <button type="button" class="btn btn-outlined btn-sm" onclick="toggleRunOpen(${idJson})">${escapeHtml(isExpanded ? t('orchOutputHide') : t('orchOutputShow'))}</button>
-            ${isActive ? `<button type="button" class="btn btn-danger btn-sm" onclick="cancelSubagent(${idJson})">${escapeHtml(t('orchCancelRun'))}</button>` : ''}
-          </div>
-        </div>
-        ${blockedHtml}
-        <div class="run-prompt${isExpanded ? ' expanded' : ''}">${escapeHtml(isExpanded ? (r.prompt || r.prompt_summary || r.run_id) : (r.prompt_summary || r.run_id))}</div>
-        ${worktreeHtml}
-        ${r.error ? `<div class="run-error">${escapeHtml(r.error)}</div>` : ''}
-        ${isExpanded ? `<div class="run-output">${(fullOut || hasActions) ? formatRunOutputHtml(fullOut, r.run_id, r.actions) : escapeHtml(t('orchNoOutputYet'))}</div>` : ''}
-      </div>`;
-    }).join('');
-    syncRunOutputsToBottom(runs, prevScrollState);
+      const actionsSig = Array.isArray(r.actions)
+        ? `${r.actions.length}:${r.actions.map(a => `${a.key || ''}:${a.level || ''}:${a.running ? 1 : 0}:${a.duration_ms ?? ''}:${a.result_summary || ''}:${(a.result_full || '').length}`).join(',')}`
+        : '0';
+
+      const metaSig = `${r.status || ''}|${agentState}|${r.blocked_reason || ''}|${r.seen ? 1 : 0}|${targetModel || ''}|${r.prompt || ''}|${r.prompt_summary || ''}|${r.worktree_branch || ''}|${r.worktree_path || ''}|${r.diff_stat || ''}|${changedFiles.length}|${r.error || ''}|${isExpanded ? 1 : 0}|${fullOut ? 1 : 0}|${currentLang}`;
+      const outputSig = isExpanded
+        ? `1|${fullOut.length}|${fullOut.slice(-64)}|${actionsSig}|${currentLang}`
+        : '0';
+
+      let card = existingById.get(rid);
+      const isNewCard = !card;
+      if (!card) {
+        card = document.createElement('div');
+        card.setAttribute('data-run-id', rid);
+      }
+
+      let cardMoved = false;
+      const refNode = listEl.children[idx] || null;
+      if (refNode !== card) {
+        listEl.insertBefore(card, refNode);
+        if (!isNewCard) cardMoved = true;
+      }
+
+      const existingOutEl = card.querySelector('.run-output');
+      if (card.dataset.metaSig !== metaSig) {
+        card.dataset.metaSig = metaSig;
+        card.className = `run-card${cardExtraCls}`;
+        for (const child of Array.from(card.children)) {
+          if (child !== existingOutEl) card.removeChild(child);
+        }
+        const blockedHtml = (isBlocked && r.blocked_reason)
+          ? `<div class="run-blocked-banner"><strong>${escapeHtml(t('orchBlockedPrefix'))}</strong>${escapeHtml(r.blocked_reason)}</div>`
+          : '';
+        const worktreeStatText = r.diff_stat
+          ? r.diff_stat
+          : (changedFiles.length ? `${changedFiles.length} ${t('orchFilesChanged')}` : '');
+        const worktreeHtml = r.worktree_branch
+          ? `<div class="run-worktree-row">
+              <div class="run-worktree-info">
+                <span class="worktree-pill" title="${escapeAttr(r.worktree_path || r.worktree_branch)}">git: ${escapeHtml(r.worktree_branch)}</span>
+                ${worktreeStatText ? `<span class="worktree-stat">${escapeHtml(worktreeStatText)}</span>` : ''}
+              </div>
+              <div class="input-row">
+                <button type="button" class="btn btn-outlined btn-sm" onclick="openWorktreeDiff(${idJson})">${escapeHtml(t('orchDiff'))}</button>
+                <button type="button" class="btn btn-outlined btn-sm" onclick="cleanupRunWorktree(${idJson})">${escapeHtml(t('orchCleanup'))}</button>
+              </div>
+            </div>`
+          : '';
+        const headerHtml =
+          `<div class="run-top">
+            <div class="run-meta">
+              <span class="status-pill ${escapeAttr(agentState)}">${escapeHtml(statusLabel)}</span>
+              <span class="brand-tag">${escapeHtml(targetModel)}</span>
+              <span class="provider-chip">${escapeHtml(formatElapsedMs(r.elapsed_ms))}</span>
+            </div>
+            <div class="input-row">
+              ${isUnreadDone ? `<button type="button" class="btn btn-outlined btn-sm" onclick="markRunSeen(${idJson})">${escapeHtml(t('orchMarkSeen'))}</button>` : ''}
+              ${isExpanded && fullOut ? `<button type="button" class="btn btn-outlined btn-sm" onclick="copyRunOutput(event, ${idJson})">${escapeHtml(t('copy'))}</button>` : ''}
+              <button type="button" class="btn btn-outlined btn-sm" onclick="toggleRunOpen(${idJson})">${escapeHtml(isExpanded ? t('orchOutputHide') : t('orchOutputShow'))}</button>
+              ${isActive ? `<button type="button" class="btn btn-danger btn-sm" onclick="cancelSubagent(${idJson})">${escapeHtml(t('orchCancelRun'))}</button>` : ''}
+            </div>
+          </div>` +
+          blockedHtml +
+          `<div class="run-prompt${isExpanded ? ' expanded' : ''}">${escapeHtml(isExpanded ? (r.prompt || r.prompt_summary || rid) : (r.prompt_summary || rid))}</div>` +
+          worktreeHtml +
+          (r.error ? `<div class="run-error">${escapeHtml(r.error)}</div>` : '');
+        card.insertAdjacentHTML('afterbegin', headerHtml);
+      } else {
+        const chip = card.querySelector('.run-top .provider-chip');
+        const nextElapsed = formatElapsedMs(r.elapsed_ms);
+        if (chip && chip.textContent !== nextElapsed) {
+          chip.textContent = nextElapsed;
+        }
+      }
+
+      if (!isExpanded) {
+        if (existingOutEl) existingOutEl.remove();
+        card.dataset.outputSig = '0';
+        clearRunActionEntries(rid);
+      } else {
+        let outEl = existingOutEl;
+        if (!outEl) {
+          outEl = document.createElement('div');
+          outEl.className = 'run-output';
+          card.appendChild(outEl);
+        }
+        bindRunOutputScroll(outEl, rid);
+        if (card.dataset.outputSig !== outputSig) {
+          card.dataset.outputSig = outputSig;
+          clearRunActionEntries(rid);
+          outEl.innerHTML = (fullOut || hasActions)
+            ? formatRunOutputHtml(fullOut, rid, r.actions)
+            : escapeHtml(t('orchNoOutputYet'));
+          applyRunOutputScroll(outEl, rid);
+        } else if (cardMoved) {
+          applyRunOutputScroll(outEl, rid);
+        }
+      }
+    }
   }
 
   function commitOrchMaxParallel() {
