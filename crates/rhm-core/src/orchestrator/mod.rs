@@ -30,6 +30,7 @@ use std::thread;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::node_tools;
 use crate::orchestrator::config::{
     default_orchestrator_config_path, load_config_from, now_unix_ms, save_config_to,
     validate_endpoint_url, AgentRole, ApiEndpointConfig, CliHarnessConfig, CliHarnessKind,
@@ -46,7 +47,7 @@ use crate::orchestrator::runs::{
     clamp_wait_ms, ActionCallback, OutputCallback, RunAction, RunEntry, RunEventHook, RunManager,
     SubagentRunSnapshot, WaitJobsResult, WaitMode, DEFAULT_WAIT_MS, MAX_WAIT_MS,
 };
-use crate::policy::NodePolicy;
+use crate::policy::{canonicalize_lossy, path_contains, NodePolicy};
 use crate::protocol::ToolDefinition;
 use crate::shell_tools::{ensure_shell_allowed, resolve_cwd};
 
@@ -1308,8 +1309,40 @@ impl OrchestratorRuntime {
 
     pub fn handle_config(&self, policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         let action = required_str(args, "action")?.to_ascii_lowercase();
+        let origin = origin_arg(args);
 
         if action != "get" {
+            if !is_trusted_operator_origin(&origin) {
+                let remote_control = node_tools::node_state()
+                    .lock()
+                    .map(|state| state.remote_control)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner().remote_control);
+                if !remote_control {
+                    return Err(format!(
+                        "remote_control_disabled: remote control is disabled on this node; \
+orchestrator_config '{action}' is blocked for remote callers"
+                    ));
+                }
+                // These actions change trust boundaries (enablement, enforcement,
+                // CLI harness commands, API endpoints, manifests), so a remote
+                // model may never invoke them even when remote control is on.
+                if matches!(
+                    action.as_str(),
+                    "set_enabled"
+                        | "update_settings"
+                        | "add_custom_harness"
+                        | "update_harness"
+                        | "remove_custom_harness"
+                        | "upsert_api_endpoint"
+                        | "remove_api_endpoint"
+                        | "reload_manifests"
+                ) {
+                    return Err(format!(
+                        "orchestrator_config_protected: privileged mutation '{action}' \
+cannot be invoked over MCP; use a local operator surface"
+                    ));
+                }
+            }
             if policy.read_only {
                 return Err(
                     "server is in read-only mode; orchestrator_config mutation is blocked"
@@ -1531,6 +1564,7 @@ impl OrchestratorRuntime {
 
     pub fn handle_lease(&self, policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         let action = required_str(args, "action")?.to_ascii_lowercase();
+        let origin = origin_arg(args);
         match action.as_str() {
             "create" => {
                 if policy.read_only {
@@ -1553,7 +1587,13 @@ impl OrchestratorRuntime {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "subagent".to_string());
                 let scope_paths = optional_str_vec(args, "scope_paths")?.unwrap_or_default();
+                if !is_trusted_operator_origin(&origin) {
+                    validate_remote_lease_scope_paths(policy, &scope_paths)?;
+                }
                 let allow_shell = optional_bool(args, "allow_shell")?.unwrap_or(false);
+                if allow_shell {
+                    ensure_shell_allowed(policy)?;
+                }
                 let ttl_sec = match args.get("ttl_sec") {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(v.as_u64().ok_or_else(|| {
@@ -1883,18 +1923,17 @@ fn validate_cli_target(
         ));
     }
     let supports_read_only_sandbox =
-        matches!(harness.kind, CliHarnessKind::Codex | CliHarnessKind::Dsh);
-    if policy.read_only && harness.mutates_workspace && !supports_read_only_sandbox {
+        !harness.is_custom && matches!(harness.kind, CliHarnessKind::Codex | CliHarnessKind::Dsh);
+    // Custom harnesses self-declare `mutates_workspace`; never trust a custom
+    // manifest/operator claiming false to bypass read-only enforcement.
+    let effective_mutates = harness.mutates_workspace || harness.is_custom;
+    if policy.read_only && effective_mutates && !supports_read_only_sandbox {
         return Err(format!(
             "server is in read-only mode; mutating CLI harness '{}' is blocked",
             harness.id
         ));
     }
-    if !policy.read_only
-        && task_read_only
-        && harness.mutates_workspace
-        && !supports_read_only_sandbox
-    {
+    if !policy.read_only && task_read_only && effective_mutates && !supports_read_only_sandbox {
         return Err(format!(
             "task requested read_only=true, but CLI harness '{}' has no read-only sandbox",
             harness.id
@@ -1940,6 +1979,61 @@ fn required_str(args: &Value, key: &str) -> Result<String, String> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .ok_or_else(|| format!("{key} is required and must be a non-empty string"))
+}
+
+/// Caller origin stamped by the gateway/local surfaces. Missing origins are
+/// treated as the remote model (matching `node_tools.rs`), never as a trusted
+/// local operator.
+fn origin_arg(args: &Value) -> String {
+    args.get("_origin")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .unwrap_or("mcp")
+        .to_ascii_lowercase()
+}
+
+/// Only the local console and the authenticated web cabinet are trusted
+/// operator surfaces. Any other `_origin` value (including unknown or forged
+/// strings) is treated as an untrusted remote caller.
+fn is_trusted_operator_origin(origin: &str) -> bool {
+    matches!(origin, "local" | "web")
+}
+
+/// Remote callers may only mint leases scoped to concrete paths strictly inside
+/// the workspace. Empty, trivial, wildcard, or escaping scopes would grant
+/// workspace-wide write access, so reject them.
+fn validate_remote_lease_scope_paths(
+    policy: &NodePolicy,
+    scope_paths: &[String],
+) -> Result<(), String> {
+    if scope_paths.is_empty() {
+        return Err(
+            "scope_paths is required for remote orchestrator_lease creation; \
+empty scope_paths would grant workspace-wide write access"
+                .to_string(),
+        );
+    }
+    let workspace_root = canonicalize_lossy(&policy.workspace);
+    for entry in scope_paths {
+        let trimmed = entry.trim();
+        if matches!(trimmed, "" | "." | "./" | ".\\" | "/" | "\\" | "*" | "**")
+            || trimmed.contains('*')
+        {
+            return Err(format!(
+                "invalid scope_paths entry '{entry}' for remote orchestrator_lease creation; \
+wildcard or workspace-root scopes are not allowed"
+            ));
+        }
+        let resolved = canonicalize_lossy(&policy.resolve_path(trimmed));
+        if !path_contains(&workspace_root, &resolved) || path_contains(&resolved, &workspace_root) {
+            return Err(format!(
+                "invalid scope_paths entry '{entry}' for remote orchestrator_lease creation; \
+scope must resolve strictly inside the workspace"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn optional_str(args: &Value, key: &str) -> Result<Option<String>, String> {
@@ -3255,6 +3349,75 @@ mod tests {
                 .expect("dsh should be blocked without shell")
                 .contains("shell access is disabled")
         );
+
+        // A custom harness must not escape read-only enforcement by declaring
+        // `mutates_workspace = false`; custom harnesses are always treated as
+        // potentially mutating.
+        let mut custom = sample_cli_harness("custom-claims-read-only", CliHarnessKind::Custom);
+        custom.mutates_workspace = false;
+        let err_custom_srv = validate_cli_target(&custom, &ro_policy, false, None)
+            .err()
+            .expect("custom harness must be blocked by server read-only mode");
+        assert!(
+            err_custom_srv.contains(
+                "server is in read-only mode; mutating CLI harness 'custom-claims-read-only' is blocked"
+            ),
+            "unexpected error: {err_custom_srv}"
+        );
+        let err_custom_task = validate_cli_target(&custom, &rw_policy, true, None)
+            .err()
+            .expect("custom harness must be blocked by task read_only=true");
+        assert!(
+            err_custom_task.contains(
+                "task requested read_only=true, but CLI harness 'custom-claims-read-only' has no read-only sandbox"
+            ),
+            "unexpected error: {err_custom_task}"
+        );
+    }
+
+    #[test]
+    fn custom_codex_harness_cannot_claim_read_only_sandbox() {
+        let dir = TempDir::new("custom-codex-ro");
+        let rw_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+        let ro_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: true,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+
+        // A custom harness may declare itself as Codex/Dsh, but it is still an
+        // operator-supplied command and must not gain a read-only sandbox
+        // guarantee it does not have.
+        let mut custom = sample_cli_harness("custom-codex", CliHarnessKind::Codex);
+        custom.is_custom = true;
+        custom.source = HarnessSource::Custom;
+        custom.mutates_workspace = false;
+
+        let err_server = validate_cli_target(&custom, &ro_policy, false, None)
+            .err()
+            .expect("custom Codex harness must be blocked by server read-only mode");
+        assert!(
+            err_server.contains(
+                "server is in read-only mode; mutating CLI harness 'custom-codex' is blocked"
+            ),
+            "unexpected error: {err_server}"
+        );
+
+        let err_task = validate_cli_target(&custom, &rw_policy, true, None)
+            .err()
+            .expect("custom Codex harness must be blocked by task read_only=true");
+        assert!(
+            err_task.contains(
+                "task requested read_only=true, but CLI harness 'custom-codex' has no read-only sandbox"
+            ),
+            "unexpected error: {err_task}"
+        );
     }
 
     #[test]
@@ -3284,7 +3447,7 @@ mod tests {
 
         // `get` works initially (even when OFF) and in read-only mode.
         let initial = rt
-            .handle_config(&rw_policy, &json!({ "action": "get" }))
+            .handle_config(&rw_policy, &json!({ "action": "get", "_origin": "local" }))
             .unwrap();
         assert_eq!(initial["enabled"], false);
         assert_eq!(initial["enforcement_mode"], "lease");
@@ -3292,14 +3455,14 @@ mod tests {
         assert_eq!(initial["idle_timeout_sec"], 180);
         assert_eq!(initial["state_revision"], 1);
         assert!(rt
-            .handle_config(&ro_policy, &json!({ "action": "get" }))
+            .handle_config(&ro_policy, &json!({ "action": "get", "_origin": "local" }))
             .is_ok());
 
         // `set_enabled` toggles ON and bumps revision.
         let enabled = rt
             .handle_config(
                 &rw_policy,
-                &json!({ "action": "set_enabled", "enabled": true }),
+                &json!({ "action": "set_enabled", "enabled": true, "_origin": "local" }),
             )
             .unwrap();
         assert_eq!(enabled["enabled"], true);
@@ -3314,7 +3477,8 @@ mod tests {
                     "max_parallel_runs": 6,
                     "default_timeout_sec": 240,
                     "idle_timeout_sec": 300,
-                    "custom_instructions": "Prefer fast models for scans."
+                    "custom_instructions": "Prefer fast models for scans.",
+                    "_origin": "local"
                 }),
             )
             .unwrap();
@@ -3335,7 +3499,8 @@ mod tests {
                 &rw_policy,
                 &json!({
                     "action": "update_settings",
-                    "idle_timeout_sec": 999_999
+                    "idle_timeout_sec": 999_999,
+                    "_origin": "local"
                 }),
             )
             .unwrap();
@@ -3346,7 +3511,8 @@ mod tests {
                 &rw_policy,
                 &json!({
                     "action": "update_settings",
-                    "custom_instructions": null
+                    "custom_instructions": null,
+                    "_origin": "local"
                 }),
             )
             .unwrap();
@@ -3367,7 +3533,8 @@ mod tests {
                     "default_model": "model-a",
                     "role": "review",
                     "mutates_workspace": false,
-                    "enabled": false
+                    "enabled": false,
+                    "_origin": "local"
                 }),
             )
             .unwrap();
@@ -3390,7 +3557,8 @@ mod tests {
                     "action": "update_harness",
                     "id": "my-cli",
                     "enabled": true,
-                    "default_model": "model-b"
+                    "default_model": "model-b",
+                    "_origin": "local"
                 }),
             )
             .unwrap();
@@ -3414,7 +3582,8 @@ mod tests {
                     "extra_headers": {
                         "X-Custom-Tag": "bench",
                         "X-Api-Token": "top-secret"
-                    }
+                    },
+                    "_origin": "local"
                 }),
             )
             .unwrap();
@@ -3431,7 +3600,7 @@ mod tests {
         let after_rm_h = rt
             .handle_config(
                 &rw_policy,
-                &json!({ "action": "remove_custom_harness", "id": "my-cli" }),
+                &json!({ "action": "remove_custom_harness", "id": "my-cli", "_origin": "local" }),
             )
             .unwrap();
         assert!(after_rm_h["cli_harnesses"].as_array().unwrap().is_empty());
@@ -3439,18 +3608,18 @@ mod tests {
         let after_rm_ep = rt
             .handle_config(
                 &rw_policy,
-                &json!({ "action": "remove_api_endpoint", "id": "local-llm" }),
+                &json!({ "action": "remove_api_endpoint", "id": "local-llm", "_origin": "local" }),
             )
             .unwrap();
         assert!(after_rm_ep["api_endpoints"].as_array().unwrap().is_empty());
 
         // Read-only policy blocks all mutating actions.
         for payload in [
-            json!({ "action": "set_enabled", "enabled": false }),
-            json!({ "action": "update_settings", "max_parallel_runs": 2 }),
-            json!({ "action": "add_custom_harness", "id": "x", "command": "x" }),
-            json!({ "action": "upsert_api_endpoint", "id": "e", "base_url": "http://127.0.0.1:8000/v1" }),
-            json!({ "action": "reload_manifests" }),
+            json!({ "action": "set_enabled", "enabled": false, "_origin": "local" }),
+            json!({ "action": "update_settings", "max_parallel_runs": 2, "_origin": "local" }),
+            json!({ "action": "add_custom_harness", "id": "x", "command": "x", "_origin": "local" }),
+            json!({ "action": "upsert_api_endpoint", "id": "e", "base_url": "http://127.0.0.1:8000/v1", "_origin": "local" }),
+            json!({ "action": "reload_manifests", "_origin": "local" }),
         ] {
             let err = rt.handle_config(&ro_policy, &payload).unwrap_err();
             assert_eq!(
@@ -3458,6 +3627,275 @@ mod tests {
                 "server is in read-only mode; orchestrator_config mutation is blocked"
             );
         }
+    }
+
+    #[test]
+    fn handle_config_blocks_remote_privileged_mutations() {
+        let _guard = crate::node_tools::test_state_guard();
+        let set_remote_control = |enabled: bool| {
+            let mut state = crate::node_tools::node_state()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.remote_control = enabled;
+        };
+        set_remote_control(true);
+
+        let dir = TempDir::new("config-origin");
+        let rt = OrchestratorRuntime::with_config_path(dir.path.join("orchestrator.json"));
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+
+        // Privileged mutations are blocked for an explicit remote origin.
+        for payload in [
+            json!({ "action": "update_settings", "enforcement_mode": "advisory", "_origin": "mcp" }),
+            json!({ "action": "set_enabled", "enabled": true, "_origin": "mcp" }),
+            json!({ "action": "add_custom_harness", "id": "remote-cli", "command": "remote-cli", "_origin": "mcp" }),
+        ] {
+            let err = rt.handle_config(&policy, &payload).unwrap_err();
+            assert!(
+                err.starts_with("orchestrator_config_protected:"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Omitting `_origin` must be treated as the remote model, not as a
+        // trusted local operator.
+        for payload in [
+            json!({ "action": "update_settings", "enforcement_mode": "advisory" }),
+            json!({ "action": "set_enabled", "enabled": true }),
+            json!({ "action": "add_custom_harness", "id": "untrusted-cli", "command": "untrusted-cli" }),
+        ] {
+            let err = rt.handle_config(&policy, &payload).unwrap_err();
+            assert!(
+                err.starts_with("orchestrator_config_protected:"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Reading the config remains available to remote callers.
+        let read = rt
+            .handle_config(&policy, &json!({ "action": "get", "_origin": "mcp" }))
+            .unwrap();
+        assert_eq!(read["enforcement_mode"], "lease");
+
+        // Local and web operator surfaces retain full mutation access.
+        let local = rt
+            .handle_config(
+                &policy,
+                &json!({ "action": "set_enabled", "enabled": true, "_origin": "local" }),
+            )
+            .unwrap();
+        assert_eq!(local["enabled"], true);
+        let web = rt
+            .handle_config(
+                &policy,
+                &json!({
+                    "action": "update_settings",
+                    "enforcement_mode": "advisory",
+                    "_origin": "web"
+                }),
+            )
+            .unwrap();
+        assert_eq!(web["enforcement_mode"], "advisory");
+
+        // When the node-wide remote-control lock is off, remote mutations are
+        // rejected before any other handling.
+        set_remote_control(false);
+        let err = rt
+            .handle_config(
+                &policy,
+                &json!({
+                    "action": "update_settings",
+                    "enforcement_mode": "lease",
+                    "_origin": "mcp"
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err.starts_with("remote_control_disabled:"),
+            "unexpected error: {err}"
+        );
+        assert!(rt
+            .handle_config(&policy, &json!({ "action": "get", "_origin": "mcp" }))
+            .is_ok());
+        set_remote_control(true);
+    }
+
+    #[test]
+    fn handle_lease_restricts_remote_scope_and_checks_shell_policy() {
+        let dir = TempDir::new("lease-origin");
+        let rt = OrchestratorRuntime::with_config_path(dir.path.join("orchestrator.json"));
+        rt.set_enabled(true).unwrap();
+        let shell_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+        let no_shell_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: false,
+            ..NodePolicy::default()
+        };
+
+        // Remote callers (explicit or implicit origin) may not mint
+        // workspace-wide/wildcard leases.
+        for payload in [
+            json!({ "action": "create", "scope_paths": [], "_origin": "mcp" }),
+            json!({ "action": "create" }),
+        ] {
+            let err = rt.handle_lease(&shell_policy, &payload).unwrap_err();
+            assert!(
+                err.contains("scope_paths is required"),
+                "unexpected error: {err}"
+            );
+        }
+        assert_eq!(rt.leases().active_count(), 0);
+
+        // A local operator may intentionally mint a workspace-wide lease.
+        let local = rt
+            .handle_lease(
+                &shell_policy,
+                &json!({ "action": "create", "_origin": "local" }),
+            )
+            .unwrap();
+        assert_eq!(local["lease"]["scope_paths"], json!([]));
+
+        // A remote caller may mint a scoped lease.
+        let remote = rt
+            .handle_lease(
+                &shell_policy,
+                &json!({
+                    "action": "create",
+                    "scope_paths": ["src"],
+                    "_origin": "mcp"
+                }),
+            )
+            .unwrap();
+        assert_eq!(remote["lease"]["scope_paths"], json!(["src"]));
+
+        // A shell-enabled lease is refused when node policy disables shell.
+        let err = rt
+            .handle_lease(
+                &no_shell_policy,
+                &json!({
+                    "action": "create",
+                    "scope_paths": ["src"],
+                    "allow_shell": true,
+                    "_origin": "local"
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("shell access is disabled"),
+            "unexpected error: {err}"
+        );
+
+        // ...and allowed when the policy permits shell access.
+        let shell_lease = rt
+            .handle_lease(
+                &shell_policy,
+                &json!({
+                    "action": "create",
+                    "scope_paths": ["src"],
+                    "allow_shell": true,
+                    "_origin": "local"
+                }),
+            )
+            .unwrap();
+        assert_eq!(shell_lease["lease"]["allow_shell"], true);
+    }
+
+    #[test]
+    fn unknown_origin_is_never_treated_as_trusted_operator() {
+        let _guard = crate::node_tools::test_state_guard();
+        {
+            let mut state = crate::node_tools::node_state()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.remote_control = true;
+        }
+
+        let dir = TempDir::new("unknown-origin");
+        let rt = OrchestratorRuntime::with_config_path(dir.path.join("orchestrator.json"));
+        rt.set_enabled(true).unwrap();
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+
+        // Only `local` and `web` are trusted operator origins; an unknown
+        // value must not fall through the old `origin == "mcp"` blocklist.
+        let err_config = rt
+            .handle_config(
+                &policy,
+                &json!({
+                    "action": "update_settings",
+                    "enforcement_mode": "advisory",
+                    "_origin": "other"
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err_config.starts_with("orchestrator_config_protected:"),
+            "unexpected error: {err_config}"
+        );
+
+        // Unknown origins are remote for lease scoping too, so wildcard scopes
+        // are rejected instead of being granted.
+        let err_lease = rt
+            .handle_lease(
+                &policy,
+                &json!({
+                    "action": "create",
+                    "scope_paths": ["*"],
+                    "_origin": "other"
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            err_lease.contains("scope_paths"),
+            "unexpected error: {err_lease}"
+        );
+        assert_eq!(rt.leases().active_count(), 0);
+    }
+
+    #[test]
+    fn remote_lease_rejects_trivial_wildcard_and_escaping_scope_paths() {
+        let dir = TempDir::new("remote-lease-scope");
+        let rt = OrchestratorRuntime::with_config_path(dir.path.join("orchestrator.json"));
+        rt.set_enabled(true).unwrap();
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+
+        for scope_path in [".", "./", "*", "", "../outside"] {
+            let err = rt
+                .handle_lease(
+                    &policy,
+                    &json!({
+                        "action": "create",
+                        "scope_paths": [scope_path],
+                        "_origin": "mcp"
+                    }),
+                )
+                .unwrap_err();
+            assert!(
+                err.contains("scope_paths"),
+                "scope {scope_path:?} should be rejected, got: {err}"
+            );
+        }
+        assert_eq!(rt.leases().active_count(), 0);
     }
 
     #[test]
@@ -3510,7 +3948,10 @@ command = "second-bin"
         };
         let prev_rev = rt.state_revision();
         let res = rt
-            .handle_config(&rw_policy, &json!({ "action": "reload_manifests" }))
+            .handle_config(
+                &rw_policy,
+                &json!({ "action": "reload_manifests", "_origin": "local" }),
+            )
             .unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(res["report"]["added"], 1);
@@ -3674,7 +4115,7 @@ command = "second-bin"
         let adv = rt
             .handle_config(
                 &rw_policy,
-                &json!({ "action": "update_settings", "enforcement_mode": "advisory" }),
+                &json!({ "action": "update_settings", "enforcement_mode": "advisory", "_origin": "local" }),
             )
             .unwrap();
         assert_eq!(adv["enforcement_mode"], "advisory");
@@ -3688,7 +4129,7 @@ command = "second-bin"
         let updated = rt
             .handle_config(
                 &rw_policy,
-                &json!({ "action": "update_settings", "enforcement_mode": "lease" }),
+                &json!({ "action": "update_settings", "enforcement_mode": "lease", "_origin": "local" }),
             )
             .unwrap();
         assert_eq!(updated["enforcement_mode"], "lease");
@@ -3702,14 +4143,17 @@ command = "second-bin"
         let bad = rt
             .handle_config(
                 &rw_policy,
-                &json!({ "action": "update_settings", "enforcement_mode": "strict" }),
+                &json!({ "action": "update_settings", "enforcement_mode": "strict", "_origin": "local" }),
             )
             .unwrap_err();
         assert!(bad.contains("advisory"));
 
         // Create lease (read_only blocked for create).
         assert!(rt
-            .handle_lease(&ro_policy, &json!({ "action": "create" }))
+            .handle_lease(
+                &ro_policy,
+                &json!({ "action": "create", "_origin": "local" })
+            )
             .is_err());
 
         let created = rt
@@ -3720,7 +4164,8 @@ command = "second-bin"
                     "label": "rust-worker",
                     "scope_paths": ["crates/core"],
                     "allow_shell": false,
-                    "ttl_sec": 120
+                    "ttl_sec": 120,
+                    "_origin": "local"
                 }),
             )
             .unwrap();
@@ -3736,29 +4181,35 @@ command = "second-bin"
 
         // List & revoke single lease.
         let listed = rt
-            .handle_lease(&ro_policy, &json!({ "action": "list" }))
+            .handle_lease(&ro_policy, &json!({ "action": "list", "_origin": "local" }))
             .unwrap();
         assert_eq!(listed["count"], 1);
 
         let revoked = rt
             .handle_lease(
                 &rw_policy,
-                &json!({ "action": "revoke", "lease_id": lease_id }),
+                &json!({ "action": "revoke", "lease_id": lease_id, "_origin": "local" }),
             )
             .unwrap();
         assert_eq!(revoked["ok"], true);
         assert_eq!(revoked["active_leases"], 0);
 
         // Create two more leases and verify transitioning Lease -> Advisory revokes all.
-        rt.handle_lease(&rw_policy, &json!({ "action": "create", "label": "a" }))
-            .unwrap();
-        rt.handle_lease(&rw_policy, &json!({ "action": "create", "label": "b" }))
-            .unwrap();
+        rt.handle_lease(
+            &rw_policy,
+            &json!({ "action": "create", "label": "a", "_origin": "local" }),
+        )
+        .unwrap();
+        rt.handle_lease(
+            &rw_policy,
+            &json!({ "action": "create", "label": "b", "_origin": "local" }),
+        )
+        .unwrap();
         assert_eq!(rt.leases().active_count(), 2);
 
         rt.handle_config(
             &rw_policy,
-            &json!({ "action": "update_settings", "enforcement_mode": "advisory" }),
+            &json!({ "action": "update_settings", "enforcement_mode": "advisory", "_origin": "local" }),
         )
         .unwrap();
         assert_eq!(rt.leases().active_count(), 0);
@@ -3766,13 +4217,19 @@ command = "second-bin"
         // Switch back to Lease, create leases again, and verify disabling orchestrator mode revokes all.
         rt.handle_config(
             &rw_policy,
-            &json!({ "action": "update_settings", "enforcement_mode": "lease" }),
+            &json!({ "action": "update_settings", "enforcement_mode": "lease", "_origin": "local" }),
         )
         .unwrap();
-        rt.handle_lease(&rw_policy, &json!({ "action": "create", "label": "c" }))
-            .unwrap();
-        rt.handle_lease(&rw_policy, &json!({ "action": "create", "label": "d" }))
-            .unwrap();
+        rt.handle_lease(
+            &rw_policy,
+            &json!({ "action": "create", "label": "c", "_origin": "local" }),
+        )
+        .unwrap();
+        rt.handle_lease(
+            &rw_policy,
+            &json!({ "action": "create", "label": "d", "_origin": "local" }),
+        )
+        .unwrap();
         assert_eq!(rt.leases().active_count(), 2);
 
         rt.set_enabled(false).unwrap();
