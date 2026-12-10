@@ -46,3 +46,9 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# Workspace binaries stay size-optimised, but dependencies (notably globset,
+# ignore, regex and SQLite) run hot in the filesystem tools.  Compile them at
+# full speed so the size profile does not turn every glob/grep into a slow path.
+[profile.release.package."*"]
+opt-level = 3
