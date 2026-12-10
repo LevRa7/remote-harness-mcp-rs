@@ -63,14 +63,15 @@ pub struct ScheduleEntry {
     pub note: String,
     /// `after`, `every` or `at`.
     pub kind: String,
-    /// Absolute Unix timestamp (seconds, fractional) of the next firing.
+    /// Absolute UTC Unix timestamp (seconds, fractional) of the next firing.
     pub due_at: f64,
     /// Set for `every` timers.
     pub every_sec: f64,
-    /// Set for `at` timers: `HH:MM` as supplied by the caller.
+    /// Set for `at` timers: a UTC `HH:MM` time or an RFC 3339 timestamp.
     pub at: String,
     /// `active`, `done` or `cancelled`.
     pub status: String,
+    /// UTC Unix timestamp (seconds, fractional) when the timer was created.
     pub created_at: f64,
     pub created_by: String,
     pub fired_count: u64,
@@ -94,7 +95,15 @@ impl ScheduleEntry {
                 let missed = ((now - base) / self.every_sec).floor() + 1.0;
                 Some(base + missed * self.every_sec)
             }
-            "at" => next_at_due(&self.at, now),
+            "at" => {
+                if is_absolute_timestamp(&self.at) {
+                    // An RFC 3339 `at` timer is a one-shot absolute deadline.
+                    (self.due_at > 0.0).then_some(self.due_at)
+                } else {
+                    // A bare `HH:MM` timer repeats every UTC day.
+                    next_at_due(&self.at, now)
+                }
+            }
             _ => None,
         }
     }
@@ -363,7 +372,8 @@ pub fn node_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "schedule",
-            description: "Set/list/cancel/ack node timers.",
+            description: "Set/list/cancel/ack node timers. Deadlines use UTC: `at` accepts \
+a UTC time such as 09:30 or an RFC 3339 timestamp such as 2026-12-10T09:30:00Z.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -377,7 +387,11 @@ pub fn node_tool_definitions() -> Vec<ToolDefinition> {
                     "note": { "type": "string" },
                     "after_sec": { "type": "integer" },
                     "every_sec": { "type": "integer" },
-                    "at": { "type": "string" }
+                    "at": {
+                        "type": "string",
+                        "description": "UTC time of day (HH:MM) or an RFC 3339 timestamp \
+            with Z or a numeric UTC offset."
+                    }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -1489,8 +1503,7 @@ fn add_schedule(
         entry.every_sec = every;
         entry.due_at = now + every;
     } else if !at.is_empty() {
-        let upcoming =
-            next_at_due(&at, now).ok_or_else(|| "at must be a time like 09:30".to_string())?;
+        let upcoming = schedule_at_due(&at, now)?;
         entry.kind = "at".to_string();
         entry.at = at;
         entry.due_at = upcoming;
@@ -1609,7 +1622,12 @@ fn fire_due(store: &mut ScheduleStore, now: f64) -> Vec<ScheduleContinuation> {
                 entry.due_at = now + entry.every_sec.max(0.001);
             }
             "at" => {
-                entry.due_at = next_at_due(&entry.at, now).unwrap_or(now + 86_400.0);
+                if is_absolute_timestamp(&entry.at) {
+                    // An absolute RFC 3339 deadline fires exactly once.
+                    entry.status = "done".to_string();
+                } else {
+                    entry.due_at = next_at_due(&entry.at, now).unwrap_or(now + SECS_PER_DAY as f64);
+                }
             }
             _ => {
                 entry.status = "done".to_string();
@@ -1675,7 +1693,11 @@ fn schedule_entry_json(entry: &ScheduleEntry, now: f64) -> Value {
         "at": entry.at,
         "fired_count": entry.fired_count,
         "last_fired_at": entry.last_fired_at,
-        "last_fired_at_iso": iso_from_unix(entry.last_fired_at),
+        "last_fired_at_iso": if entry.last_fired_at > 0.0 {
+            iso_from_unix(entry.last_fired_at)
+        } else {
+            String::new()
+        },
         "last_job_id": entry.last_job_id,
         "last_result": entry.last_result,
     })
@@ -1735,57 +1757,374 @@ fn unique_id(prefix: &str) -> String {
     format!("{prefix}{nanos:x}{sequence:04x}")
 }
 
+/// Number of seconds in one UTC day. Timer arithmetic never uses a local
+/// timezone, so every deadline is a plain Unix timestamp.
+const SECS_PER_DAY: i64 = 86_400;
+
 fn parse_utc_offset_secs(offset: &str) -> i64 {
-    let bytes = offset.as_bytes();
-    if bytes.len() != 5 {
+    let Some((sign, hours, minutes)) = split_utc_offset(offset) else {
+        return 0;
+    };
+    if hours > 23 || minutes > 59 {
         return 0;
     }
-    let sign = match bytes[0] {
-        b'+' => 1_i64,
-        b'-' => -1_i64,
-        _ => return 0,
-    };
-    let (Ok(hours), Ok(minutes)) = (offset[1..3].parse::<i64>(), offset[3..5].parse::<i64>())
-    else {
-        return 0;
-    };
     sign * (hours * 3600 + minutes * 60)
 }
 
+/// Like [`parse_utc_offset_secs`], but reports why an offset is malformed.
+fn parse_utc_offset_strict(offset: &str) -> Result<i64, String> {
+    match split_utc_offset(offset) {
+        Some((_, hours, minutes)) if hours <= 23 && minutes <= 59 => {
+            Ok(parse_utc_offset_secs(offset))
+        }
+        Some((_, hours, minutes)) => Err(format!(
+            "invalid UTC offset {offset:?}: hours must be 00-23 and minutes 00-59 \
+(got {hours:02}:{minutes:02})"
+        )),
+        None => Err(format!(
+            "invalid UTC offset {offset:?}: expected +HH:MM or -HH:MM"
+        )),
+    }
+}
+
+/// Split `+HH:MM`, `-HHMM` and similar fixed offsets into sign/hour/minute.
+fn split_utc_offset(offset: &str) -> Option<(i64, i64, i64)> {
+    if !offset.is_ascii() {
+        return None;
+    }
+    let bytes = offset.as_bytes();
+    let sign = match bytes.first()? {
+        b'+' => 1_i64,
+        b'-' => -1_i64,
+        _ => return None,
+    };
+    let (hours, minutes) = match bytes.len() {
+        6 if bytes[3] == b':' => (&offset[1..3], &offset[4..6]),
+        5 => (&offset[1..3], &offset[3..5]),
+        _ => return None,
+    };
+    if !two_ascii_digits(hours) || !two_ascii_digits(minutes) {
+        return None;
+    }
+    Some((sign, hours.parse().ok()?, minutes.parse().ok()?))
+}
+
+fn two_ascii_digits(text: &str) -> bool {
+    text.len() == 2 && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// True when an `at` value is a full calendar timestamp rather than `HH:MM`.
+fn is_absolute_timestamp(text: &str) -> bool {
+    let bytes = text.trim().as_bytes();
+    bytes.len() >= 10
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+}
+
+/// Resolve the `at` argument to an absolute UTC Unix timestamp (seconds).
+fn schedule_at_due(at: &str, now: f64) -> Result<f64, String> {
+    let at = at.trim();
+    if at.is_empty() {
+        return Err(
+            "at must be a UTC time like 09:30 or an RFC 3339 timestamp such as \
+2026-12-10T09:30:00Z"
+                .to_string(),
+        );
+    }
+    if is_absolute_timestamp(at) {
+        // A full timestamp is an exact UTC deadline. If it is already due the
+        // next `list`/runtime tick fires it immediately, exactly like any other
+        // overdue timer; it is never reinterpreted as a local wall-clock time.
+        parse_rfc3339_unix_secs(at).map_err(|error| format!("at: {error}"))
+    } else {
+        next_at_due(at, now).ok_or_else(|| {
+            format!(
+                "at: expected a UTC time like 09:30 or an RFC 3339 timestamp such as \
+2026-12-10T09:30:00Z; got {at:?}"
+            )
+        })
+    }
+}
+
+/// Next occurrence of a UTC time of day (`HH:MM`, optional seconds and offset).
 fn next_at_due(at: &str, now: f64) -> Option<f64> {
-    let offset_secs = parse_utc_offset_secs(&local_utc_offset());
-    next_at_due_with_offset(at, now, offset_secs)
+    let (clock, offset_secs) = split_time_of_day_offset(at)?;
+    next_at_due_with_offset(clock, now, offset_secs)
 }
 
 fn next_at_due_with_offset(at: &str, now: f64, offset_secs: i64) -> Option<f64> {
-    let (hour, minute) = at.split_once(':')?;
-    let hour: i64 = hour.trim().parse().ok()?;
-    let minute: i64 = minute.trim().parse().ok()?;
-    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+    let (hour, minute, second) = parse_clock_time(at)?;
+    let now_secs = now.max(0.0).floor() as i64;
+    let local_now = now_secs.saturating_add(offset_secs);
+    let local_day_start = local_now - local_now.rem_euclid(SECS_PER_DAY);
+    let target_of_day = hour * 3600 + minute * 60 + second;
+    let mut local_target = local_day_start.saturating_add(target_of_day);
+    if local_target <= local_now {
+        local_target = local_target.saturating_add(SECS_PER_DAY);
+    }
+    Some(local_target.saturating_sub(offset_secs).max(0) as f64)
+}
+
+fn split_time_of_day_offset(text: &str) -> Option<(&str, i64)> {
+    let text = text.trim();
+    if text.is_empty() {
         return None;
     }
-    let now_secs = now.max(0.0) as i64;
-    let local_now = now_secs.saturating_add(offset_secs);
-    let local_day_start = local_now - local_now.rem_euclid(86_400);
-    let mut local_target = local_day_start + hour * 3600 + minute * 60;
-    if local_target <= local_now {
-        local_target += 86_400;
+    if let Some(body) = text.strip_suffix('Z').or_else(|| text.strip_suffix('z')) {
+        return Some((body, 0));
     }
-    Some((local_target - offset_secs).max(0) as f64)
+    if let Some(index) = text.rfind(['+', '-']) {
+        if index > 0 {
+            let (body, offset) = text.split_at(index);
+            return Some((body, parse_utc_offset_strict(offset).ok()?));
+        }
+    }
+    Some((text, 0))
+}
+
+fn parse_clock_time(text: &str) -> Option<(i64, i64, i64)> {
+    let text = text.trim();
+    if !text.is_ascii() {
+        return None;
+    }
+    let mut parts = text.split(':');
+    let hour = parse_clock_component(parts.next()?, 23)?;
+    let minute = parse_clock_component(parts.next()?, 59)?;
+    let second = match parts.next() {
+        Some(second) => parse_clock_component(second, 59)?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((hour, minute, second))
+}
+
+fn parse_clock_component(text: &str, max: u32) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > 2 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let value = text.parse::<u32>().ok()?;
+    (value <= max).then_some(i64::from(value))
+}
+
+/// Parse an RFC 3339 / ISO 8601 timestamp into UTC Unix epoch milliseconds.
+///
+/// `Z` (or `z`) means UTC; an explicit `+HH:MM` / `-HH:MM` (or `+HHMM`) offset
+/// is subtracted so the returned instant is always UTC. Timestamps without an
+/// offset are rejected rather than being interpreted in the machine's local
+/// timezone. Fractional seconds are supported to millisecond precision.
+fn parse_rfc3339_unix_millis(text: &str) -> Result<i64, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("timestamp is empty".to_string());
+    }
+    if !text.is_ascii() {
+        return Err(format!(
+            "invalid RFC 3339 timestamp {text:?}: timestamps must be ASCII"
+        ));
+    }
+    let (datetime, offset_secs) = split_rfc3339_offset(text)?;
+    let (date, time) = datetime
+        .split_once('T')
+        .or_else(|| datetime.split_once('t'))
+        .or_else(|| datetime.split_once(' '))
+        .ok_or_else(|| {
+            format!(
+                "invalid RFC 3339 timestamp {text:?}: expected YYYY-MM-DDTHH:MM:SS \
+followed by Z or an explicit UTC offset"
+            )
+        })?;
+    let (year, month, day) = parse_iso_date(date)?;
+    let (hour, minute, second, millis) = parse_iso_time(time)?;
+    let days = days_from_civil(year, month, day);
+    let seconds = days
+        .checked_mul(SECS_PER_DAY)
+        .and_then(|value| value.checked_add(hour * 3600 + minute * 60 + second))
+        .and_then(|value| value.checked_sub(offset_secs))
+        .ok_or_else(|| format!("timestamp {text:?} is out of range"))?;
+    seconds
+        .checked_mul(1000)
+        .and_then(|value| value.checked_add(i64::from(millis)))
+        .ok_or_else(|| format!("timestamp {text:?} is out of range"))
+}
+
+fn parse_rfc3339_unix_secs(text: &str) -> Result<f64, String> {
+    parse_rfc3339_unix_millis(text).map(|millis| millis as f64 / 1000.0)
+}
+
+fn split_rfc3339_offset(text: &str) -> Result<(&str, i64), String> {
+    if let Some(body) = text.strip_suffix('Z').or_else(|| text.strip_suffix('z')) {
+        if body.is_empty() {
+            return Err(format!(
+                "invalid RFC 3339 timestamp {text:?}: date is missing"
+            ));
+        }
+        return Ok((body, 0));
+    }
+    if let Some(index) = text.rfind(['+', '-']) {
+        // A '-' in the date is before index 10; anything later is the offset.
+        if index > 10 {
+            let (body, offset) = text.split_at(index);
+            let offset_secs = parse_utc_offset_strict(offset)
+                .map_err(|error| format!("invalid RFC 3339 timestamp {text:?}: {error}"))?;
+            return Ok((body, offset_secs));
+        }
+    }
+    Err(format!(
+        "invalid RFC 3339 timestamp {text:?}: expected a trailing Z or an explicit UTC \
+offset such as +05:30 or -04:00"
+    ))
+}
+
+fn parse_iso_date(date: &str) -> Result<(i64, u32, u32), String> {
+    let mut parts = date.split('-');
+    let year_text = parts
+        .next()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("invalid date {date:?}: year is missing"))?;
+    let month_text = parts
+        .next()
+        .ok_or_else(|| format!("invalid date {date:?}: expected YYYY-MM-DD"))?;
+    let day_text = parts
+        .next()
+        .ok_or_else(|| format!("invalid date {date:?}: expected YYYY-MM-DD"))?;
+    if parts.next().is_some() {
+        return Err(format!("invalid date {date:?}: expected YYYY-MM-DD"));
+    }
+    if year_text.len() != 4 || !year_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("invalid date {date:?}: year must be four digits"));
+    }
+    if !two_ascii_digits(month_text) || !two_ascii_digits(day_text) {
+        return Err(format!(
+            "invalid date {date:?}: month and day must be two digits"
+        ));
+    }
+    let year: i64 = year_text
+        .parse()
+        .map_err(|_| format!("invalid date {date:?}: bad year"))?;
+    let month: u32 = month_text
+        .parse()
+        .map_err(|_| format!("invalid date {date:?}: bad month"))?;
+    let day: u32 = day_text
+        .parse()
+        .map_err(|_| format!("invalid date {date:?}: bad day"))?;
+    if !(1..=12).contains(&month) {
+        return Err(format!(
+            "invalid date {date:?}: month must be 01-12 (got {month:02})"
+        ));
+    }
+    let last_day = days_in_month(year, month);
+    if day == 0 || day > last_day {
+        return Err(format!(
+            "invalid date {date:?}: day must be 01-{last_day:02} for that month"
+        ));
+    }
+    Ok((year, month, day))
+}
+
+fn parse_iso_time(time: &str) -> Result<(i64, i64, i64, u32), String> {
+    let mut parts = time.split(':');
+    let hour_text = parts
+        .next()
+        .ok_or_else(|| format!("invalid time {time:?}: hour is missing"))?;
+    let minute_text = parts
+        .next()
+        .ok_or_else(|| format!("invalid time {time:?}: expected HH:MM"))?;
+    let second_field = parts.next().unwrap_or("00");
+    if parts.next().is_some() {
+        return Err(format!("invalid time {time:?}: expected HH:MM:SS"));
+    }
+    let hour = parse_two_digit_component(hour_text, "hour", 23)?;
+    let minute = parse_two_digit_component(minute_text, "minute", 59)?;
+    let (second_text, fraction) = match second_field.split_once('.') {
+        Some((second, fraction)) => (second, Some(fraction)),
+        None => match second_field.split_once(',') {
+            Some((second, fraction)) => (second, Some(fraction)),
+            None => (second_field, None),
+        },
+    };
+    let second = parse_two_digit_component(second_text, "second", 59)?;
+    let millis = match fraction {
+        Some(fraction) => parse_fraction_millis(fraction)?,
+        None => 0,
+    };
+    Ok((hour, minute, second, millis))
+}
+
+fn parse_two_digit_component(text: &str, label: &str, max: u32) -> Result<i64, String> {
+    if !two_ascii_digits(text) {
+        return Err(format!("invalid {label} {text:?}: expected two digits"));
+    }
+    let value: u32 = text
+        .parse()
+        .map_err(|_| format!("invalid {label} {text:?}: expected two digits"))?;
+    if value > max {
+        return Err(format!("invalid {label} {value:02}: must be 00-{max:02}"));
+    }
+    Ok(i64::from(value))
+}
+
+fn parse_fraction_millis(fraction: &str) -> Result<u32, String> {
+    if fraction.is_empty() || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "invalid fractional seconds {fraction:?}: expected digits after the decimal point"
+        ));
+    }
+    let mut millis = 0_u32;
+    for byte in fraction.bytes().take(3) {
+        millis = millis * 10 + u32::from(byte - b'0');
+    }
+    for _ in fraction.len().min(3)..3 {
+        millis *= 10;
+    }
+    Ok(millis)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 fn iso_from_unix(seconds: f64) -> String {
-    if !seconds.is_finite() || seconds <= 0.0 {
+    if !seconds.is_finite() {
         return String::new();
     }
-    let total = seconds as u64;
-    let days = (total / 86_400) as i64;
-    let seconds_of_day = total % 86_400;
+    // RFC 3339 formatting is second precision; truncate any sub-second part.
+    let millis = (seconds * 1000.0) as i64;
+    iso_from_unix_millis(millis)
+}
+
+fn iso_from_unix_millis(millis: i64) -> String {
+    let total_seconds = div_floor(millis, 1000);
+    let days = div_floor(total_seconds, SECS_PER_DAY);
+    let seconds_of_day = total_seconds - days * SECS_PER_DAY;
     let (year, month, day) = civil_from_days(days);
     let hour = seconds_of_day / 3600;
     let minute = (seconds_of_day % 3600) / 60;
     let second = seconds_of_day % 60;
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn div_floor(value: i64, divisor: i64) -> i64 {
+    let quotient = value / divisor;
+    let remainder = value % divisor;
+    if remainder != 0 && ((remainder < 0) != (divisor < 0)) {
+        quotient - 1
+    } else {
+        quotient
+    }
 }
 
 /// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
@@ -1804,6 +2143,17 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
         year += 1;
     }
     (year, month as u32, day as u32)
+}
+
+/// Howard Hinnant's days-from-civil algorithm (inverse of [`civil_from_days`]).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = (i64::from(month) + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn human_uptime(seconds: u64) -> String {
@@ -2821,35 +3171,335 @@ mod tests {
     }
 
     #[test]
-    fn next_at_due_uses_local_utc_offset_and_handles_day_boundaries() {
-        assert_eq!(parse_utc_offset_secs("+0530"), 5 * 3600 + 30 * 60);
-        assert_eq!(parse_utc_offset_secs("-0500"), -5 * 3600);
+    fn utc_offsets_are_parsed_strictly() {
+        assert_eq!(parse_utc_offset_secs("+05:30"), 5 * 3600 + 30 * 60);
+        assert_eq!(parse_utc_offset_secs("-04:00"), -4 * 3600);
         assert_eq!(parse_utc_offset_secs("+0000"), 0);
+        assert_eq!(parse_utc_offset_secs("-0000"), 0);
         assert_eq!(parse_utc_offset_secs("bad"), 0);
 
-        // Positive offset (+05:30): at 2026-12-10 00:30 UTC (06:00 local).
-        let day_base = 1_796_860_800_i64; // 2026-12-10 00:00:00 UTC (exact multiple of 86400)
-        assert_eq!(day_base % 86_400, 0);
-        let now_pos = (day_base + 30 * 60) as f64;
-        let due_pos = next_at_due_with_offset("07:00", now_pos, 19_800).unwrap();
-        assert_eq!(due_pos, (day_base + 90 * 60) as f64); // 01:30 UTC = 07:00 +05:30
+        assert_eq!(parse_utc_offset_strict("+05:30").unwrap(), 19_800);
+        assert_eq!(parse_utc_offset_strict("-0400").unwrap(), -14_400);
+        for malformed in ["+5:30", "+05:60", "+24:00", "05:30", "+0530:00", ""] {
+            assert!(
+                parse_utc_offset_strict(malformed).is_err(),
+                "{malformed:?} must be rejected"
+            );
+        }
+    }
 
-        // 05:00 local already passed (it's 06:00 local), so next firing is tomorrow 05:00 local (23:30 UTC today).
-        let due_pos_next = next_at_due_with_offset("05:00", now_pos, 19_800).unwrap();
-        assert_eq!(due_pos_next, (day_base + 23 * 3600 + 30 * 60) as f64);
+    #[test]
+    fn rfc3339_parsing_accepts_z_and_explicit_offsets() {
+        // 2026-12-10T12:00:00Z
+        let noon = 1_796_904_000_i64;
+        for (input, expected) in [
+            ("2026-12-10T12:00:00Z", noon),
+            ("2026-12-10T17:30:00+05:30", noon),
+            ("2026-12-10T08:00:00-04:00", noon),
+            ("2026-12-10t12:00:00z", noon),
+            ("2026-12-10 12:00:00Z", noon),
+            ("2026-12-10T12:00Z", noon),
+        ] {
+            assert_eq!(
+                parse_rfc3339_unix_millis(input).unwrap(),
+                expected * 1000,
+                "unexpected instant for {input:?}"
+            );
+            assert_eq!(
+                parse_rfc3339_unix_secs(input).unwrap(),
+                expected as f64,
+                "unexpected seconds for {input:?}"
+            );
+        }
 
-        // Negative offset (-05:00): at 2026-12-11 02:00 UTC (21:00 local on Dec 10).
-        let now_neg = (day_base + 26 * 3600) as f64;
-        let due_neg = next_at_due_with_offset("22:00", now_neg, -18_000).unwrap();
-        assert_eq!(due_neg, (day_base + 27 * 3600) as f64); // 03:00 UTC = 22:00 -05:00
+        assert_eq!(
+            parse_rfc3339_unix_millis("2026-12-10T12:00:00.123Z").unwrap(),
+            noon * 1000 + 123
+        );
+        assert_eq!(
+            parse_rfc3339_unix_millis("2026-12-10T12:00:00,5Z").unwrap(),
+            noon * 1000 + 500
+        );
 
-        // 01:00 local already passed, so next firing is 01:00 local tomorrow (06:00 UTC Dec 11).
-        let due_neg_next = next_at_due_with_offset("01:00", now_neg, -18_000).unwrap();
-        assert_eq!(due_neg_next, (day_base + 30 * 3600) as f64);
+        // An offset can move the instant across a month/year boundary:
+        // 2026-01-01T00:30:00+05:30 is 2025-12-31T19:00:00Z.
+        assert_eq!(
+            parse_rfc3339_unix_millis("2026-01-01T00:30:00+05:30").unwrap(),
+            1_767_207_600_000
+        );
+        assert_eq!(
+            parse_rfc3339_unix_millis("2025-12-31T14:00:00-05:00").unwrap(),
+            1_767_207_600_000
+        );
+    }
 
-        // Production next_at_due uses local_utc_offset().
-        let expected =
-            next_at_due_with_offset("09:30", now_pos, parse_utc_offset_secs(&local_utc_offset()));
-        assert_eq!(next_at_due("09:30", now_pos), expected);
+    #[test]
+    fn rfc3339_parsing_rejects_malformed_timestamps() {
+        for malformed in [
+            "",
+            "not-a-timestamp",
+            "2026-12-10T12:00:00",       // no Z and no numeric offset
+            "2026-12-10T12:00:00+05:60", // minute out of range
+            "2026-12-10T12:00:00+24:00", // hour out of range
+            "2026-12-10T12:00:00+5:30",  // offset must be two digits
+            "2026-12-10T24:00:00Z",
+            "2026-12-10T12:60:00Z",
+            "2026-12-10T12:00:61Z",
+            "2026-13-10T12:00:00Z",
+            "2026-00-10T12:00:00Z",
+            "2026-12-00T12:00:00Z",
+            "2026-04-31T12:00:00Z",
+            "2026-12-10T12:00:00.Z",
+            "2026-12-10T12:00:00Zjunk",
+        ] {
+            let error = parse_rfc3339_unix_millis(malformed)
+                .expect_err(&format!("{malformed:?} must be rejected"));
+            assert!(!error.is_empty(), "error must explain the failure");
+        }
+    }
+
+    #[test]
+    fn rfc3339_handles_leap_years_and_month_boundaries() {
+        assert_eq!(
+            parse_rfc3339_unix_millis("2024-02-29T00:00:00Z").unwrap(),
+            1_709_164_800_000
+        );
+        // 2000 is a leap year (divisible by 400); 1900 and 2023 are not.
+        assert_eq!(
+            parse_rfc3339_unix_millis("2000-02-29T00:00:00Z").unwrap(),
+            951_782_400_000
+        );
+        assert!(parse_rfc3339_unix_millis("2023-02-29T00:00:00Z").is_err());
+        assert!(parse_rfc3339_unix_millis("1900-02-29T00:00:00Z").is_err());
+
+        let before = parse_rfc3339_unix_millis("2025-12-31T23:59:59Z").unwrap();
+        let after = parse_rfc3339_unix_millis("2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(before + 1000, after, "year boundary must be contiguous");
+
+        let non_leap_february = parse_rfc3339_unix_millis("2026-03-01T00:00:00Z").unwrap()
+            - parse_rfc3339_unix_millis("2026-02-28T00:00:00Z").unwrap();
+        assert_eq!(non_leap_february, 86_400_000);
+        let leap_february = parse_rfc3339_unix_millis("2024-03-01T00:00:00Z").unwrap()
+            - parse_rfc3339_unix_millis("2024-02-28T00:00:00Z").unwrap();
+        assert_eq!(leap_february, 2 * 86_400_000);
+    }
+
+    #[test]
+    fn iso_from_unix_formats_utc_z_and_round_trips() {
+        assert_eq!(iso_from_unix(0.0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_from_unix(951_782_400.0), "2000-02-29T00:00:00Z");
+        assert_eq!(iso_from_unix(1_709_164_800.0), "2024-02-29T00:00:00Z");
+        assert_eq!(iso_from_unix(1_767_225_599.0), "2025-12-31T23:59:59Z");
+        assert_eq!(iso_from_unix(1_767_225_600.0), "2026-01-01T00:00:00Z");
+        assert_eq!(
+            iso_from_unix(1_767_225_599.999),
+            "2025-12-31T23:59:59Z",
+            "sub-second parts must truncate, not shift the UTC date"
+        );
+
+        for seconds in [
+            0_i64,
+            951_782_400,
+            1_709_164_800,
+            1_767_225_599,
+            4_102_444_800,
+        ] {
+            let text = iso_from_unix(seconds as f64);
+            assert_eq!(
+                parse_rfc3339_unix_millis(&text).unwrap(),
+                seconds * 1000,
+                "round trip failed for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_at_due_uses_utc_without_local_offset() {
+        let day_base = 1_796_860_800_i64; // 2026-12-10T00:00:00Z
+        let now = (day_base + 30 * 60) as f64; // 00:30 UTC
+
+        // The same wall-clock time is interpreted as UTC, never as local time.
+        assert_eq!(
+            next_at_due("07:00", now),
+            Some((day_base + 7 * 3600) as f64)
+        );
+        assert_eq!(
+            next_at_due("07:00Z", now),
+            Some((day_base + 7 * 3600) as f64)
+        );
+        assert_eq!(
+            next_at_due("23:59:59", now),
+            Some((day_base + 23 * 3600 + 59 * 60 + 59) as f64)
+        );
+
+        // An already-passed time of day rolls over to the next UTC day.
+        assert_eq!(
+            next_at_due("00:00", now),
+            Some((day_base + SECS_PER_DAY) as f64)
+        );
+        assert_eq!(
+            next_at_due("00:30", now),
+            Some((day_base + SECS_PER_DAY + 30 * 60) as f64)
+        );
+
+        // Time-of-day values can carry an explicit offset; the result is UTC.
+        assert_eq!(
+            next_at_due("07:00+05:30", now),
+            Some((day_base + 90 * 60) as f64)
+        );
+        assert_eq!(
+            next_at_due_with_offset("07:00", now, 19_800),
+            Some((day_base + 90 * 60) as f64)
+        );
+        assert_eq!(
+            next_at_due("02:00-04:00", now),
+            Some((day_base + 6 * 3600) as f64)
+        );
+
+        for malformed in ["24:00", "12:60", "12:00:60", "12:00+99:00", ""] {
+            assert!(
+                next_at_due(malformed, now).is_none(),
+                "{malformed:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_at_accepts_utc_rfc3339_and_offsets() {
+        let _guard = state_guard();
+        reset_runtime_state();
+        let policy = NodePolicy::default();
+
+        let zulu = schedule(
+            &policy,
+            &json!({
+                "action": "set",
+                "label": "utc",
+                "at": "2099-01-02T03:04:05Z"
+            }),
+        )
+        .unwrap();
+        let expected = parse_rfc3339_unix_secs("2099-01-02T03:04:05Z").unwrap();
+        assert_eq!(zulu["schedule"]["due_at"].as_f64().unwrap(), expected);
+        assert_eq!(zulu["schedule"]["due_at_iso"], "2099-01-02T03:04:05Z");
+        let created_at = zulu["schedule"]["created_at"].as_f64().unwrap();
+        let created_at_iso = zulu["schedule"]["created_at_iso"].as_str().unwrap();
+        assert!(created_at_iso.ends_with('Z'), "{created_at_iso}");
+        assert!(
+            (parse_rfc3339_unix_secs(created_at_iso).unwrap() - created_at).abs() < 1.0,
+            "created_at and its RFC 3339 form must describe the same UTC instant"
+        );
+
+        // 03:04:05Z == 08:34:05+05:30 == 23:04:05-04:00 (previous day).
+        for at in ["2099-01-02T08:34:05+05:30", "2099-01-01T23:04:05-04:00"] {
+            let offset = schedule(
+                &policy,
+                &json!({ "action": "set", "label": "offset", "at": at }),
+            )
+            .unwrap();
+            assert_eq!(
+                offset["schedule"]["due_at"].as_f64().unwrap(),
+                expected,
+                "unexpected instant for {at}"
+            );
+            assert_eq!(offset["schedule"]["due_at_iso"], "2099-01-02T03:04:05Z");
+        }
+
+        let malformed = schedule(
+            &policy,
+            &json!({
+                "action": "set",
+                "label": "bad",
+                "at": "2099-13-02T03:04:05Z"
+            }),
+        )
+        .unwrap_err();
+        assert!(malformed.contains("at:"), "{malformed}");
+        assert!(malformed.contains("month"), "{malformed}");
+
+        let missing_offset = schedule(
+            &policy,
+            &json!({
+                "action": "set",
+                "label": "bad",
+                "at": "2099-01-02T03:04:05"
+            }),
+        )
+        .unwrap_err();
+        assert!(missing_offset.contains("offset"), "{missing_offset}");
+    }
+
+    #[test]
+    fn timer_scheduling_and_firing_round_trips_in_utc() {
+        let start = parse_rfc3339_unix_secs("2026-12-31T23:59:30Z").unwrap();
+
+        let mut after_store = ScheduleStore::default();
+        let after = add_schedule(
+            &mut after_store,
+            &json!({ "label": "new-year", "after_sec": 30 }),
+            start,
+        )
+        .unwrap();
+        assert_eq!(after.created_at, start);
+        assert_eq!(
+            after.due_at,
+            parse_rfc3339_unix_secs("2027-01-01T00:00:00Z").unwrap()
+        );
+        assert_eq!(iso_from_unix(after.due_at), "2027-01-01T00:00:00Z");
+
+        let fired = fire_due(&mut after_store, after.due_at);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].fired_at, after.due_at);
+        assert_eq!(iso_from_unix(fired[0].fired_at), "2027-01-01T00:00:00Z");
+        assert_eq!(after_store.items[0].status, "done");
+        assert_eq!(after_store.items[0].last_fired_at, after.due_at);
+        assert_eq!(after_store.items[0].fired_count, 1);
+
+        let mut every_store = ScheduleStore::default();
+        let every = add_schedule(
+            &mut every_store,
+            &json!({ "label": "tick", "every_sec": 60 }),
+            start,
+        )
+        .unwrap();
+        assert_eq!(every.due_at, start + 60.0);
+        let fired = fire_due(&mut every_store, every.due_at);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(every_store.items[0].status, "active");
+        assert_eq!(every_store.items[0].due_at, every.due_at + 60.0);
+
+        let mut absolute_store = ScheduleStore::default();
+        let absolute = add_schedule(
+            &mut absolute_store,
+            &json!({ "label": "absolute", "at": "2026-12-31T23:59:45Z" }),
+            start,
+        )
+        .unwrap();
+        assert_eq!(
+            absolute.due_at,
+            parse_rfc3339_unix_secs("2026-12-31T23:59:45Z").unwrap()
+        );
+        let fired = fire_due(&mut absolute_store, absolute.due_at);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(absolute_store.items[0].status, "done");
+
+        let mut clock_store = ScheduleStore::default();
+        let clock = add_schedule(
+            &mut clock_store,
+            &json!({ "label": "clock", "at": "00:30" }),
+            start,
+        )
+        .unwrap();
+        assert_eq!(
+            clock.due_at,
+            parse_rfc3339_unix_secs("2027-01-01T00:30:00Z").unwrap()
+        );
+        let fired = fire_due(&mut clock_store, clock.due_at);
+        assert_eq!(fired.len(), 1);
+        assert_eq!(clock_store.items[0].status, "active");
+        assert_eq!(
+            clock_store.items[0].due_at,
+            parse_rfc3339_unix_secs("2027-01-02T00:30:00Z").unwrap()
+        );
     }
 }
