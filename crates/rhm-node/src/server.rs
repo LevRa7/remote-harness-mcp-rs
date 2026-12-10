@@ -728,6 +728,13 @@ struct AppState {
     trust_cf_headers: bool,
     trust_tailscale_headers: bool,
     recent_logs: Arc<Mutex<VecDeque<Value>>>,
+    /// Small bounded LRU of rendered `(mcp endpoint url, qr svg)` pairs. The
+    /// QR payload only changes when the public URL or token changes, so
+    /// repeated `/api/web/state` polls reuse the cached SVG instead of
+    /// re-running `qrcode` generation every ~2s. Multiple slots keep
+    /// alternating `localhost` and Tailscale/Cloudflare URLs from thrashing
+    /// the cache.
+    qr_svg_cache: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 fn initial_landing_lang() -> String {
@@ -781,6 +788,7 @@ impl AppState {
             trust_cf_headers: false,
             trust_tailscale_headers: false,
             recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOGS))),
+            qr_svg_cache: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -3722,11 +3730,95 @@ async fn web_logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
     response
 }
 
-/// Read a run's captured output for the Web Dashboard. The orchestrator exposes
-/// this through its runtime facade (the same path the Desktop app uses), so we
-/// fall back to the snapshot preview when the run is no longer tracked.
-fn read_run_output_for_web(run_id: &str) -> Option<String> {
-    rhm_core::orchestrator::global_runtime()
+/// Maximum number of rendered QR SVGs kept in the per-state cache. More than
+/// one slot matters because a browser can alternate between `localhost` and
+/// Tailscale/Cloudflare URLs.
+const QR_SVG_CACHE_LIMIT: usize = 8;
+
+/// Render (or reuse) the QR SVG for the MCP endpoint URL. The polling
+/// `/api/web/state` handler calls this every ~2s; the QR payload only
+/// changes when the public URL or token changes, so rendered SVGs are cached
+/// keyed by the exact endpoint string.
+fn cached_qr_svg(state: &AppState, endpoint: &str) -> String {
+    let mut cache = state
+        .qr_svg_cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(idx) = cache.iter().position(|(cached, _)| cached == endpoint) {
+        // Refresh recency so an actively polled endpoint is evicted last.
+        let entry = cache.remove(idx);
+        let svg = entry.1.clone();
+        cache.push(entry);
+        return svg;
+    }
+    let svg = rhm_core::qr::render_qr_svg(endpoint).unwrap_or_default();
+    while cache.len() >= QR_SVG_CACHE_LIMIT {
+        cache.remove(0);
+    }
+    cache.push((endpoint.to_string(), svg.clone()));
+    svg
+}
+
+/// Cap on compact per-run action summaries embedded in `/api/web/state`.
+/// The full action list (including `args_full` / `result_full` bodies) is
+/// served on demand by `/api/web/runs/{id}`.
+const WEB_STATE_RUN_ACTIONS_PREVIEW: usize = 12;
+
+/// Strip the heavy `args_full` / `result_full` payloads from a stored log
+/// entry for the slim polling payload. The full entry stays in
+/// `state.recent_logs` so `/api/web/logs/{call_id}` can serve it on demand.
+fn slim_web_log_entry(entry: &Value) -> Value {
+    let has_details = entry.as_object().is_some_and(|map| {
+        ["args_full", "result_full"].iter().any(|key| {
+            map.get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|payload| !payload.is_empty())
+        })
+    });
+    let mut slim = entry.clone();
+    if let Value::Object(ref mut map) = slim {
+        map.remove("args_full");
+        map.remove("result_full");
+        map.insert("has_details".to_string(), Value::Bool(has_details));
+    }
+    slim
+}
+
+/// Compact a run action for the polling payload: keep the summary fields the
+/// Subagent Monitor renders inline and drop the heavy full bodies.
+fn slim_web_run_action(action: &rhm_core::orchestrator::runs::RunAction) -> Value {
+    let mut value = serde_json::to_value(action).unwrap_or_else(|_| json!({}));
+    if let Value::Object(ref mut map) = value {
+        map.remove("args_full");
+        map.remove("result_full");
+    }
+    value
+}
+
+/// Slim a run snapshot for `/api/web/state`: drop the full prompt (the card
+/// only renders `prompt_summary`) and replace the full action bodies with a
+/// bounded tail of compact summaries plus the total action count. The heavy
+/// `full_output` payload is never embedded in the polling response.
+fn slim_web_run_entry(run: &rhm_core::orchestrator::runs::SubagentRunSnapshot) -> Value {
+    let actions = rhm_core::orchestrator::read_run_actions(&run.run_id);
+    let action_count = actions.len();
+    let mut value = serde_json::to_value(run).unwrap_or_else(|_| json!({}));
+    if let Value::Object(ref mut map) = value {
+        map.remove("prompt");
+        map.insert("action_count".to_string(), json!(action_count));
+        let skip = action_count.saturating_sub(WEB_STATE_RUN_ACTIONS_PREVIEW);
+        let compact: Vec<Value> = actions.iter().skip(skip).map(slim_web_run_action).collect();
+        map.insert("actions".to_string(), json!(compact));
+    }
+    value
+}
+
+/// Build the full on-demand run detail payload for `/api/web/runs/{id}`:
+/// the run snapshot (including the full prompt), the captured output (the
+/// same 32 KiB window the Desktop app reads through the orchestrator
+/// runtime facade) and the complete structured action list.
+fn web_run_detail_payload(run_id: &str) -> Option<Value> {
+    let page = rhm_core::orchestrator::global_runtime()
         .handle_jobs(
             &NodePolicy::default(),
             &json!({
@@ -3736,13 +3828,108 @@ fn read_run_output_for_web(run_id: &str) -> Option<String> {
                 "max_chars": 32_768,
             }),
         )
-        .ok()
-        .and_then(|value| {
-            value
-                .get("output")
+        .ok()?;
+    let run = page.get("run").cloned()?;
+    let output = page
+        .get("output")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|output| !output.is_empty())
+        .or_else(|| {
+            run.get("output_preview")
                 .and_then(Value::as_str)
                 .map(str::to_string)
         })
+        .unwrap_or_default();
+    let output_truncated = page
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let actions = rhm_core::orchestrator::read_run_actions(run_id);
+    let action_count = actions.len();
+    let mut value = run;
+    if let Value::Object(ref mut map) = value {
+        map.insert("full_output".to_string(), Value::String(output));
+        map.insert(
+            "output_truncated".to_string(),
+            Value::Bool(output_truncated),
+        );
+        map.insert("action_count".to_string(), json!(action_count));
+        if let Ok(actions_value) = serde_json::to_value(&actions) {
+            map.insert("actions".to_string(), actions_value);
+        }
+    }
+    Some(value)
+}
+
+/// Shared `404 Not Found` body for the on-demand detail endpoints.
+fn web_detail_not_found(message: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "ok": false, "error": message })),
+    )
+        .into_response()
+}
+
+/// On-demand run detail endpoint. Uses the exact same web auth (session
+/// cookie / bearer token / 2FA) as `/api/web/state`, and the same Origin /
+/// CORS middleware applies because it lives under `/api/web/`.
+async fn web_run_detail(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
+) -> Response {
+    if let Err(resp) = authenticate_web_request(
+        &state,
+        &headers,
+        uri.query(),
+        peer_addr_from_extensions(&extensions),
+    )
+    .await
+    {
+        return resp;
+    }
+    // `handle_jobs` may `block_in_place`, so never call it directly on an
+    // async Axum worker thread.
+    match tokio::task::spawn_blocking(move || web_run_detail_payload(&run_id)).await {
+        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(None) => web_detail_not_found("run not found"),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// On-demand log detail endpoint keyed on `call_id`. The full entry
+/// (including `args_full` / `result_full`) is kept in memory by
+/// `finish_tool_call` even though the polling payload omits those fields.
+async fn web_log_detail(
+    State(state): State<AppState>,
+    AxumPath(call_id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
+) -> Response {
+    if let Err(resp) = authenticate_web_request(
+        &state,
+        &headers,
+        uri.query(),
+        peer_addr_from_extensions(&extensions),
+    )
+    .await
+    {
+        return resp;
+    }
+    let Ok(call_id) = call_id.trim().parse::<u64>() else {
+        return web_detail_not_found("log entry not found");
+    };
+    lock_recent_logs(&state.recent_logs)
+        .iter()
+        .rev()
+        .find(|entry| entry.get("call_id").and_then(Value::as_u64) == Some(call_id))
+        .cloned()
+        .map(|entry| (StatusCode::OK, Json(entry)).into_response())
+        .unwrap_or_else(|| web_detail_not_found("log entry not found"))
 }
 
 async fn web_state(
@@ -3796,30 +3983,20 @@ async fn web_state(
     let mcp_endpoint = rhm_core::qr::build_mcp_endpoint_url(&public_url, effective_token);
     let client_config_json =
         rhm_core::qr::build_client_config_json(&server_name, &mcp_url, effective_token);
-    let qr_svg = rhm_core::qr::render_qr_svg(&mcp_endpoint).unwrap_or_default();
+    let qr_svg = cached_qr_svg(&state, &mcp_endpoint);
     let language = lock_lang(&state.landing_lang).clone();
     let orchestrator = rhm_core::orchestrator::snapshot();
+    // Keep the polling payload light: compact run summaries (no full prompt,
+    // no `full_output`, bounded compact actions) and slim log rows. The heavy
+    // bodies are served on demand by `/api/web/runs/{id}` and
+    // `/api/web/logs/{call_id}`.
     let recent_runs: Vec<Value> = rhm_core::orchestrator::list_runs(20, None)
-        .into_iter()
-        .map(|run| {
-            let full_output =
-                read_run_output_for_web(&run.run_id).unwrap_or_else(|| run.output_preview.clone());
-            let actions = rhm_core::orchestrator::read_run_actions(&run.run_id);
-            let mut value = serde_json::to_value(&run).unwrap_or_else(|_| json!({}));
-            if let Value::Object(ref mut map) = value {
-                map.insert("full_output".to_string(), Value::String(full_output));
-                if !actions.is_empty() {
-                    if let Ok(acts_val) = serde_json::to_value(&actions) {
-                        map.insert("actions".to_string(), acts_val);
-                    }
-                }
-            }
-            value
-        })
+        .iter()
+        .map(slim_web_run_entry)
         .collect();
     let recent_logs: Vec<Value> = lock_recent_logs(&state.recent_logs)
         .iter()
-        .cloned()
+        .map(slim_web_log_entry)
         .collect();
 
     (
@@ -4277,6 +4454,8 @@ fn build_router(state: AppState) -> Router {
         .route("/api/web/logout", post(web_logout))
         .route("/api/web/state", get(web_state))
         .route("/api/web/control", post(web_control))
+        .route("/api/web/runs/{id}", get(web_run_detail))
+        .route("/api/web/logs/{id}", get(web_log_detail))
         .route("/share/{slug}", get(share_root_handler))
         .route("/share/{slug}/", get(share_root_handler))
         .route("/share/{slug}/{*rest}", get(share_subpath_handler))
@@ -6174,6 +6353,336 @@ mod tests {
         let svg = body["qr_svg"].as_str().expect("qr_svg string");
         assert!(svg.starts_with("<svg "));
         assert!(svg.ends_with("</svg>"));
+    }
+
+    fn lock_qr_svg_cache(state: &AppState) -> std::sync::MutexGuard<'_, Vec<(String, String)>> {
+        state
+            .qr_svg_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn qr_svg_cache_hits_same_url_and_keeps_alternate_urls() {
+        let state = AppState::new(NodePolicy::default(), Some("tok-qr".to_string()), false);
+        let url_a = "https://a.example/mcp?token=tok-qr";
+        let url_b = "https://b.example/mcp?token=tok-qr";
+
+        // The first call renders the QR SVG and caches it keyed by the URL.
+        // (Every render embeds a fresh gradient id, so two renders of the
+        // same URL differ — only the cache makes the SVG stable across
+        // polls.)
+        let first = cached_qr_svg(&state, url_a);
+        assert!(first.starts_with("<svg "), "qr render must produce an svg");
+        {
+            let cache = lock_qr_svg_cache(&state);
+            assert_eq!(*cache, vec![(url_a.to_string(), first.clone())]);
+        }
+
+        // A cache hit must reuse the stored SVG verbatim: poison the entry
+        // and confirm the next call returns the poisoned bytes without
+        // re-running the QR renderer.
+        {
+            let mut cache = lock_qr_svg_cache(&state);
+            cache.clear();
+            cache.push((url_a.to_string(), "<svg>poison</svg>".to_string()));
+        }
+        assert_eq!(cached_qr_svg(&state, url_a), "<svg>poison</svg>");
+
+        // A different URL renders from scratch and is cached alongside the
+        // first slot instead of evicting it.
+        let second = cached_qr_svg(&state, url_b);
+        assert!(
+            second.starts_with("<svg "),
+            "url_b must re-render a real svg"
+        );
+        assert_ne!(second, "<svg>poison</svg>");
+        assert_ne!(second, first, "different url must produce a new render");
+        {
+            let cache = lock_qr_svg_cache(&state);
+            assert_eq!(
+                *cache,
+                vec![
+                    (url_a.to_string(), "<svg>poison</svg>".to_string()),
+                    (url_b.to_string(), second.clone()),
+                ]
+            );
+        }
+
+        // Switching back hits the retained entry instead of re-rendering,
+        // so alternating localhost / Tailscale URLs do not thrash the cache.
+        assert_eq!(cached_qr_svg(&state, url_a), "<svg>poison</svg>");
+
+        // The cache is bounded: the least recently used endpoints are
+        // evicted once more than QR_SVG_CACHE_LIMIT URLs are seen.
+        for idx in 0..QR_SVG_CACHE_LIMIT {
+            let url = format!("https://bulk-{idx}.example/mcp");
+            assert!(cached_qr_svg(&state, &url).starts_with("<svg "));
+        }
+        {
+            let cache = lock_qr_svg_cache(&state);
+            assert_eq!(cache.len(), QR_SVG_CACHE_LIMIT);
+            assert!(
+                cache
+                    .iter()
+                    .all(|(url, _)| url.starts_with("https://bulk-")),
+                "oldest endpoints must be evicted: {cache:?}"
+            );
+            assert!(
+                cache
+                    .iter()
+                    .any(|(url, _)| url == "https://bulk-0.example/mcp"),
+                "the first bulk URL must be retained while older endpoints are evicted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn web_state_slims_logs_while_web_log_detail_serves_full_payloads() {
+        let state = AppState::new(
+            NodePolicy {
+                server_name: "workstation".to_string(),
+                ..Default::default()
+            },
+            Some("tok-web-logs".to_string()),
+            false,
+        );
+        state.bound_port.store(18096, Ordering::Relaxed);
+
+        lock_recent_logs(&state.recent_logs).push_back(json!({
+            "call_id": 42u64,
+            "tool": "read_file",
+            "args_summary": "Cargo.toml",
+            "args_full": "{\n  \"path\": \"Cargo.toml\"\n}",
+            "result_summary": "142 bytes",
+            "result_full": "[package]\nname = \"rhm-node\"",
+            "ok": true,
+            "elapsed_ms": 3u64,
+            "ts_ms": 1_700_000_000_000u64,
+        }));
+
+        let uri = Uri::from_static("/api/web/logs/42");
+
+        // Unauthenticated detail requests are rejected before any lookup.
+        let resp = web_log_detail(
+            State(state.clone()),
+            AxumPath("42".to_string()),
+            HeaderMap::new(),
+            uri,
+            Extensions::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("work.ts.net"));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-web-logs"),
+        );
+
+        // The polling payload keeps only the light log fields.
+        let resp = web_state(
+            State(state.clone()),
+            headers.clone(),
+            Uri::from_static("/api/web/state"),
+            Extensions::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 512 * 1024)
+            .await
+            .expect("read state body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json state body");
+        let entry = body["recent_logs"]
+            .as_array()
+            .expect("recent_logs array")
+            .iter()
+            .find(|entry| entry["call_id"] == json!(42u64))
+            .expect("stored log entry is present in the poll")
+            .clone();
+        assert!(entry.get("args_full").is_none(), "poll must omit args_full");
+        assert!(
+            entry.get("result_full").is_none(),
+            "poll must omit result_full"
+        );
+        assert_eq!(entry["has_details"], json!(true));
+        assert_eq!(entry["tool"], "read_file");
+        assert_eq!(entry["args_summary"], "Cargo.toml");
+        assert_eq!(entry["result_summary"], "142 bytes");
+        assert_eq!(entry["ok"], json!(true));
+        assert_eq!(entry["elapsed_ms"], json!(3u64));
+        assert_eq!(entry["ts_ms"], json!(1_700_000_000_000u64));
+
+        // Runs embedded in the poll stay light too, whatever else is
+        // registered in the global orchestrator right now.
+        for run in body["recent_runs"].as_array().cloned().unwrap_or_default() {
+            assert!(
+                run.get("full_output").is_none(),
+                "poll must omit run full_output"
+            );
+            for action in run["actions"].as_array().cloned().unwrap_or_default() {
+                assert!(
+                    action.get("args_full").is_none(),
+                    "poll actions must omit args_full"
+                );
+                assert!(
+                    action.get("result_full").is_none(),
+                    "poll actions must omit result_full"
+                );
+            }
+        }
+
+        // The on-demand endpoint returns the full stored entry.
+        let resp = web_log_detail(
+            State(state.clone()),
+            AxumPath("42".to_string()),
+            headers.clone(),
+            Uri::from_static("/api/web/logs/42"),
+            Extensions::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 512 * 1024)
+            .await
+            .expect("read log detail body");
+        let full: Value = serde_json::from_slice(&bytes).expect("json log detail");
+        assert_eq!(full["call_id"], json!(42u64));
+        assert_eq!(
+            full["args_full"].as_str().expect("args_full string"),
+            "{\n  \"path\": \"Cargo.toml\"\n}"
+        );
+        assert_eq!(
+            full["result_full"].as_str().expect("result_full string"),
+            "[package]\nname = \"rhm-node\""
+        );
+        assert_eq!(full["tool"], "read_file");
+
+        // Unknown call_id -> 404, even when authenticated.
+        let resp = web_log_detail(
+            State(state.clone()),
+            AxumPath("424242".to_string()),
+            headers.clone(),
+            Uri::from_static("/api/web/logs/424242"),
+            Extensions::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_run_detail_requires_auth_and_serves_dispatched_runs() {
+        let _guard = OrchestratorEnabledGuard::acquire();
+        let dir = TestDir::new();
+        let state = AppState::new(
+            NodePolicy {
+                workspace: dir.path.clone(),
+                read_only: false,
+                allow_shell: true,
+                ..NodePolicy::default()
+            },
+            Some("tok-run-detail".to_string()),
+            false,
+        );
+
+        // Unauthenticated detail requests are rejected before any lookup.
+        let resp = web_run_detail(
+            State(state.clone()),
+            AxumPath("run-x".to_string()),
+            HeaderMap::new(),
+            Uri::from_static("/api/web/runs/run-x"),
+            Extensions::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let headers = bearer_headers("tok-run-detail");
+
+        // Unknown run id -> 404.
+        let resp = web_run_detail(
+            State(state.clone()),
+            AxumPath("run-does-not-exist".to_string()),
+            headers.clone(),
+            Uri::from_static("/api/web/runs/run-does-not-exist"),
+            Extensions::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Register a real run through the global orchestrator: dispatch to
+        // an API endpoint on a closed loopback port fails fast, but the run
+        // stays tracked in the ring buffer so the detail endpoint serves it.
+        rhm_core::orchestrator::set_enabled(true).expect("enable orchestrator");
+        rhm_core::orchestrator::upsert_api_endpoint(rhm_core::orchestrator::ApiEndpointUpsert {
+            id: "web-detail-ep".to_string(),
+            name: "Closed loopback port".to_string(),
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            api_key: None,
+            enabled: true,
+            discovered_models: None,
+            allowed_models: Vec::new(),
+            default_model: Some("m1".to_string()),
+            role: rhm_core::orchestrator::config::AgentRole::Fast,
+        })
+        .expect("upsert loopback test endpoint");
+
+        let dispatch_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            ..NodePolicy::default()
+        };
+        let mut found: Option<(String, Value)> = None;
+        for _ in 0..4 {
+            let dispatch = rhm_core::orchestrator::global_runtime()
+                .handle_dispatch(
+                    &dispatch_policy,
+                    &json!({
+                        "target": "api:web-detail-ep",
+                        "prompt": "say hi",
+                        "wait": false,
+                    }),
+                )
+                .expect("dispatch test run");
+            let run_id = dispatch["runs"][0]["run_id"]
+                .as_str()
+                .expect("dispatch returns a run id")
+                .to_string();
+
+            let resp = web_run_detail(
+                State(state.clone()),
+                AxumPath(run_id.clone()),
+                headers.clone(),
+                Uri::from_static("/api/web/runs/run-x"),
+                Extensions::new(),
+            )
+            .await;
+            if resp.status() == StatusCode::NOT_FOUND {
+                // A concurrently running test cleared the finished run
+                // between dispatch and lookup; re-dispatch and retry.
+                continue;
+            }
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 512 * 1024)
+                .await
+                .expect("read run detail body");
+            let detail: Value = serde_json::from_slice(&bytes).expect("json run detail");
+            found = Some((run_id, detail));
+            break;
+        }
+        rhm_core::orchestrator::delete_api_endpoint("web-detail-ep")
+            .expect("remove loopback test endpoint");
+
+        let (run_id, detail) = found.expect("run detail must be served while the run is tracked");
+        assert_eq!(detail["run_id"].as_str(), Some(run_id.as_str()));
+        assert!(
+            detail.get("full_output").is_some(),
+            "detail embeds full_output"
+        );
+        assert!(detail["actions"].is_array(), "detail embeds full actions");
+        assert!(detail["action_count"].is_u64());
+        assert!(
+            detail.get("prompt").is_some_and(Value::is_string),
+            "detail keeps the full prompt"
+        );
     }
 
     #[tokio::test]

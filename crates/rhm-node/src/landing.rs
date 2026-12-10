@@ -519,6 +519,13 @@ __SHARED_CSS__
     white-space: normal;
     word-break: normal;
   }
+  .log-details-loading {
+    margin: 6px 0;
+    padding: 4px 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
   .detail-toolbar {
     display: flex;
     align-items: center;
@@ -1090,6 +1097,8 @@ __CUSTOM_CLI_MODAL_HTML__
       orchOutputShow: "Show output",
       orchOutputHide: "Hide output",
       orchNoOutputYet: "(no output yet)",
+      orchLoadingDetails: "Loading details…",
+      orchDetailsUnavailable: "(details no longer available)",
       run_queued: "QUEUED",
       run_running: "RUNNING",
       run_succeeded: "SUCCEEDED",
@@ -1317,6 +1326,8 @@ __CUSTOM_CLI_MODAL_HTML__
       orchOutputShow: "Показать вывод",
       orchOutputHide: "Скрыть вывод",
       orchNoOutputYet: "(вывода пока нет)",
+      orchLoadingDetails: "Загрузка подробностей…",
+      orchDetailsUnavailable: "(подробности больше недоступны)",
       run_queued: "В ОЧЕРЕДИ",
       run_running: "ВЫПОЛНЯЕТСЯ",
       run_succeeded: "ГОТОВО",
@@ -1477,6 +1488,146 @@ __CUSTOM_CLI_MODAL_HTML__
   // rendered result so the 2s poll never repeats that work for unchanged rows.
   const TOOL_DETAIL_CACHE_LIMIT = 200;
   const toolDetailCache = new Map();
+
+  // /api/web/state stays slim: heavy run output and log payloads load on
+  // demand when a card/row is expanded. Fetched details live in bounded
+  // oldest-evicted Map caches; completed runs/logs stay cached while
+  // still-running runs are refreshed while expanded so live output stays
+  // fresh.
+  const RUN_DETAIL_CACHE_LIMIT = 64;
+  const LOG_DETAIL_CACHE_LIMIT = 64;
+  const DETAIL_RETRY_MS = 2500;
+  const runDetailCache = new Map();  // rid -> { status, run, fetchedAt, refreshing }
+  const logDetailCache = new Map();  // call_id string -> { status, entry, fetchedAt }
+  const pendingRunDetailFetches = new Set();
+  const pendingLogDetailFetches = new Set();
+
+  // Bounded-cache insert helper: refresh recency and evict the oldest entry
+  // beyond the limit.
+  function rememberBoundedDetail(cache, limit, key, detail) {
+    cache.delete(key);
+    cache.set(key, detail);
+    while (cache.size > limit) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    return detail;
+  }
+
+  function rememberRunDetail(rid, detail) {
+    return rememberBoundedDetail(runDetailCache, RUN_DETAIL_CACHE_LIMIT, rid, detail);
+  }
+
+  function rememberLogDetail(callId, detail) {
+    return rememberBoundedDetail(logDetailCache, LOG_DETAIL_CACHE_LIMIT, String(callId), detail);
+  }
+
+  function logDetailReady(callId) {
+    const cached = logDetailCache.get(String(callId));
+    return Boolean(cached && cached.status === "ready" && cached.entry);
+  }
+
+  function runDetailRun(rid) {
+    const cached = runDetailCache.get(String(rid));
+    return cached && cached.status === "ready" ? cached.run : null;
+  }
+
+  // Fetch the full log entry (args_full / result_full) on demand. On success
+  // the merged entry changes the renderLogs signature, so the next render
+  // paints the rich details without collapsing the expanded row.
+  async function fetchLogDetails(callId) {
+    const key = String(callId);
+    if (pendingLogDetailFetches.has(key)) return;
+    pendingLogDetailFetches.add(key);
+    try {
+      const res = await fetch("/api/web/logs/" + encodeURIComponent(key), {
+        cache: "no-store",
+        credentials: "same-origin"
+      });
+      if (res.status === 401) {
+        showView(false);
+        return;
+      }
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      if (!res.ok || !data || data.call_id == null) {
+        // 404: the entry is no longer stored (e.g. logs were cleared).
+        rememberLogDetail(key, { status: "missing", entry: null, fetchedAt: Date.now() });
+      } else {
+        rememberLogDetail(key, { status: "ready", entry: data, fetchedAt: Date.now() });
+      }
+      renderLogs();
+    } catch (_) {
+      // Transient failure: forget the loading marker so a later poll can
+      // retry while the row stays expanded.
+      const cached = logDetailCache.get(key);
+      if (cached && cached.status === "loading") logDetailCache.delete(key);
+    } finally {
+      pendingLogDetailFetches.delete(key);
+    }
+  }
+
+  // Fetch the full run payload (full_output + complete actions) on demand
+  // and refresh the rendered card. Background refreshes (for still-running
+  // runs) keep the previous payload visible until the new one lands.
+  async function fetchRunDetail(rid) {
+    if (pendingRunDetailFetches.has(rid)) return;
+    pendingRunDetailFetches.add(rid);
+    try {
+      const res = await fetch("/api/web/runs/" + encodeURIComponent(rid), {
+        cache: "no-store",
+        credentials: "same-origin"
+      });
+      if (res.status === 401) {
+        showView(false);
+        return;
+      }
+      let data = null;
+      try { data = await res.json(); } catch (_) {}
+      if (!res.ok || !data || String(data.run_id || "") !== String(rid)) {
+        // 404: the run is no longer tracked (e.g. cleared while expanded).
+        rememberRunDetail(rid, { status: "missing", run: null, fetchedAt: Date.now() });
+      } else {
+        rememberRunDetail(rid, { status: "ready", run: data, fetchedAt: Date.now() });
+      }
+      renderRuns();
+    } catch (_) {
+      // Transient failure: drop the loading marker so a later poll retries
+      // while the card stays expanded; a failed background refresh keeps
+      // the previous ready payload visible.
+      const cached = runDetailCache.get(rid);
+      if (cached && cached.status === "loading") runDetailCache.delete(rid);
+    } finally {
+      pendingRunDetailFetches.delete(rid);
+    }
+  }
+
+  // Called from renderRuns for expanded cards. Completed runs are fetched
+  // once and stay cached; still-running runs are re-fetched on a short TTL
+  // so live output keeps streaming while expanded.
+  function ensureRunDetail(rid, run) {
+    const cached = runDetailCache.get(rid);
+    if (cached) {
+      if (
+        cached.status === "ready" &&
+        isActiveRun(run) &&
+        !cached.refreshing &&
+        Date.now() - (cached.fetchedAt || 0) > DETAIL_RETRY_MS
+      ) {
+        cached.refreshing = true;
+        fetchRunDetail(rid).finally(function () {
+          const current = runDetailCache.get(rid);
+          if (current) current.refreshing = false;
+        });
+      }
+      return cached;
+    }
+    const loadingEntry = rememberRunDetail(rid, { status: "loading", run: null, fetchedAt: Date.now() });
+    fetchRunDetail(rid);
+    return loadingEntry;
+  }
+
 
   const RUN_FILTERS_STORAGE_KEY = "rhm_run_filters_v1";
   let runFilters = (function () {
@@ -1727,6 +1878,10 @@ __CUSTOM_CLI_MODAL_HTML__
     } else {
       stopPolling();
       closeQrModal();
+      // Drop lazily fetched run/log payloads so a previous session's details
+      // are never rendered after the next authentication change.
+      runDetailCache.clear();
+      logDetailCache.clear();
       renderLoginGate();
     }
   }
@@ -2661,10 +2816,16 @@ __CUSTOM_CLI_MODAL_HTML__
 
   function copyRunOutput(event, runId) {
     if (event) event.stopPropagation();
+    const rid = String(runId);
+    // Prefer the lazily fetched full output; fall back to the light polling
+    // fields when the detail payload was never loaded or has been evicted.
+    const detailRun = runDetailRun(rid);
     const runs = Array.isArray(appState.recentRuns) ? appState.recentRuns : [];
-    const run = runs.find(function (r) { return String(r.run_id) === String(runId); });
-    if (!run) return;
-    const text = run.full_output || run.output || run.output_preview || run.error || "";
+    const run = runs.find(function (r) { return String(r.run_id) === rid; });
+    const text =
+      (detailRun && (detailRun.full_output || detailRun.output)) ||
+      (run && (run.output || run.output_preview || run.error)) ||
+      "";
     if (!text) return;
     const fallbackCopy = function () {
       try {
@@ -4617,13 +4778,25 @@ __CUSTOM_CLI_MODAL_HTML__
       const statusLabel = t("agent_" + agentState) || t("run_" + status) || agentState.toUpperCase();
       const changedFiles = Array.isArray(r.changed_files) ? r.changed_files : [];
       const cardExtraCls = (isUnreadDone ? " run-unread" : "") + (isBlocked ? " run-blocked" : "");
-      const fullOut = r.full_output || r.output || r.output_preview || "";
-      const hasActions = Array.isArray(r.actions) && r.actions.length > 0;
-      const actionsSig = Array.isArray(r.actions)
-        ? r.actions.length + ":" + r.actions.map(function (a) {
-            return (a.key || "") + ":" + (a.level || "") + ":" + (a.running ? 1 : 0) + ":" + (a.duration_ms != null ? a.duration_ms : "") + ":" + (a.result_summary || "") + ":" + (a.result_full || "").length;
-          }).join(",")
-        : "0";
+      // The poll only carries light fields: the heavy `full_output` and full
+      // actions load on demand (and stay cached) once the card is expanded.
+      const detailEntry = expanded ? ensureRunDetail(rid, r) : runDetailCache.get(rid);
+      const detailRun = detailEntry && detailEntry.status === "ready" ? detailEntry.run : null;
+      const detailLoading = expanded && detailEntry && detailEntry.status === "loading";
+      const detailActions = detailRun && Array.isArray(detailRun.actions) ? detailRun.actions : [];
+      const fullOut = detailRun
+        ? (detailRun.full_output || detailRun.output || r.output_preview || "")
+        : (r.output_preview || "");
+      const hasActions = detailActions.length > 0 ||
+        (detailRun && detailRun.action_count != null && detailRun.action_count > 0) ||
+        (Array.isArray(r.actions) && r.actions.length > 0);
+      const actionsSig = detailActions.length + ":" + detailActions.map(function (a) {
+        return (a.key || "") + ":" + (a.level || "") + ":" + (a.running ? 1 : 0) + ":" + (a.duration_ms != null ? a.duration_ms : "") + ":" + (a.result_summary || "") + ":" + (a.result_full || "").length;
+      }).join(",");
+      const promptText = (detailRun && detailRun.prompt) || r.prompt || r.prompt_summary || rid;
+      const detailSig = detailEntry
+        ? (detailEntry.status + ":" + (detailEntry.fetchedAt || 0) + ":" + (detailEntry.run && detailEntry.run.output_chars != null ? detailEntry.run.output_chars : ""))
+        : "none";
 
       const metaSig = [
         status,
@@ -4631,7 +4804,7 @@ __CUSTOM_CLI_MODAL_HTML__
         r.blocked_reason || "",
         r.seen ? 1 : 0,
         targetModel,
-        r.prompt || "",
+        promptText,
         r.prompt_summary || "",
         r.worktree_branch || "",
         r.worktree_path || "",
@@ -4643,7 +4816,7 @@ __CUSTOM_CLI_MODAL_HTML__
         currentLang
       ].join("|");
       const outputSig = expanded
-        ? ["1", fullOut.length, fullOut.slice(-64), actionsSig, currentLang].join("|")
+        ? ["1", fullOut.length, fullOut.slice(-64), actionsSig, detailSig, currentLang].join("|")
         : "0";
 
       let card = existingById.get(rid);
@@ -4703,7 +4876,7 @@ __CUSTOM_CLI_MODAL_HTML__
             "</div>" +
           "</div>" +
           blockedHtml +
-          '<div class="run-prompt' + (expanded ? " expanded" : "") + '">' + escHtml(expanded ? (r.prompt || r.prompt_summary || rid) : (r.prompt_summary || rid)) + "</div>" +
+          '<div class="run-prompt' + (expanded ? " expanded" : "") + '">' + escHtml(expanded ? promptText : (r.prompt_summary || rid)) + "</div>" +
           worktreeHtml +
           (r.error ? '<div class="run-error">' + escHtml(r.error) + "</div>" : "") +
           progressHtml;
@@ -4731,9 +4904,11 @@ __CUSTOM_CLI_MODAL_HTML__
         if (card.dataset.outputSig !== outputSig) {
           card.dataset.outputSig = outputSig;
           clearRunActionEntries(rid);
-          outEl.innerHTML = (fullOut || hasActions)
-            ? formatRunOutputHtml(fullOut, rid, r.actions)
-            : escHtml(t("orchNoOutputYet"));
+          outEl.innerHTML = detailLoading
+            ? '<div class="log-details-loading">' + escHtml(t("orchLoadingDetails")) + "</div>"
+            : ((fullOut || hasActions)
+              ? formatRunOutputHtml(fullOut, rid, detailActions.length ? detailActions : r.actions)
+              : escHtml(t("orchNoOutputYet")));
           applyRunOutputScroll(outEl, rid);
         } else if (cardMoved) {
           applyRunOutputScroll(outEl, rid);
@@ -4798,6 +4973,19 @@ __SHARED_UI_JS__
       if (row) {
         row.classList.add("expanded");
         row.setAttribute("aria-expanded", "true");
+      }
+      // The slim poll row carries only summaries: fetch the heavy payload
+      // on demand and show a lightweight placeholder while it streams in.
+      // The expanded row never collapses; the landed payload re-renders it.
+      if (entry.callId && !logDetailReady(entry.callId)) {
+        if (row && !row.querySelector(".log-details")) {
+          const holder = document.createElement("div");
+          holder.className = "log-details log-details-rich";
+          holder.setAttribute("onclick", "event.stopPropagation()");
+          holder.innerHTML = '<div class="log-details-loading">' + escHtml(t("orchLoadingDetails")) + "</div>";
+          row.appendChild(holder);
+        }
+        fetchLogDetails(entry.callId);
       }
     }
   }
@@ -4867,7 +5055,20 @@ __SHARED_UI_JS__
     // Build only the lightweight raw rows first: the 2s poll must be able to
     // detect "nothing changed" without parsing JSON or running the regex
     // highlighter for every visible log entry.
+    // Fetched full payloads (lazily loaded via /api/web/logs/<call_id>) are
+    // merged back into the light polling entries up front, so the signature
+    // below, the detail rendering and the copy behavior all work from one
+    // enriched entry — and a landing payload naturally re-renders the row.
     const rawEntries = logs.map(function (entry, idx) {
+      const callId = entry && entry.call_id != null ? String(entry.call_id) : "";
+      let merged = entry;
+      if (callId) {
+        const cached = logDetailCache.get(callId);
+        if (cached && cached.status === "ready" && cached.entry) {
+          merged = Object.assign({}, entry, cached.entry);
+        }
+      }
+      entry = merged;
       const key = String(entry.id || entry.call_id || entry.seq || ((entry.timestamp || entry.ts_ms || "") + "-" + idx));
       const ts = formatLogTimestamp(entry);
       const ok = entry.ok !== false && !entry.error;
@@ -4895,6 +5096,7 @@ __SHARED_UI_JS__
       return {
         entry: entry,
         key: key,
+        callId: callId,
         ts: ts,
         lvl: lvl,
         msg: msg,
@@ -4906,7 +5108,11 @@ __SHARED_UI_JS__
     });
 
     const nextSig = rawEntries.map(function (e) {
-      return [e.key, e.ts, e.lvl, (e.running ? 1 : 0), e.toolName, e.msg, e.argsFull, e.resFull].join("\u0001");
+      // The on-demand detail status must be part of the signature: a
+      // loading -> missing/ready transition has to repaint the row even when
+      // argsFull/resFull stay empty in the slim polling payload.
+      const detailStatus = e.callId ? ((logDetailCache.get(e.callId) || {}).status || "") : "";
+      return [e.key, e.ts, e.lvl, (e.running ? 1 : 0), e.toolName, e.msg, e.argsFull, e.resFull, detailStatus].join("\u0001");
     }).join("\n") + "|" + currentLang;
     if (nextSig === lastLogsSig && !force) return;
     lastLogsSig = nextSig;
@@ -4914,16 +5120,42 @@ __SHARED_UI_JS__
     const nextEntries = rawEntries.map(function (raw) {
       const detailInfo = buildLogDetailsForEntry(raw.entry, raw.toolName, raw.argsFull, raw.resFull);
       const details = detailInfo.text;
-      const detailsHtml = detailInfo.html;
+      let detailsHtml = detailInfo.html;
+      const hasInlineDetails = Boolean(detailsHtml) || Boolean(raw.entry && raw.entry.details);
+      let detailLoading = false;
+      let detailMissing = false;
+      if (expandedLogs.has(raw.key) && raw.callId && !logDetailReady(raw.callId)) {
+        // The slim polling row omits the heavy bodies: fetch them on demand.
+        const cached = logDetailCache.get(raw.callId);
+        if (cached && cached.status === "missing") {
+          detailMissing = true;
+        } else if (!cached || Date.now() - (cached.fetchedAt || 0) > DETAIL_RETRY_MS) {
+          rememberLogDetail(raw.callId, { status: "loading", entry: null, fetchedAt: Date.now() });
+          fetchLogDetails(raw.callId);
+          detailLoading = true;
+        } else {
+          detailLoading = true;
+        }
+      }
+      if (detailLoading) {
+        // Lightweight placeholder while the full payload streams in; the
+        // expanded row never collapses on the 2s poll.
+        detailsHtml = '<div class="log-details-loading">' + escHtml(t("orchLoadingDetails")) + "</div>";
+      } else if (detailMissing) {
+        detailsHtml = '<div class="log-details-loading">' + escHtml(t("orchDetailsUnavailable")) + "</div>";
+      }
       const head = (raw.ts ? ("[" + raw.ts + "] ") : "") + "[" + raw.lvl + "] " + raw.msg;
       const fullText = details ? (head + "\n" + details) : head;
       return {
         key: raw.key,
+        callId: raw.callId,
         ts: raw.ts,
         lvl: raw.lvl,
         msg: raw.msg,
         details: details,
         detailsHtml: detailsHtml,
+        hasInlineDetails: hasInlineDetails,
+        hasDetailsHint: Boolean(raw.entry && raw.entry.has_details === true) && !logDetailReady(raw.callId),
         running: raw.running,
         fullText: fullText
       };
@@ -4945,7 +5177,7 @@ __SHARED_UI_JS__
       const isExpanded = expandedLogs.has(item.key);
       const isCopied = copiedLogTimers.has(item.key);
       const hasDetails = Boolean(item.detailsHtml);
-      const isExpandable = hasDetails || (item.msg && item.msg.length > 85);
+      const isExpandable = hasDetails || item.hasDetailsHint || (item.msg && item.msg.length > 85);
       const lvlHtml = item.lvl === "RUN"
         ? '<span class="log-lvl RUN"><span class="log-run-dot"></span>RUN</span>'
         : '<span class="log-lvl ' + escHtml(item.lvl) + '">[' + escHtml(item.lvl) + "]</span>";
@@ -5392,6 +5624,61 @@ mod tests {
         assert!(html.contains("localStorage.setItem(RUN_FILTERS_STORAGE_KEY"));
         assert!(html.contains("aria-pressed"));
         assert!(html.contains("run-filter-empty"));
+    }
+
+    #[test]
+    fn landing_embeds_lazy_run_and_log_detail_fetching() {
+        let html = render_web_app(&WebAppPageContext {
+            server_name: "Workstation",
+            version: "0.9.0",
+            base_url: "https://work.ts.net/",
+            lang: "en",
+            authenticated: true,
+            token_verified: true,
+            two_factor_enabled: false,
+            no_auth: false,
+            auto_open_connect: false,
+        });
+
+        // Both on-demand endpoints are fetched with encoded ids and the
+        // web-session credentials.
+        assert!(html.contains("/api/web/runs/"));
+        assert!(html.contains("/api/web/logs/"));
+        assert!(html.contains("encodeURIComponent(rid)"));
+        assert!(html.contains("encodeURIComponent(key)"));
+        assert!(html.contains("credentials: \"same-origin\""));
+
+        // Bounded oldest-evicted detail caches keep expanded content stable
+        // across 2s polls while completed entries stay cached.
+        assert!(html.contains("const RUN_DETAIL_CACHE_LIMIT = 64;"));
+        assert!(html.contains("const LOG_DETAIL_CACHE_LIMIT = 64;"));
+        assert!(html.contains("function rememberBoundedDetail("));
+        assert!(html.contains("while (cache.size > limit)"));
+        assert!(html.contains(
+            "rememberBoundedDetail(runDetailCache, RUN_DETAIL_CACHE_LIMIT, rid, detail)"
+        ));
+        assert!(html.contains(
+            "rememberBoundedDetail(logDetailCache, LOG_DETAIL_CACHE_LIMIT, String(callId), detail)"
+        ));
+
+        // Slim poll rows opt into on-demand details via the has_details hint
+        // and show a lightweight loading placeholder while fetching.
+        assert!(html.contains("has_details"));
+        assert!(html.contains("log-details-loading"));
+        assert!(html.contains("orchLoadingDetails"));
+        assert!(html.contains("orchDetailsUnavailable"));
+
+        // Still-running runs refresh their cached detail on a short TTL so
+        // live output stays fresh while expanded.
+        assert!(html.contains("function ensureRunDetail("));
+        assert!(html.contains("DETAIL_RETRY_MS"));
+        // The first render after expanding must see the loading entry, and
+        // every detail-status transition must change the renderLogs signature.
+        assert!(html.contains("return loadingEntry;"));
+        assert!(html.contains("const detailStatus ="));
+        // Logging out (including the 401 branches) drops cached details.
+        assert!(html.contains("runDetailCache.clear();"));
+        assert!(html.contains("logDetailCache.clear();"));
     }
 
     #[test]
