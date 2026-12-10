@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::body::{to_bytes, Body, HttpBody};
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
 use axum::http::{header, Extensions, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -57,6 +58,11 @@ const WAIT_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 /// Run-snapshot width used to build heartbeat status lines: the orchestrator's
 /// full run-ring capacity, so a heartbeat always sees every tracked run.
 const WAIT_PROGRESS_RUN_LIMIT: usize = rhm_core::orchestrator::runs::MAX_RUNS;
+/// Keep-alive SSE comment cadence for upgraded Streamable HTTP `POST /mcp`
+/// `tools/call` responses so proxies and clients keep idle connections open.
+const STREAMABLE_HTTP_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const GZIP_MIN_BYTES: u64 = 128;
+const GZIP_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Configuration for one embedded MCP server instance.
 #[derive(Debug, Clone)]
@@ -164,6 +170,7 @@ fn emit_event(callback: Option<&EventCallback>, event: NodeEvent) {
 /// A running embedded MCP server.
 pub struct NodeHandle {
     local_addr: SocketAddr,
+    requested_port: u16,
     server_name: String,
     auth_mode: String,
     bearer_token: Option<String>,
@@ -180,6 +187,17 @@ impl NodeHandle {
     /// The address the listener is actually bound to.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// The port originally requested in [`NodeConfig::port`].
+    pub fn requested_port(&self) -> u16 {
+        self.requested_port
+    }
+
+    /// Whether the bound port differs from a non-zero requested port (e.g.
+    /// after an `AddrInUse` fallback).
+    pub fn port_drifted(&self) -> bool {
+        self.requested_port != 0 && self.local_addr.port() != self.requested_port
     }
 
     pub fn server_name(&self) -> &str {
@@ -461,12 +479,23 @@ pub async fn start_node(
     let tool_calls = Arc::clone(&state.tool_calls);
     let landing_lang = Arc::clone(&state.landing_lang);
     let bound_port = Arc::clone(&state.bound_port);
+    let requested_port = Arc::clone(&state.requested_port);
+    requested_port.store(port, Ordering::Relaxed);
     let public_url = Arc::clone(&state.public_url);
     let app = build_router(state);
 
     let listener = bind_with_port_fallback(&host, port).await?;
     let bound_addr = listener.local_addr()?;
     bound_port.store(bound_addr.port(), Ordering::Relaxed);
+    if port != 0 && bound_addr.port() != port {
+        tracing::warn!(
+            host = %host,
+            requested_port = port,
+            bound_port = bound_addr.port(),
+            %bound_addr,
+            "rhm-node listening on drifted port after AddrInUse fallback; health and control metadata updated to bound_port"
+        );
+    }
     tracing::info!(
         %bound_addr,
         auth = %auth_mode,
@@ -609,6 +638,7 @@ pub async fn start_node(
 
     Ok(NodeHandle {
         local_addr: bound_addr,
+        requested_port: port,
         server_name,
         auth_mode,
         bearer_token: effective_token,
@@ -798,6 +828,7 @@ struct AppState {
     tool_calls: Arc<AtomicU64>,
     landing_lang: Arc<Mutex<String>>,
     bound_port: Arc<AtomicU16>,
+    requested_port: Arc<AtomicU16>,
     public_url: Arc<Mutex<Option<String>>>,
     on_event: Option<EventCallback>,
     password_store: Arc<PasswordStore>,
@@ -864,6 +895,7 @@ impl AppState {
             tool_calls: Arc::new(AtomicU64::new(0)),
             landing_lang: Arc::new(Mutex::new(initial_landing_lang())),
             bound_port: Arc::new(AtomicU16::new(0)),
+            requested_port: Arc::new(AtomicU16::new(0)),
             public_url: Arc::new(Mutex::new(None)),
             on_event: None,
             password_store,
@@ -1278,6 +1310,10 @@ fn health_payload(state: &AppState) -> Value {
         .sum();
     let orchestrator_models = (cli_models + api_models) as u64;
 
+    let bound_port = state.bound_port.load(Ordering::Relaxed);
+    let requested_port = state.requested_port.load(Ordering::Relaxed);
+    let port_drifted = requested_port != 0 && bound_port != 0 && bound_port != requested_port;
+
     json!({
         "status": "ok",
         "ok": true,
@@ -1285,6 +1321,10 @@ fn health_payload(state: &AppState) -> Value {
         "server": &server_name,
         "server_name": &server_name,
         "name": &server_name,
+        "port": (bound_port != 0).then_some(bound_port),
+        "bound_port": (bound_port != 0).then_some(bound_port),
+        "requested_port": (requested_port != 0).then_some(requested_port),
+        "port_drifted": port_drifted,
         "read_only": read_only,
         "workspace": workspace,
         "active_sse_sessions": active_sse_sessions,
@@ -2711,6 +2751,89 @@ async fn dispatch_rpc_async(
     }
 }
 
+/// Aborts the spawned RPC task if the HTTP client drops the Streamable HTTP SSE
+/// response stream before completion.
+struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Upgrade an async JSON-RPC execution to a Streamable HTTP SSE response
+/// (`Content-Type: text/event-stream`), emitting `: keep-alive\n\n` every
+/// `keep_alive_interval` while awaiting completion, then delivering the
+/// JSON-RPC response as `event: message\ndata: <json>\n\n` and closing cleanly.
+fn streamable_rpc_sse_response<F>(
+    request_id: Option<Value>,
+    requested_session: Option<&str>,
+    keep_alive_interval: Duration,
+    rpc_future: F,
+) -> Response
+where
+    F: std::future::Future<Output = Option<String>> + Send + 'static,
+{
+    let handle = tokio::spawn(rpc_future);
+    let start = tokio::time::Instant::now() + keep_alive_interval;
+    let mut ticker = tokio::time::interval_at(start, keep_alive_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let stream = stream::unfold(
+        Some((AbortOnDrop(Some(handle)), ticker, request_id)),
+        |state| async move {
+            let (mut handle_guard, mut ticker, request_id) = state?;
+            let handle = handle_guard.0.as_mut()?;
+            tokio::select! {
+                biased;
+                res = handle => {
+                    handle_guard.0 = None;
+                    let body = match res {
+                        Ok(Some(body)) => body,
+                        Ok(None) => return None,
+                        Err(err) => {
+                            let err_resp = JsonRpcResponse::err(
+                                request_id,
+                                -32603,
+                                format!("tool task failed: {err}"),
+                            );
+                            serde_json::to_string(&err_resp).ok()?
+                        }
+                    };
+                    let frame = format!("event: message\ndata: {body}\n\n");
+                    Some((Ok::<Vec<u8>, Infallible>(frame.into_bytes()), None))
+                }
+                _ = ticker.tick() => {
+                    Some((
+                        Ok::<Vec<u8>, Infallible>(b": keep-alive\n\n".to_vec()),
+                        Some((handle_guard, ticker, request_id)),
+                    ))
+                }
+            }
+        },
+    );
+
+    let mut http_response = (StatusCode::OK, Body::from_stream(stream)).into_response();
+    let headers = http_response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    if let Some(session_id) = requested_session {
+        if let Ok(value) = HeaderValue::from_str(session_id) {
+            headers.insert(HeaderName::from_static(MCP_SESSION_HEADER), value);
+        }
+    }
+    http_response
+}
+
 async fn mcp_rpc(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2718,6 +2841,39 @@ async fn mcp_rpc(
     Json(request): Json<JsonRpcRequest>,
 ) -> Response {
     let requested_session = session_id_from(&headers, &params);
+    let upgrade_to_sse =
+        request.id.is_some() && request.method == "tools/call" && accepts_event_stream(&headers);
+    if upgrade_to_sse {
+        let request_id = request.id.clone();
+        let state_for_task = state.clone();
+        let session_for_task = requested_session.clone();
+        return streamable_rpc_sse_response(
+            request_id,
+            requested_session.as_deref(),
+            STREAMABLE_HTTP_KEEP_ALIVE_INTERVAL,
+            async move {
+                let outcome =
+                    dispatch_rpc_async(&state_for_task, request, session_for_task.clone()).await;
+                let response = outcome.response?;
+                let body = match serde_json::to_string(&response) {
+                    Ok(body) => body,
+                    Err(err) => {
+                        let fallback = JsonRpcResponse::err(
+                            response.id,
+                            -32603,
+                            format!("failed to serialize MCP response: {err}"),
+                        );
+                        serde_json::to_string(&fallback).ok()?
+                    }
+                };
+                if let Some(session_id) = session_for_task.as_deref() {
+                    forward_to_session(&state_for_task, session_id, &body);
+                }
+                Some(body)
+            },
+        );
+    }
+
     let outcome = dispatch_rpc_async(&state, request, requested_session.clone()).await;
 
     let Some(response) = outcome.response else {
@@ -4558,7 +4714,10 @@ async fn web_state(
         .filter(|session| session.streaming)
         .count();
     let tool_calls = state.tool_calls.load(Ordering::Relaxed);
-    let public_url = public_base_from_headers(&headers, state.bound_port.load(Ordering::Relaxed));
+    let bound_port = state.bound_port.load(Ordering::Relaxed);
+    let requested_port = state.requested_port.load(Ordering::Relaxed);
+    let port_drifted = requested_port != 0 && bound_port != 0 && bound_port != requested_port;
+    let public_url = public_base_from_headers(&headers, bound_port);
     let mcp_url = format!("{public_url}/mcp");
     let effective_token = state.token.as_deref().filter(|_| !state.no_auth);
     let mcp_endpoint = rhm_core::qr::build_mcp_endpoint_url(&public_url, effective_token);
@@ -4585,6 +4744,10 @@ async fn web_state(
         Json(json!({
             "server_name": server_name,
             "version": env!("CARGO_PKG_VERSION"),
+            "port": (bound_port != 0).then_some(bound_port),
+            "bound_port": (bound_port != 0).then_some(bound_port),
+            "requested_port": (requested_port != 0).then_some(requested_port),
+            "port_drifted": port_drifted,
             "paused": paused,
             "read_only": read_only,
             "workspace": workspace,
@@ -5027,6 +5190,136 @@ async fn origin_gate_middleware(
     response
 }
 
+/// Parse `Accept-Encoding` and return true when the caller accepts `gzip`
+/// with a non-zero quality factor.
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    raw.split(',').any(|item| {
+        let mut parts = item.split(';');
+        let encoding = parts.next().map(str::trim).unwrap_or_default();
+        if !encoding.eq_ignore_ascii_case("gzip") {
+            return false;
+        }
+        for param in parts {
+            let param = param.trim();
+            if let Some(q_val) = param
+                .strip_prefix("q=")
+                .or_else(|| param.strip_prefix("Q="))
+            {
+                if let Ok(q) = q_val.trim().parse::<f32>() {
+                    return q > 0.0;
+                }
+            }
+        }
+        true
+    })
+}
+
+/// Only compress textual/JSON payloads; SSE (`text/event-stream`) and binary
+/// formats must stay uncompressed so streaming frames flush immediately.
+fn content_type_is_compressible(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = raw.split(';').next().map(str::trim).unwrap_or_default();
+    if mime.eq_ignore_ascii_case("text/event-stream") {
+        return false;
+    }
+    mime.eq_ignore_ascii_case("application/json")
+        || mime.eq_ignore_ascii_case("text/html")
+        || mime.eq_ignore_ascii_case("text/plain")
+        || mime.eq_ignore_ascii_case("text/css")
+        || mime.eq_ignore_ascii_case("application/javascript")
+        || mime.eq_ignore_ascii_case("text/javascript")
+        || mime.eq_ignore_ascii_case("image/svg+xml")
+}
+
+fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(input)?;
+    encoder.finish()
+}
+
+fn append_vary_accept_encoding(headers: &mut HeaderMap) {
+    let existing = headers
+        .get(header::VARY)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match existing {
+        Some(current) => {
+            let already_present = current
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("accept-encoding"));
+            if !already_present {
+                if let Ok(merged) = HeaderValue::from_str(&format!("{current}, Accept-Encoding")) {
+                    headers.insert(header::VARY, merged);
+                }
+            }
+        }
+        None => {
+            headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+    }
+}
+
+/// Gzip-compress eligible buffered JSON/HTML responses when the client sends
+/// `Accept-Encoding: gzip`, while leaving `text/event-stream` and streaming
+/// share file downloads untouched.
+async fn compression_middleware(request: Request, next: Next) -> Response {
+    if request.method() == Method::HEAD || !accepts_gzip(request.headers()) {
+        return next.run(request).await;
+    }
+
+    let response = next.run(request).await;
+    let status = response.status();
+    if status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+        || response.headers().contains_key(header::CONTENT_ENCODING)
+        || !content_type_is_compressible(response.headers())
+    {
+        return response;
+    }
+
+    // Streaming bodies (`text/event-stream`, `/share/*` file streams) report
+    // `exact() == None` and must never be buffered or compressed.
+    let Some(exact_len) = response.body().size_hint().exact() else {
+        return response;
+    };
+    if !(GZIP_MIN_BYTES..=GZIP_MAX_BYTES).contains(&exact_len) {
+        return response;
+    }
+
+    let (mut parts, body) = response.into_parts();
+    let Ok(raw) = to_bytes(body, GZIP_MAX_BYTES as usize).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match gzip_compress(&raw) {
+        Ok(compressed) if compressed.len() < raw.len() => {
+            parts.headers.remove(header::CONTENT_LENGTH);
+            if let Ok(len_val) = HeaderValue::from_str(&compressed.len().to_string()) {
+                parts.headers.insert(header::CONTENT_LENGTH, len_val);
+            }
+            parts
+                .headers
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            append_vary_accept_encoding(&mut parts.headers);
+            Response::from_parts(parts, Body::from(compressed))
+        }
+        _ => Response::from_parts(parts, Body::from(raw)),
+    }
+}
+
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(root_handler))
@@ -5052,6 +5345,7 @@ fn build_router(state: AppState) -> Router {
             state.clone(),
             origin_gate_middleware,
         ))
+        .layer(middleware::from_fn(compression_middleware))
         .with_state(state)
 }
 
@@ -9000,5 +9294,335 @@ mod tests {
             // Axum `/share/*` response emitted by this server.
             rhm_core::shares::unshare(&policy, name.as_str()).expect("revoke test share");
         }
+    }
+
+    #[tokio::test]
+    async fn streamable_rpc_sse_emits_keep_alive_comments_and_final_message() {
+        let resp = streamable_rpc_sse_response(
+            Some(json!(1)),
+            Some("sess-keepalive-1"),
+            Duration::from_millis(25),
+            async {
+                tokio::time::sleep(Duration::from_millis(95)).await;
+                Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}".to_string())
+            },
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            header_str(resp.headers(), header::CONTENT_TYPE.as_str()),
+            Some("text/event-stream")
+        );
+        assert_eq!(
+            header_str(resp.headers(), header::CACHE_CONTROL.as_str()),
+            Some("no-cache")
+        );
+        assert_eq!(header_str(resp.headers(), "x-accel-buffering"), Some("no"));
+        assert_eq!(
+            header_str(resp.headers(), MCP_SESSION_HEADER),
+            Some("sess-keepalive-1")
+        );
+        assert!(resp.headers().get(header::CONTENT_ENCODING).is_none());
+
+        let body_bytes = to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("read streamable SSE body");
+        let body = String::from_utf8(body_bytes.to_vec()).expect("utf8 SSE body");
+
+        let keep_alives = body.matches(": keep-alive\n\n").count();
+        assert!(
+            keep_alives >= 2,
+            "expected at least 2 SSE keep-alive comments, got {keep_alives}: {body:?}"
+        );
+
+        let msg_frame =
+            "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
+        let first_keepalive_pos = body.find(": keep-alive\n\n").expect("keep-alive frame");
+        let msg_pos = body.find(msg_frame).expect("final message frame");
+        assert!(
+            first_keepalive_pos < msg_pos,
+            "keep-alive comments must precede the final JSON-RPC message frame: {body:?}"
+        );
+        assert!(
+            body.ends_with(msg_frame),
+            "stream must close cleanly right after the JSON-RPC message frame: {body:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_mcp_upgrades_tools_call_to_sse_for_event_stream_clients_and_preserves_json_fallback(
+    ) {
+        let dir = TestDir::new();
+        fs::write(dir.path.join("hello.txt"), "world").expect("write test file");
+        let state = test_state(dir.path());
+        let addr = spawn_test_server(state).await;
+        let mcp_url = format!("http://{addr}/mcp");
+        let client = reqwest::Client::new();
+
+        // Non-`tools/call` methods (`initialize`, `tools/list`, `ping`) keep
+        // returning `application/json` even when `Accept` includes `text/event-stream`.
+        let init_resp = client
+            .post(&mcp_url)
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "streamable-test", "version": "1.0" }
+                }
+            }))
+            .send()
+            .await
+            .expect("POST /mcp initialize");
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        assert_eq!(
+            header_str(init_resp.headers(), header::CONTENT_TYPE.as_str()),
+            Some("application/json")
+        );
+        let session_id = header_str(init_resp.headers(), MCP_SESSION_HEADER)
+            .expect("Mcp-Session-Id from initialize")
+            .to_string();
+
+        let ping_resp = client
+            .post(&mcp_url)
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(MCP_SESSION_HEADER, &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "ping"
+            }))
+            .send()
+            .await
+            .expect("POST /mcp ping");
+        assert_eq!(ping_resp.status(), StatusCode::OK);
+        assert_eq!(
+            header_str(ping_resp.headers(), header::CONTENT_TYPE.as_str()),
+            Some("application/json")
+        );
+
+        // `tools/call` with `Accept: application/json, text/event-stream` (and
+        // even `Accept-Encoding: gzip`) upgrades to uncompressed `text/event-stream`
+        // and preserves `Mcp-Session-Id`.
+        let sse_call_resp = client
+            .post(&mcp_url)
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .header(MCP_SESSION_HEADER, &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "fs_list", "arguments": { "path": "." } }
+            }))
+            .send()
+            .await
+            .expect("POST /mcp tools/call SSE");
+        assert_eq!(sse_call_resp.status(), StatusCode::OK);
+        assert_eq!(
+            header_str(sse_call_resp.headers(), header::CONTENT_TYPE.as_str()),
+            Some("text/event-stream")
+        );
+        assert_eq!(
+            header_str(sse_call_resp.headers(), header::CACHE_CONTROL.as_str()),
+            Some("no-cache")
+        );
+        assert_eq!(
+            header_str(sse_call_resp.headers(), "x-accel-buffering"),
+            Some("no")
+        );
+        assert_eq!(
+            header_str(sse_call_resp.headers(), MCP_SESSION_HEADER),
+            Some(session_id.as_str())
+        );
+        assert!(
+            sse_call_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .is_none(),
+            "SSE responses must never be gzip-compressed"
+        );
+        let sse_body = sse_call_resp.text().await.expect("SSE tools/call body");
+        let data_line = sse_body
+            .strip_prefix("event: message\ndata: ")
+            .and_then(|rest| rest.strip_suffix("\n\n"))
+            .unwrap_or_else(|| panic!("unexpected Streamable HTTP SSE framing: {sse_body:?}"));
+        let rpc_json: Value = serde_json::from_str(data_line).expect("JSON-RPC payload in SSE");
+        assert_eq!(rpc_json["jsonrpc"], json!("2.0"));
+        assert_eq!(rpc_json["id"], json!(3));
+        assert!(rpc_json["result"]["content"].is_array());
+
+        // `tools/call` without `text/event-stream` in `Accept` preserves the
+        // existing `application/json` response path untouched.
+        let json_call_resp = client
+            .post(&mcp_url)
+            .header(header::ACCEPT, "application/json")
+            .header(MCP_SESSION_HEADER, &session_id)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "fs_list", "arguments": { "path": "." } }
+            }))
+            .send()
+            .await
+            .expect("POST /mcp tools/call JSON fallback");
+        assert_eq!(json_call_resp.status(), StatusCode::OK);
+        assert_eq!(
+            header_str(json_call_resp.headers(), header::CONTENT_TYPE.as_str()),
+            Some("application/json")
+        );
+        let json_body: Value = json_call_resp.json().await.expect("JSON fallback body");
+        assert_eq!(json_body["id"], json!(4));
+        assert!(json_body["result"]["content"].is_array());
+    }
+
+    #[tokio::test]
+    async fn gzip_compression_applies_to_json_and_html_and_skips_sse() {
+        use std::io::Read;
+
+        let mut ok_gzip = HeaderMap::new();
+        ok_gzip.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, gzip;q=0.8"),
+        );
+        assert!(accepts_gzip(&ok_gzip));
+
+        let mut rejected_gzip = HeaderMap::new();
+        rejected_gzip.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0, br"),
+        );
+        assert!(!accepts_gzip(&rejected_gzip));
+        assert!(!accepts_gzip(&HeaderMap::new()));
+
+        let state = AppState::new(NodePolicy::default(), None, true);
+        state.bound_port.store(18096, Ordering::Relaxed);
+        let addr = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+
+        // JSON `/health` compresses when client advertises `Accept-Encoding: gzip`.
+        let health_gz = client
+            .get(format!("http://{addr}/health"))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .expect("gzipped GET /health");
+        assert_eq!(health_gz.status(), StatusCode::OK);
+        assert_eq!(
+            header_str(health_gz.headers(), header::CONTENT_ENCODING.as_str()),
+            Some("gzip")
+        );
+        assert!(
+            header_str(health_gz.headers(), header::VARY.as_str())
+                .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")),
+            "compressed response must advertise Vary: Accept-Encoding"
+        );
+        let gz_bytes = health_gz.bytes().await.expect("gzipped /health bytes");
+        let mut decoder = flate2::read::GzDecoder::new(&gz_bytes[..]);
+        let mut decoded_health = String::new();
+        decoder
+            .read_to_string(&mut decoded_health)
+            .expect("decompress gzipped /health");
+        let health_json: Value = serde_json::from_str(&decoded_health).expect("health JSON");
+        assert_eq!(health_json["status"], json!("ok"));
+        assert_eq!(health_json["bound_port"], json!(18096));
+
+        // HTML dashboard `/` compresses when client advertises `Accept-Encoding: gzip`.
+        let html_gz = client
+            .get(format!("http://{addr}/"))
+            .header(header::ACCEPT, "text/html")
+            .header(header::USER_AGENT, "Mozilla/5.0")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .expect("gzipped GET / HTML");
+        assert_eq!(html_gz.status(), StatusCode::OK);
+        assert_eq!(
+            header_str(html_gz.headers(), header::CONTENT_ENCODING.as_str()),
+            Some("gzip")
+        );
+        let html_gz_bytes = html_gz.bytes().await.expect("gzipped HTML bytes");
+        let mut html_decoder = flate2::read::GzDecoder::new(&html_gz_bytes[..]);
+        let mut decoded_html = String::new();
+        html_decoder
+            .read_to_string(&mut decoded_html)
+            .expect("decompress gzipped HTML");
+        assert!(decoded_html.contains("<html"));
+
+        // Plain `/health` without `Accept-Encoding` stays uncompressed.
+        let health_plain = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .expect("plain GET /health");
+        assert_eq!(health_plain.status(), StatusCode::OK);
+        assert!(health_plain
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_none());
+
+        // `GET /mcp` SSE stream stays uncompressed even with `Accept-Encoding: gzip`.
+        let sse_resp = client
+            .get(format!("http://{addr}/mcp"))
+            .header(header::ACCEPT, "text/event-stream")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .expect("GET /mcp SSE");
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        assert!(
+            header_str(sse_resp.headers(), header::CONTENT_TYPE.as_str())
+                .is_some_and(|ct| ct.starts_with("text/event-stream"))
+        );
+        assert!(sse_resp.headers().get(header::CONTENT_ENCODING).is_none());
+    }
+
+    #[tokio::test]
+    async fn start_node_propagates_drifted_port_to_handle_and_health_metadata() {
+        let busy_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind occupied listener");
+        let busy_port = busy_listener
+            .local_addr()
+            .expect("read occupied local_addr")
+            .port();
+
+        let config = NodeConfig {
+            host: "127.0.0.1".to_string(),
+            port: busy_port,
+            no_auth: true,
+            funnel: false,
+            cloudflare: false,
+            token: None,
+            token_file: PathBuf::new(),
+            ..NodeConfig::default()
+        };
+        let handle = start_node(config, None)
+            .await
+            .expect("start node on fallback port");
+        let bound_port = handle.local_addr().port();
+        assert_eq!(handle.requested_port(), busy_port);
+        assert_ne!(bound_port, busy_port);
+        assert!(handle.port_drifted());
+
+        let client = reqwest::Client::new();
+        let health_json: Value = client
+            .get(format!("http://{}/health", handle.local_addr()))
+            .send()
+            .await
+            .expect("GET /health on drifted port")
+            .json()
+            .await
+            .expect("parse drifted /health JSON");
+        assert_eq!(health_json["port"], json!(bound_port));
+        assert_eq!(health_json["bound_port"], json!(bound_port));
+        assert_eq!(health_json["requested_port"], json!(busy_port));
+        assert_eq!(health_json["port_drifted"], json!(true));
+
+        handle.shutdown().await.expect("shutdown drifted node");
+        drop(busy_listener);
     }
 }
