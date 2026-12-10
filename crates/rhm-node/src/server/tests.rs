@@ -4667,7 +4667,7 @@ async fn web_state_uses_list_run_summaries_and_preserves_polling_shape() {
             },
             &json!({
                 "target": "api:web-state-summary-ep",
-                "prompt": format!("summary prefix {unique_prompt_marker} "),
+                "prompt": format!("{} {unique_prompt_marker}", "summary prefix ".repeat(12)),
                 "wait": false,
             }),
         )
