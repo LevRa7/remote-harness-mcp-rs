@@ -1983,11 +1983,12 @@ __SHARED_UI_JS__
   function buildRunActionDetails(item) {
     const lines = [];
     if (item.toolName) lines.push(`Tool: ${item.toolName}`);
+    const durSuffix = item.durationMs != null ? ` (${item.durationMs}ms)` : '';
     const statusText = item.level === 'RUN'
       ? 'RUNNING'
       : (item.level === 'ERR'
-          ? `ERROR${item.durationMs != null ? ` (${item.durationMs}ms)` : ''}`
-          : `OK${item.durationMs != null ? ` (${item.durationMs}ms)` : ''}`);
+          ? `ERROR${durSuffix}`
+          : (item.level === 'STOP' ? `STOPPED${durSuffix}` : `OK${durSuffix}`));
     lines.push(`Status: ${statusText}`);
     const argsBlock = item.argsFull || item.argsSummary || '';
     const resBlock = item.resultFull || item.resultSummary || '';
@@ -2060,7 +2061,7 @@ __SHARED_UI_JS__
   }
 
   function parseFormattedToolLine(rawLine) {
-    const m = rawLine.match(/^(▸|✓|✕)\s+(?:(\d{2}:\d{2}:\d{2})\s+)?\[(RUN|TOOL|ERR)\]\s+(.+)$/);
+    const m = rawLine.match(/^(▸|✓|✕)\s+(?:(\d{2}:\d{2}:\d{2})\s+)?\[(RUN|TOOL|OK|DONE|ERR|STOP)\]\s+(.+)$/);
     if (m) {
       const ts = m[2] || '';
       const level = m[3];
@@ -2077,11 +2078,11 @@ __SHARED_UI_JS__
         durationMs = parseInt(durMatch[1], 10);
         body = body.slice(0, body.length - durMatch[0].length);
       }
-      let toolLabel = body.trim();
+      let toolName = body.trim();
       let argsSummary = '';
       const dotIdx = body.indexOf(' · ');
       if (dotIdx !== -1) {
-        toolLabel = body.slice(0, dotIdx).trim();
+        toolName = body.slice(0, dotIdx).trim();
         argsSummary = body.slice(dotIdx + 3).trim();
       }
       return {
@@ -2089,8 +2090,8 @@ __SHARED_UI_JS__
         matchKey: '',
         ts,
         level,
-        toolName: toolLabel,
-        toolLabel,
+        toolName,
+        toolLabel: humanSubagentToolLabel(toolName),
         argsSummary,
         argsFull: '',
         resultSummary,
@@ -2129,19 +2130,95 @@ __SHARED_UI_JS__
     return null;
   }
 
+  function extractToolMatchKey(obj, preferStepIndex) {
+    if (!obj || typeof obj !== 'object') return '';
+    if (preferStepIndex && obj.step_index != null) {
+      return `step:${obj.step_index}`;
+    }
+    const idFields = ['tool_use_id', 'call_id', 'callId', 'action_id', 'actionId', 'tool_call_id', 'toolCallId', 'callID', 'id'];
+    for (const field of idFields) {
+      const val = obj[field];
+      if (typeof val === 'string' && val.trim()) return `call:${val.trim()}`;
+      if (typeof val === 'number' && Number.isFinite(val)) return `call:${val}`;
+    }
+    return '';
+  }
+
+  function isGenericToolLabel(item) {
+    if (!item) return true;
+    const name = String(item.toolName || '').trim().toLowerCase();
+    const label = String(item.toolLabel || '').trim().toLowerCase();
+    return (!name || name === 'tool') && (!label || label === 'tool');
+  }
+
+  function toolsMatchForCollapse(prev, next) {
+    if (isGenericToolLabel(next)) return false;
+    const prevLabel = String(prev.toolLabel || humanSubagentToolLabel(prev.toolName) || '').trim().toLowerCase();
+    const nextLabel = String(next.toolLabel || humanSubagentToolLabel(next.toolName) || '').trim().toLowerCase();
+    if (prevLabel && nextLabel && prevLabel === nextLabel) return true;
+    const prevName = String(prev.toolName || '').trim().toLowerCase();
+    const nextName = String(next.toolName || '').trim().toLowerCase();
+    return Boolean(prevName && nextName && prevName === nextName);
+  }
+
+  function terminalRunToolLevel(runStatus) {
+    const st = String(runStatus || '').toLowerCase();
+    if (st === 'succeeded' || st === 'completed' || st === 'done') return 'DONE';
+    if (st === 'cancelled' || st === 'timed_out' || st === 'stopped') return 'STOP';
+    if (st === 'failed' || st === 'error') return 'ERR';
+    return '';
+  }
+
   function pushCollapsedToolItem(items, next) {
     let matchIdx = -1;
-    for (let i = items.length - 1; i >= 0; i--) {
-      const it = items[i];
-      if (it.kind !== 'tool') continue;
-      if (next.matchKey && it.matchKey && it.matchKey === next.matchKey) {
-        matchIdx = i;
-        break;
+    if (next.matchKey) {
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.kind === 'tool' && it.running && it.matchKey === next.matchKey) {
+          matchIdx = i;
+          break;
+        }
       }
-      if (!next.running && it.running && it.toolLabel === next.toolLabel &&
-          (!next.argsSummary || !it.argsSummary || next.argsSummary === it.argsSummary)) {
-        matchIdx = i;
-        break;
+      if (matchIdx === -1) {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it.kind === 'tool' && it.matchKey === next.matchKey) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+    }
+    if (matchIdx === -1 && !next.running) {
+      if (!isGenericToolLabel(next) && next.argsSummary) {
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (it.kind === 'tool' && it.running && toolsMatchForCollapse(it, next) &&
+              it.argsSummary && it.argsSummary === next.argsSummary) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+      if (matchIdx === -1 && !isGenericToolLabel(next)) {
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (it.kind === 'tool' && it.running && toolsMatchForCollapse(it, next) &&
+              (!next.argsSummary || !it.argsSummary || next.argsSummary === it.argsSummary)) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+      if (matchIdx === -1 && isGenericToolLabel(next)) {
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (it.kind === 'tool' && it.running &&
+              (!next.argsSummary || !it.argsSummary || next.argsSummary === it.argsSummary)) {
+            matchIdx = i;
+            break;
+          }
+        }
       }
     }
     if (matchIdx !== -1) {
@@ -2149,18 +2226,26 @@ __SHARED_UI_JS__
       if (next.ts) prev.ts = next.ts;
       prev.level = next.level;
       prev.running = next.running;
+      if (next.matchKey && !prev.matchKey) prev.matchKey = next.matchKey;
+      if (!isGenericToolLabel(next)) {
+        if (next.toolName && (!prev.toolName || isGenericToolLabel(prev) || (prev.toolName === prev.toolLabel && next.toolName !== next.toolLabel))) {
+          prev.toolName = next.toolName;
+        }
+        if (next.toolLabel && (!prev.toolLabel || isGenericToolLabel(prev))) {
+          prev.toolLabel = next.toolLabel;
+        }
+      }
       if (next.argsSummary) prev.argsSummary = next.argsSummary;
       if (next.argsFull) prev.argsFull = next.argsFull;
       if (next.resultSummary) prev.resultSummary = next.resultSummary;
       if (next.resultFull) prev.resultFull = next.resultFull;
       if (next.durationMs != null) prev.durationMs = next.durationMs;
-      if (next.toolName && next.toolName !== prev.toolLabel) prev.toolName = next.toolName;
     } else {
       items.push(next);
     }
   }
 
-  function formatRunOutputHtml(output, runId, actions) {
+  function formatRunOutputHtml(output, runId, actions, runStatus) {
     const rid = String(runId || 'run');
     const rawLines = String(output == null ? '' : output).split('\n');
     const items = [];
@@ -2209,7 +2294,7 @@ __SHARED_UI_JS__
                 const resVal = isErr ? (rawErr || rawOut) : (isDone ? rawOut : null);
                 pushCollapsedToolItem(items, {
                   kind: 'tool',
-                  matchKey: su.step_index != null ? `step:${su.step_index}` : '',
+                  matchKey: extractToolMatchKey(su, true),
                   ts: '',
                   level,
                   toolName: resolvedName,
@@ -2238,7 +2323,7 @@ __SHARED_UI_JS__
                   const params = c.input || c.args;
                   pushCollapsedToolItem(items, {
                     kind: 'tool',
-                    matchKey: c.id ? `call:${c.id}` : '',
+                    matchKey: extractToolMatchKey(c, false),
                     ts: '',
                     level: 'RUN',
                     toolName: name,
@@ -2255,7 +2340,7 @@ __SHARED_UI_JS__
                   const name = c.name || 'tool';
                   pushCollapsedToolItem(items, {
                     kind: 'tool',
-                    matchKey: c.tool_use_id ? `call:${c.tool_use_id}` : '',
+                    matchKey: extractToolMatchKey(c, false),
                     ts: '',
                     level: isErr ? 'ERR' : 'TOOL',
                     toolName: name,
@@ -2271,6 +2356,51 @@ __SHARED_UI_JS__
                   pushText(String(c.text).trim());
                 }
               }
+              continue;
+            }
+            if (ev.type === 'tool_call' || ev.type === 'tool_execution_start') {
+              const name = ev.toolName || ev.tool || ev.name || 'tool';
+              const params = ev.input !== undefined ? ev.input : ev.args;
+              pushCollapsedToolItem(items, {
+                kind: 'tool',
+                matchKey: extractToolMatchKey(ev, false),
+                ts: '',
+                level: 'RUN',
+                toolName: name,
+                toolLabel: humanSubagentToolLabel(name),
+                argsSummary: briefToolArgsWithDetail(params),
+                argsFull: formatActionFullDetail(params),
+                resultSummary: '',
+                resultFull: '',
+                durationMs: null,
+                running: true
+              });
+              continue;
+            }
+            if (ev.type === 'tool_result' || ev.type === 'tool_execution_end') {
+              const statusStr = String(ev.status || '').toLowerCase();
+              const rawErr = ev.error;
+              const hasErr = Boolean(ev.isError || ev.is_error || (rawErr && rawErr !== false && (typeof rawErr !== 'string' || rawErr.trim())));
+              const isErr = hasErr || statusStr === 'error' || statusStr === 'failed' || statusStr === 'denied';
+              const resVal = isErr ? (rawErr || ev.result || ev.output) : (ev.result !== undefined ? ev.result : ev.output);
+              const name = ev.toolName || ev.tool || ev.name || 'tool';
+              const durMs = ev.durationMs != null
+                ? Number(ev.durationMs)
+                : (ev.duration_ms != null ? Number(ev.duration_ms) : (ev.duration_seconds != null ? Math.max(0, Math.round(Number(ev.duration_seconds) * 1000)) : null));
+              pushCollapsedToolItem(items, {
+                kind: 'tool',
+                matchKey: extractToolMatchKey(ev, false),
+                ts: '',
+                level: isErr ? 'ERR' : 'TOOL',
+                toolName: name,
+                toolLabel: humanSubagentToolLabel(name),
+                argsSummary: '',
+                argsFull: '',
+                resultSummary: summarizeToolResult(resVal, isErr),
+                resultFull: formatActionFullDetail(resVal),
+                durationMs: Number.isFinite(durMs) ? durMs : null,
+                running: false
+              });
               continue;
             }
           }
@@ -2297,12 +2427,15 @@ __SHARED_UI_JS__
           if (it.kind !== 'tool') continue;
           let matched = null;
           if (it.matchKey) {
-            matched = structuredActions.find(a => a.key === it.matchKey) || null;
+            matched = structuredActions.find(a => (a.key || a.action_id || a.call_id || '') === it.matchKey) || null;
           }
           if (!matched) {
             for (let j = actionCursor; j < structuredActions.length; j++) {
               const cand = structuredActions[j];
-              if (cand.tool_label === it.toolLabel || cand.tool_name === it.toolName) {
+              const labelMatches = cand.tool_label === it.toolLabel || cand.tool_name === it.toolName;
+              const genericMatches = isGenericToolLabel(it) &&
+                it.resultSummary && cand.result_summary && cand.result_summary === it.resultSummary;
+              if (labelMatches || genericMatches) {
                 matched = cand;
                 actionCursor = j + 1;
                 break;
@@ -2310,29 +2443,63 @@ __SHARED_UI_JS__
             }
           }
           if (matched) {
-            if (matched.tool_name) it.toolName = matched.tool_name;
+            if (matched.tool_name && matched.tool_name !== 'tool') it.toolName = matched.tool_name;
+            if (matched.tool_label && matched.tool_label !== 'tool' && (!it.toolLabel || it.toolLabel === 'tool')) {
+              it.toolLabel = matched.tool_label;
+            }
+            if (matched.timestamp && !it.ts) it.ts = matched.timestamp;
+            if (matched.args_summary && !it.argsSummary) it.argsSummary = matched.args_summary;
             if (matched.args_full) it.argsFull = matched.args_full;
+            if (matched.result_summary && !it.resultSummary) it.resultSummary = matched.result_summary;
             if (matched.result_full) it.resultFull = matched.result_full;
             if (matched.duration_ms != null && it.durationMs == null) it.durationMs = matched.duration_ms;
-            if (matched.key) it.matchKey = matched.key;
+            if (matched.key || matched.action_id || matched.call_id) {
+              it.matchKey = matched.key || matched.action_id || matched.call_id;
+            }
+            if (it.running && !matched.running) {
+              it.running = false;
+              it.level = (matched.level && matched.level !== 'RUN') ? matched.level : 'TOOL';
+            } else if (!it.running && it.level === 'RUN') {
+              it.level = (matched.level && matched.level !== 'RUN') ? matched.level : 'TOOL';
+            }
           }
         }
       } else {
-        const actionItems = structuredActions.map(a => ({
-          kind: 'tool',
-          matchKey: a.key || '',
-          ts: a.timestamp || '',
-          level: a.level || (a.running ? 'RUN' : 'TOOL'),
-          toolName: a.tool_name || a.tool_label || 'tool',
-          toolLabel: a.tool_label || humanSubagentToolLabel(a.tool_name),
-          argsSummary: a.args_summary || '',
-          argsFull: a.args_full || '',
-          resultSummary: a.result_summary || '',
-          resultFull: a.result_full || '',
-          durationMs: a.duration_ms != null ? a.duration_ms : null,
-          running: Boolean(a.running)
-        }));
+        const actionItems = structuredActions.map(a => {
+          const isRunning = Boolean(a.running);
+          let lvl = a.level || (isRunning ? 'RUN' : 'TOOL');
+          if (!isRunning && lvl === 'RUN') lvl = 'TOOL';
+          return {
+            kind: 'tool',
+            matchKey: a.key || a.action_id || a.call_id || '',
+            ts: a.timestamp || '',
+            level: lvl,
+            toolName: a.tool_name || a.tool_label || 'tool',
+            toolLabel: a.tool_label || humanSubagentToolLabel(a.tool_name),
+            argsSummary: a.args_summary || '',
+            argsFull: a.args_full || '',
+            resultSummary: a.result_summary || '',
+            resultFull: a.result_full || '',
+            durationMs: a.duration_ms != null ? a.duration_ms : null,
+            running: isRunning
+          };
+        });
         items.unshift(...actionItems);
+      }
+    }
+
+    const terminalFallbackLevel = terminalRunToolLevel(runStatus);
+    for (const it of items) {
+      if (it.kind !== 'tool') continue;
+      if (terminalFallbackLevel) {
+        if (it.running || it.level === 'RUN') {
+          it.running = false;
+          if (it.level === 'RUN') it.level = terminalFallbackLevel;
+        }
+      } else if (!it.running && it.level === 'RUN') {
+        it.level = 'TOOL';
+      } else if (it.running && it.level !== 'RUN') {
+        it.running = false;
       }
     }
 
@@ -2359,12 +2526,14 @@ __SHARED_UI_JS__
       const isCopied = copiedRunActionTimers.has(stableKey);
       const hasDetails = Boolean(details && details.length > 0);
       const isExpandable = hasDetails || msg.length > 85;
-      const lvlHtml = it.level === 'RUN'
+      const showRunningBadge = it.running && it.level === 'RUN';
+      const lvlCls = it.level === 'DONE' ? 'TOOL' : (it.level === 'STOP' ? 'WARN' : it.level);
+      const lvlHtml = showRunningBadge
         ? `<span class="log-lvl RUN"><span class="log-run-dot"></span>RUN</span>`
-        : `<span class="log-lvl ${escapeHtml(it.level)}">[${escapeHtml(it.level)}]</span>`;
+        : `<span class="log-lvl ${escapeHtml(lvlCls)}">[${escapeHtml(it.level)}]</span>`;
 
       return (
-        `<div class="log-line${isExpanded ? ' expanded' : ''}${it.running ? ' running' : ''}" data-run-action-id="${escapeAttr(domKey)}" ` +
+        `<div class="log-line${isExpanded ? ' expanded' : ''}${showRunningBadge ? ' running' : ''}" data-run-action-id="${escapeAttr(domKey)}" ` +
         `role="button" tabindex="0" aria-expanded="${isExpanded ? 'true' : 'false'}" ` +
         `onclick="toggleRunActionRow(this, ${domKeyJson})" ` +
         `onkeydown="if(event.target===this&&(event.key==='Enter'||event.key===' ')){event.preventDefault();toggleRunActionRow(this, ${domKeyJson});}">` +
@@ -2556,7 +2725,7 @@ __SHARED_UI_JS__
 
       const metaSig = `${r.status || ''}|${agentState}|${r.blocked_reason || ''}|${r.seen ? 1 : 0}|${targetModel || ''}|${r.prompt || ''}|${r.prompt_summary || ''}|${r.worktree_branch || ''}|${r.worktree_path || ''}|${r.diff_stat || ''}|${changedFiles.length}|${r.error || ''}|${isExpanded ? 1 : 0}|${fullOut ? 1 : 0}|${currentLang}`;
       const outputSig = isExpanded
-        ? `1|${fullOut.length}|${fullOut.slice(-64)}|${actionsSig}|${currentLang}`
+        ? `1|${fullOut.length}|${fullOut.slice(-64)}|${actionsSig}|${r.status || ''}|${currentLang}`
         : '0';
 
       let card = existingById.get(rid);
@@ -2645,7 +2814,7 @@ __SHARED_UI_JS__
           card.dataset.outputSig = outputSig;
           clearRunActionEntries(rid);
           outEl.innerHTML = (fullOut || hasActions)
-            ? formatRunOutputHtml(fullOut, rid, r.actions)
+            ? formatRunOutputHtml(fullOut, rid, r.actions, r.status)
             : escapeHtml(t('orchNoOutputYet'));
           applyRunOutputScroll(outEl, rid);
         } else if (cardMoved) {

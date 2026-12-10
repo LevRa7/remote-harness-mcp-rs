@@ -1609,13 +1609,21 @@ __CUSTOM_CLI_MODAL_HTML__
   function ensureRunDetail(rid, run) {
     const cached = runDetailCache.get(rid);
     if (cached) {
+      const staleDetail = Boolean(
+        cached.run &&
+        (isActiveRun(cached.run) !== isActiveRun(run) ||
+         (run && run.output_chars != null && cached.run.output_chars !== run.output_chars) ||
+         (run && run.action_count != null && cached.run.action_count !== run.action_count))
+      );
+      const retryWindowOk = Date.now() - (cached.lastAttemptAt || cached.fetchedAt || 0) > DETAIL_RETRY_MS;
+      const terminalRetryOk = staleDetail && Date.now() - (cached.lastAttemptAt || 0) > 500;
       if (
         cached.status === "ready" &&
-        isActiveRun(run) &&
         !cached.refreshing &&
-        Date.now() - (cached.fetchedAt || 0) > DETAIL_RETRY_MS
+        (terminalRetryOk || (isActiveRun(run) && retryWindowOk))
       ) {
         cached.refreshing = true;
+        cached.lastAttemptAt = Date.now();
         fetchRunDetail(rid).finally(function () {
           const current = runDetailCache.get(rid);
           if (current) current.refreshing = false;
@@ -1623,7 +1631,7 @@ __CUSTOM_CLI_MODAL_HTML__
       }
       return cached;
     }
-    const loadingEntry = rememberRunDetail(rid, { status: "loading", run: null, fetchedAt: Date.now() });
+    const loadingEntry = rememberRunDetail(rid, { status: "loading", run: null, fetchedAt: Date.now(), lastAttemptAt: Date.now() });
     fetchRunDetail(rid);
     return loadingEntry;
   }
@@ -4108,6 +4116,10 @@ __CUSTOM_CLI_MODAL_HTML__
       const detail = renderWriteDetails(path, body, "write");
       if (resultInfo.text && !resultInfo.isJson) {
         appendPlainResult(detail, resultInfo.text, t("resultLabel"), isErrorText(resultInfo.text) || options.status === "ERR");
+      } else if (resultInfo.isJson && hasJsonFields(resultVal)) {
+        const resLabel = t("resultLabel") || "Result";
+        detail.text += "\n\n" + resLabel + ":\n" + prettyJsonText(resultVal);
+        detail.html += '<div class="detail-section"><div class="detail-section-title">' + escHtml(resLabel) + "</div>" + prettyJsonHtml(resultVal) + "</div>";
       }
       return detail;
     }
@@ -4120,6 +4132,10 @@ __CUSTOM_CLI_MODAL_HTML__
       const detail = renderEditDetails(path, oldValue, newValue, "edit");
       if (resultInfo.text && !resultInfo.isJson) {
         appendPlainResult(detail, resultInfo.text, t("resultLabel"), isErrorText(resultInfo.text) || options.status === "ERR");
+      } else if (resultInfo.isJson && hasJsonFields(resultVal)) {
+        const resLabel = t("resultLabel") || "Result";
+        detail.text += "\n\n" + resLabel + ":\n" + prettyJsonText(resultVal);
+        detail.html += '<div class="detail-section"><div class="detail-section-title">' + escHtml(resLabel) + "</div>" + prettyJsonHtml(resultVal) + "</div>";
       }
       return detail;
     }
@@ -4165,7 +4181,7 @@ __CUSTOM_CLI_MODAL_HTML__
     const isError = item.level === "ERR";
     const statusText = item.level === "RUN"
       ? "RUNNING"
-      : (isError ? "ERROR" : "OK");
+      : (isError ? "ERROR" : (item.level === "STOP" ? "STOPPED" : "OK"));
     const argsBlock = item.argsFull || item.argsSummary || "";
     const resBlock = item.resultFull || item.resultSummary || "";
     const detail = buildToolDetails(toolName, argsBlock, resBlock, {
@@ -4247,7 +4263,7 @@ __CUSTOM_CLI_MODAL_HTML__
   window.copyRunActionRow = copyRunActionRow;
 
   function parseFormattedToolLine(rawLine) {
-    const m = rawLine.match(/^(▸|✓|✕)\s+(?:(\d{2}:\d{2}:\d{2})\s+)?\[(RUN|TOOL|ERR)\]\s+(.+)$/);
+    const m = rawLine.match(/^(▸|✓|✕)\s+(?:(\d{2}:\d{2}:\d{2})\s+)?\[(RUN|TOOL|OK|DONE|ERR|STOP)\]\s+(.+)$/);
     if (m) {
       const ts = m[2] || "";
       const level = m[3];
@@ -4264,11 +4280,11 @@ __CUSTOM_CLI_MODAL_HTML__
         durationMs = parseInt(durMatch[1], 10);
         body = body.slice(0, body.length - durMatch[0].length);
       }
-      let toolLabel = body.trim();
+      let toolName = body.trim();
       let argsSummary = "";
       const dotIdx = body.indexOf(" · ");
       if (dotIdx !== -1) {
-        toolLabel = body.slice(0, dotIdx).trim();
+        toolName = body.slice(0, dotIdx).trim();
         argsSummary = body.slice(dotIdx + 3).trim();
       }
       return {
@@ -4276,8 +4292,8 @@ __CUSTOM_CLI_MODAL_HTML__
         matchKey: "",
         ts: ts,
         level: level,
-        toolName: toolLabel,
-        toolLabel: toolLabel,
+        toolName: toolName,
+        toolLabel: humanSubagentToolLabel(toolName),
         argsSummary: argsSummary,
         argsFull: "",
         resultSummary: resultSummary,
@@ -4316,19 +4332,95 @@ __CUSTOM_CLI_MODAL_HTML__
     return null;
   }
 
+  function extractToolMatchKey(obj, preferStepIndex) {
+    if (!obj || typeof obj !== "object") return "";
+    if (preferStepIndex && obj.step_index != null) {
+      return "step:" + String(obj.step_index);
+    }
+    const idFields = ["tool_use_id", "call_id", "callId", "action_id", "actionId", "tool_call_id", "toolCallId", "callID", "id"];
+    for (const field of idFields) {
+      const val = obj[field];
+      if (typeof val === "string" && val.trim()) return "call:" + val.trim();
+      if (typeof val === "number" && Number.isFinite(val)) return "call:" + String(val);
+    }
+    return "";
+  }
+
+  function isGenericToolLabel(item) {
+    if (!item) return true;
+    const name = String(item.toolName || "").trim().toLowerCase();
+    const label = String(item.toolLabel || "").trim().toLowerCase();
+    return (!name || name === "tool") && (!label || label === "tool");
+  }
+
+  function toolsMatchForCollapse(prev, next) {
+    if (isGenericToolLabel(next)) return false;
+    const prevLabel = String(prev.toolLabel || humanSubagentToolLabel(prev.toolName) || "").trim().toLowerCase();
+    const nextLabel = String(next.toolLabel || humanSubagentToolLabel(next.toolName) || "").trim().toLowerCase();
+    if (prevLabel && nextLabel && prevLabel === nextLabel) return true;
+    const prevName = String(prev.toolName || "").trim().toLowerCase();
+    const nextName = String(next.toolName || "").trim().toLowerCase();
+    return Boolean(prevName && nextName && prevName === nextName);
+  }
+
+  function terminalRunToolLevel(runStatus) {
+    const st = String(runStatus || "").toLowerCase();
+    if (st === "succeeded" || st === "completed" || st === "done") return "DONE";
+    if (st === "cancelled" || st === "timed_out" || st === "stopped") return "STOP";
+    if (st === "failed" || st === "error") return "ERR";
+    return "";
+  }
+
   function pushCollapsedToolItem(items, next) {
     let matchIdx = -1;
-    for (let i = items.length - 1; i >= 0; i--) {
-      const it = items[i];
-      if (it.kind !== "tool") continue;
-      if (next.matchKey && it.matchKey && it.matchKey === next.matchKey) {
-        matchIdx = i;
-        break;
+    if (next.matchKey) {
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.kind === "tool" && it.running && it.matchKey === next.matchKey) {
+          matchIdx = i;
+          break;
+        }
       }
-      if (!next.running && it.running && it.toolLabel === next.toolLabel &&
-          (!next.argsSummary || !it.argsSummary || next.argsSummary === it.argsSummary)) {
-        matchIdx = i;
-        break;
+      if (matchIdx === -1) {
+        for (let i = items.length - 1; i >= 0; i--) {
+          const it = items[i];
+          if (it.kind === "tool" && it.matchKey === next.matchKey) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+    }
+    if (matchIdx === -1 && !next.running) {
+      if (!isGenericToolLabel(next) && next.argsSummary) {
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (it.kind === "tool" && it.running && toolsMatchForCollapse(it, next) &&
+              it.argsSummary && it.argsSummary === next.argsSummary) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+      if (matchIdx === -1 && !isGenericToolLabel(next)) {
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (it.kind === "tool" && it.running && toolsMatchForCollapse(it, next) &&
+              (!next.argsSummary || !it.argsSummary || next.argsSummary === it.argsSummary)) {
+            matchIdx = i;
+            break;
+          }
+        }
+      }
+      if (matchIdx === -1 && isGenericToolLabel(next)) {
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          if (it.kind === "tool" && it.running &&
+              (!next.argsSummary || !it.argsSummary || next.argsSummary === it.argsSummary)) {
+            matchIdx = i;
+            break;
+          }
+        }
       }
     }
     if (matchIdx !== -1) {
@@ -4336,18 +4428,26 @@ __CUSTOM_CLI_MODAL_HTML__
       if (next.ts) prev.ts = next.ts;
       prev.level = next.level;
       prev.running = next.running;
+      if (next.matchKey && !prev.matchKey) prev.matchKey = next.matchKey;
+      if (!isGenericToolLabel(next)) {
+        if (next.toolName && (!prev.toolName || isGenericToolLabel(prev) || (prev.toolName === prev.toolLabel && next.toolName !== next.toolLabel))) {
+          prev.toolName = next.toolName;
+        }
+        if (next.toolLabel && (!prev.toolLabel || isGenericToolLabel(prev))) {
+          prev.toolLabel = next.toolLabel;
+        }
+      }
       if (next.argsSummary) prev.argsSummary = next.argsSummary;
       if (next.argsFull) prev.argsFull = next.argsFull;
       if (next.resultSummary) prev.resultSummary = next.resultSummary;
       if (next.resultFull) prev.resultFull = next.resultFull;
       if (next.durationMs != null) prev.durationMs = next.durationMs;
-      if (next.toolName && next.toolName !== prev.toolLabel) prev.toolName = next.toolName;
     } else {
       items.push(next);
     }
   }
 
-  function formatRunOutputHtml(output, runId, actions) {
+  function formatRunOutputHtml(output, runId, actions, runStatus) {
     const rid = String(runId || "run");
     const rawLines = String(output == null ? "" : output).split("\n");
     const items = [];
@@ -4396,7 +4496,7 @@ __CUSTOM_CLI_MODAL_HTML__
                 const resVal = isErr ? (rawErr || rawOut) : (isDone ? rawOut : null);
                 pushCollapsedToolItem(items, {
                   kind: "tool",
-                  matchKey: su.step_index != null ? ("step:" + su.step_index) : "",
+                  matchKey: extractToolMatchKey(su, true),
                   ts: "",
                   level: level,
                   toolName: resolvedName,
@@ -4425,7 +4525,7 @@ __CUSTOM_CLI_MODAL_HTML__
                   const params = c.input || c.args;
                   pushCollapsedToolItem(items, {
                     kind: "tool",
-                    matchKey: c.id ? ("call:" + c.id) : "",
+                    matchKey: extractToolMatchKey(c, false),
                     ts: "",
                     level: "RUN",
                     toolName: name,
@@ -4442,7 +4542,7 @@ __CUSTOM_CLI_MODAL_HTML__
                   const name = c.name || "tool";
                   pushCollapsedToolItem(items, {
                     kind: "tool",
-                    matchKey: c.tool_use_id ? ("call:" + c.tool_use_id) : "",
+                    matchKey: extractToolMatchKey(c, false),
                     ts: "",
                     level: isErr ? "ERR" : "TOOL",
                     toolName: name,
@@ -4458,6 +4558,51 @@ __CUSTOM_CLI_MODAL_HTML__
                   pushText(String(c.text).trim());
                 }
               }
+              continue;
+            }
+            if (ev.type === "tool_call" || ev.type === "tool_execution_start") {
+              const name = ev.toolName || ev.tool || ev.name || "tool";
+              const params = ev.input !== undefined ? ev.input : ev.args;
+              pushCollapsedToolItem(items, {
+                kind: "tool",
+                matchKey: extractToolMatchKey(ev, false),
+                ts: "",
+                level: "RUN",
+                toolName: name,
+                toolLabel: humanSubagentToolLabel(name),
+                argsSummary: briefToolArgsWithDetail(params),
+                argsFull: formatActionFullDetail(params),
+                resultSummary: "",
+                resultFull: "",
+                durationMs: null,
+                running: true
+              });
+              continue;
+            }
+            if (ev.type === "tool_result" || ev.type === "tool_execution_end") {
+              const statusStr = String(ev.status || "").toLowerCase();
+              const rawErr = ev.error;
+              const hasErr = Boolean(ev.isError || ev.is_error || (rawErr && rawErr !== false && (typeof rawErr !== "string" || rawErr.trim())));
+              const isErr = hasErr || statusStr === "error" || statusStr === "failed" || statusStr === "denied";
+              const resVal = isErr ? (rawErr || ev.result || ev.output) : (ev.result !== undefined ? ev.result : ev.output);
+              const name = ev.toolName || ev.tool || ev.name || "tool";
+              const durMs = ev.durationMs != null
+                ? Number(ev.durationMs)
+                : (ev.duration_ms != null ? Number(ev.duration_ms) : (ev.duration_seconds != null ? Math.max(0, Math.round(Number(ev.duration_seconds) * 1000)) : null));
+              pushCollapsedToolItem(items, {
+                kind: "tool",
+                matchKey: extractToolMatchKey(ev, false),
+                ts: "",
+                level: isErr ? "ERR" : "TOOL",
+                toolName: name,
+                toolLabel: humanSubagentToolLabel(name),
+                argsSummary: "",
+                argsFull: "",
+                resultSummary: summarizeToolResult(resVal, isErr),
+                resultFull: formatActionFullDetail(resVal),
+                durationMs: Number.isFinite(durMs) ? durMs : null,
+                running: false
+              });
               continue;
             }
           }
@@ -4484,12 +4629,18 @@ __CUSTOM_CLI_MODAL_HTML__
           if (it.kind !== "tool") continue;
           let matched = null;
           if (it.matchKey) {
-            matched = structuredActions.find(function (a) { return a.key === it.matchKey; }) || null;
+            matched = structuredActions.find(function (a) {
+              const aKey = a.key || a.action_id || a.call_id || "";
+              return aKey === it.matchKey;
+            }) || null;
           }
           if (!matched) {
             for (let j = actionCursor; j < structuredActions.length; j++) {
               const cand = structuredActions[j];
-              if (cand.tool_label === it.toolLabel || cand.tool_name === it.toolName) {
+              const labelMatches = cand.tool_label === it.toolLabel || cand.tool_name === it.toolName;
+              const genericMatches = isGenericToolLabel(it) &&
+                it.resultSummary && cand.result_summary && cand.result_summary === it.resultSummary;
+              if (labelMatches || genericMatches) {
                 matched = cand;
                 actionCursor = j + 1;
                 break;
@@ -4497,20 +4648,37 @@ __CUSTOM_CLI_MODAL_HTML__
             }
           }
           if (matched) {
-            if (matched.tool_name) it.toolName = matched.tool_name;
+            if (matched.tool_name && matched.tool_name !== "tool") it.toolName = matched.tool_name;
+            if (matched.tool_label && matched.tool_label !== "tool" && (!it.toolLabel || it.toolLabel === "tool")) {
+              it.toolLabel = matched.tool_label;
+            }
+            if (matched.timestamp && !it.ts) it.ts = matched.timestamp;
+            if (matched.args_summary && !it.argsSummary) it.argsSummary = matched.args_summary;
             if (matched.args_full) it.argsFull = matched.args_full;
+            if (matched.result_summary && !it.resultSummary) it.resultSummary = matched.result_summary;
             if (matched.result_full) it.resultFull = matched.result_full;
             if (matched.duration_ms != null && it.durationMs == null) it.durationMs = matched.duration_ms;
-            if (matched.key) it.matchKey = matched.key;
+            if (matched.key || matched.action_id || matched.call_id) {
+              it.matchKey = matched.key || matched.action_id || matched.call_id;
+            }
+            if (it.running && !matched.running) {
+              it.running = false;
+              it.level = (matched.level && matched.level !== "RUN") ? matched.level : "TOOL";
+            } else if (!it.running && it.level === "RUN") {
+              it.level = (matched.level && matched.level !== "RUN") ? matched.level : "TOOL";
+            }
           }
         }
       } else {
         const actionItems = structuredActions.map(function (a) {
+          const isRunning = Boolean(a.running);
+          let lvl = a.level || (isRunning ? "RUN" : "TOOL");
+          if (!isRunning && lvl === "RUN") lvl = "TOOL";
           return {
             kind: "tool",
-            matchKey: a.key || "",
+            matchKey: a.key || a.action_id || a.call_id || "",
             ts: a.timestamp || "",
-            level: a.level || (a.running ? "RUN" : "TOOL"),
+            level: lvl,
             toolName: a.tool_name || a.tool_label || "tool",
             toolLabel: a.tool_label || humanSubagentToolLabel(a.tool_name),
             argsSummary: a.args_summary || "",
@@ -4518,10 +4686,25 @@ __CUSTOM_CLI_MODAL_HTML__
             resultSummary: a.result_summary || "",
             resultFull: a.result_full || "",
             durationMs: a.duration_ms != null ? a.duration_ms : null,
-            running: Boolean(a.running)
+            running: isRunning
           };
         });
         items.unshift.apply(items, actionItems);
+      }
+    }
+
+    const terminalFallbackLevel = terminalRunToolLevel(runStatus);
+    for (const it of items) {
+      if (it.kind !== "tool") continue;
+      if (terminalFallbackLevel) {
+        if (it.running || it.level === "RUN") {
+          it.running = false;
+          if (it.level === "RUN") it.level = terminalFallbackLevel;
+        }
+      } else if (!it.running && it.level === "RUN") {
+        it.level = "TOOL";
+      } else if (it.running && it.level !== "RUN") {
+        it.running = false;
       }
     }
 
@@ -4550,12 +4733,14 @@ __CUSTOM_CLI_MODAL_HTML__
       const isCopied = copiedRunActionTimers.has(stableKey);
       const hasDetails = Boolean(detailsHtml);
       const isExpandable = hasDetails || msg.length > 85;
-      const lvlHtml = it.level === "RUN"
+      const showRunningBadge = it.running && it.level === "RUN";
+      const lvlCls = it.level === "DONE" ? "TOOL" : (it.level === "STOP" ? "WARN" : it.level);
+      const lvlHtml = showRunningBadge
         ? '<span class="log-lvl RUN"><span class="log-run-dot"></span>RUN</span>'
-        : '<span class="log-lvl ' + escHtml(it.level) + '">[' + escHtml(it.level) + "]</span>";
+        : '<span class="log-lvl ' + escHtml(lvlCls) + '">[' + escHtml(it.level) + "]</span>";
 
       return (
-        '<div class="log-line' + (isExpanded ? " expanded" : "") + (it.running ? " running" : "") + '" data-run-action-id="' + escHtml(domKey) + '" ' +
+        '<div class="log-line' + (isExpanded ? " expanded" : "") + (showRunningBadge ? " running" : "") + '" data-run-action-id="' + escHtml(domKey) + '" ' +
         'role="button" tabindex="0" aria-expanded="' + (isExpanded ? "true" : "false") + '" ' +
         'onclick="toggleRunActionRow(this, ' + domKeyJson + ')" ' +
         'onkeydown="if(event.target===this&&(event.key===\'Enter\'||event.key===\' \')){event.preventDefault();toggleRunActionRow(this, ' + domKeyJson + ');}">' +
@@ -4787,10 +4972,13 @@ __CUSTOM_CLI_MODAL_HTML__
       const fullOut = detailRun
         ? (detailRun.full_output || detailRun.output || r.output_preview || "")
         : (r.output_preview || "");
-      const hasActions = detailActions.length > 0 ||
-        (detailRun && detailRun.action_count != null && detailRun.action_count > 0) ||
-        (Array.isArray(r.actions) && r.actions.length > 0);
-      const actionsSig = detailActions.length + ":" + detailActions.map(function (a) {
+      const effectiveActions = detailActions.length
+        ? detailActions
+        : (Array.isArray(r.actions) ? r.actions : []);
+      const effectiveStatus = (detailRun && detailRun.status) || status;
+      const hasActions = effectiveActions.length > 0 ||
+        (detailRun && detailRun.action_count != null && detailRun.action_count > 0);
+      const actionsSig = effectiveActions.length + ":" + effectiveActions.map(function (a) {
         return (a.key || "") + ":" + (a.level || "") + ":" + (a.running ? 1 : 0) + ":" + (a.duration_ms != null ? a.duration_ms : "") + ":" + (a.result_summary || "") + ":" + (a.result_full || "").length;
       }).join(",");
       const promptText = (detailRun && detailRun.prompt) || r.prompt || r.prompt_summary || rid;
@@ -4816,7 +5004,7 @@ __CUSTOM_CLI_MODAL_HTML__
         currentLang
       ].join("|");
       const outputSig = expanded
-        ? ["1", fullOut.length, fullOut.slice(-64), actionsSig, detailSig, currentLang].join("|")
+        ? ["1", fullOut.length, fullOut.slice(-64), actionsSig, detailSig, effectiveStatus, currentLang].join("|")
         : "0";
 
       let card = existingById.get(rid);
@@ -4907,7 +5095,7 @@ __CUSTOM_CLI_MODAL_HTML__
           outEl.innerHTML = detailLoading
             ? '<div class="log-details-loading">' + escHtml(t("orchLoadingDetails")) + "</div>"
             : ((fullOut || hasActions)
-              ? formatRunOutputHtml(fullOut, rid, detailActions.length ? detailActions : r.actions)
+              ? formatRunOutputHtml(fullOut, rid, effectiveActions, effectiveStatus)
               : escHtml(t("orchNoOutputYet")));
           applyRunOutputScroll(outEl, rid);
         } else if (cardMoved) {
