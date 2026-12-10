@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -709,8 +710,145 @@ pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
         ));
     }
 
+    // Reject IP-literal SSRF targets up front. Hostnames are resolved and
+    // checked immediately before an outbound connection is made by
+    // [`resolve_and_validate_endpoint`].
+    if let Some(ip) = parse_host_ip_literal(host) {
+        validate_resolved_ips(host, [ip])?;
+    }
+
     let normalized = trimmed.trim_end_matches('/').to_string();
     Ok(normalized)
+}
+
+/// Return `true` when `ip` is an SSRF-sensitive destination that outbound
+/// endpoint requests must never contact (loopback is intentionally allowed
+/// because local endpoints are an explicit supported configuration).
+///
+/// Blocked IPv4: RFC1918 private, link-local/metadata (`169.254.0.0/16`),
+/// carrier-grade NAT (`100.64.0.0/10`), `0.0.0.0/8`, IETF protocol
+/// assignments (`192.0.0.0/24`), benchmarking (`198.18.0.0/15`), multicast,
+/// broadcast, documentation, and reserved (`240.0.0.0/4`) ranges.
+///
+/// Blocked IPv6: unique-local (`fc00::/7`), link-local (`fe80::/10`),
+/// deprecated site-local (`fec0::/10`), multicast (`ff00::/8`), unspecified,
+/// and IPv4-mapped/compatible addresses that resolve to a blocked IPv4 target.
+pub fn is_ssrf_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_ssrf_blocked_v4(v4),
+        IpAddr::V6(v6) => is_ssrf_blocked_v6(v6),
+    }
+}
+
+fn is_ssrf_blocked_v4(ip: Ipv4Addr) -> bool {
+    if ip.is_loopback() {
+        return false;
+    }
+    let octets = ip.octets();
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || octets[0] == 0
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 0x40)
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        || octets[0] >= 240
+}
+
+fn is_ssrf_blocked_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_loopback() {
+        return false;
+    }
+    if ip.is_unspecified() {
+        return true;
+    }
+    // IPv4-mapped (::ffff:a.b.c.d) and deprecated IPv4-compatible addresses
+    // must be evaluated against the embedded IPv4 target so that e.g.
+    // `::ffff:169.254.169.254` cannot bypass the IPv4 rules.
+    if let Some(v4) = ip.to_ipv4() {
+        return is_ssrf_blocked_v4(v4);
+    }
+    let segments = ip.segments();
+    let unique_local = (segments[0] & 0xfe00) == 0xfc00;
+    let link_local = (segments[0] & 0xffc0) == 0xfe80;
+    let site_local = (segments[0] & 0xffc0) == 0xfec0;
+    let multicast = (segments[0] & 0xff00) == 0xff00;
+    unique_local || link_local || site_local || multicast
+}
+
+/// Validate a set of already-resolved IPs for `host`, rejecting the request if
+/// any address is an SSRF target or if resolution produced no addresses.
+pub fn validate_resolved_ips<I>(host: &str, ips: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = IpAddr>,
+{
+    let mut saw_address = false;
+    for ip in ips {
+        saw_address = true;
+        if is_ssrf_blocked_ip(ip) {
+            return Err(format!(
+                "endpoint host '{host}' resolves to blocked SSRF target {ip}; private, link-local, and metadata addresses are not allowed"
+            ));
+        }
+    }
+    if !saw_address {
+        return Err(format!(
+            "endpoint host '{host}' did not resolve to any IP address"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve `base_url`'s host and reject private/link-local/metadata targets
+/// before an outbound HTTP connection is opened.
+///
+/// All resolved addresses must pass [`is_ssrf_blocked_ip`] (fail closed on a
+/// mixed answer). Literal loopback hosts remain valid for local endpoints.
+pub fn resolve_and_validate_endpoint(base_url: &str) -> Result<(), String> {
+    let normalized = validate_endpoint_url(base_url)?;
+    let (is_https, rest) = if let Some(rest) = normalized.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = normalized.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err("endpoint base_url must use https:// or loopback http://".to_string());
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, port_opt) = split_host_port(authority)?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+
+    if let Some(ip) = parse_host_ip_literal(host) {
+        return validate_resolved_ips(host, [ip]);
+    }
+
+    let port = match port_opt {
+        Some(port) => port
+            .parse::<u16>()
+            .map_err(|_| format!("endpoint base_url has invalid port: '{port}'"))?,
+        None if is_https => 443,
+        None => 80,
+    };
+
+    let resolved: Vec<IpAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| format!("failed to resolve endpoint host '{host}': {err}"))?
+        .map(|addr| addr.ip())
+        .collect();
+    validate_resolved_ips(host, resolved)
+}
+
+fn parse_host_ip_literal(host: &str) -> Option<IpAddr> {
+    let inner = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    inner.parse::<IpAddr>().ok()
 }
 
 fn is_loopback_http_host(host: &str) -> bool {
@@ -759,10 +897,12 @@ fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
     use std::path::{Path, PathBuf};
 
     use super::{
-        default_harnesses_dir, validate_endpoint_url, AgentRole, CliHarnessConfig, CliHarnessKind,
+        default_harnesses_dir, is_ssrf_blocked_ip, resolve_and_validate_endpoint,
+        validate_endpoint_url, validate_resolved_ips, AgentRole, CliHarnessConfig, CliHarnessKind,
         EnforcementMode, HarnessSource, OrchestratorConfig,
     };
 
@@ -826,9 +966,11 @@ mod tests {
             "https://api.openai.com/v1"
         );
         assert_eq!(
-            validate_endpoint_url("https://192.168.1.50:8443/v1").unwrap(),
-            "https://192.168.1.50:8443/v1"
+            validate_endpoint_url("https://8.8.8.8:8443/v1").unwrap(),
+            "https://8.8.8.8:8443/v1"
         );
+        // Private IPv4 literals are SSRF targets and rejected even over https.
+        assert!(validate_endpoint_url("https://192.168.1.50:8443/v1").is_err());
 
         // Allowed http:// loopback endpoints
         assert_eq!(
@@ -864,6 +1006,89 @@ mod tests {
         assert!(validate_endpoint_url("http://127.1:8080/v1").is_err());
         assert!(validate_endpoint_url("http://192.168.1.10:8000/v1").is_err());
         assert!(validate_endpoint_url("http://example.com/v1").is_err());
+    }
+
+    #[test]
+    fn ssrf_blocked_ip_ranges_reject_private_link_local_and_metadata_targets() {
+        for raw in [
+            "169.254.169.254", // AWS/GCP/Azure metadata
+            "169.254.0.1",     // link-local
+            "10.0.0.1",        // RFC1918
+            "172.16.0.1",      // RFC1918
+            "172.31.255.255",  // RFC1918
+            "192.168.0.1",     // RFC1918
+            "100.64.0.1",      // carrier-grade NAT
+            "100.100.100.200", // Alibaba metadata
+            "0.0.0.0",
+            "0.1.2.3",
+            "192.0.0.192", // Oracle metadata
+            "198.18.0.1",  // benchmarking
+            "224.0.0.1",   // multicast
+            "255.255.255.255",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_ssrf_blocked_ip(ip), "{raw} must be blocked");
+        }
+
+        for raw in [
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "::",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_ssrf_blocked_ip(ip), "{raw} must be blocked");
+        }
+
+        for raw in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "8.8.8.8",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(!is_ssrf_blocked_ip(ip), "{raw} must remain allowed");
+        }
+    }
+
+    #[test]
+    fn endpoint_validation_rejects_ssrf_literals_before_connect() {
+        for raw in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/v1",
+            "https://172.16.0.1/v1",
+            "https://192.168.1.10/v1",
+            "https://[fd00::1]/v1",
+            "https://[fe80::1]/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+        ] {
+            let err = validate_endpoint_url(raw).expect_err(raw);
+            assert!(
+                err.contains("SSRF") || err.contains("blocked"),
+                "unexpected error for {raw}: {err}"
+            );
+        }
+
+        // Explicit loopback endpoints and public literals remain supported.
+        assert!(validate_endpoint_url("http://127.0.0.1:11434/v1").is_ok());
+        assert!(validate_endpoint_url("https://[::1]:8443/v1").is_ok());
+        assert!(validate_endpoint_url("https://8.8.8.8/v1").is_ok());
+
+        // Resolution helpers fail closed on empty/mixed answers.
+        assert!(validate_resolved_ips("example.com", Vec::<IpAddr>::new()).is_err());
+        assert!(validate_resolved_ips(
+            "mixed.example.com",
+            ["8.8.8.8".parse().unwrap(), "10.0.0.1".parse().unwrap()]
+        )
+        .is_err());
+        assert!(resolve_and_validate_endpoint("https://127.0.0.1:8443/v1").is_ok());
+        assert!(resolve_and_validate_endpoint("https://169.254.169.254/v1").is_err());
     }
 
     #[test]

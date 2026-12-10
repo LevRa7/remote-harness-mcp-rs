@@ -1,15 +1,25 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::{
     build_install_plan, build_uninstall_plan, detect_existing_install, InstallManifest,
     InstallOptions, APP_NAME, APP_VERSION, CLI_SHIM_FILENAME, GITHUB_REPO, MANIFEST_FILENAME,
     OPTIONAL_BINARIES, PRIMARY_BINARY, UNINSTALLER_FILENAME,
 };
+
+/// Hard ceiling for a release asset download (150 MB).
+pub const MAX_DOWNLOAD_BYTES: u64 = 150 * 1024 * 1024;
+/// The checksum manifest is tiny; cap it so a hostile server cannot stream
+/// unbounded data while it is being fetched.
+const MAX_CHECKSUM_BYTES: u64 = 1024 * 1024;
+const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
+const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -679,6 +689,141 @@ struct GithubAsset {
     browser_download_url: String,
 }
 
+/// Parse a GNU `SHA256SUMS` file into filename -> lowercase SHA-256.
+///
+/// Lines may use one or two spaces or ` *filename`, and may contain CRLF,
+/// BOM/comment/blank lines and filenames with spaces. Malformed or non-SHA-256
+/// lines are ignored.
+fn parse_sha256sums(contents: &str) -> BTreeMap<String, String> {
+    let mut checksums = BTreeMap::new();
+    for raw_line in contents.lines() {
+        let line = raw_line
+            .trim_end_matches('\r')
+            .trim_start_matches('\u{feff}')
+            .trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(separator) = line.find(char::is_whitespace) else {
+            continue;
+        };
+        let digest = &line[..separator];
+        if digest.len() != 64
+            || !digest
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let remainder = line[separator..].trim_start();
+        let filename = remainder.strip_prefix('*').unwrap_or(remainder).trim();
+        if filename.is_empty() {
+            continue;
+        }
+        checksums.insert(filename.to_string(), digest.to_ascii_lowercase());
+    }
+    checksums
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_encode(hasher.finalize().as_slice())
+}
+
+/// Fail-closed checksum enforcement: the asset must be listed in `SHA256SUMS`
+/// and its digest must match exactly.
+fn verify_asset_checksum(
+    asset_name: &str,
+    bytes: &[u8],
+    checksums: &BTreeMap<String, String>,
+) -> Result<()> {
+    let expected = checksums
+        .get(asset_name)
+        .map(String::as_str)
+        .ok_or_else(|| {
+            anyhow!(
+                "refusing an unverified install: {CHECKSUM_ASSET_NAME} does not list {asset_name}"
+            )
+        })?;
+    let actual = sha256_hex(bytes);
+    if !actual.eq_ignore_ascii_case(expected) {
+        bail!("checksum mismatch for {asset_name}: published {expected}, downloaded {actual}");
+    }
+    Ok(())
+}
+
+/// Read at most `max_bytes` from `reader`, aborting as soon as the streamed
+/// byte counter exceeds the limit so unbounded data is never buffered.
+fn read_limited<R: Read>(reader: &mut R, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut buffer = vec![0_u8; DOWNLOAD_CHUNK_SIZE];
+    let mut total: u64 = 0;
+    loop {
+        let read = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).context("failed while reading the download stream"),
+        };
+        total = total.saturating_add(read as u64);
+        if total > max_bytes {
+            bail!("download exceeds the {max_bytes}-byte limit; refusing to continue");
+        }
+        body.extend_from_slice(&buffer[..read]);
+    }
+    Ok(body)
+}
+
+fn download_bytes_limited(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let response = client
+        .get(url)
+        .send()
+        .with_context(|| format!("Failed to download {label} from {url}"))?
+        .error_for_status()
+        .with_context(|| format!("Download of {label} returned an error status"))?;
+    if let Some(length) = response.content_length() {
+        if length > max_bytes {
+            bail!(
+                "refusing to download {label}: announced size {length} bytes exceeds the \
+                 {max_bytes}-byte limit"
+            );
+        }
+    }
+    let mut response = response;
+    read_limited(&mut response, max_bytes)
+        .with_context(|| format!("Failed to download {label} from {url}"))
+}
+
+fn download_checksums(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> Result<BTreeMap<String, String>> {
+    let bytes = download_bytes_limited(client, url, MAX_CHECKSUM_BYTES, CHECKSUM_ASSET_NAME)?;
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("{CHECKSUM_ASSET_NAME} was not valid UTF-8"))?;
+    let checksums = parse_sha256sums(&text);
+    if checksums.is_empty() {
+        bail!("refusing an unverified install: {CHECKSUM_ASSET_NAME} contains no usable checksums");
+    }
+    Ok(checksums)
+}
+
 fn download_latest_release_binaries(install_dir: &Path) -> Result<Vec<String>> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let client = reqwest::blocking::Client::builder()
@@ -693,6 +838,20 @@ fn download_latest_release_binaries(install_dir: &Path) -> Result<Vec<String>> {
         .context("GitHub Releases API returned an error status")?
         .json()
         .context("Failed to parse GitHub Release JSON")?;
+
+    // SEC-06: never install a release asset without a published checksum.
+    // Missing SHA256SUMS, a missing asset entry, or a digest mismatch all fail
+    // closed before any bytes are written to the install directory.
+    let checksum_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUM_ASSET_NAME))
+        .with_context(|| {
+            format!(
+                "Refusing to install an unverified release: {CHECKSUM_ASSET_NAME} is not published"
+            )
+        })?;
+    let checksums = download_checksums(&client, &checksum_asset.browser_download_url)?;
 
     // Prefer a Windows zip bundle, else direct rhm-node.exe asset
     let asset = release
@@ -710,12 +869,13 @@ fn download_latest_release_binaries(install_dir: &Path) -> Result<Vec<String>> {
         })
         .context("No Windows binary asset found in the latest GitHub Release")?;
 
-    let bytes = client
-        .get(&asset.browser_download_url)
-        .send()
-        .with_context(|| format!("Failed to download {}", asset.name))?
-        .error_for_status()?
-        .bytes()?;
+    let bytes = download_bytes_limited(
+        &client,
+        &asset.browser_download_url,
+        MAX_DOWNLOAD_BYTES,
+        &asset.name,
+    )?;
+    verify_asset_checksum(&asset.name, &bytes, &checksums)?;
 
     let mut installed = Vec::new();
     if asset.name.to_ascii_lowercase().ends_with(".zip") {
@@ -933,5 +1093,98 @@ mod tests {
         assert!(!dst_dir.join(CLI_SHIM_FILENAME).exists());
         assert!(!dst_dir.join(PRIMARY_BINARY).exists());
         assert!(un_res.removed_files.iter().any(|f| f == CLI_SHIM_FILENAME));
+    }
+
+    #[test]
+    fn sha256_known_vectors_and_gnu_checksum_parsing() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        let zip_digest = sha256_hex(b"zip payload");
+        let node_digest = sha256_hex(b"node payload");
+        let contents = format!(
+            "\u{feff}# generated checksums\r\n{zip_digest}  rhm-windows-x64.zip\r\n{node_digest} *rhm-node.exe\r\nnot-a-digest  junk.bin\r\n"
+        );
+        let sums = parse_sha256sums(&contents);
+        assert_eq!(
+            sums.get("rhm-windows-x64.zip").map(String::as_str),
+            Some(zip_digest.as_str())
+        );
+        assert_eq!(
+            sums.get("rhm-node.exe").map(String::as_str),
+            Some(node_digest.as_str())
+        );
+        assert!(!sums.contains_key("junk.bin"));
+        assert!(parse_sha256sums("").is_empty());
+    }
+
+    #[test]
+    fn sha256sums_verification_fails_closed() {
+        let payload = b"release payload";
+        let digest = sha256_hex(payload);
+
+        // Missing checksum manifest / no matching entry.
+        let empty = BTreeMap::new();
+        let err = verify_asset_checksum("rhm-windows-x64.zip", payload, &empty).unwrap_err();
+        assert!(err.to_string().contains("does not list"));
+
+        // Wrong digest.
+        let mut mismatched = BTreeMap::new();
+        mismatched.insert("rhm-windows-x64.zip".to_string(), "0".repeat(64));
+        let err = verify_asset_checksum("rhm-windows-x64.zip", payload, &mismatched).unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"));
+
+        // A checksum for a different asset must not satisfy the request.
+        let mut other_asset = BTreeMap::new();
+        other_asset.insert("other.zip".to_string(), digest.clone());
+        assert!(verify_asset_checksum("rhm-windows-x64.zip", payload, &other_asset).is_err());
+
+        // Exact (case-insensitive) digest passes.
+        let mut verified = BTreeMap::new();
+        verified.insert(
+            "rhm-windows-x64.zip".to_string(),
+            digest.to_ascii_uppercase(),
+        );
+        verify_asset_checksum("rhm-windows-x64.zip", payload, &verified).unwrap();
+    }
+
+    #[test]
+    fn max_download_limit_is_150_mb_and_streamed_read_aborts() {
+        assert_eq!(MAX_DOWNLOAD_BYTES, 150 * 1024 * 1024);
+
+        let mut within = Cursor::new(vec![b'x'; 4096]);
+        let body = read_limited(&mut within, 4096).unwrap();
+        assert_eq!(body.len(), 4096);
+
+        let mut over = Cursor::new(vec![b'x'; 4097]);
+        let err = read_limited(&mut over, 4096).unwrap_err();
+        assert!(err.to_string().contains("exceeds the 4096-byte limit"));
+
+        // An endless stream must be aborted by the byte counter, not buffered.
+        let mut endless = EndlessReader { served: 0 };
+        let err = read_limited(&mut endless, 4096).unwrap_err();
+        assert!(err.to_string().contains("exceeds the 4096-byte limit"));
+        assert!(endless.served <= 4096 + DOWNLOAD_CHUNK_SIZE as u64);
+    }
+
+    struct EndlessReader {
+        served: u64,
+    }
+
+    impl Read for EndlessReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let len = buf.len().min(1024);
+            for byte in &mut buf[..len] {
+                *byte = b'x';
+            }
+            self.served += len as u64;
+            Ok(len)
+        }
     }
 }
