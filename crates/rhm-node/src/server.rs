@@ -5797,16 +5797,33 @@ mod tests {
         .expect("switch back to advisory");
         assert_eq!(adv_res["enforcement_mode"], "advisory");
 
-        // Also verify switching enforcement_mode via MCP orchestrator_config tool RPC.
+        // SEC-04: privileged orchestrator_config mutations over remote MCP must be blocked.
         let mcp_lease = call_tool_rpc(
             &state,
             "orchestrator_config",
             json!({ "action": "update_settings", "enforcement_mode": "lease" }),
         );
-        assert_eq!(mcp_lease["isError"], false, "{mcp_lease}");
-        let mcp_lease_payload: Value =
-            serde_json::from_str(mcp_lease["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(mcp_lease_payload["enforcement_mode"], "lease");
+        assert_eq!(mcp_lease["isError"], true, "{mcp_lease}");
+        assert!(
+            mcp_lease["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("orchestrator_config_protected"),
+            "expected orchestrator_config_protected error: {mcp_lease}"
+        );
+
+        // Local operator surface can switch back to lease mode and block unleased writes.
+        let local_lease = handle_local_orchestrator_control(
+            &state,
+            &json!({
+                "action": "orchestrator",
+                "op": "update_settings",
+                "enforcement_mode": "lease"
+            }),
+        )
+        .await
+        .expect("switch to lease via local control");
+        assert_eq!(local_lease["enforcement_mode"], "lease");
 
         let blocked_again = call_tool_rpc(
             &state,
@@ -5815,15 +5832,17 @@ mod tests {
         );
         assert_eq!(blocked_again["isError"], true, "{blocked_again}");
 
-        let mcp_adv = call_tool_rpc(
+        let local_adv = handle_local_orchestrator_control(
             &state,
-            "orchestrator_config",
-            json!({ "action": "update_settings", "enforcement_mode": "advisory" }),
-        );
-        assert_eq!(mcp_adv["isError"], false, "{mcp_adv}");
-        let mcp_adv_payload: Value =
-            serde_json::from_str(mcp_adv["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(mcp_adv_payload["enforcement_mode"], "advisory");
+            &json!({
+                "action": "orchestrator",
+                "op": "update_settings",
+                "enforcement_mode": "advisory"
+            }),
+        )
+        .await
+        .expect("switch back to advisory via local control");
+        assert_eq!(local_adv["enforcement_mode"], "advisory");
 
         let unblocked = call_tool_rpc(
             &state,
