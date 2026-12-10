@@ -413,7 +413,7 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         }
         _ => Err(format!("unknown tool: {name}")),
     };
-    inject_orchestrator_hint_if_needed(name, result, orchestrator::is_enabled(), subagent_depth())
+    result
 }
 
 /// Async entry point for `orchestrator_dispatch` so atomic `dispatch + wait_ms`
@@ -438,13 +438,7 @@ available (attempted 'orchestrator_dispatch'). Resume it at the machine (rhm) or
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let result = tool_response(orchestrator::tool_orchestrator_dispatch_async(&policy, args).await);
-    inject_orchestrator_hint_if_needed(
-        "orchestrator_dispatch",
-        result,
-        orchestrator::is_enabled(),
-        subagent_depth(),
-    )
+    tool_response(orchestrator::tool_orchestrator_dispatch_async(&policy, args).await)
 }
 
 /// Async entry point for `orchestrator_jobs` so `wait` / `wait_all` / `wait_any`
@@ -469,13 +463,7 @@ available (attempted 'orchestrator_jobs'). Resume it at the machine (rhm) or in 
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let result = tool_response(orchestrator::tool_orchestrator_jobs_async(&policy, args).await);
-    inject_orchestrator_hint_if_needed(
-        "orchestrator_jobs",
-        result,
-        orchestrator::is_enabled(),
-        subagent_depth(),
-    )
+    tool_response(orchestrator::tool_orchestrator_jobs_async(&policy, args).await)
 }
 
 fn is_git_in_path() -> bool {
@@ -517,8 +505,6 @@ fn tool_response(result: Result<Value, String>) -> Result<Value, String> {
         Err(error) => Ok(json!({ "error": error })),
     }
 }
-
-const ORCHESTRATOR_TOOL_HINT: &str = "Orchestrator Mode is ON: prefer delegating multi-step coding/analysis to subagents (native-model subagents or orchestrator_dispatch) and use direct tools mainly for quick verification/builds.";
 
 macro_rules! with_orchestrator_prefix {
     ($base:literal) => {
@@ -657,34 +643,6 @@ fn orchestrator_tool_description(
         }
         "run_job" => with_orchestrator_prefix!("Start a background command; returns a job id."),
         _ => base,
-    }
-}
-
-fn subagent_depth() -> u32 {
-    std::env::var("RHM_SUBAGENT_DEPTH")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(0)
-}
-
-fn inject_orchestrator_hint_if_needed(
-    name: &str,
-    result: Result<Value, String>,
-    orchestrator_enabled: bool,
-    subagent_depth: u32,
-) -> Result<Value, String> {
-    if !orchestrator_enabled || subagent_depth != 0 || !is_orchestrator_direct_tool(name) {
-        return result;
-    }
-    match result {
-        Ok(Value::Object(mut map)) => {
-            map.insert(
-                "_orchestrator_hint".to_string(),
-                Value::String(ORCHESTRATOR_TOOL_HINT.to_string()),
-            );
-            Ok(Value::Object(map))
-        }
-        other => other,
     }
 }
 
@@ -1121,59 +1079,6 @@ mod tests {
             assert_eq!(orchestrator_tool_description(name, base, false), base);
             assert_eq!(orchestrator_tool_description(name, base, true), base);
         }
-    }
-
-    #[test]
-    fn orchestrator_hint_injection_respects_mode_depth_tool_and_payload() {
-        for name in [
-            "write_file",
-            "edit_file",
-            "batch_edit",
-            "bash_exec",
-            "run_job",
-        ] {
-            let injected =
-                inject_orchestrator_hint_if_needed(name, Ok(json!({ "ok": true })), true, 0)
-                    .unwrap();
-            assert_eq!(injected["ok"], true);
-            assert_eq!(injected["_orchestrator_hint"], ORCHESTRATOR_TOOL_HINT);
-
-            let disabled =
-                inject_orchestrator_hint_if_needed(name, Ok(json!({ "ok": true })), false, 0)
-                    .unwrap();
-            assert!(disabled.get("_orchestrator_hint").is_none());
-
-            let nested =
-                inject_orchestrator_hint_if_needed(name, Ok(json!({ "ok": true })), true, 1)
-                    .unwrap();
-            assert!(nested.get("_orchestrator_hint").is_none());
-        }
-
-        for non_direct in [
-            "read_file",
-            "list_dir",
-            "batch_read",
-            "orchestrator_dispatch",
-        ] {
-            let untouched =
-                inject_orchestrator_hint_if_needed(non_direct, Ok(json!({ "ok": true })), true, 0)
-                    .unwrap();
-            assert!(untouched.get("_orchestrator_hint").is_none());
-        }
-
-        let non_object =
-            inject_orchestrator_hint_if_needed("write_file", Ok(json!(["plain"])), true, 0)
-                .unwrap();
-        assert_eq!(non_object, json!(["plain"]));
-
-        let err = inject_orchestrator_hint_if_needed(
-            "bash_exec",
-            Err("unknown tool: bash_exec".to_string()),
-            true,
-            0,
-        )
-        .unwrap_err();
-        assert_eq!(err, "unknown tool: bash_exec");
     }
 
     struct OrchestratorLeaseTestGuard {
