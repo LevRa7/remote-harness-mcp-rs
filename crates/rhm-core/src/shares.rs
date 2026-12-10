@@ -914,6 +914,24 @@ fn write_redirect(stream: &mut TcpStream, location: &str) -> io::Result<()> {
     stream.flush()
 }
 
+/// Content types a browser could treat as active content when rendered from
+/// the share server's origin. Shared files of these types are forced to
+/// download so untrusted bytes can never execute in (or XSS) the origin that
+/// served them.
+fn share_content_type_is_active(content_type: &str) -> bool {
+    let lower = content_type.to_ascii_lowercase();
+    lower.starts_with("text/html")
+        || lower.starts_with("image/svg+xml")
+        || lower.starts_with("application/xhtml+xml")
+        || lower.starts_with("application/javascript")
+        || lower.starts_with("text/javascript")
+}
+
+/// Serve a shared file over the standalone TCP share server. Every byte is
+/// unauthenticated public content, so responses always carry
+/// `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`,
+/// and active content types additionally get
+/// `Content-Disposition: attachment` (SEC-03).
 fn serve_file(stream: &mut TcpStream, path: &Path, head: bool) -> io::Result<()> {
     let mut file = File::open(path)?;
     let length = file.metadata()?.len();
@@ -930,8 +948,16 @@ fn serve_file(stream: &mut TcpStream, path: &Path, head: bool) -> io::Result<()>
     write!(
         stream,
         "HTTP/1.1 200 OK\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {length}\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: sandbox\r\n\
+         Content-Type: {content_type}\r\n"
+    )?;
+    if share_content_type_is_active(content_type) {
+        write!(stream, "Content-Disposition: attachment\r\n")?;
+    }
+    write!(
+        stream,
+        "Content-Length: {length}\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\r\n"
     )?;
@@ -981,9 +1007,13 @@ fn serve_directory_listing(
     head: bool,
 ) -> io::Result<()> {
     let body = render_directory_listing_html(dir, request_path)?.into_bytes();
+    // The listing is server-rendered with escaped entry names; isolate it
+    // from the origin (`nosniff` + CSP `sandbox`) while keeping it viewable.
     write!(
         stream,
         "HTTP/1.1 200 OK\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: sandbox\r\n\
          Content-Type: text/html; charset=utf-8\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
