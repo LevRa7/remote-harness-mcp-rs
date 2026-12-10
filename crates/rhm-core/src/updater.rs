@@ -31,7 +31,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -838,7 +838,7 @@ fn fetch_release_detailed(config: &UpdaterConfig) -> Result<ReleaseInfo, CheckEr
         .get(&url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Some(token) = &config.token {
+    if let Some(token) = config.token.as_deref().filter(|_| is_github_api_url(&url)) {
         request = request.bearer_auth(token);
     }
     let response = request.send().map_err(|error| {
@@ -1192,18 +1192,24 @@ fn download_checksums(url: &str, token: Option<&str>) -> Result<BTreeMap<String,
     Ok(parse_sha256sums(&text))
 }
 
-/// Returns true only when `url` parses as `https://` and its host is exactly `api.github.com`.
+/// Returns true only when `url` parses as `https://api.github.com` on the
+/// default HTTPS port with no userinfo.
 ///
 /// Substring checks are unsafe: `https://evil.example/api.github.com`,
 /// `https://api.github.com.evil.example` and `https://api.github.com@evil.example`
 /// all contain the string but are not GitHub's API host. Userinfo is rejected
-/// because `url::Url::host_str` correctly returns the host after `@`.
+/// because `url::Url::host_str` correctly returns the host after `@`, and an
+/// explicit port or credentials could redirect or impersonate the request that
+/// carries the bearer token.
 fn is_github_api_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|parsed| {
         parsed.scheme() == "https"
             && parsed
                 .host_str()
                 .is_some_and(|host| host.eq_ignore_ascii_case("api.github.com"))
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.port().is_none()
     })
 }
 
@@ -1320,7 +1326,13 @@ where
         ));
     }
 
-    let mut file = File::create(destination)
+    // `create_new` refuses to follow or reuse a pre-existing path, so a
+    // planted file/symlink at the staging location can never be overwritten or
+    // redirected by an attacker.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
         .map_err(|error| format!("failed to create {}: {error}", destination.display()))?;
     match copy_with_progress(
         &mut response,
@@ -2856,6 +2868,9 @@ mod tests {
             "https://evil.example/?redirect=https://api.github.com",
             "https://api.github.com.evil.example/asset",
             "https://api.github.com@evil.example/asset",
+            "https://user@api.github.com/repos/x",
+            "https://user:pass@api.github.com/repos/x",
+            "https://api.github.com:8443/repos/x",
             "https://evil.example#api.github.com",
             "https://notapi.github.com/asset",
             "not-a-url",

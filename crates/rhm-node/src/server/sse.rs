@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -19,7 +19,8 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
-use super::web::{health_payload, web_app_response};
+use super::auth::peer_addr_from_extensions;
+use super::web::{health_payload, web_app_response_with_peer};
 use super::{lock_sessions, AppState, MCP_SESSION_HEADER};
 
 pub(super) const SESSION_CHANNEL_CAPACITY: usize = 64;
@@ -118,7 +119,19 @@ impl Drop for SessionGuard {
 struct SseStreamGuard(Arc<AtomicUsize>);
 
 impl SseStreamGuard {
-    fn acquire(counter: Arc<AtomicUsize>) -> Option<Self> {
+    /// Acquire a slot in the bounded active-stream pool.
+    ///
+    /// `replacing_existing` is set for a soft reconnect that supersedes an
+    /// active stream for the same session: that stream's slot is already
+    /// counted and its guard releases it when the superseded stream drops, so
+    /// the replacement must be admitted even at the cap. Net-new streams keep
+    /// using the strict compare-exchange path and remain capped at
+    /// [`MAX_ACTIVE_SSE_STREAMS`].
+    fn acquire(counter: Arc<AtomicUsize>, replacing_existing: bool) -> Option<Self> {
+        if replacing_existing {
+            counter.fetch_add(1, Ordering::AcqRel);
+            return Some(Self(counter));
+        }
         let mut active = counter.load(Ordering::Acquire);
         loop {
             if active >= MAX_ACTIVE_SSE_STREAMS {
@@ -441,7 +454,15 @@ fn sse_stream(
 }
 
 fn sse_response(state: &AppState, endpoint_path: &str, preferred: Option<String>) -> Response {
-    let Some(stream_guard) = SseStreamGuard::acquire(Arc::clone(&state.active_sse_streams)) else {
+    // A soft reconnect supersedes the active stream for an existing session.
+    // Its slot is already counted (and is released when the superseded stream
+    // drops), so it must not be rejected by the net-new stream cap.
+    let replacing_existing = preferred
+        .as_deref()
+        .is_some_and(|id| session_is_streaming(&state.sessions, id));
+    let Some(stream_guard) =
+        SseStreamGuard::acquire(Arc::clone(&state.active_sse_streams), replacing_existing)
+    else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "error": "too many active SSE streams" })),
@@ -476,11 +497,18 @@ fn sse_response(state: &AppState, endpoint_path: &str, preferred: Option<String>
 
 pub(super) async fn sse_messages(
     State(state): State<AppState>,
+    extensions: Extensions,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if crate::landing::is_browser(&headers) {
-        return web_app_response(&state, &headers, &params, true);
+        return web_app_response_with_peer(
+            &state,
+            &headers,
+            &params,
+            true,
+            peer_addr_from_extensions(&extensions),
+        );
     }
     sse_response(&state, "/messages", session_id_from(&headers, &params))
 }
@@ -494,11 +522,18 @@ pub(super) fn accepts_event_stream(headers: &HeaderMap) -> bool {
 
 pub(super) async fn sse_mcp(
     State(state): State<AppState>,
+    extensions: Extensions,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     if crate::landing::is_browser(&headers) {
-        return web_app_response(&state, &headers, &params, true);
+        return web_app_response_with_peer(
+            &state,
+            &headers,
+            &params,
+            true,
+            peer_addr_from_extensions(&extensions),
+        );
     }
     let requested_session = session_id_from(&headers, &params);
     if let Some(last_event_id) = last_event_id_from(&headers) {
@@ -1069,4 +1104,25 @@ pub(super) fn replay_sse_response(
         requested_session,
         keep_alive_interval,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhm_core::policy::NodePolicy;
+
+    #[tokio::test]
+    async fn soft_reconnect_succeeds_at_stream_cap_while_net_new_is_rejected() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let (id, _tx, _rx, _guard) = attach_sse(&state, None).expect("open session");
+        state
+            .active_sse_streams
+            .store(MAX_ACTIVE_SSE_STREAMS, Ordering::Release);
+
+        let reconnect = sse_response(&state, "/mcp", Some(id));
+        assert_eq!(reconnect.status(), StatusCode::OK);
+
+        let net_new = sse_response(&state, "/mcp", None);
+        assert_eq!(net_new.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
 }

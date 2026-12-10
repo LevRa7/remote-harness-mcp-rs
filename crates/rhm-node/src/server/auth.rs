@@ -116,8 +116,11 @@ pub(super) fn request_is_authorized(
     if no_auth {
         return true;
     }
+    // SEC: authentication is enabled but no token is configured. There is
+    // nothing to verify against, so fail closed instead of silently allowing
+    // the request through.
     let Some(expected) = token.filter(|token| !token.is_empty()) else {
-        return true;
+        return false;
     };
 
     let header_token = headers
@@ -138,6 +141,23 @@ pub(super) fn request_is_authorized(
     }
 
     false
+}
+
+/// Whether a request actually presents a bearer token or, when allowed, a
+/// `?token=` query credential. Public endpoints still inspect these optional
+/// credentials, so they must feed the same auth rate limiter as protected
+/// routes.
+pub(super) fn request_presents_token(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    strict_header_auth: bool,
+) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer_credential)
+        .is_some()
+        || (!strict_header_auth && query_param(query, "token").is_some())
 }
 
 fn is_web_api_route(path: &str) -> bool {
@@ -294,6 +314,43 @@ pub(super) fn rate_limited_response(retry_after_secs: u64, two_factor_required: 
     response
 }
 
+/// Check the shared auth rate limiter before verifying an optional token on a
+/// public endpoint. Returns the bucket key so the caller can record the
+/// verification outcome, or a ready-made 429 response when locked out.
+#[allow(clippy::result_large_err)]
+pub(super) fn begin_token_auth_attempt(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> Result<String, Response> {
+    let key = client_rate_limit_key(state, headers, peer_addr);
+    match state.auth_rate_limiter.check(&key) {
+        Ok(()) => Ok(key),
+        Err(retry_after) => Err(rate_limited_response(
+            retry_after,
+            state.password_store.is_enabled(),
+        )),
+    }
+}
+
+/// Record an optional-token verification result against `key`. Returns a 429
+/// response when the failure exhausts the rate limiter.
+pub(super) fn record_token_auth_result(
+    state: &AppState,
+    key: &str,
+    success: bool,
+) -> Option<Response> {
+    if success {
+        state.auth_rate_limiter.record_success(key);
+        return None;
+    }
+    state
+        .auth_rate_limiter
+        .record_failure(key)
+        .err()
+        .map(|retry_after| rate_limited_response(retry_after, state.password_store.is_enabled()))
+}
+
 pub(super) fn two_factor_required_response(message: Option<&str>) -> Response {
     let error = message.unwrap_or("2FA password required");
     let body = json!({
@@ -398,7 +455,8 @@ pub(super) async fn verify_token_and_optional_2fa(
         }
         matched
     } else {
-        true
+        // Authentication is enabled but no token is configured: fail closed.
+        false
     };
 
     if !token_ok {
@@ -738,4 +796,49 @@ pub(super) async fn origin_gate_middleware(
         headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_is_authorized_fails_closed_without_a_configured_token() {
+        let headers = HeaderMap::new();
+        assert!(!request_is_authorized(None, false, &headers, None, false));
+        assert!(!request_is_authorized(
+            Some(""),
+            false,
+            &headers,
+            None,
+            false
+        ));
+        // Explicit no-auth mode remains open.
+        assert!(request_is_authorized(None, true, &headers, None, false));
+    }
+
+    #[test]
+    fn request_presents_token_detects_bearer_and_allowed_query_credentials() {
+        let headers = HeaderMap::new();
+        assert!(!request_presents_token(&headers, None, false));
+
+        let mut bearer = HeaderMap::new();
+        bearer.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer node-token"),
+        );
+        assert!(request_presents_token(&bearer, None, false));
+
+        assert!(request_presents_token(
+            &HeaderMap::new(),
+            Some("token=node-token"),
+            false
+        ));
+        // Strict header-only mode ignores the query credential entirely.
+        assert!(!request_presents_token(
+            &HeaderMap::new(),
+            Some("token=node-token"),
+            true
+        ));
+    }
 }

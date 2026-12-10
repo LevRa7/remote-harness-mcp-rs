@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 
 use axum::extract::{Path as AxumPath, Query, State};
@@ -15,10 +16,11 @@ use rhm_core::policy::NodePolicy;
 use serde_json::{json, Value};
 
 use super::auth::{
-    authenticate_web_request, bearer_credential, clear_session_cookie_header,
-    client_rate_limit_key, constant_time_eq, extract_cookie, https_session_active,
-    is_direct_loopback_request, peer_addr_from_extensions, rate_limited_response,
-    request_is_authorized, set_session_cookie_header, two_factor_required_response,
+    authenticate_web_request, bearer_credential, begin_token_auth_attempt,
+    clear_session_cookie_header, client_rate_limit_key, constant_time_eq, extract_cookie,
+    https_session_active, is_direct_loopback_request, peer_addr_from_extensions,
+    rate_limited_response, record_token_auth_result, request_is_authorized, request_presents_token,
+    set_session_cookie_header, two_factor_required_response,
 };
 use super::local_control::dispatch_control_action;
 use super::{
@@ -52,11 +54,22 @@ fn apply_web_ui_security_headers(response: &mut Response) {
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
+#[cfg(test)]
 pub(super) fn web_app_response(
     state: &AppState,
     headers: &HeaderMap,
     params: &HashMap<String, String>,
     auto_open_connect: bool,
+) -> Response {
+    web_app_response_with_peer(state, headers, params, auto_open_connect, None)
+}
+
+pub(super) fn web_app_response_with_peer(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+    auto_open_connect: bool,
+    peer_addr: Option<SocketAddr>,
 ) -> Response {
     let public_base = public_base_from_headers(headers, state.bound_port.load(Ordering::Relaxed));
     let lang = lock_lang(&state.landing_lang).clone();
@@ -66,37 +79,61 @@ pub(super) fn web_app_response(
     let has_valid_cookie = extract_cookie(headers, WEB_SESSION_COOKIE_NAME)
         .is_some_and(|sid| state.web_sessions.validate(&sid));
 
+    // Public GET / still inspects an optional token to decide whether to mint a
+    // web session. Feed those token probes through the same limiter as the
+    // protected routes so they cannot be brute-forced for free.
+    let token_presented = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer_credential)
+        .is_some()
+        || (!state.strict_header_auth && params.contains_key("token"));
+    let rate_limit_key = if token_presented && !state.no_auth {
+        match begin_token_auth_attempt(state, headers, peer_addr) {
+            Ok(key) => Some(key),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
+
+    let token_ok = if state.no_auth {
+        true
+    } else if let Some(expected) = state.token.as_deref().filter(|t| !t.is_empty()) {
+        let header_ok = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(bearer_credential)
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
+        // Strict header-only mode must not mint a web session from the
+        // `?token=` query parameter.
+        let query_ok = !state.strict_header_auth
+            && params
+                .get("token")
+                .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
+        header_ok || query_ok
+    } else {
+        // Fail closed when auth is enabled but no non-empty token is
+        // configured, matching the middleware's behavior in auth.rs.
+        false
+    };
+
     let (authenticated, token_verified, minted_session) = if has_valid_cookie {
         (true, true, None)
+    } else if token_ok && !two_factor_enabled {
+        let sid = state.web_sessions.create();
+        (true, true, Some(sid))
+    } else if token_ok && two_factor_enabled {
+        (false, true, None)
     } else {
-        let token_ok = if state.no_auth {
-            true
-        } else if let Some(expected) = state.token.as_deref().filter(|t| !t.is_empty()) {
-            let header_ok = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(bearer_credential)
-                .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
-            // Strict header-only mode must not mint a web session from the
-            // `?token=` query parameter.
-            let query_ok = !state.strict_header_auth
-                && params.get("token").is_some_and(|provided| {
-                    constant_time_eq(provided.as_bytes(), expected.as_bytes())
-                });
-            header_ok || query_ok
-        } else {
-            true
-        };
-
-        if token_ok && !two_factor_enabled {
-            let sid = state.web_sessions.create();
-            (true, true, Some(sid))
-        } else if token_ok && two_factor_enabled {
-            (false, true, None)
-        } else {
-            (false, false, None)
-        }
+        (false, false, None)
     };
+
+    if let Some(key) = rate_limit_key.as_deref() {
+        if let Some(response) = record_token_auth_result(state, key, token_ok) {
+            return response;
+        }
+    }
 
     let ctx = crate::landing::WebAppPageContext {
         server_name: &server_name,
@@ -138,19 +175,22 @@ pub(super) async fn root_handler(
     extensions: Extensions,
 ) -> Response {
     if crate::landing::is_browser(&headers) {
-        return web_app_response(&state, &headers, &params, false);
+        return web_app_response_with_peer(
+            &state,
+            &headers,
+            &params,
+            false,
+            peer_addr_from_extensions(&extensions),
+        );
     }
     // P1: non-browser `GET /` is a status probe, not an authenticated API. It
     // must expose exactly the same redacted payload as `/health` so the
     // workspace path, tunnel URL and server identity never leak to
     // unauthenticated external callers.
-    Json(health_payload_for_request(
-        &state,
-        &headers,
-        uri.query(),
-        &extensions,
-    ))
-    .into_response()
+    match health_payload_for_request(&state, &headers, uri.query(), &extensions) {
+        Ok(payload) => Json(payload).into_response(),
+        Err(response) => response,
+    }
 }
 
 pub(super) async fn health(
@@ -159,32 +199,65 @@ pub(super) async fn health(
     uri: Uri,
     extensions: Extensions,
 ) -> Response {
-    Json(health_payload_for_request(
-        &state,
-        &headers,
-        uri.query(),
-        &extensions,
-    ))
-    .into_response()
+    match health_payload_for_request(&state, &headers, uri.query(), &extensions) {
+        Ok(payload) => Json(payload).into_response(),
+        Err(response) => response,
+    }
 }
 
 /// Return the full health payload only to direct loopback callers (local
 /// CLI/TUI) or requests carrying valid node credentials; everyone else gets
 /// the minimal liveness payload. `/` and `/health` share this decision.
+///
+/// A presented bearer/query token is always rate-limited, even on this public
+/// probe, and a lockout short-circuits with the limiter's 429 response.
+#[allow(clippy::result_large_err)]
 fn health_payload_for_request(
     state: &AppState,
     headers: &HeaderMap,
     query: Option<&str>,
     extensions: &Extensions,
-) -> Value {
+) -> Result<Value, Response> {
     let direct_loopback = headers.get(header::ORIGIN).is_none()
         && peer_addr_from_extensions(extensions).is_some_and(|addr| addr.ip().is_loopback())
         && is_direct_loopback_request(headers);
-    if direct_loopback || health_request_is_authenticated(state, headers, query) {
+
+    let rate_limit_key =
+        if request_presents_token(headers, query, state.strict_header_auth) && !state.no_auth {
+            Some(begin_token_auth_attempt(
+                state,
+                headers,
+                peer_addr_from_extensions(extensions),
+            )?)
+        } else {
+            None
+        };
+
+    // `/health` accepts either a valid web session cookie or the node bearer
+    // token (2FA stays a web-login concern). Token validity is tracked
+    // separately from the cookie so a presented token is always scored
+    // correctly by the limiter.
+    let token_authenticated = request_is_authorized(
+        state.token.as_deref(),
+        state.no_auth,
+        headers,
+        query,
+        state.strict_header_auth,
+    );
+    let authenticated = token_authenticated
+        || extract_cookie(headers, WEB_SESSION_COOKIE_NAME)
+            .is_some_and(|sid| state.web_sessions.validate(&sid));
+    if let Some(key) = rate_limit_key.as_deref() {
+        if let Some(response) = record_token_auth_result(state, key, token_authenticated) {
+            return Err(response);
+        }
+    }
+
+    Ok(if direct_loopback || authenticated {
         health_payload(state)
     } else {
         health_public_payload()
-    }
+    })
 }
 
 /// Minimal liveness payload for unauthenticated non-loopback callers.
@@ -194,27 +267,6 @@ fn health_public_payload() -> Value {
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
     })
-}
-
-/// `/health` accepts either a valid web session cookie or the node bearer
-/// token (2FA stays a web-login concern; health checks never need it).
-fn health_request_is_authenticated(
-    state: &AppState,
-    headers: &HeaderMap,
-    query: Option<&str>,
-) -> bool {
-    if extract_cookie(headers, WEB_SESSION_COOKIE_NAME)
-        .is_some_and(|sid| state.web_sessions.validate(&sid))
-    {
-        return true;
-    }
-    request_is_authorized(
-        state.token.as_deref(),
-        state.no_auth,
-        headers,
-        query,
-        state.strict_header_auth,
-    )
 }
 
 pub(super) fn health_payload(state: &AppState) -> Value {
@@ -980,5 +1032,70 @@ pub(super) async fn serve_public_share(slug: &str, raw_request_path: &str) -> Re
             apply_share_isolation_headers(&mut response, None);
             response
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhm_core::policy::NodePolicy;
+
+    fn state_with_token(token: &str) -> AppState {
+        AppState::new(NodePolicy::default(), Some(token.to_string()), false)
+    }
+
+    fn invalid_bearer_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong-token"),
+        );
+        headers
+    }
+
+    #[test]
+    fn web_app_response_rate_limits_invalid_bearer_tokens() {
+        let state = state_with_token("right-token");
+        let headers = invalid_bearer_headers();
+
+        for _ in 0..4 {
+            let response = web_app_response(&state, &headers, &HashMap::new(), false);
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let response = web_app_response(&state, &headers, &HashMap::new(), false);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[test]
+    fn web_app_response_rate_limits_invalid_query_tokens() {
+        let state = state_with_token("right-token");
+        let mut params = HashMap::new();
+        params.insert("token".to_string(), "wrong-token".to_string());
+
+        for _ in 0..4 {
+            let response = web_app_response(&state, &HeaderMap::new(), &params, false);
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let response = web_app_response(&state, &HeaderMap::new(), &params, false);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[test]
+    fn health_rate_limits_invalid_bearer_tokens() {
+        let state = state_with_token("right-token");
+        let headers = invalid_bearer_headers();
+        let extensions = Extensions::new();
+
+        for _ in 0..4 {
+            let payload = health_payload_for_request(&state, &headers, None, &extensions)
+                .expect("request is not rate limited yet");
+            assert!(payload.get("workspace").is_none());
+        }
+        let response = health_payload_for_request(&state, &headers, None, &extensions)
+            .expect_err("fifth failure must be rate limited");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
     }
 }

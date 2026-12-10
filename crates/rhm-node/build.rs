@@ -134,7 +134,7 @@ fn main() {
         // Copy tsfunnel.dll next to target/<profile>/rhm-node.exe so it is portable.
         // A running rhm-node.exe can hold the previous DLL open; never swallow that
         // failure silently, otherwise the build succeeds with a stale/missing DLL.
-        if let Some(profile_dir) = out_dir.ancestors().nth(3) {
+        if let Some(profile_dir) = out_dir.ancestors().nth(4) {
             let destination = profile_dir.join("tsfunnel.dll");
             if let Err(error) = fs::copy(&dll_path, &destination) {
                 println!(

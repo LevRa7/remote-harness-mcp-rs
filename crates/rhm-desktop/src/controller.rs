@@ -84,16 +84,17 @@ pub struct NodeController {
 impl NodeController {
     pub fn new(mut config: DesktopConfig, config_path: PathBuf) -> anyhow::Result<Arc<Self>> {
         config.language = normalize_language(&config.language);
-        if !config.no_auth {
+        let effective_no_auth = config.no_auth && config.tunnel_mode == TunnelMode::Cloudflare;
+        if !effective_no_auth {
             let _ = config.ensure_token();
         }
         let rt = Runtime::new()?;
-        let initial_token = if config.no_auth {
+        let initial_token = if effective_no_auth {
             None
         } else {
             config.token.clone()
         };
-        let auth_mode = if config.no_auth {
+        let auth_mode = if effective_no_auth {
             "no-auth".to_string()
         } else {
             "bearer".to_string()
@@ -268,7 +269,8 @@ impl NodeController {
         let cfg = {
             let mut cfg = lock(&self.config);
             cfg.onboarding_completed = true;
-            if !cfg.no_auth {
+            let effective_no_auth = cfg.no_auth && cfg.tunnel_mode == TunnelMode::Cloudflare;
+            if !effective_no_auth {
                 let _ = cfg.ensure_token();
             }
             self.persist_config(&cfg);
@@ -503,10 +505,8 @@ impl NodeController {
                     view.public_url = Some(url.clone());
                     view.cloudflare_edge = Some(edge.clone());
                     view.tunnel_verified = true;
-                    if !matches!(
-                        view.status,
-                        NodeStatus::Paused | NodeStatus::Stopped | NodeStatus::Error
-                    ) {
+                    view.last_error = None;
+                    if !matches!(view.status, NodeStatus::Paused | NodeStatus::Stopped) {
                         view.status = NodeStatus::Online;
                     }
                 }
@@ -534,10 +534,8 @@ impl NodeController {
                     } else if state == "Verified" {
                         view.tunnel_verified = true;
                         view.tailscale_auth_url = None;
-                        if !matches!(
-                            view.status,
-                            NodeStatus::Paused | NodeStatus::Stopped | NodeStatus::Error
-                        ) {
+                        view.last_error = None;
+                        if !matches!(view.status, NodeStatus::Paused | NodeStatus::Stopped) {
                             view.status = NodeStatus::Online;
                         }
                     }
@@ -561,14 +559,16 @@ impl NodeController {
                     let mut view = lock(&self.runtime);
                     view.public_url = Some(url.clone());
                     view.tailscale_auth_url = None;
+                    view.last_error = None;
                     if !view.tunnel_verified {
                         view.tailscale_state = Some("Verifying".to_string());
-                        if !matches!(
-                            view.status,
-                            NodeStatus::Paused | NodeStatus::Stopped | NodeStatus::Error
-                        ) {
-                            view.status = NodeStatus::Starting;
-                        }
+                    }
+                    if !matches!(view.status, NodeStatus::Paused | NodeStatus::Stopped) {
+                        view.status = if view.tunnel_verified {
+                            NodeStatus::Online
+                        } else {
+                            NodeStatus::Starting
+                        };
                     }
                 }
                 self.push_log("INFO", format!("Tailscale Funnel ready: {url}"));
@@ -896,17 +896,19 @@ impl NodeController {
                 CommandOutcome::Handled
             }
             UiCommand::SetNoAuth { no_auth } => {
-                {
+                let effective_no_auth = {
                     let mut cfg = lock(&self.config);
                     cfg.no_auth = no_auth;
-                    if !no_auth {
+                    let effective_no_auth = no_auth && cfg.tunnel_mode == TunnelMode::Cloudflare;
+                    if !effective_no_auth {
                         let _ = cfg.ensure_token();
                     }
                     self.persist_config(&cfg);
-                }
+                    effective_no_auth
+                };
                 self.push_log(
                     "INFO",
-                    if no_auth {
+                    if effective_no_auth {
                         "Cloudflare no-auth enabled"
                     } else {
                         "Bearer token auth enabled"
@@ -2250,6 +2252,69 @@ mod tests {
         assert!(!snap.credentials_ready);
         assert!(snap.tailscale_auth_url.is_none());
         assert_eq!(snap.last_error.as_deref(), Some("funnel timeout"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailscale_error_recovers_after_ready_and_verified() {
+        let (ctrl, dir) = test_controller("ts-error-recovery");
+        assert_eq!(
+            ctrl.handle_command(UiCommand::SetTunnelMode {
+                mode: TunnelMode::TailscaleFunnel,
+            }),
+            CommandOutcome::Handled
+        );
+
+        ctrl.on_node_event(NodeEvent::TailscaleError {
+            message: "funnel timeout".to_string(),
+        });
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.status, NodeStatus::Error);
+        assert_eq!(snap.last_error.as_deref(), Some("funnel timeout"));
+
+        ctrl.on_node_event(NodeEvent::TailscaleReady {
+            url: "https://test-node.tail123.ts.net".to_string(),
+            mcp_url: "https://test-node.tail123.ts.net/mcp".to_string(),
+        });
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.status, NodeStatus::Starting);
+        assert!(snap.last_error.is_none());
+
+        ctrl.on_node_event(NodeEvent::TailscaleState {
+            state: "Verified".to_string(),
+        });
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.status, NodeStatus::Online);
+        assert!(snap.tunnel_verified);
+        assert!(snap.last_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_auth_with_tailscale_funnel_still_ensures_token() {
+        let dir =
+            std::env::temp_dir().join(format!("rhm-desktop-ctrl-{}-noauth-ts", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let cfg = DesktopConfig {
+            server_name: "test-node".to_string(),
+            port: 0,
+            tunnel_mode: TunnelMode::TailscaleFunnel,
+            no_auth: true,
+            workspace: dir.to_string_lossy().into_owned(),
+            auto_start: false,
+            token: None,
+            ..DesktopConfig::default()
+        };
+
+        let ctrl = NodeController::new(cfg, path).expect("create controller");
+        let token = lock(&ctrl.config).token.clone();
+        assert!(
+            token.as_deref().is_some_and(|t| !t.trim().is_empty()),
+            "TailscaleFunnel with no_auth=true must still ensure a bearer token"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

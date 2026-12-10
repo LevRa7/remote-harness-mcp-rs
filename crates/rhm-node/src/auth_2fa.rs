@@ -390,23 +390,11 @@ impl PasswordStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         if let Some(ref path) = guard.file_path {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent).map_err(|err| {
-                    format!("failed to create directory for password file: {err}")
-                })?;
-            }
-            std::fs::write(path, format!("{encoded}\n"))
-                .map_err(|err| format!("failed to write password hash file: {err}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = std::fs::Permissions::from_mode(0o600);
-                std::fs::set_permissions(path, perms).map_err(|err| {
-                    format!("failed to set 0600 permissions on password file: {err}")
-                })?;
-            }
+            persist_password_hash(path, &encoded)?;
         }
 
+        // The in-memory store only changes after the new hash is durably on
+        // disk, so a failed write leaves the previous credential active.
         guard.hash = Some(encoded);
         drop(guard);
         self.verify_cache.clear();
@@ -455,6 +443,77 @@ impl PasswordStore {
     fn verify_cache_hits(&self) -> usize {
         self.verify_cache.hits()
     }
+}
+
+/// Persist the encoded hash with an atomic temp-file write.
+///
+/// The temp file lives in the destination directory, is created exclusively
+/// with owner-only permissions (at creation time on Unix), fully written and
+/// synced, then renamed over the destination. Any failure removes the temp
+/// file, so a partially written hash can never become visible and callers can
+/// keep the previous in-memory hash.
+fn persist_password_hash(path: &Path, encoded: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create directory for password file: {err}"))?;
+
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mcp_password_hash".to_string());
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+
+    let result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp_path)?;
+        file.write_all(format!("{encoded}\n").as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        replace_file_atomically(&temp_path, path)
+    })();
+
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!("failed to write password hash file: {err}"));
+    }
+    Ok(())
+}
+
+/// Rename the fully written temp file over `path`, handling Windows targets
+/// that already exist.
+#[cfg(windows)]
+fn replace_file_atomically(temp_path: &Path, path: &Path) -> std::io::Result<()> {
+    match std::fs::rename(temp_path, path) {
+        Ok(()) => Ok(()),
+        // `std::fs::rename` normally passes `MOVEFILE_REPLACE_EXISTING`, but
+        // some filesystems/AV filters still reject replacing an existing
+        // destination. Drop it and retry once; the temp file is intact.
+        Err(first_err) if path.exists() => match std::fs::remove_file(path) {
+            Ok(()) => std::fs::rename(temp_path, path),
+            Err(_) => Err(first_err),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomically(temp_path: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::rename(temp_path, path)
 }
 
 fn password_hash_path_for(token_file: &Path) -> Option<PathBuf> {
@@ -958,5 +1017,30 @@ mod tests {
         assert_eq!(store.len(), 0);
         assert!(!store.validate(&s3));
         assert!(!store.validate(&s4));
+    }
+
+    #[test]
+    fn failed_atomic_password_write_keeps_memory_unchanged_and_cleans_temp_file() {
+        let dir = std::env::temp_dir().join(format!("rhm-auth-2fa-fail-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // Renaming a file over a directory always fails, forcing the error path.
+        let target_dir = dir.join("not-a-file");
+        std::fs::create_dir_all(&target_dir).expect("create target directory");
+
+        let store = PasswordStore::load_with_env(Some(target_dir), None);
+        assert!(store.set_password("my-secret-pass").is_err());
+        assert!(
+            !store.is_enabled(),
+            "in-memory hash must not change when persistence fails"
+        );
+
+        let leftover_temps = std::fs::read_dir(&dir)
+            .expect("read temp dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0, "failed write must remove its temp file");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -986,12 +986,14 @@ fn render_directory_listing_html(dir: &Path, request_path: &str) -> io::Result<S
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
-        // SEC-05: hide sensitive credential/node-state entries; fetching them
-        // would 404 through `resolve_share_path` anyway.
-        if crate::policy::is_sensitive_read_path(&entry.path()) {
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        // SEC-05: hide sensitive credential/node-state entries and protected
+        // source files (`.env`, `*.db`, `*.token`, ...); fetching them would
+        // 404 through `resolve_share_path` anyway.
+        let path = entry.path();
+        if crate::policy::is_sensitive_read_path(&path) || is_protected_source(&path, is_dir) {
             continue;
         }
-        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
         entries.push((name, is_dir));
     }
     entries.sort_by_cached_key(|entry| entry.0.to_lowercase());
@@ -1080,7 +1082,7 @@ fn resolve_share_index(dir: &Path) -> Option<PathBuf> {
     if !index.is_file() || !path_is_within(&canonical_dir, &index) {
         return None;
     }
-    if crate::policy::is_sensitive_read_path(&index) {
+    if crate::policy::is_sensitive_read_path(&index) || is_protected_source(&index, false) {
         return None;
     }
     Some(index)
@@ -1112,8 +1114,10 @@ pub fn resolve_share_path(root: &Path, request_path: &str) -> Option<PathBuf> {
     }
     // SEC-05: a published share must never serve sensitive credential or
     // node-state files, even when they live inside the shared root. This is
-    // the same guard as `NodePolicy::check_read`.
-    if crate::policy::is_sensitive_read_path(&canonical) {
+    // the same guard as `NodePolicy::check_read`, plus the protected-source
+    // guard used when publishing, so `.env`/`*.db`/`*.token` files inside a
+    // `serve_dir` root can never be served either.
+    if crate::policy::is_sensitive_read_path(&canonical) || is_protected_source(&canonical, false) {
         return None;
     }
     Some(canonical)
@@ -3525,6 +3529,29 @@ mod tests {
         assert!(html.contains("ok.txt"), "{html}");
         assert!(!html.contains("orchestrator.json"), "{html}");
         assert!(!html.contains("tsnet-state"), "{html}");
+    }
+
+    #[test]
+    fn share_requests_block_protected_source_files_inside_a_serve_dir() {
+        let dir = TestDir::new("protected-serve");
+        let root = dir.path.join("site");
+        fs::create_dir_all(&root).expect("create share root");
+        fs::write(root.join("index.html"), b"<html>ok</html>").expect("write index");
+
+        for name in [".env", "secrets.db", "web.token"] {
+            fs::write(root.join(name), b"secret").expect("write protected source");
+            assert!(
+                resolve_share_path(&root, &format!("/{name}")).is_none(),
+                "{name} was served from a serve_dir root"
+            );
+        }
+        assert!(resolve_share_path(&root, "/index.html").is_some());
+
+        let html = render_directory_listing_html(&root, "/").expect("render listing");
+        assert!(html.contains("index.html"), "{html}");
+        for name in [".env", "secrets.db", "web.token"] {
+            assert!(!html.contains(name), "{name} was listed: {html}");
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"time"
 )
@@ -134,19 +135,27 @@ func NewReverseProxyForURL(target *url.URL) *httputil.ReverseProxy {
 //     Authorization: Bearer header, or via ?token= unless strictHeaderAuth is true.
 func NewAuthMiddleware(next http.Handler, expectedToken string, strictHeaderAuth bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/local/") {
+		// Normalize the path before the /local/ blocklist check: path.Clean
+		// collapses duplicate slashes and dot segments so "//local/control" or
+		// "/./local/control" cannot bypass the proxy-layer block.
+		cleanPath := path.Clean(r.URL.Path)
+		if cleanPath == "/local" || strings.HasPrefix(cleanPath, "/local/") {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
-		publicOrWeb := r.URL.Path == "/health" ||
-			r.URL.Path == "/" ||
-			strings.HasPrefix(r.URL.Path, "/share/") ||
-			strings.HasPrefix(r.URL.Path, "/api/web/") ||
-			((r.URL.Path == "/mcp" || r.URL.Path == "/sse") && IsBrowserNav(r))
+		// Match public/web routes against the normalized path too, so a
+		// traversal such as "/api/web/../mcp" cannot skip token verification.
+		publicOrWeb := cleanPath == "/health" ||
+			cleanPath == "/" ||
+			strings.HasPrefix(cleanPath, "/share/") ||
+			strings.HasPrefix(cleanPath, "/api/web/") ||
+			((cleanPath == "/mcp" || cleanPath == "/sse") && IsBrowserNav(r))
 		if expectedToken != "" && !publicOrWeb {
+			const bearerPrefix = "Bearer "
 			authHeader := r.Header.Get("Authorization")
-			headerToken := strings.TrimPrefix(authHeader, "Bearer ")
-			headerMatch := strings.HasPrefix(authHeader, "Bearer ") && TokenMatches(headerToken, expectedToken)
+			headerMatch := len(authHeader) >= len(bearerPrefix) &&
+				strings.EqualFold(authHeader[:len(bearerPrefix)], bearerPrefix) &&
+				TokenMatches(authHeader[len(bearerPrefix):], expectedToken)
 			if strictHeaderAuth {
 				// SEC-08 strict mode: credentials must travel in the
 				// Authorization header; ?token= query auth is rejected

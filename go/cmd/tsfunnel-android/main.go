@@ -109,8 +109,8 @@ type eventMsg struct {
 }
 
 var (
-	emitMu  sync.Mutex
-	urlRe   = regexp.MustCompile(`https://login\.tailscale\.com/\S+`)
+	emitMu sync.Mutex
+	urlRe  = regexp.MustCompile(`https://login\.tailscale\.com/\S+`)
 )
 
 func emit(kind, value string) {
@@ -415,7 +415,7 @@ func main() {
 	dnsMu.Unlock()
 	if dns == "" {
 		if lc, lcErr := s.LocalClient(); lcErr == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(runCtx, 5*time.Second)
 			if st, stErr := lc.StatusWithoutPeers(ctx); stErr == nil && st.Self != nil {
 				dns = strings.TrimSuffix(st.Self.DNSName, ".")
 			}

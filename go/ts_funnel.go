@@ -35,6 +35,7 @@ const (
 	funnelWatchdogInterval           = 30 * time.Second
 	funnelWatchdogQueryTimeout       = 5 * time.Second
 	funnelWatchdogUnhealthyThreshold = 2
+	funnelShutdownTimeout            = 5 * time.Second
 )
 
 var (
@@ -45,6 +46,7 @@ var (
 	activeCancel   context.CancelFunc
 	activeServer   *tsnet.Server
 	activeListener net.Listener
+	activeDone     chan struct{}
 	funnelHealthy  atomic.Bool
 	stopEpoch      atomic.Uint64
 )
@@ -204,9 +206,11 @@ func StopTailscaleFunnel() {
 	cancel := activeCancel
 	srv := activeServer
 	ln := activeListener
+	done := activeDone
 	activeCancel = nil
 	activeServer = nil
 	activeListener = nil
+	activeDone = nil
 	activeMu.Unlock()
 
 	if cancel != nil {
@@ -217,6 +221,16 @@ func StopTailscaleFunnel() {
 	}
 	if srv != nil {
 		_ = srv.Close()
+	}
+	// Wait for the previous StartTailscaleFunnelEx invocation to finish its
+	// deferred teardown (s.Close, watchdog/closer wait) so a rapid restart
+	// cannot race with tsnet cleanup on the same .tsnet-state directory.
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(funnelShutdownTimeout):
+			fmt.Fprintf(os.Stderr, "[tsnet] timed out waiting for previous funnel shutdown (%s)\n", funnelShutdownTimeout)
+		}
 	}
 }
 
@@ -270,6 +284,13 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	goAuthKey := C.GoString(authKey)
 	goExpectedToken := C.GoString(expectedToken)
 	port := int(targetPort)
+
+	// done is published as activeDone once this invocation registers below and is
+	// closed by the defer at the end of this function's teardown. Because it is
+	// deferred first, it closes last: after s.Close() and the watchdog/closer
+	// Wait calls have completed, letting StopTailscaleFunnel serialize restarts.
+	done := make(chan struct{})
+	defer close(done)
 
 	// SEC-08: rhm-node bridges --strict-header-auth into this process's
 	// environment as RHM_STRICT_HEADER_AUTH before spawning the Funnel helper;
@@ -346,6 +367,7 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	activeCancel = runCancel
 	activeServer = s
 	activeListener = nil
+	activeDone = done
 	activeMu.Unlock()
 
 	defer func() {
@@ -356,6 +378,7 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 			activeCancel = nil
 			activeServer = nil
 			activeListener = nil
+			activeDone = nil
 		}
 		activeMu.Unlock()
 		_ = s.Close()

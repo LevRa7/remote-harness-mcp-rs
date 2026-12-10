@@ -748,6 +748,7 @@ impl FsIndex {
                         for missing in &pruned {
                             next.files_by_root.remove(missing.as_str());
                         }
+                        next.total_files = next.files_by_root.values().map(Vec::len).sum();
                         store_snapshot(&self.inner, next);
                     } else {
                         let loaded = load_snapshot_from_conn(connection)?;
@@ -3510,6 +3511,37 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn prune_missing_roots_keeps_snapshot_total_files_consistent() {
+        let env = TestEnv::new("prune-total");
+        env.write("alpha.rs");
+
+        let second_root = env.dir.join("second");
+        fs::create_dir_all(&second_root).expect("create second root");
+        write_file(&second_root, "keep.rs");
+        write_file(&second_root, "keep2.rs");
+
+        let index = env.index();
+        index
+            .refresh_roots(&[env.root.clone(), second_root.clone()], 5_000)
+            .expect("refresh both");
+        assert_eq!(index.snapshot().expect("initial snapshot").total_files, 3);
+
+        fs::remove_dir_all(&env.root).expect("delete indexed root");
+        let pruned = index.prune_missing_roots().expect("prune missing roots");
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(path_key(Path::new(&pruned[0])), path_key(&env.root));
+
+        let snapshot = index.snapshot().expect("snapshot after prune");
+        assert_eq!(snapshot.roots.len(), 1);
+        assert_eq!(
+            snapshot.total_files,
+            snapshot.files_by_root.values().map(Vec::len).sum::<usize>()
+        );
+        assert_eq!(snapshot.total_files, 2);
+        assert_eq!(index.status().expect("status")["total_files"], 2);
     }
 
     #[test]

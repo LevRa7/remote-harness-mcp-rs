@@ -90,6 +90,10 @@ fn finish_tool_call(
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let (ok, result_summary) = summarize_tool_result(name, &result);
     let result_full = format_tool_result_full(&result);
+    // Redact once and reuse the same values for the in-memory log, tracing,
+    // and the emitted event so no sink can leak a credential-shaped token.
+    let args_summary = redact_secret_patterns(&args_summary);
+    let result_summary = redact_secret_patterns(&result_summary);
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -102,10 +106,10 @@ fn finish_tool_call(
         logs.push_back(json!({
             "call_id": call_id,
             "tool": name,
-            "args_summary": redact_secret_patterns(&args_summary),
-            "args_full": args_full,
-            "result_summary": redact_secret_patterns(&result_summary),
-            "result_full": result_full,
+            "args_summary": &args_summary,
+            "args_full": &args_full,
+            "result_summary": &result_summary,
+            "result_full": &result_full,
             "ok": ok,
             "elapsed_ms": elapsed_ms,
             "ts_ms": ts_ms,
@@ -197,7 +201,7 @@ pub(super) fn dispatch_rpc(
                     NodeEvent::ToolCallStarted {
                         call_id,
                         tool: name.to_string(),
-                        args_summary: args_summary.clone(),
+                        args_summary: redact_secret_patterns(&args_summary),
                         args_full: args_full.clone(),
                     },
                 );
@@ -554,7 +558,7 @@ async fn dispatch_rpc_async(
             NodeEvent::ToolCallStarted {
                 call_id,
                 tool: name.clone(),
-                args_summary: args_summary.clone(),
+                args_summary: redact_secret_patterns(&args_summary),
                 args_full: args_full.clone(),
             },
         );
@@ -1199,4 +1203,95 @@ pub(super) fn mcp_call_tool_result_for(tool_name: &str, result: Result<Value, St
 #[cfg(test)]
 pub(super) fn mcp_call_tool_result(result: Result<Value, String>) -> Value {
     mcp_call_tool_result_for("", result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhm_core::policy::NodePolicy;
+    use rhm_core::protocol::JsonRpcRequest;
+
+    #[test]
+    fn tool_call_summaries_are_redacted_before_logging_and_events() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let mut state = AppState::new(NodePolicy::default(), None, true);
+        state.on_event = Some(Arc::new(move |event| {
+            events_cb
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(event);
+        }));
+
+        let _ = finish_tool_call(
+            &state,
+            Some(json!(1)),
+            7,
+            "bash_exec",
+            "command=echo sk-abcdefghijklmnop1234".to_string(),
+            "args_full".to_string(),
+            Instant::now(),
+            Err("failed with sk-zyxwvutsrqponmlk9876".to_string()),
+        );
+
+        let logs = lock_recent_logs(&state.recent_logs);
+        let entry = logs.back().expect("recent log entry");
+        assert_eq!(entry["args_summary"], "command=echo sk-...[REDACTED]");
+        assert_eq!(
+            entry["result_summary"],
+            "error: failed with sk-...[REDACTED]"
+        );
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match recorded.last().expect("tool call event") {
+            NodeEvent::ToolCall {
+                args_summary,
+                result_summary,
+                ..
+            } => {
+                assert_eq!(args_summary, "command=echo sk-...[REDACTED]");
+                assert_eq!(result_summary, "error: failed with sk-...[REDACTED]");
+            }
+            other => panic!("expected ToolCall event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tool_call_started_event_redacts_args_summary() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let mut state = AppState::new(NodePolicy::default(), None, true);
+        state.on_event = Some(Arc::new(move |event| {
+            events_cb
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(event);
+        }));
+
+        let request: JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "unknown_tool_for_redaction_test",
+                "arguments": { "command": "echo sk-abcdefghijklmnop1234" }
+            }
+        }))
+        .expect("valid JSON-RPC request");
+
+        let _ = dispatch_rpc(&state, request, None);
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match recorded.first().expect("tool call started event") {
+            NodeEvent::ToolCallStarted { args_summary, .. } => {
+                assert!(!args_summary.contains("sk-abcdefghijklmnop1234"));
+                assert!(args_summary.contains("[REDACTED]"));
+            }
+            other => panic!("expected ToolCallStarted event, got {other:?}"),
+        }
+    }
 }

@@ -141,6 +141,91 @@ func TestAuthMiddlewareRoutesAndStrictAuth(t *testing.T) {
 	}
 }
 
+func TestAuthMiddlewareCaseInsensitiveBearer(t *testing.T) {
+	const token = "secret-token"
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := NewAuthMiddleware(next, token, true)
+
+	for _, hdr := range []string{
+		"bearer " + token,
+		"BEARER " + token,
+		"BeArEr " + token,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.Header.Set("Authorization", hdr)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for Authorization %q, got %d", hdr, rec.Code)
+		}
+	}
+
+	// A different scheme must still be rejected.
+	for _, hdr := range []string{"Token " + token, "Bearer" + token} {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.Header.Set("Authorization", hdr)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for Authorization %q, got %d", hdr, rec.Code)
+		}
+	}
+}
+
+func TestAuthMiddlewareBlocksNormalizedLocalPaths(t *testing.T) {
+	const token = "secret-token"
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	for _, strict := range []bool{false, true} {
+		handler := NewAuthMiddleware(next, token, strict)
+		for _, requestPath := range []string{
+			"/local/control",
+			"//local/control",
+			"/./local/control",
+			"/local//control",
+			"/foo/../local/control",
+			"/local/",
+		} {
+			req := httptest.NewRequest(http.MethodPost, "/", nil)
+			req.URL.Path = requestPath
+			req.Header.Set("Authorization", "Bearer "+token)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("strict=%v: expected 403 for path %q, got %d", strict, requestPath, rec.Code)
+			}
+		}
+	}
+}
+
+func TestAuthMiddlewareRejectsWebPathTraversal(t *testing.T) {
+	const token = "secret-token"
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	for _, strict := range []bool{false, true} {
+		handler := NewAuthMiddleware(next, token, strict)
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		// httptest normalizes some targets; set the raw path explicitly so the
+		// traversal reaches NewAuthMiddleware unmodified.
+		req.URL.Path = "/api/web/../mcp"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf(
+				"strict=%v: expected 401 for unauthenticated POST /api/web/../mcp, got %d",
+				strict,
+				rec.Code,
+			)
+		}
+	}
+}
+
 func TestReverseProxyStripsUntrustedHeadersAndSetsClientIP(t *testing.T) {
 	var gotHeaders http.Header
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

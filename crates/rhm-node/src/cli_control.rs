@@ -234,6 +234,34 @@ pub struct StoredNodeConfig {
     pub workspace: Option<String>,
 }
 
+const RUNTIME_INFO_FILENAME: &str = "runtime.json";
+
+/// Subset of the node's `runtime.json` needed to follow an AddrInUse port fallback.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct RuntimeInfoFile {
+    bound_port: u16,
+    port_drifted: bool,
+}
+
+/// Path used by `rhm-node` for `runtime.json`: an explicit `RHM_CONFIG_DIR`
+/// wins, otherwise the shared per-user config directory.
+fn runtime_info_path() -> PathBuf {
+    if let Ok(explicit_dir) = std::env::var("RHM_CONFIG_DIR") {
+        let trimmed = explicit_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(RUNTIME_INFO_FILENAME);
+        }
+    }
+    rhm_core::policy::default_config_dir().join(RUNTIME_INFO_FILENAME)
+}
+
+fn runtime_drifted_bound_port(path: &Path) -> Option<u16> {
+    let raw = fs::read_to_string(path).ok()?;
+    let info = serde_json::from_str::<RuntimeInfoFile>(&raw).ok()?;
+    (info.port_drifted && info.bound_port > 0).then_some(info.bound_port)
+}
+
 /// Resolved connection target for local CLI control requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlTarget {
@@ -338,6 +366,13 @@ pub fn resolve_target(
     no_auth: bool,
     token_file: &Path,
 ) -> ControlTarget {
+    // When `--port` was left at its default, prefer the actual bound port from
+    // a running node that fell back after an AddrInUse collision.
+    let port = if port == DEFAULT_NODE_PORT {
+        runtime_drifted_bound_port(&runtime_info_path()).unwrap_or(port)
+    } else {
+        port
+    };
     let config_dir = default_config_dir();
     let config_path = config_dir.as_ref().map(|dir| dir.join("config.json"));
     let config_token_path = config_dir.as_ref().map(|dir| dir.join(".mcp_token"));
@@ -419,6 +454,7 @@ pub fn resolve_target_with_paths(
 fn build_http_client() -> Result<Client> {
     Client::builder()
         .timeout(Duration::from_secs(5))
+        .no_proxy()
         .build()
         .context("failed to build HTTP client")
 }

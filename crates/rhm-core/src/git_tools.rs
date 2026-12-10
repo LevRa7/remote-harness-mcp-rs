@@ -171,6 +171,28 @@ pub fn git_diff(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
 /// Build the shared `git` invocation prefix. Every mutating / code-executing
 /// feature that a repository configuration could enable is disabled here.
 fn base_git_command() -> Command {
+    isolated_git_command(None)
+}
+
+/// Environment variables that let the surrounding process inject Git
+/// configuration or an external diff command. They are never inherited by a
+/// hardened invocation.
+const DANGEROUS_GIT_ENV: &[&str] = &[
+    "GIT_EXTERNAL_DIFF",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+];
+
+/// Build a `git` command with repository-controlled execution features
+/// disabled: no hooks, no fsmonitor, no external diff or pager, no `ext::`
+/// transports, and no inherited dangerous configuration environment.
+///
+/// When `ceiling_dir` is provided it becomes the `GIT_CEILING_DIRECTORIES`
+/// entry so repository discovery cannot climb above it. Worktree operations
+/// pass `None` because they always address an explicit repository with `-C`.
+pub(crate) fn isolated_git_command(ceiling_dir: Option<&Path>) -> Command {
     let mut command = Command::new("git");
 
     #[cfg(windows)]
@@ -213,6 +235,13 @@ fn base_git_command() -> Command {
         "-c",
         "color.diff=false",
     ]);
+    for name in DANGEROUS_GIT_ENV {
+        command.env_remove(name);
+    }
+
+    if let Some(ceiling) = ceiling_dir {
+        apply_git_ceiling(&mut command, ceiling);
+    }
 
     command
 }
@@ -373,6 +402,12 @@ fn configure_git_isolation(command: &mut Command, policy: &NodePolicy) {
     let Some(ceiling) = git_ceiling_directory(policy) else {
         return;
     };
+    apply_git_ceiling(command, &ceiling);
+}
+
+/// Add `ceiling` as the first `GIT_CEILING_DIRECTORIES` entry, preserving any
+/// existing user value after it.
+fn apply_git_ceiling(command: &mut Command, ceiling: &Path) {
     let mut value = OsString::from(ceiling);
     if let Some(existing) = std::env::var_os("GIT_CEILING_DIRECTORIES") {
         if !existing.is_empty() {

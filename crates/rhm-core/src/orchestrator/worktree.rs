@@ -6,8 +6,6 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -186,6 +184,8 @@ pub fn collect_worktree_summary(handle: &WorktreeHandle) -> WorktreeSummary {
         OsStr::new("-c"),
         OsStr::new("core.longpaths=true"),
         OsStr::new("diff"),
+        OsStr::new("--no-ext-diff"),
+        OsStr::new("--no-textconv"),
         OsStr::new("--stat"),
         OsStr::new("HEAD"),
     ])
@@ -225,6 +225,8 @@ pub fn worktree_diff(worktree_path: &Path, max_chars: usize) -> Result<String, S
         OsStr::new("-c"),
         OsStr::new("core.longpaths=true"),
         OsStr::new("diff"),
+        OsStr::new("--no-ext-diff"),
+        OsStr::new("--no-textconv"),
         OsStr::new("HEAD"),
     ])
     .map_err(|e| format!("failed to run git diff in {}: {e}", worktree_path.display()))?;
@@ -467,16 +469,11 @@ pub fn prune_orphan_worktrees(
 }
 
 fn git_command() -> Command {
-    #[cfg(windows)]
-    {
-        let mut cmd = Command::new("git");
-        cmd.creation_flags(crate::shell_tools::CREATE_NO_WINDOW);
-        cmd
-    }
-    #[cfg(not(windows))]
-    {
-        Command::new("git")
-    }
+    // Worktree operations always target an explicit repository via `-C`, so no
+    // ceiling directory is needed; the shared helper supplies all the
+    // repository-controlled execution hardening (hooks, fsmonitor, external
+    // diff, `ext::` transports, injected config environment, hidden window).
+    crate::git_tools::isolated_git_command(None)
 }
 
 fn run_git<I, S>(args: I) -> Result<String, String>
@@ -759,6 +756,49 @@ mod tests {
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn git_command_applies_shared_repository_hardening() {
+        let command = git_command();
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let hooks_path = if cfg!(windows) {
+            "core.hooksPath=NUL"
+        } else {
+            "core.hooksPath=/dev/null"
+        };
+        for expected in [
+            "--no-optional-locks",
+            "--no-pager",
+            "--literal-pathspecs",
+            hooks_path,
+            "core.fsmonitor=false",
+            "diff.external=",
+            "protocol.ext.allow=never",
+        ] {
+            assert!(
+                args.iter().any(|arg| arg == expected),
+                "missing hardened arg {expected:?} in {args:?}"
+            );
+        }
+
+        for name in [
+            "GIT_EXTERNAL_DIFF",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+        ] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == OsStr::new(name) && value.is_none()),
+                "dangerous environment variable {name} was not removed"
+            );
         }
     }
 

@@ -42,7 +42,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "path": { "type": "string" },
                     "start_line": { "type": "integer", "minimum": 1 },
-                    "end_line": { "type": "integer", "minimum": 1 }
+                    "end_line": { "type": "integer", "minimum": 1 },
+                    "if_none_match": {
+                        "type": "string",
+                        "description": "ETag from a previous read; when it matches, returns not_modified: true without content."
+                    }
                 },
                 "required": ["path"]
             }),
@@ -108,7 +112,13 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         }
                     },
                     "time_budget_ms": { "type": "integer" },
-                    "max_total_chars": { "type": "integer" }
+                    "max_total_chars": { "type": "integer" },
+                    "concurrency": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 8,
+                        "description": "Number of worker threads for the batch; defaults to 4."
+                    }
                 },
                 "required": ["ops"],
                 "additionalProperties": false
@@ -956,6 +966,36 @@ mod tests {
             schema("batch_edit")["properties"]["ops"]["items"]["properties"]["op"]["enum"],
             json!(["edit", "write"])
         );
+    }
+
+    #[test]
+    fn read_file_and_batch_read_expose_conditional_and_concurrency_options() {
+        let tools = list_tools();
+        let schema = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .map(|tool| &tool.input_schema)
+                .expect("tool registered")
+        };
+
+        let read_file = schema("read_file");
+        assert_eq!(
+            read_file["properties"]["if_none_match"]["type"],
+            json!("string")
+        );
+        assert!(
+            read_file["properties"]["if_none_match"]["description"]
+                .as_str()
+                .is_some_and(|description| description.contains("not_modified")),
+            "if_none_match must document the conditional read response"
+        );
+
+        let concurrency = &schema("batch_read")["properties"]["concurrency"];
+        assert_eq!(concurrency["type"], json!("integer"));
+        assert_eq!(concurrency["minimum"], json!(1));
+        assert_eq!(concurrency["maximum"], json!(8));
+        assert_eq!(schema("batch_read")["additionalProperties"], json!(false));
     }
 
     #[test]

@@ -671,7 +671,8 @@ fn no_auth_mode_allows_unauthenticated_requests() {
         None,
         false
     ));
-    assert!(request_is_authorized(
+    // Fail closed: no configured token with auth enabled denies the request.
+    assert!(!request_is_authorized(
         None,
         false,
         &HeaderMap::new(),
