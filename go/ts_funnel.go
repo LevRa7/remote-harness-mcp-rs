@@ -13,12 +13,10 @@ import "C"
 
 import (
 	"context"
-	"crypto/subtle"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,6 +25,7 @@ import (
 	"time"
 	"unsafe"
 
+	"rhm-funnel/internal/funnelproxy"
 	"tailscale.com/tsnet"
 )
 
@@ -46,17 +45,6 @@ func extractTailscaleURL(s string) string {
 		return ""
 	}
 	return strings.TrimRight(u, ".,;)]\"'")
-}
-
-// envTruthy reports whether an environment variable is explicitly set to a
-// truthy value ("1", "true", "yes", "on", "t", "y"; case-insensitive).
-func envTruthy(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
-	case "1", "true", "yes", "on", "t", "y":
-		return true
-	default:
-		return false
-	}
 }
 
 //export StopTailscaleFunnel
@@ -136,7 +124,7 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	// environment as RHM_STRICT_HEADER_AUTH before spawning the Funnel helper;
 	// honor it here so the public Funnel endpoint rejects ?token= query
 	// credentials even before they reach the local Rust server.
-	strictHeaderAuth := envTruthy("RHM_STRICT_HEADER_AUTH")
+	strictHeaderAuth := funnelproxy.EnvTruthy("RHM_STRICT_HEADER_AUTH")
 
 	fmt.Fprintf(os.Stderr, "[tsnet] StartTailscaleFunnelEx entered (hostname=%s, target_port=%d, has_auth_key=%v, strict_header_auth=%v)\n", goHostname, port, goAuthKey != "", strictHeaderAuth)
 
@@ -496,76 +484,13 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 		return
 	}
 
-	// Proxy to local Rust MCP server (FlushInterval=-1 keeps SSE streams unbuffered).
-	target := &url.URL{
-		Scheme: "http",
-		Host:   fmt.Sprintf("127.0.0.1:%d", port),
-	}
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.FlushInterval = -1
-
-	// Middleware to check the Authorization header and — unless strict header
-	// auth is enabled — the ?token= query parameter.
-	// Public health endpoints (/ and /health), public shares (/share/),
-	// and Web Dashboard API routes (/api/web/) are forwarded to rhm-node
-	// (which enforces constant-time token, 2FA, session cookie, and rate-limit auth).
-	isBrowserNav := func(r *http.Request) bool {
-		if r.Method != http.MethodGet {
-			return false
-		}
-		accept := strings.ToLower(r.Header.Get("Accept"))
-		if strings.Contains(accept, "text/event-stream") {
-			return false
-		}
-		if strings.EqualFold(r.Header.Get("Sec-Fetch-Dest"), "document") ||
-			strings.EqualFold(r.Header.Get("Sec-Fetch-Mode"), "navigate") {
-			return true
-		}
-		ua := strings.ToLower(r.Header.Get("User-Agent"))
-		return strings.Contains(accept, "text/html") && strings.Contains(ua, "mozilla")
-	}
-	tokenMatches := func(candidate string) bool {
-		if subtle.ConstantTimeCompare([]byte(candidate), []byte(goExpectedToken)) == 1 {
-			return true
-		}
-		if idx := strings.IndexByte(candidate, ':'); idx > 0 {
-			return subtle.ConstantTimeCompare([]byte(candidate[:idx]), []byte(goExpectedToken)) == 1
-		}
-		return false
-	}
-	authMiddleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/local/") {
-			http.Error(w, "Forbidden", http.StatusForbidden)
-			return
-		}
-		publicOrWeb := r.URL.Path == "/health" ||
-			r.URL.Path == "/" ||
-			strings.HasPrefix(r.URL.Path, "/share/") ||
-			strings.HasPrefix(r.URL.Path, "/api/web/") ||
-			((r.URL.Path == "/mcp" || r.URL.Path == "/sse") && isBrowserNav(r))
-		if goExpectedToken != "" && !publicOrWeb {
-			authHeader := r.Header.Get("Authorization")
-			headerToken := strings.TrimPrefix(authHeader, "Bearer ")
-			headerMatch := strings.HasPrefix(authHeader, "Bearer ") && tokenMatches(headerToken)
-			if strictHeaderAuth {
-				// SEC-08 strict mode: credentials must travel in the
-				// Authorization header; ?token= query auth is rejected
-				// (tokens in URLs leak via logs, referrers, and history).
-				if !headerMatch {
-					http.Error(w, "Unauthorized", http.StatusUnauthorized)
-					return
-				}
-			} else {
-				queryMatch := tokenMatches(r.URL.Query().Get("token"))
-				if !headerMatch && !queryMatch {
-					http.Error(w, "Unauthorized", http.StatusUnauthorized)
-					return
-				}
-			}
-		}
-		// If token matches (or is empty / public / web route), pass to proxy.
-		proxy.ServeHTTP(w, r)
-	})
+	// Hardened reverse proxy + auth middleware to local Rust MCP server.
+	authMiddleware := funnelproxy.NewHandler(port, goExpectedToken, strictHeaderAuth)
+	httpSrv := funnelproxy.NewServer(authMiddleware)
+	go func() {
+		<-runCtx.Done()
+		_ = httpSrv.Close()
+	}()
 
 	funnelURL := "https://" + dns
 	fmt.Printf("[tsnet] Connected! Funnel URL: %s\n", funnelURL)
@@ -575,11 +500,11 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	emitEvent(eventCb, "funnel_ready", funnelURL)
 	emitEvent(eventCb, "state", "Verifying")
 
-	// Probe the public Funnel endpoint until it responds HTTP 200 OK, so
-	// callers know DNS/TLS/Funnel routing is live. When a token is configured
-	// the probe exercises the authenticated /mcp path with the credential in
-	// the Authorization header — never in the URL (SEC-08: ?token= query
-	// strings leak via logs, referrers, and browser history).
+	// Probe the public Funnel endpoint (/health) until it responds HTTP 200 OK,
+	// so callers know DNS/TLS/Funnel routing is live. Using /health avoids
+	// false timeouts on 2FA-enabled nodes (where /mcp returns 401 without the
+	// 2FA password). When a token is configured the probe still includes the
+	// credential in the Authorization header — never in the URL (SEC-08).
 	probeDone := make(chan struct{})
 	defer close(probeDone)
 	go func() {
@@ -592,9 +517,6 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 		}
 
 		probeURL := funnelURL + "/health"
-		if goExpectedToken != "" {
-			probeURL = funnelURL + "/mcp"
-		}
 		client := &http.Client{Timeout: 10 * time.Second}
 		for attempt := 1; attempt <= 120; attempt++ {
 			select {
@@ -655,8 +577,8 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 		}
 	}()
 
-	if err := http.Serve(ln, authMiddleware); err != nil {
-		if runCtx.Err() != nil {
+	if err := httpSrv.Serve(ln); err != nil {
+		if runCtx.Err() != nil || errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "[tsnet] Funnel stopped cleanly\n")
 			return
 		}

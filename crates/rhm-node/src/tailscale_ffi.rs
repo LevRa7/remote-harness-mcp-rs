@@ -486,14 +486,54 @@ mod imp {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+fn build_android_funnel_command(
+    bin_path: &str,
+    hostname: &str,
+    auth_key: &str,
+    state_dir: &str,
+    mcp_port: u16,
+    auth_token: &str,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(bin_path);
+    cmd.arg("--hostname")
+        .arg(hostname)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("--port")
+        .arg(mcp_port.to_string())
+        .env("RHM_TS_TOKEN", auth_token)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if !auth_key.is_empty() {
+        cmd.env("TSFUNNEL_AUTH_KEY", auth_key);
+    } else {
+        cmd.env_remove("TSFUNNEL_AUTH_KEY");
+    }
+    cmd
+}
+
 #[cfg(target_os = "android")]
 mod imp {
     use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
+    use std::os::raw::c_int;
+    use std::process::Child;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
+    use std::time::{Duration, Instant};
 
-    use super::{emit_event, TailscaleEvent, TailscaleEventCallback};
+    use super::{
+        build_android_funnel_command, emit_event, TailscaleEvent, TailscaleEventCallback,
+    };
+
+    const SIGTERM: c_int = 15;
+    const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+    const GRACEFUL_STOP_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+    extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
 
     static ACTIVE_CHILD: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 
@@ -501,13 +541,43 @@ mod imp {
         ACTIVE_CHILD.get_or_init(|| Mutex::new(None))
     }
 
+    fn terminate_child(mut child: Child) {
+        // Reap immediately if already exited so we never signal a recycled PID.
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if let Ok(pid) = c_int::try_from(child.id()) {
+            if pid > 0 {
+                // SAFETY: `child` has not been waited on yet, so `pid` still
+                // refers to our child process.
+                let rc = unsafe { kill(pid, SIGTERM) };
+                if rc == 0 {
+                    let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => return,
+                            Ok(None) if Instant::now() < deadline => {
+                                thread::sleep(GRACEFUL_STOP_POLL_INTERVAL);
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     pub fn stop_funnel() {
-        let mut slot = child_slot()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(mut child) = slot.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let child = {
+            let mut slot = child_slot()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.take()
+        };
+        if let Some(child) = child {
+            terminate_child(child);
         }
     }
 
@@ -538,20 +608,14 @@ mod imp {
         let auth_token = auth_token.to_string();
 
         thread::spawn(move || {
-            let mut cmd = Command::new(&bin_path);
-            cmd.arg("--hostname")
-                .arg(&hostname)
-                .arg("--state-dir")
-                .arg(&state_dir)
-                .arg("--port")
-                .arg(mcp_port.to_string())
-                .env("RHM_TS_TOKEN", &auth_token)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            if !auth_key.is_empty() {
-                cmd.arg("--auth-key").arg(&auth_key);
-            }
+            let mut cmd = build_android_funnel_command(
+                &bin_path,
+                &hostname,
+                &auth_key,
+                &state_dir,
+                mcp_port,
+                &auth_token,
+            );
 
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
@@ -765,6 +829,60 @@ mod tests {
         assert!(
             err.contains("auth_token"),
             "error must name the offending field: {err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod android_funnel_command_tests {
+    use super::build_android_funnel_command;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn android_funnel_command_passes_auth_key_via_env_not_argv() {
+        let cmd = build_android_funnel_command(
+            "/data/app/libtsfunnel.so",
+            "pixel-9",
+            "tskey-auth-secret-123",
+            "/data/data/rhm/tsnet",
+            18096,
+            "bearer-tok-456",
+        );
+
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert!(!args.contains(&OsStr::new("--auth-key")));
+        assert!(!args.contains(&OsStr::new("tskey-auth-secret-123")));
+
+        let envs: std::collections::HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("TSFUNNEL_AUTH_KEY")).copied().flatten(),
+            Some(OsStr::new("tskey-auth-secret-123"))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("RHM_TS_TOKEN")).copied().flatten(),
+            Some(OsStr::new("bearer-tok-456"))
+        );
+    }
+
+    #[test]
+    fn android_funnel_command_omits_auth_key_env_when_empty() {
+        let cmd = build_android_funnel_command(
+            "/data/app/libtsfunnel.so",
+            "pixel-9",
+            "",
+            "/data/data/rhm/tsnet",
+            18096,
+            "bearer-tok-456",
+        );
+
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert!(!args.contains(&OsStr::new("--auth-key")));
+
+        let envs: std::collections::HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("TSFUNNEL_AUTH_KEY")).copied(),
+            Some(None),
+            "empty auth_key should explicitly remove TSFUNNEL_AUTH_KEY from child env"
         );
     }
 }
