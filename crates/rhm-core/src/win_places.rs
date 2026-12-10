@@ -149,6 +149,16 @@ pub fn win_places_tool_definitions() -> Vec<ToolDefinition> {
                     "default": false,
                     "description": "Force a fresh enumeration, bypassing the short-lived \
         snapshot cache. `fresh` is an alias; `no_cache` bypasses the cache without updating it."
+                },
+                "fresh": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Bypass the short-lived snapshot cache (alias for `refresh`)."
+                },
+                "no_cache": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Bypass the short-lived cache without overwriting the cached snapshot."
                 }
             },
             "additionalProperties": false
@@ -313,6 +323,7 @@ impl WinPlacesCache {
         );
     }
 
+    #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
     }
@@ -1385,6 +1396,13 @@ mod tests {
                 "missing schema property: {key}"
             );
         }
+        for key in ["refresh", "fresh", "no_cache"] {
+            assert_eq!(
+                properties[key]["type"].as_str(),
+                Some("boolean"),
+                "missing or invalid boolean schema property: {key}"
+            );
+        }
         assert_eq!(
             tool.input_schema["properties"]["recent_limit"]["maximum"],
             json!(100)
@@ -2007,6 +2025,14 @@ mod tests {
             json!({ "fresh": true }),
             json!({ "no_cache": true }),
         ] {
+            // Re-seed before every case: `refresh`/`fresh` replace the cached
+            // snapshot, so a single seed would make later cases vacuous.
+            win_places_cache_guard().insert(
+                cache_key_for(Some(root.as_path())),
+                json!({ "cache_test_marker": true }),
+                Instant::now(),
+            );
+
             let fresh = win_places_with_sandbox(&args, Some(root.as_path()))
                 .expect("fresh win_places snapshot");
             assert!(
@@ -2014,6 +2040,14 @@ mod tests {
                 "cache bypass failed for {args}"
             );
             assert_eq!(fresh["platform"], json!(std::env::consts::OS));
+
+            if args["no_cache"].as_bool() == Some(true) {
+                // `no_cache` bypasses reads but must not overwrite the seed.
+                let cached = win_places_cache_guard()
+                    .get(&cache_key_for(Some(root.as_path())), Instant::now())
+                    .expect("seeded snapshot should still be cached");
+                assert_eq!(cached["cache_test_marker"], json!(true));
+            }
         }
     }
 
@@ -2024,16 +2058,19 @@ mod tests {
         let root = dir.path.join("sandbox");
         fs::create_dir_all(&root).expect("create sandbox root");
 
-        let expired = Instant::now() - WIN_PLACES_CACHE_TTL - Duration::from_secs(1);
+        let key = cache_key_for(Some(root.as_path()));
+        let stored_at = Instant::now();
         win_places_cache_guard().insert(
-            cache_key_for(Some(root.as_path())),
+            key.clone(),
             json!({ "cache_test_marker": true }),
-            expired,
+            stored_at,
         );
 
-        let value = win_places_with_sandbox(&json!({}), Some(root.as_path())).expect("win_places");
+        // Probe with a synthetic post-TTL instant instead of subtracting from
+        // `Instant::now()`, which can panic on hosts with very low uptime.
+        let after_ttl = stored_at + WIN_PLACES_CACHE_TTL + Duration::from_secs(1);
         assert!(
-            value.get("cache_test_marker").is_none(),
+            win_places_cache_guard().get(&key, after_ttl).is_none(),
             "expired snapshot must not be served"
         );
     }

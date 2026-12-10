@@ -108,6 +108,11 @@ compact report and section=\"all\" for every collector.",
                     "description": "Force a fresh read, bypassing the short-lived snapshot cache. \
         `fresh` is an alias; `no_cache` bypasses the cache without updating it."
                 },
+                "no_cache": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Bypass the short-lived cache without overwriting the cached snapshot."
+                },
                 "quick": {
                     "type": "boolean",
                     "default": false,
@@ -246,6 +251,7 @@ impl DeviceInfoCache {
         );
     }
 
+    #[cfg(test)]
     fn clear(&mut self) {
         self.entries.clear();
     }
@@ -2658,6 +2664,7 @@ mod tests {
             );
         }
         assert_eq!(properties["fresh"]["type"].as_str(), Some("boolean"));
+        assert_eq!(properties["no_cache"]["type"].as_str(), Some("boolean"));
         assert_eq!(properties["quick"]["type"].as_str(), Some("boolean"));
         assert_eq!(properties["sensor"]["type"].as_str(), Some("string"));
     }
@@ -3112,7 +3119,11 @@ mod tests {
         let _guard = DeviceInfoCacheTestGuard::new();
         let policy = NodePolicy::default();
         let key = cache_test_key();
-        device_info_cache_guard().insert(key, json!({ "cache_test_marker": true }), Instant::now());
+        device_info_cache_guard().insert(
+            key.clone(),
+            json!({ "cache_test_marker": true }),
+            Instant::now(),
+        );
 
         let hit = device_info(&policy, &json!({ "section": "battery" })).expect("cached battery");
         assert_eq!(hit["cache_test_marker"], json!(true));
@@ -3122,26 +3133,47 @@ mod tests {
             json!({ "section": "battery", "fresh": true }),
             json!({ "section": "battery", "no_cache": true }),
         ] {
+            // Re-seed before every case: `refresh` and `fresh` replace the
+            // cached snapshot, so a single seed would make later cases vacuous.
+            device_info_cache_guard().insert(
+                key.clone(),
+                json!({ "cache_test_marker": true }),
+                Instant::now(),
+            );
+
             let fresh = device_info(&policy, &args).expect("fresh battery");
             assert!(
                 fresh.get("cache_test_marker").is_none(),
                 "cache bypass failed for {args}"
             );
             assert!(fresh.is_object());
+
+            if bool_arg(&args, "no_cache") {
+                // `no_cache` bypasses reads but must not overwrite the seed.
+                let cached = device_info_cache_guard()
+                    .get(&key, Instant::now())
+                    .expect("seeded snapshot should still be cached");
+                assert_eq!(cached["cache_test_marker"], json!(true));
+            }
         }
     }
 
     #[test]
     fn expired_cache_entries_are_ignored() {
         let _guard = DeviceInfoCacheTestGuard::new();
-        let policy = NodePolicy::default();
         let key = cache_test_key();
-        let expired = Instant::now() - DEVICE_INFO_CACHE_TTL - Duration::from_secs(1);
-        device_info_cache_guard().insert(key, json!({ "cache_test_marker": true }), expired);
+        let stored_at = Instant::now();
+        device_info_cache_guard().insert(
+            key.clone(),
+            json!({ "cache_test_marker": true }),
+            stored_at,
+        );
 
-        let value = device_info(&policy, &json!({ "section": "battery" })).expect("battery");
+        // Probe with a synthetic post-TTL instant instead of subtracting from
+        // `Instant::now()`, which can panic on hosts with very low uptime.
+        let after_ttl = stored_at + DEVICE_INFO_CACHE_TTL + Duration::from_secs(1);
         assert!(
-            value.get("cache_test_marker").is_none(),
+            device_info_cache_guard().get(&key, after_ttl).is_none(),
             "expired snapshot must not be served"
         );
     }
