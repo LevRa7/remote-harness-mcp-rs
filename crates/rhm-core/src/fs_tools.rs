@@ -342,9 +342,11 @@ pub fn list_dir(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let target = match args.get("path").and_then(Value::as_str) {
         Some(path) => policy.resolve_path_checked(path)?,
         None => {
-            // No explicit path means "the workspace"; still enforce an active
-            // sandbox because the policy workspace may lie outside it.
+            // No explicit path means "the workspace"; still enforce the SEC-05
+            // sensitive-path guard and the active sandbox because the policy
+            // workspace may lie outside it (or inside a protected directory).
             let workspace = policy.workspace.clone();
+            policy.check_read(&workspace)?;
             policy.check_sandbox_path(&workspace)?;
             workspace
         }
@@ -370,6 +372,12 @@ pub fn list_dir(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
 }
 
 /// `read_file` MCP tool implementation.
+///
+/// Line ranges are 1-based and inclusive. When `start_line` is past the end of
+/// the file the returned `content` is empty. The reported range is never
+/// inverted: `end_line` is clamped to `total_lines` and then raised to at least
+/// `start_line`, so a request such as `start_line=10` on a 3-line file reports
+/// `start_line: 10, end_line: 10, total_lines: 3` with empty content.
 pub fn read_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     read_file_with_limit(policy, args, MAX_READ_FILE_BYTES)
 }
@@ -426,7 +434,11 @@ fn read_file_with_limit(
         let _ =
             std::fmt::Write::write_fmt(&mut rendered, format_args!("{line_number:>4} | {line}"));
     }
-    let end_line = end.unwrap_or(total_lines).min(total_lines);
+    // `end_line` must never be reported below `start_line` (which happens when
+    // the caller starts past EOF or supplies an end before the start). Clamping
+    // to `total_lines` first keeps normal ranges exact; `max(start)` turns the
+    // impossible range into an empty-but-ordered one instead of an inverted one.
+    let end_line = end.unwrap_or(total_lines).min(total_lines).max(start);
 
     Ok(json!({
         "path": target.to_string_lossy(),
@@ -920,6 +932,17 @@ fn dry_run_op(
         return Err(format!("File not found: {}", target.display()));
     }
 
+    // Dry-run still has to read the file to validate matches, so apply the same
+    // size ceiling as the real edit before `fs::read` loads it into RAM.
+    let metadata = fs::metadata(&target).map_err(|error| format!("read failed: {error}"))?;
+    if metadata.len() > MAX_EDIT_FILE_BYTES {
+        return Err(format!(
+            "edit_file failed: file size ({} bytes) exceeds {} byte limit; split the edit or use write_file for large files",
+            metadata.len(),
+            MAX_EDIT_FILE_BYTES
+        ));
+    }
+
     let raw = fs::read(&target).map_err(|error| format!("read failed: {error}"))?;
     if let Some(expected) = object
         .get("expected_sha256")
@@ -1180,6 +1203,65 @@ mod tests {
         let err =
             read_file_with_limit(&policy, &json!({ "path": path_string(&target) }), 4).unwrap_err();
         assert!(err.contains("exceeds 4 byte limit"), "got: {err}");
+    }
+
+    #[test]
+    fn list_dir_without_path_checks_the_workspace_for_sensitive_targets() {
+        let dir = TestDir::new("list-dir-default");
+        let policy = dir.policy();
+        fs::write(dir.path().join("only.txt"), "data").unwrap();
+
+        let listing = list_dir(&policy, &json!({})).unwrap();
+        assert_eq!(listing["path"], path_string(dir.path()));
+        assert_eq!(listing["entries"], json!(["only.txt"]));
+
+        // A policy workspace that points into a protected directory must be
+        // refused even when the caller omits `path` entirely.
+        let sensitive_workspace = dir.path().join("RemoteHarnessMCP");
+        fs::create_dir_all(&sensitive_workspace).unwrap();
+        let sensitive_policy = NodePolicy {
+            workspace: sensitive_workspace,
+            ..NodePolicy::default()
+        };
+        let error = list_dir(&sensitive_policy, &json!({})).unwrap_err();
+        assert!(
+            error.contains("sensitive path"),
+            "expected the default workspace guard to reject sensitive targets: {error}"
+        );
+    }
+
+    #[test]
+    fn read_file_past_eof_returns_empty_content_with_an_ordered_range() {
+        let dir = TestDir::new("read-past-eof");
+        let policy = dir.policy();
+        let target = dir.path().join("short.txt");
+        fs::write(&target, "one\ntwo\nthree\n").unwrap();
+
+        let result = read_file(
+            &policy,
+            &json!({ "path": path_string(&target), "start_line": 10 }),
+        )
+        .unwrap();
+        assert_eq!(result["content"], "");
+        assert_eq!(result["start_line"], 10);
+        assert_eq!(result["end_line"], 10);
+        assert_eq!(result["total_lines"], 3);
+
+        // An end before the start is normalized to an empty, non-inverted range
+        // instead of reporting `start_line: 2, end_line: 1`.
+        let result = read_file(
+            &policy,
+            &json!({
+                "path": path_string(&target),
+                "start_line": 2,
+                "end_line": 1
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["content"], "");
+        assert_eq!(result["start_line"], 2);
+        assert_eq!(result["end_line"], 2);
+        assert_eq!(result["total_lines"], 3);
     }
 
     #[test]
@@ -1806,6 +1888,48 @@ mod tests {
         assert_eq!(results[0]["data"]["bytes"], 3);
         assert_eq!(results[1]["data"]["op"], "edit");
         assert_eq!(results[1]["data"]["matches"], 1);
+    }
+
+    #[test]
+    fn batch_edit_dry_run_enforces_the_edit_size_limit_before_reading() {
+        let dir = TestDir::new("batch-dry-run-large");
+        let policy = dir.policy();
+        let target = dir.path().join("large.txt");
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&target)
+            .unwrap();
+        file.set_len(MAX_EDIT_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        let result = batch_edit(
+            &policy,
+            &json!({
+                "dry_run": true,
+                "ops": [{
+                    "id": "big",
+                    "op": "edit",
+                    "path": path_string(&target),
+                    "old_string": "a",
+                    "new_string": "b"
+                }]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(result["failed"], 1);
+        let error = result["results"][0]["error"].as_str().unwrap();
+        assert!(error.contains("exceeds"), "got: {error}");
+        assert!(
+            error.contains(&MAX_EDIT_FILE_BYTES.to_string()),
+            "got: {error}"
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().len(),
+            MAX_EDIT_FILE_BYTES + 1
+        );
     }
 
     #[test]
