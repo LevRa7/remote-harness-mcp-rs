@@ -16,6 +16,7 @@ axum.workspace = true
 clap.workspace = true
 cloudflare-quick-tunnel.workspace = true
 crossterm = "0.28"
+flate2 = "1.1"
 futures-util.workspace = true
 qrcode = "0.14"
 rhm-core = { path = "../rhm-core" }
