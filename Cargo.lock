@@ -3983,6 +3983,7 @@ dependencies = [
  "clap",
  "cloudflare-quick-tunnel",
  "crossterm",
+ "flate2",
  "futures-util",
  "qrcode",
  "reqwest",
