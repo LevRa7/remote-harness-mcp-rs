@@ -700,7 +700,8 @@ mod tests {
     fn funnel_c_args_reject_interior_nul_bytes_per_field() {
         // Each field maps an interior NUL byte to a typed error naming the
         // field instead of panicking (SEC-13).
-        let cases: [(&str, Box<dyn Fn() -> Result<FunnelCArgs, String>>); 5] = [
+        type FunnelCase = (&'static str, Box<dyn Fn() -> Result<FunnelCArgs, String>>);
+        let cases: [FunnelCase; 5] = [
             (
                 "hostname",
                 Box::new(|| FunnelCArgs::new("node\0-a", "", None, "")),

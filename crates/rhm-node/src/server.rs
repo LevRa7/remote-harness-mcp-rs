@@ -1927,7 +1927,7 @@ fn forward_to_session(state: &AppState, session_id: &str, body: &str) {
 fn session_is_streaming(sessions: &Mutex<HashMap<String, SessionEntry>>, session_id: &str) -> bool {
     lock_sessions(sessions)
         .get(session_id)
-        .map_or(false, |entry| entry.streaming)
+        .is_some_and(|entry| entry.streaming)
 }
 
 // ---------------------------------------------------------------------------

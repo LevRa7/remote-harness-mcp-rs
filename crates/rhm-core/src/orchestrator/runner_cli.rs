@@ -2698,14 +2698,13 @@ mod tests {
             None,
             "a completed mutation after a denial means work still landed"
         );
-        assert_eq!(
+        assert!(
             detect_agy_permission_denial(
                 CliHarnessKind::Agy,
                 "",
                 "permission check failed: user denied permission"
             )
             .is_some(),
-            true,
             "stderr-only denial must also be surfaced"
         );
         assert_eq!(
