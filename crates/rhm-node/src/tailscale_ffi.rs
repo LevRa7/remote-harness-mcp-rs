@@ -5,7 +5,7 @@
 //! the APK can ship the library without linking it at build time.
 
 #[cfg(all(feature = "tsnet", not(target_os = "android")))]
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 #[cfg(all(feature = "tsnet", not(target_os = "android")))]
 use std::os::raw::c_char;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -73,6 +73,54 @@ extern "C" fn ts_event_trampoline(kind: *const c_char, value: *const c_char) {
     emit_event(event);
 }
 
+/// NUL-terminated C arguments for the Go helper's C ABI (SEC-13 hardening:
+/// interior NUL bytes surface as a typed field error instead of a panic).
+///
+/// Deliberately does NOT derive `Debug`: the auth key and bearer token are
+/// credentials and must never risk being printed via a Debug impl.
+#[cfg(all(feature = "tsnet", not(target_os = "android")))]
+struct FunnelCArgs {
+    hostname: CString,
+    auth_key: CString,
+    state_dir: CString,
+    auth_token: CString,
+}
+
+#[cfg(all(feature = "tsnet", not(target_os = "android")))]
+impl FunnelCArgs {
+    fn new(
+        hostname: &str,
+        auth_key: &str,
+        state_dir: Option<&str>,
+        auth_token: &str,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            hostname: cstring_field("hostname", hostname)?,
+            auth_key: cstring_field("auth_key", auth_key)?,
+            state_dir: cstring_field("state_dir", state_dir.unwrap_or_default())?,
+            auth_token: cstring_field("auth_token", auth_token)?,
+        })
+    }
+}
+
+/// Convert one FFI string field, mapping an interior NUL byte to a typed error
+/// naming the field. The offending value is deliberately never echoed into
+/// the error: it can be a secret (auth key, bearer token).
+#[cfg(all(feature = "tsnet", not(target_os = "android")))]
+fn cstring_field(field: &str, value: &str) -> Result<CString, String> {
+    CString::new(value).map_err(|_| {
+        format!("interior NUL byte in {field}; cannot pass to the Tailscale Funnel FFI")
+    })
+}
+
+/// Report a funnel startup failure without panicking: log it and surface it to
+/// the caller through the event callback as a [`TailscaleEvent::Error`].
+#[cfg(all(feature = "tsnet", not(target_os = "android")))]
+fn report_funnel_error(message: String) {
+    eprintln!("[tsnet] {message}");
+    emit_event(TailscaleEvent::Error(message));
+}
+
 /// Spawn the in-process Tailscale Funnel helper.
 ///
 /// `state_dir` selects where tsnet persists its node identity; an empty value
@@ -106,16 +154,15 @@ pub fn stop_funnel() {
 
 #[cfg(all(feature = "tsnet", target_os = "windows"))]
 mod imp {
-    use std::ffi::CString;
     use std::thread;
 
-    use super::{ts_event_trampoline, TailscaleEventCallback};
+    use super::{report_funnel_error, ts_event_trampoline, FunnelCArgs, TailscaleEventCallback};
 
     mod win_loader {
         use std::ffi::{c_void, OsStr};
         use std::os::raw::c_char;
         use std::os::windows::ffi::OsStrExt;
-        use std::path::PathBuf;
+        use std::path::{Path, PathBuf};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         use super::super::{emit_event, TailscaleEvent};
@@ -137,8 +184,24 @@ mod imp {
 
         static DLL_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
+        /// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` (winbase.h): for an explicit
+        /// absolute DLL path, search the DLL's own directory for its
+        /// dependencies. Combined with `LOAD_LIBRARY_SEARCH_SYSTEM32`, the
+        /// loader never falls back to the process CWD or PATH.
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+        /// `LOAD_LIBRARY_SEARCH_APPLICATION_DIR` (winbase.h): restrict the
+        /// search to the directory the executable was launched from.
+        const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
+        /// `LOAD_LIBRARY_SEARCH_SYSTEM32` (winbase.h): restrict the search to
+        /// System32 (32/64-bit aware).
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
         extern "system" {
-            fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
+            fn LoadLibraryExW(
+                lpLibFileName: *const u16,
+                hFile: *mut c_void,
+                dwFlags: u32,
+            ) -> *mut c_void;
             fn GetProcAddress(hModule: *mut c_void, lpProcName: *const c_char) -> *mut c_void;
             fn GetLastError() -> u32;
         }
@@ -161,6 +224,45 @@ mod imp {
             PathBuf::from("tsfunnel.dll")
         }
 
+        /// SEC-13: choose loader flags that defeat DLL search-order hijacking.
+        /// An absolute path pins the load to that exact file and resolves its
+        /// dependencies from its own directory plus System32; a bare name
+        /// searches only the application directory and System32 — never the
+        /// CWD or PATH.
+        fn dll_load_flags(dll_path: &Path) -> u32 {
+            if dll_path.is_absolute() {
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+            } else {
+                LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+            }
+        }
+
+        fn load_tsfunnel_dll(dll_path: &Path) -> *mut c_void {
+            // `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` requires a fully-qualified
+            // Windows path, so normalize any `/` separators to `\` before
+            // encoding (a forward slash would defeat the pinned load dir).
+            let wide: Vec<u16> = OsStr::new(dll_path)
+                .encode_wide()
+                .map(|unit| {
+                    if unit == u16::from(b'/') {
+                        u16::from(b'\\')
+                    } else {
+                        unit
+                    }
+                })
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: `wide` is a valid NUL-terminated UTF-16 path and
+            // LoadLibraryExW only reads it for the duration of the call.
+            unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    dll_load_flags(dll_path),
+                )
+            }
+        }
+
         pub unsafe fn call_start_funnel_ex(
             hostname: *const c_char,
             auth_key: *const c_char,
@@ -172,11 +274,7 @@ mod imp {
             let mut handle = DLL_HANDLE.load(Ordering::Acquire) as *mut c_void;
             if handle.is_null() {
                 let dll_path = resolve_dll_path();
-                let wide: Vec<u16> = OsStr::new(&dll_path)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                handle = LoadLibraryW(wide.as_ptr());
+                handle = load_tsfunnel_dll(&dll_path);
                 if handle.is_null() {
                     let err = GetLastError();
                     let message =
@@ -233,6 +331,57 @@ mod imp {
                 func();
             }
         }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn load_flag_constants_match_winbase_values() {
+                // Guard the raw flag values against typos: they are passed
+                // straight to LoadLibraryExW and a wrong bit silently reopens
+                // the default (hijackable) search order.
+                assert_eq!(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, 0x0000_0100);
+                assert_eq!(LOAD_LIBRARY_SEARCH_APPLICATION_DIR, 0x0000_0200);
+                assert_eq!(LOAD_LIBRARY_SEARCH_SYSTEM32, 0x0000_0800);
+            }
+
+            #[test]
+            fn absolute_dll_path_pins_dll_load_dir_and_system32() {
+                let exe_dir = resolve_dll_path();
+                // Whatever resolve_dll_path() returns, an absolute path must
+                // load with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                // LOAD_LIBRARY_SEARCH_SYSTEM32 (dependencies resolve from the
+                // DLL's own directory and System32, never CWD/PATH).
+                if exe_dir.is_absolute() {
+                    assert_eq!(
+                        dll_load_flags(&exe_dir),
+                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+                    );
+                }
+                assert_eq!(
+                    dll_load_flags(Path::new(r"C:\apps\rhm\tsfunnel.dll")),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+                );
+                assert_eq!(
+                    dll_load_flags(Path::new(r"\\server\share\tsfunnel.dll")),
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+                );
+            }
+
+            #[test]
+            fn bare_dll_name_restricts_search_to_app_dir_and_system32() {
+                // A bare name must never resolve through the CWD or PATH.
+                assert_eq!(
+                    dll_load_flags(Path::new("tsfunnel.dll")),
+                    LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+                );
+                assert_eq!(
+                    dll_load_flags(Path::new(r"..\hijack\tsfunnel.dll")),
+                    LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+                );
+            }
+        }
     }
 
     pub fn spawn_funnel_ex(
@@ -243,23 +392,26 @@ mod imp {
         auth_token: &str,
         on_event: Option<TailscaleEventCallback>,
     ) {
-        let c_hostname = CString::new(hostname).expect("Failed to create CString for hostname");
-        let c_auth_key = CString::new(auth_key).expect("Failed to create CString for auth_key");
-        let c_state_dir = CString::new(state_dir.unwrap_or_default())
-            .expect("Failed to create CString for state_dir");
-        let c_auth_token =
-            CString::new(auth_token).expect("Failed to create CString for auth_token");
+        // SEC-13: interior NUL bytes yield a typed error reported through the
+        // event callback instead of panicking the node process.
+        let args = match FunnelCArgs::new(hostname, auth_key, state_dir, auth_token) {
+            Ok(args) => args,
+            Err(message) => {
+                report_funnel_error(message);
+                return;
+            }
+        };
         let event_cb: Option<
             extern "C" fn(*const std::os::raw::c_char, *const std::os::raw::c_char),
         > = on_event.as_ref().map(|_| ts_event_trampoline as _);
 
         thread::spawn(move || unsafe {
             win_loader::call_start_funnel_ex(
-                c_hostname.as_ptr(),
-                c_auth_key.as_ptr(),
-                c_state_dir.as_ptr(),
+                args.hostname.as_ptr(),
+                args.auth_key.as_ptr(),
+                args.state_dir.as_ptr(),
                 mcp_port as i32,
-                c_auth_token.as_ptr(),
+                args.auth_token.as_ptr(),
                 event_cb,
             );
         });
@@ -278,11 +430,10 @@ mod imp {
     not(target_os = "android")
 ))]
 mod imp {
-    use std::ffi::CString;
     use std::os::raw::c_char;
     use std::thread;
 
-    use super::TailscaleEventCallback;
+    use super::{report_funnel_error, ts_event_trampoline, FunnelCArgs, TailscaleEventCallback};
 
     extern "C" {
         fn StartTailscaleFunnelEx(
@@ -304,22 +455,25 @@ mod imp {
         auth_token: &str,
         on_event: Option<TailscaleEventCallback>,
     ) {
-        let c_hostname = CString::new(hostname).expect("Failed to create CString for hostname");
-        let c_auth_key = CString::new(auth_key).expect("Failed to create CString for auth_key");
-        let c_state_dir = CString::new(state_dir.unwrap_or_default())
-            .expect("Failed to create CString for state_dir");
-        let c_auth_token =
-            CString::new(auth_token).expect("Failed to create CString for auth_token");
+        // SEC-13: interior NUL bytes yield a typed error reported through the
+        // event callback instead of panicking the node process.
+        let args = match FunnelCArgs::new(hostname, auth_key, state_dir, auth_token) {
+            Ok(args) => args,
+            Err(message) => {
+                report_funnel_error(message);
+                return;
+            }
+        };
         let event_cb: Option<extern "C" fn(*const c_char, *const c_char)> =
-            on_event.as_ref().map(|_| super::ts_event_trampoline as _);
+            on_event.as_ref().map(|_| ts_event_trampoline as _);
 
         thread::spawn(move || unsafe {
             StartTailscaleFunnelEx(
-                c_hostname.as_ptr(),
-                c_auth_key.as_ptr(),
-                c_state_dir.as_ptr(),
+                args.hostname.as_ptr(),
+                args.auth_key.as_ptr(),
+                args.state_dir.as_ptr(),
                 mcp_port as i32,
-                c_auth_token.as_ptr(),
+                args.auth_token.as_ptr(),
                 event_cb,
             );
         });
@@ -516,4 +670,100 @@ mod imp {
     }
 
     pub fn stop_funnel() {}
+}
+
+#[cfg(all(test, feature = "tsnet", not(target_os = "android")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn funnel_c_args_convert_nul_free_strings() {
+        let args = FunnelCArgs::new(
+            "node-a",
+            "tskey-auth",
+            Some("C:/state/dir"),
+            "tok-123-secret",
+        )
+        .expect("NUL-free FFI arguments convert without panic");
+        assert_eq!(args.hostname.to_bytes(), b"node-a");
+        assert_eq!(args.auth_key.to_bytes(), b"tskey-auth");
+        assert_eq!(args.state_dir.to_bytes(), b"C:/state/dir");
+        assert_eq!(args.auth_token.to_bytes(), b"tok-123-secret");
+
+        // `None` state dir follows the C ABI contract: an empty string.
+        let default_args = FunnelCArgs::new("node-a", "tskey", None, "tok")
+            .expect("None state dir converts to an empty C string");
+        assert_eq!(default_args.state_dir.to_bytes(), b"");
+    }
+
+    #[test]
+    fn funnel_c_args_reject_interior_nul_bytes_per_field() {
+        // Each field maps an interior NUL byte to a typed error naming the
+        // field instead of panicking (SEC-13).
+        let cases: [(&str, Box<dyn Fn() -> Result<FunnelCArgs, String>>); 5] = [
+            (
+                "hostname",
+                Box::new(|| FunnelCArgs::new("node\0-a", "", None, "")),
+            ),
+            (
+                "auth_key",
+                Box::new(|| FunnelCArgs::new("node", "tskey\0-1", None, "")),
+            ),
+            (
+                "state_dir",
+                Box::new(|| FunnelCArgs::new("node", "", Some("dir\0x"), "")),
+            ),
+            (
+                "auth_token",
+                Box::new(|| FunnelCArgs::new("node", "", None, "tok\0en")),
+            ),
+            (
+                "state_dir",
+                // The `None` fallback path must be validated too.
+                Box::new(|| FunnelCArgs::new("node", "", Some("\0"), "")),
+            ),
+        ];
+        for (expected_field, attempt) in cases {
+            // Match instead of `expect_err` so the (secret-bearing) Ok value
+            // is never Debug-printed on a failure.
+            let Err(err) = attempt() else {
+                panic!("interior NUL byte in {expected_field} must yield an error, not panic");
+            };
+            assert!(
+                err.contains(expected_field),
+                "error must name the offending field '{expected_field}': {err}"
+            );
+            assert!(
+                !err.contains('\0'),
+                "error must not echo the raw value: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn funnel_c_args_error_does_not_echo_secret_values() {
+        // The auth_key and bearer token can be credentials: a conversion
+        // failure must never leak them into logs or error events.
+        let secret_key = "tskey-secret\0value";
+        let Err(err) = FunnelCArgs::new("node", secret_key, None, "tok") else {
+            panic!("interior NUL in auth_key must yield an error, not panic");
+        };
+        assert!(
+            !err.contains("tskey-secret"),
+            "leaked auth key in error: {err}"
+        );
+
+        let secret_token = "bearer-secret\0value";
+        let Err(err) = FunnelCArgs::new("node", "", None, secret_token) else {
+            panic!("interior NUL in auth_token must yield an error, not panic");
+        };
+        assert!(
+            !err.contains("bearer-secret"),
+            "leaked bearer token in error: {err}"
+        );
+        assert!(
+            err.contains("auth_token"),
+            "error must name the offending field: {err}"
+        );
+    }
 }

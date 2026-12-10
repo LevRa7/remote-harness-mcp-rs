@@ -48,6 +48,17 @@ func extractTailscaleURL(s string) string {
 	return strings.TrimRight(u, ".,;)]\"'")
 }
 
+// envTruthy reports whether an environment variable is explicitly set to a
+// truthy value ("1", "true", "yes", "on", "t", "y"; case-insensitive).
+func envTruthy(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes", "on", "t", "y":
+		return true
+	default:
+		return false
+	}
+}
+
 //export StopTailscaleFunnel
 func StopTailscaleFunnel() {
 	activeMu.Lock()
@@ -121,7 +132,13 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	goExpectedToken := C.GoString(expectedToken)
 	port := int(targetPort)
 
-	fmt.Fprintf(os.Stderr, "[tsnet] StartTailscaleFunnelEx entered (hostname=%s, target_port=%d, has_auth_key=%v)\n", goHostname, port, goAuthKey != "")
+	// SEC-08: rhm-node bridges --strict-header-auth into this process's
+	// environment as RHM_STRICT_HEADER_AUTH before spawning the Funnel helper;
+	// honor it here so the public Funnel endpoint rejects ?token= query
+	// credentials even before they reach the local Rust server.
+	strictHeaderAuth := envTruthy("RHM_STRICT_HEADER_AUTH")
+
+	fmt.Fprintf(os.Stderr, "[tsnet] StartTailscaleFunnelEx entered (hostname=%s, target_port=%d, has_auth_key=%v, strict_header_auth=%v)\n", goHostname, port, goAuthKey != "", strictHeaderAuth)
 
 	// Resolve the state directory: an explicit value wins, otherwise fall back
 	// to the historical ./.tsnet-state location made absolute.
@@ -487,7 +504,8 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.FlushInterval = -1
 
-	// Middleware to check Authorization header or ?token= query param.
+	// Middleware to check the Authorization header and — unless strict header
+	// auth is enabled — the ?token= query parameter.
 	// Public health endpoints (/ and /health), public shares (/share/),
 	// and Web Dashboard API routes (/api/web/) are forwarded to rhm-node
 	// (which enforces constant-time token, 2FA, session cookie, and rate-limit auth).
@@ -529,10 +547,20 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 			authHeader := r.Header.Get("Authorization")
 			headerToken := strings.TrimPrefix(authHeader, "Bearer ")
 			headerMatch := strings.HasPrefix(authHeader, "Bearer ") && tokenMatches(headerToken)
-			queryMatch := tokenMatches(r.URL.Query().Get("token"))
-			if !headerMatch && !queryMatch {
-				http.Error(w, "Unauthorized", http.StatusUnauthorized)
-				return
+			if strictHeaderAuth {
+				// SEC-08 strict mode: credentials must travel in the
+				// Authorization header; ?token= query auth is rejected
+				// (tokens in URLs leak via logs, referrers, and history).
+				if !headerMatch {
+					http.Error(w, "Unauthorized", http.StatusUnauthorized)
+					return
+				}
+			} else {
+				queryMatch := tokenMatches(r.URL.Query().Get("token"))
+				if !headerMatch && !queryMatch {
+					http.Error(w, "Unauthorized", http.StatusUnauthorized)
+					return
+				}
 			}
 		}
 		// If token matches (or is empty / public / web route), pass to proxy.
@@ -547,8 +575,11 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	emitEvent(eventCb, "funnel_ready", funnelURL)
 	emitEvent(eventCb, "state", "Verifying")
 
-	// Probe the public Funnel endpoint (with token when configured) until it
-	// responds HTTP 200 OK, so callers know DNS/TLS/Funnel routing is live.
+	// Probe the public Funnel endpoint until it responds HTTP 200 OK, so
+	// callers know DNS/TLS/Funnel routing is live. When a token is configured
+	// the probe exercises the authenticated /mcp path with the credential in
+	// the Authorization header — never in the URL (SEC-08: ?token= query
+	// strings leak via logs, referrers, and browser history).
 	probeDone := make(chan struct{})
 	defer close(probeDone)
 	go func() {
@@ -562,7 +593,7 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 
 		probeURL := funnelURL + "/health"
 		if goExpectedToken != "" {
-			probeURL = funnelURL + "/mcp?token=" + url.QueryEscape(goExpectedToken)
+			probeURL = funnelURL + "/mcp"
 		}
 		client := &http.Client{Timeout: 10 * time.Second}
 		for attempt := 1; attempt <= 120; attempt++ {
@@ -576,6 +607,9 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 			req, reqErr := http.NewRequestWithContext(runCtx, http.MethodGet, probeURL, nil)
 			if reqErr == nil {
 				req.Header.Set("Accept", "application/json")
+				if goExpectedToken != "" {
+					req.Header.Set("Authorization", "Bearer "+goExpectedToken)
+				}
 				resp, doErr := client.Do(req)
 				if doErr == nil {
 					_ = resp.Body.Close()
