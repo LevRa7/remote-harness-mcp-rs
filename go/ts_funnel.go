@@ -22,11 +22,19 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"rhm-funnel/internal/funnelproxy"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
+)
+
+const (
+	funnelWatchdogInterval           = 30 * time.Second
+	funnelWatchdogQueryTimeout       = 5 * time.Second
+	funnelWatchdogUnhealthyThreshold = 2
 )
 
 var (
@@ -37,7 +45,139 @@ var (
 	activeCancel   context.CancelFunc
 	activeServer   *tsnet.Server
 	activeListener net.Listener
+	funnelHealthy  atomic.Bool
+	stopEpoch      atomic.Uint64
 )
+
+type statusClient interface {
+	StatusWithoutPeers(ctx context.Context) (*ipnstate.Status, error)
+}
+
+type funnelWatchdogState struct {
+	threshold           int
+	healthy             bool
+	consecutiveFailures int
+	lastBackendState    string
+	lastOnline          bool
+}
+
+func newFunnelWatchdogState(threshold int) *funnelWatchdogState {
+	if threshold <= 0 {
+		threshold = funnelWatchdogUnhealthyThreshold
+	}
+	return &funnelWatchdogState{
+		threshold:        threshold,
+		healthy:          true,
+		lastBackendState: "Running",
+		lastOnline:       true,
+	}
+}
+
+func (w *funnelWatchdogState) evaluate(backendState string, selfPresent, online bool, queryErr error) (healthy, stateChanged, shouldRestart bool, detail string) {
+	isHealthy := false
+	switch {
+	case queryErr != nil:
+		detail = fmt.Sprintf("StatusWithoutPeers error: %v", queryErr)
+	case backendState != "Running":
+		detail = fmt.Sprintf("BackendState=%q (expected \"Running\")", backendState)
+	case !selfPresent:
+		detail = "Self status unavailable"
+	case !online:
+		detail = "Self.Online=false"
+	default:
+		isHealthy = true
+		detail = "BackendState=Running, Online=true"
+	}
+
+	transitioned := w.healthy != isHealthy || w.lastBackendState != backendState || w.lastOnline != online
+	w.lastBackendState = backendState
+	w.lastOnline = online
+
+	if isHealthy {
+		wasUnhealthy := !w.healthy || w.consecutiveFailures > 0
+		w.consecutiveFailures = 0
+		w.healthy = true
+		return true, transitioned || wasUnhealthy, false, detail
+	}
+
+	w.consecutiveFailures++
+	w.healthy = false
+	shouldRestart = w.consecutiveFailures >= w.threshold
+	return false, transitioned, shouldRestart, detail
+}
+
+// startFunnelWatchdog monitors tsnet connectivity after Funnel is active so
+// post-sleep / Wi-Fi drop states are surfaced promptly and trigger clean
+// listener teardown for Rust supervisor recovery.
+func startFunnelWatchdog(
+	ctx context.Context,
+	lc statusClient,
+	cancelFunnel context.CancelFunc,
+	eventCb C.rhm_ts_event_cb,
+	wg *sync.WaitGroup,
+) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(funnelWatchdogInterval)
+		defer ticker.Stop()
+
+		state := newFunnelWatchdogState(funnelWatchdogUnhealthyThreshold)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+
+			if ctx.Err() != nil {
+				return
+			}
+
+			queryCtx, queryCancel := context.WithTimeout(ctx, funnelWatchdogQueryTimeout)
+			st, err := lc.StatusWithoutPeers(queryCtx)
+			queryCancel()
+
+			if ctx.Err() != nil {
+				return
+			}
+
+			var backendState string
+			var selfPresent, online bool
+			if st != nil {
+				backendState = st.BackendState
+				if st.Self != nil {
+					selfPresent = true
+					online = st.Self.Online
+				}
+			}
+
+			healthy, stateChanged, shouldRestart, detail := state.evaluate(backendState, selfPresent, online, err)
+			if healthy {
+				funnelHealthy.Store(true)
+				if stateChanged {
+					fmt.Fprintf(os.Stderr, "[tsnet-watchdog] Funnel liveness recovered (%s)\n", detail)
+					emitEvent(eventCb, "state", "Verified")
+				}
+				continue
+			}
+
+			funnelHealthy.Store(false)
+			if stateChanged {
+				fmt.Fprintf(os.Stderr, "[tsnet-watchdog] Funnel state degraded (streak=%d/%d): %s\n", state.consecutiveFailures, state.threshold, detail)
+				emitEvent(eventCb, "state", "Reconnecting")
+			} else {
+				fmt.Fprintf(os.Stderr, "[tsnet-watchdog] Funnel still unhealthy (streak=%d/%d): %s\n", state.consecutiveFailures, state.threshold, detail)
+			}
+
+			if shouldRestart {
+				fmt.Fprintf(os.Stderr, "[tsnet-watchdog] Funnel unhealthy for %d consecutive checks (%s); closing listener for supervisor restart\n", state.consecutiveFailures, detail)
+				cancelFunnel()
+				return
+			}
+		}
+	}()
+}
 
 func extractTailscaleURL(s string) string {
 	u := urlRe.FindString(s)
@@ -47,8 +187,19 @@ func extractTailscaleURL(s string) string {
 	return strings.TrimRight(u, ".,;)]\"'")
 }
 
+//export IsTailscaleFunnelHealthy
+func IsTailscaleFunnelHealthy() C.int {
+	if funnelHealthy.Load() {
+		return 1
+	}
+	return 0
+}
+
 //export StopTailscaleFunnel
 func StopTailscaleFunnel() {
+	funnelHealthy.Store(false)
+	stopEpoch.Add(1)
+
 	activeMu.Lock()
 	cancel := activeCancel
 	srv := activeServer
@@ -150,6 +301,7 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 
 	// Cleanly stop any previously active in-process funnel before starting a new one.
 	StopTailscaleFunnel()
+	startEpoch := stopEpoch.Load()
 	runCtx, runCancel := context.WithCancel(context.Background())
 
 	s := &tsnet.Server{
@@ -186,12 +338,18 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	}
 
 	activeMu.Lock()
+	if stopEpoch.Load() != startEpoch {
+		activeMu.Unlock()
+		runCancel()
+		return
+	}
 	activeCancel = runCancel
 	activeServer = s
 	activeListener = nil
 	activeMu.Unlock()
 
 	defer func() {
+		funnelHealthy.Store(false)
 		runCancel()
 		activeMu.Lock()
 		if activeServer == s {
@@ -487,10 +645,33 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	// Hardened reverse proxy + auth middleware to local Rust MCP server.
 	authMiddleware := funnelproxy.NewHandler(port, goExpectedToken, strictHeaderAuth)
 	httpSrv := funnelproxy.NewServer(authMiddleware)
+	var closerWg sync.WaitGroup
+	closerWg.Add(1)
 	go func() {
+		defer closerWg.Done()
 		<-runCtx.Done()
 		_ = httpSrv.Close()
 	}()
+	defer func() {
+		runCancel()
+		closerWg.Wait()
+	}()
+
+	funnelHealthy.Store(true)
+
+	// Spawn a lightweight liveness watchdog tied to the funnel context so
+	// post-sleep / network-switch outages are detected and recovered cleanly.
+	watchdogCtx, watchdogCancel := context.WithCancel(runCtx)
+	var watchdogWg sync.WaitGroup
+	defer func() {
+		watchdogCancel()
+		watchdogWg.Wait()
+	}()
+	if lc, lcErr := s.LocalClient(); lcErr == nil {
+		startFunnelWatchdog(watchdogCtx, lc, runCancel, eventCb, &watchdogWg)
+	} else {
+		fmt.Fprintf(os.Stderr, "[tsnet-watchdog] failed to acquire LocalClient for liveness watchdog: %v\n", lcErr)
+	}
 
 	funnelURL := "https://" + dns
 	fmt.Printf("[tsnet] Connected! Funnel URL: %s\n", funnelURL)
