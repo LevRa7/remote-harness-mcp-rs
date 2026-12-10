@@ -728,11 +728,13 @@ struct AppState {
     trust_cf_headers: bool,
     trust_tailscale_headers: bool,
     recent_logs: Arc<Mutex<VecDeque<Value>>>,
-    /// Last rendered `(mcp endpoint url, qr svg)` pair. The QR payload only
-    /// changes when the public URL or token changes, so repeated
-    /// `/api/web/state` polls reuse the cached SVG instead of re-running
-    /// `qrcode` generation every ~2s.
-    qr_svg_cache: Arc<Mutex<Option<(String, String)>>>,
+    /// Small bounded LRU of rendered `(mcp endpoint url, qr svg)` pairs. The
+    /// QR payload only changes when the public URL or token changes, so
+    /// repeated `/api/web/state` polls reuse the cached SVG instead of
+    /// re-running `qrcode` generation every ~2s. Multiple slots keep
+    /// alternating `localhost` and Tailscale/Cloudflare URLs from thrashing
+    /// the cache.
+    qr_svg_cache: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 fn initial_landing_lang() -> String {
@@ -786,7 +788,7 @@ impl AppState {
             trust_cf_headers: false,
             trust_tailscale_headers: false,
             recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOGS))),
-            qr_svg_cache: Arc::new(Mutex::new(None)),
+            qr_svg_cache: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -3728,22 +3730,32 @@ async fn web_logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
     response
 }
 
+/// Maximum number of rendered QR SVGs kept in the per-state cache. More than
+/// one slot matters because a browser can alternate between `localhost` and
+/// Tailscale/Cloudflare URLs.
+const QR_SVG_CACHE_LIMIT: usize = 8;
+
 /// Render (or reuse) the QR SVG for the MCP endpoint URL. The polling
 /// `/api/web/state` handler calls this every ~2s; the QR payload only
-/// changes when the public URL or token changes, so the last rendered SVG is
-/// cached keyed by the exact endpoint string and invalidated on change.
+/// changes when the public URL or token changes, so rendered SVGs are cached
+/// keyed by the exact endpoint string.
 fn cached_qr_svg(state: &AppState, endpoint: &str) -> String {
     let mut cache = state
         .qr_svg_cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((cached_endpoint, cached_svg)) = cache.as_ref() {
-        if cached_endpoint == endpoint {
-            return cached_svg.clone();
-        }
+    if let Some(idx) = cache.iter().position(|(cached, _)| cached == endpoint) {
+        // Refresh recency so an actively polled endpoint is evicted last.
+        let entry = cache.remove(idx);
+        let svg = entry.1.clone();
+        cache.push(entry);
+        return svg;
     }
     let svg = rhm_core::qr::render_qr_svg(endpoint).unwrap_or_default();
-    *cache = Some((endpoint.to_string(), svg.clone()));
+    while cache.len() >= QR_SVG_CACHE_LIMIT {
+        cache.remove(0);
+    }
+    cache.push((endpoint.to_string(), svg.clone()));
     svg
 }
 
@@ -3879,9 +3891,12 @@ async fn web_run_detail(
     {
         return resp;
     }
-    match web_run_detail_payload(&run_id) {
-        Some(payload) => (StatusCode::OK, Json(payload)).into_response(),
-        None => web_detail_not_found("run not found"),
+    // `handle_jobs` may `block_in_place`, so never call it directly on an
+    // async Axum worker thread.
+    match tokio::task::spawn_blocking(move || web_run_detail_payload(&run_id)).await {
+        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(None) => web_detail_not_found("run not found"),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
@@ -6340,7 +6355,7 @@ mod tests {
         assert!(svg.ends_with("</svg>"));
     }
 
-    fn lock_qr_svg_cache(state: &AppState) -> std::sync::MutexGuard<'_, Option<(String, String)>> {
+    fn lock_qr_svg_cache(state: &AppState) -> std::sync::MutexGuard<'_, Vec<(String, String)>> {
         state
             .qr_svg_cache
             .lock()
@@ -6348,7 +6363,7 @@ mod tests {
     }
 
     #[test]
-    fn qr_svg_cache_hits_same_url_and_invalidates_on_url_change() {
+    fn qr_svg_cache_hits_same_url_and_keeps_alternate_urls() {
         let state = AppState::new(NodePolicy::default(), Some("tok-qr".to_string()), false);
         let url_a = "https://a.example/mcp?token=tok-qr";
         let url_b = "https://b.example/mcp?token=tok-qr";
@@ -6361,7 +6376,7 @@ mod tests {
         assert!(first.starts_with("<svg "), "qr render must produce an svg");
         {
             let cache = lock_qr_svg_cache(&state);
-            assert_eq!(*cache, Some((url_a.to_string(), first.clone())));
+            assert_eq!(*cache, vec![(url_a.to_string(), first.clone())]);
         }
 
         // A cache hit must reuse the stored SVG verbatim: poison the entry
@@ -6369,11 +6384,13 @@ mod tests {
         // re-running the QR renderer.
         {
             let mut cache = lock_qr_svg_cache(&state);
-            *cache = Some((url_a.to_string(), "<svg>poison</svg>".to_string()));
+            cache.clear();
+            cache.push((url_a.to_string(), "<svg>poison</svg>".to_string()));
         }
         assert_eq!(cached_qr_svg(&state, url_a), "<svg>poison</svg>");
 
-        // A different URL invalidates the entry and re-renders from scratch.
+        // A different URL renders from scratch and is cached alongside the
+        // first slot instead of evicting it.
         let second = cached_qr_svg(&state, url_b);
         assert!(
             second.starts_with("<svg "),
@@ -6383,21 +6400,40 @@ mod tests {
         assert_ne!(second, first, "different url must produce a new render");
         {
             let cache = lock_qr_svg_cache(&state);
-            assert_eq!(*cache, Some((url_b.to_string(), second.clone())));
+            assert_eq!(
+                *cache,
+                vec![
+                    (url_a.to_string(), "<svg>poison</svg>".to_string()),
+                    (url_b.to_string(), second.clone()),
+                ]
+            );
         }
 
-        // Switching back re-renders the original URL (the cache only keeps
-        // the most recent endpoint) and re-caches the fresh SVG.
-        let third = cached_qr_svg(&state, url_a);
-        assert!(
-            third.starts_with("<svg "),
-            "url_a must re-render after switch"
-        );
-        assert_ne!(third, "<svg>poison</svg>");
-        assert_ne!(third, second, "url_a render must not reuse url_b's svg");
+        // Switching back hits the retained entry instead of re-rendering,
+        // so alternating localhost / Tailscale URLs do not thrash the cache.
+        assert_eq!(cached_qr_svg(&state, url_a), "<svg>poison</svg>");
+
+        // The cache is bounded: the least recently used endpoints are
+        // evicted once more than QR_SVG_CACHE_LIMIT URLs are seen.
+        for idx in 0..QR_SVG_CACHE_LIMIT {
+            let url = format!("https://bulk-{idx}.example/mcp");
+            assert!(cached_qr_svg(&state, &url).starts_with("<svg "));
+        }
         {
             let cache = lock_qr_svg_cache(&state);
-            assert_eq!(*cache, Some((url_a.to_string(), third)));
+            assert_eq!(cache.len(), QR_SVG_CACHE_LIMIT);
+            assert!(
+                cache
+                    .iter()
+                    .all(|(url, _)| url.starts_with("https://bulk-")),
+                "oldest endpoints must be evicted: {cache:?}"
+            );
+            assert!(
+                cache
+                    .iter()
+                    .any(|(url, _)| url == "https://bulk-0.example/mcp"),
+                "the first bulk URL must be retained while older endpoints are evicted"
+            );
         }
     }
 

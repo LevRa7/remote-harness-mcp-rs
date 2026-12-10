@@ -1623,9 +1623,9 @@ __CUSTOM_CLI_MODAL_HTML__
       }
       return cached;
     }
-    rememberRunDetail(rid, { status: "loading", run: null, fetchedAt: Date.now() });
+    const loadingEntry = rememberRunDetail(rid, { status: "loading", run: null, fetchedAt: Date.now() });
     fetchRunDetail(rid);
-    return null;
+    return loadingEntry;
   }
 
 
@@ -1878,6 +1878,10 @@ __CUSTOM_CLI_MODAL_HTML__
     } else {
       stopPolling();
       closeQrModal();
+      // Drop lazily fetched run/log payloads so a previous session's details
+      // are never rendered after the next authentication change.
+      runDetailCache.clear();
+      logDetailCache.clear();
       renderLoginGate();
     }
   }
@@ -5104,7 +5108,11 @@ __SHARED_UI_JS__
     });
 
     const nextSig = rawEntries.map(function (e) {
-      return [e.key, e.ts, e.lvl, (e.running ? 1 : 0), e.toolName, e.msg, e.argsFull, e.resFull].join("\u0001");
+      // The on-demand detail status must be part of the signature: a
+      // loading -> missing/ready transition has to repaint the row even when
+      // argsFull/resFull stay empty in the slim polling payload.
+      const detailStatus = e.callId ? ((logDetailCache.get(e.callId) || {}).status || "") : "";
+      return [e.key, e.ts, e.lvl, (e.running ? 1 : 0), e.toolName, e.msg, e.argsFull, e.resFull, detailStatus].join("\u0001");
     }).join("\n") + "|" + currentLang;
     if (nextSig === lastLogsSig && !force) return;
     lastLogsSig = nextSig;
@@ -5664,6 +5672,13 @@ mod tests {
         // live output stays fresh while expanded.
         assert!(html.contains("function ensureRunDetail("));
         assert!(html.contains("DETAIL_RETRY_MS"));
+        // The first render after expanding must see the loading entry, and
+        // every detail-status transition must change the renderLogs signature.
+        assert!(html.contains("return loadingEntry;"));
+        assert!(html.contains("const detailStatus ="));
+        // Logging out (including the 401 branches) drops cached details.
+        assert!(html.contains("runDetailCache.clear();"));
+        assert!(html.contains("logDetailCache.clear();"));
     }
 
     #[test]
