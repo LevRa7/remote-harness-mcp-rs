@@ -208,8 +208,24 @@ fn validate_action_args(action: &str, args: &Value) -> Result<(), String> {
 }
 
 fn ensure_desktop_input_allowed(policy: &NodePolicy) -> Result<(), String> {
+    let sandbox_active =
+        crate::node_tools::active_sandbox_state().is_some_and(|sandbox| sandbox.enabled);
+    ensure_desktop_input_allowed_with_sandbox(policy, sandbox_active)
+}
+
+fn ensure_desktop_input_allowed_with_sandbox(
+    policy: &NodePolicy,
+    sandbox_active: bool,
+) -> Result<(), String> {
     if policy.read_only {
         return Err("server is in read-only mode".to_string());
+    }
+    if sandbox_active {
+        return Err(
+            "desktop_input_disabled: desktop input is unavailable while workspace sandbox \
+             isolation is active"
+                .to_string(),
+        );
     }
     if !policy.allow_shell {
         return Err(
@@ -3400,6 +3416,19 @@ mod tests {
             error.contains("desktop_input") && error.contains("disabled"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn sandbox_isolation_blocks_desktop_input() {
+        let policy = enabled_policy();
+        let error = ensure_desktop_input_allowed_with_sandbox(&policy, true)
+            .expect_err("sandbox isolation must block desktop input");
+        assert!(error.contains("sandbox"), "unexpected error: {error}");
+        assert!(error.contains("desktop_input_disabled"), "{error}");
+
+        if desktop_input_env_enabled() {
+            assert!(ensure_desktop_input_allowed_with_sandbox(&policy, false).is_ok());
+        }
     }
 
     #[test]

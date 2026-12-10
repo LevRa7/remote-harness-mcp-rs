@@ -4,8 +4,9 @@
 //! optional locks, hooks, fsmonitor, external diff drivers, and textconv
 //! filters so a hostile repository cannot run arbitrary code.
 
+use std::ffi::OsString;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -97,6 +98,7 @@ pub fn git_status(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let untracked = bool_arg(args, "untracked", true);
 
     let mut command = base_git_command();
+    configure_git_isolation(&mut command, policy);
     command.arg("status");
     if short {
         command.args(["--short", "--branch"]);
@@ -131,6 +133,9 @@ pub fn git_diff(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         resolved
     };
     ensure_directory(&cwd)?;
+    if let Some(file) = &file_filter {
+        validate_git_pathspec(policy, &cwd, file)?;
+    }
 
     let staged = bool_arg(args, "staged", false);
     let stat = bool_arg(args, "stat", false);
@@ -145,6 +150,7 @@ pub fn git_diff(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     }
 
     let mut command = base_git_command();
+    configure_git_isolation(&mut command, policy);
     command.args(["diff", "--no-ext-diff", "--no-textconv"]);
     if staged {
         command.arg("--staged");
@@ -344,16 +350,78 @@ fn resolve_directory(policy: &NodePolicy, args: &Value) -> Result<PathBuf, Strin
 fn resolve_optional_path(policy: &NodePolicy, args: &Value) -> Result<PathBuf, String> {
     match args.get("path") {
         None | Some(Value::Null) => {
+            policy.check_read(&policy.workspace)?;
             policy.check_sandbox_path(&policy.workspace)?;
             Ok(policy.workspace.clone())
         }
         Some(Value::String(raw)) if raw.trim().is_empty() => {
+            policy.check_read(&policy.workspace)?;
             policy.check_sandbox_path(&policy.workspace)?;
             Ok(policy.workspace.clone())
         }
         Some(Value::String(raw)) => policy.resolve_path_checked(raw.trim()),
         Some(_) => Err("path must be a string".to_string()),
     }
+}
+
+/// Keep git repository discovery inside the active sandbox (or the workspace
+/// when no sandbox is active). `GIT_CEILING_DIRECTORIES` contains the parent
+/// directory so git cannot climb out and adopt a hostile repository above the
+/// workspace. An existing user value is preserved after our entry.
+fn configure_git_isolation(command: &mut Command, policy: &NodePolicy) {
+    let Some(ceiling) = git_ceiling_directory(policy) else {
+        return;
+    };
+    let mut value = OsString::from(ceiling);
+    if let Some(existing) = std::env::var_os("GIT_CEILING_DIRECTORIES") {
+        if !existing.is_empty() {
+            value.push(if cfg!(windows) { ";" } else { ":" });
+            value.push(existing);
+        }
+    }
+    command.env("GIT_CEILING_DIRECTORIES", value);
+}
+
+fn git_ceiling_directory(policy: &NodePolicy) -> Option<PathBuf> {
+    let root = crate::node_tools::active_sandbox_root().unwrap_or_else(|| policy.workspace.clone());
+    let root = if root.is_absolute() {
+        root
+    } else {
+        std::env::current_dir().ok()?.join(root)
+    };
+    let root = crate::policy::normalize_lexically(&root);
+    root.parent().map(Path::to_path_buf)
+}
+
+/// Validate a caller-supplied `git diff` pathspec before handing it to git.
+/// The pathspec must stay relative to `cwd`, and its lexical target must pass
+/// the same sandbox and SEC-05 checks as a directly supplied path.
+fn validate_git_pathspec(policy: &NodePolicy, cwd: &Path, pathspec: &str) -> Result<(), String> {
+    let path = Path::new(pathspec);
+    if path.is_absolute()
+        || path.has_root()
+        || matches!(path.components().next(), Some(Component::Prefix(_)))
+    {
+        return Err(format!(
+            "invalid git file pathspec (must be relative): {pathspec}"
+        ));
+    }
+    if pathspec.contains('\0') {
+        return Err("invalid git file pathspec: NUL byte".to_string());
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!(
+            "invalid git file pathspec (parent traversal): {pathspec}"
+        ));
+    }
+
+    let target = crate::policy::normalize_lexically(&cwd.join(path));
+    policy.check_read(&target)?;
+    policy.check_sandbox_path(&target)?;
+    Ok(())
 }
 
 fn ensure_directory(path: &Path) -> Result<(), String> {
@@ -762,6 +830,61 @@ mod tests {
         let result = git_diff(&dir.policy(), &json!({ "ref": "definitely-not-a-ref" })).unwrap();
         assert_ne!(result["exit_code"].as_i64().unwrap(), 0);
         assert!(!result["stderr"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn git_ceiling_prevents_repo_discovery_above_the_workspace() {
+        let Some(dir) = repo("ceiling") else {
+            return;
+        };
+        let workspace = dir.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create nested workspace");
+        let policy = NodePolicy {
+            workspace,
+            ..NodePolicy::default()
+        };
+
+        let result = git_status(&policy, &json!({})).unwrap();
+        assert_ne!(
+            result["exit_code"].as_i64(),
+            Some(0),
+            "git must not discover the repository above the sandbox"
+        );
+        let stderr = result["stderr"].as_str().unwrap_or_default().to_lowercase();
+        assert!(
+            stderr.contains("not a git repository"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+
+    #[test]
+    fn git_diff_rejects_escaping_and_sensitive_pathspecs() {
+        let Some(dir) = repo("diff-pathspec") else {
+            return;
+        };
+        let policy = dir.policy();
+
+        for bad in ["../outside.txt", "/etc/passwd"] {
+            let error = git_diff(&policy, &json!({ "file": bad })).unwrap_err();
+            assert!(
+                error.contains("invalid git file pathspec"),
+                "unexpected error for {bad}: {error}"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let error = git_diff(&policy, &json!({ "file": r"C:\Windows\win.ini" })).unwrap_err();
+            assert!(
+                error.contains("invalid git file pathspec"),
+                "unexpected error: {error}"
+            );
+        }
+
+        let error = git_diff(&policy, &json!({ "file": "orchestrator.json" })).unwrap_err();
+        assert!(
+            error.contains("sensitive path"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

@@ -102,9 +102,7 @@ pub fn resolve_share_http(slug: &str, sub_path: &str, raw_request_path: &str) ->
         if !raw_request_path.ends_with('/') {
             return ShareHttpResponse::Redirect(format!("{raw_request_path}/"));
         }
-        let index = fs::canonicalize(path.join("index.html"))
-            .ok()
-            .filter(|index| index.is_file() && path_is_within(&path, index));
+        let index = resolve_share_index(&path);
         if let Some(index) = index {
             let Ok(index_meta) = fs::metadata(&index) else {
                 return ShareHttpResponse::NotFound;
@@ -870,10 +868,7 @@ fn handle_share_client_inner(stream: &mut TcpStream, root: &Path, slug: &str) ->
         if !raw_path.ends_with('/') {
             return write_redirect(stream, &format!("{raw_path}/"));
         }
-        let index = fs::canonicalize(path.join("index.html"))
-            .ok()
-            .filter(|index| index.is_file() && path_is_within(&path, index));
-        let Some(index) = index else {
+        let Some(index) = resolve_share_index(&path) else {
             return serve_directory_listing(stream, &path, route_path, head);
         };
         return serve_file(stream, &index, head);
@@ -1075,6 +1070,19 @@ fn content_type_for(path: &Path) -> &'static str {
         "wasm" => "application/wasm",
         _ => "application/octet-stream",
     }
+}
+
+/// Resolve a shared directory's `index.html`, refusing anything that escapes the
+/// directory or points at a sensitive credential/node-state target (SEC-05).
+fn resolve_share_index(dir: &Path) -> Option<PathBuf> {
+    let index = fs::canonicalize(dir.join("index.html")).ok()?;
+    if !index.is_file() || !path_is_within(dir, &index) {
+        return None;
+    }
+    if crate::policy::is_sensitive_read_path(&index) {
+        return None;
+    }
+    Some(index)
 }
 
 /// Resolve a request path under a canonical share root. Any `..` segment, NUL,
@@ -1773,6 +1781,23 @@ fn chunk_file_count(total: usize, chunks: usize, index: usize) -> usize {
     base + if index < remainder { 1 } else { 0 }
 }
 
+/// Google Drive file IDs are opaque URL path segments. Reject anything that
+/// could rewrite the request path or traverse to another API endpoint.
+fn validate_gdrive_file_id(file_id: &str) -> Result<(), String> {
+    let invalid = file_id.is_empty()
+        || file_id.chars().any(char::is_whitespace)
+        || file_id.contains('/')
+        || file_id.contains('?')
+        || file_id.contains('#')
+        || file_id.contains("..");
+    if invalid {
+        return Err(format!(
+            "invalid Google Drive file_id (must not contain '/', '?', '#', '..', or whitespace): {file_id:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn delete_gdrive_files(file_id: Option<&str>, file_ids: &[String]) -> Result<Value, String> {
     let mut targets: Vec<String> = Vec::new();
     if let Some(file_id) = file_id {
@@ -1789,6 +1814,9 @@ fn delete_gdrive_files(file_id: Option<&str>, file_ids: &[String]) -> Result<Val
     }
     if targets.is_empty() {
         return Err("file_id or file_ids is required for action='delete'".to_string());
+    }
+    for file_id in &targets {
+        validate_gdrive_file_id(file_id)?;
     }
 
     let client = http_client()?;
@@ -2166,12 +2194,18 @@ fn load_client_credentials() -> Result<(String, String), String> {
     ))
 }
 
+/// Escape a value embedded in a single-quoted Google Drive `q` expression.
+/// Backslashes are escaped first so they cannot consume the quote escape.
+fn escape_gdrive_query_literal(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
 fn get_or_create_transfer_folder(
     client: &reqwest::blocking::Client,
     access_token: &str,
     folder_name: &str,
 ) -> Result<String, String> {
-    let safe_name = folder_name.replace('\'', "\\'");
+    let safe_name = escape_gdrive_query_literal(folder_name);
     let query =
         format!("name = '{safe_name}' and mimeType = '{DRIVE_FOLDER_MIME}' and trashed = false");
     let response = client
@@ -2592,6 +2626,24 @@ fn collect_archive_entries(
     Ok(entries)
 }
 
+/// True for Windows reparse points, including NTFS directory junctions. Junctions
+/// are not reported by `FileType::is_symlink`, so archive walking must check the
+/// file attributes explicitly to avoid traversing outside the source tree.
+#[cfg(windows)]
+fn is_windows_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        .unwrap_or(true)
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse_point(_path: &Path) -> bool {
+    false
+}
+
 fn walk_archive_dir(
     dir: &Path,
     root: &Path,
@@ -2612,6 +2664,11 @@ fn walk_archive_dir(
             continue;
         };
         if file_type.is_symlink() {
+            continue;
+        }
+        // NTFS directory junctions are reparse points too, but are not
+        // `is_symlink`, so they must be rejected explicitly (SEC-05 escape).
+        if is_windows_reparse_point(&child) {
             continue;
         }
         if file_type.is_dir() {
@@ -3467,6 +3524,102 @@ mod tests {
         assert!(html.contains("ok.txt"), "{html}");
         assert!(!html.contains("orchestrator.json"), "{html}");
         assert!(!html.contains("tsnet-state"), "{html}");
+    }
+
+    #[test]
+    fn serve_dir_refuses_protected_source_files() {
+        let dir = TestDir::new("protected-source");
+        let root = dir.path.join("credentials.db");
+        fs::create_dir_all(&root).expect("create protected source dir");
+
+        let error = serve_dir(
+            &policy_for(&dir.path),
+            &json!({ "path": root.to_string_lossy() }),
+        )
+        .expect_err("protected sources must not be published");
+        assert!(error.contains("refusing to publish"), "{error}");
+    }
+
+    #[test]
+    fn share_index_is_refused_when_it_resolves_to_a_sensitive_path() {
+        let _guard = crate::policy::TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (dir, home) = fake_home_with_credentials("sensitive-index");
+        let _env = ScopedHomeEnv::install(&home);
+
+        let benign = dir.path.join("site");
+        fs::create_dir_all(&benign).expect("create site");
+        fs::write(benign.join("index.html"), b"<html></html>").expect("write index");
+        assert!(resolve_share_index(&benign).is_some());
+
+        let sensitive = home.join(".ssh");
+        fs::write(sensitive.join("index.html"), b"secret index").expect("write sensitive index");
+        assert!(resolve_share_index(&sensitive).is_none());
+    }
+
+    #[test]
+    fn gdrive_file_ids_and_folder_names_are_validated_and_escaped() {
+        for invalid in ["", "../escape", "a/b", "a?b", "a#fragment", "a b"] {
+            assert!(
+                validate_gdrive_file_id(invalid).is_err(),
+                "accepted unsafe file id {invalid:?}"
+            );
+        }
+        for valid in ["file-id_123", "0B1234567890"] {
+            assert!(
+                validate_gdrive_file_id(valid).is_ok(),
+                "rejected safe file id {valid:?}"
+            );
+        }
+
+        assert_eq!(
+            escape_gdrive_query_literal(r"back\slash'quote"),
+            r"back\\slash\'quote"
+        );
+        assert_eq!(escape_gdrive_query_literal("plain name"), "plain name");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn archive_walk_skips_windows_directory_junctions() {
+        let dir = TestDir::new("junction");
+        let source = dir.path.join("source");
+        let outside = dir.path.join("outside");
+        fs::create_dir_all(&source).expect("create source");
+        fs::create_dir_all(&outside).expect("create outside");
+        fs::write(source.join("keep.txt"), b"keep").expect("write keep");
+        fs::write(outside.join("secret.txt"), b"secret").expect("write secret");
+
+        let link = source.join("escape");
+        let created = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !created {
+            // Junction creation can be unavailable in constrained CI accounts.
+            return;
+        }
+
+        let entries = collect_archive_entries(&[source], "*").expect("collect archive entries");
+        assert!(entries
+            .iter()
+            .any(|entry| entry.arcname.ends_with("keep.txt")));
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !entry.arcname.contains("secret.txt")),
+            "junction target was archived: {:?}",
+            entries
+                .iter()
+                .map(|entry| entry.arcname.clone())
+                .collect::<Vec<_>>()
+        );
     }
 
     // ------------------------------------------------------------------

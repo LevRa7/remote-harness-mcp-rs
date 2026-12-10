@@ -52,6 +52,31 @@ const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const JPEG_SIGNATURE: &[u8; 3] = b"\xff\xd8\xff";
 const MAX_IMAGE_SIDE: u32 = 16_384;
 
+/// Decoding limits for caller-supplied images. Untrusted headers can declare
+/// enormous dimensions, so cap both each axis and the total decoder allocation
+/// to stop decompression-bomb OOMs before any pixel buffer is reserved.
+const MAX_DECODE_SIDE: u32 = 32_768;
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+
+fn image_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits
+}
+
+fn decode_image_with_limits(data: &[u8], mime: &str) -> Result<DynamicImage, image::ImageError> {
+    let format = if mime == "image/jpeg" {
+        ImageFormat::Jpeg
+    } else {
+        ImageFormat::Png
+    };
+    let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
+    reader.limits(image_decode_limits());
+    reader.decode()
+}
+
 /// MCP definitions for `screen_capture` and `read_media`.
 pub fn media_tool_definitions() -> Vec<ToolDefinition> {
     vec![
@@ -209,7 +234,10 @@ pub fn screen_capture(policy: &NodePolicy, args: &Value) -> Result<Value, String
                 Ok(target) => target,
                 Err(error) => return Ok(error_answer(error, started)),
             },
-            None => default_capture_path(request.format),
+            None => match default_capture_path(policy, request.format) {
+                Ok(target) => target,
+                Err(error) => return Ok(error_answer(error, started)),
+            },
         };
         if let Err(error) = policy.check_write(&target, request.path.as_deref()) {
             return Ok(error_answer(error, started));
@@ -437,13 +465,28 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 #[cfg(not(target_os = "android"))]
-fn default_capture_path(format: &str) -> PathBuf {
+fn default_capture_path(policy: &NodePolicy, format: &str) -> Result<PathBuf, String> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     let extension = if format == "jpeg" { "jpg" } else { "png" };
-    std::env::temp_dir().join(format!("screen-{stamp}-{}.{extension}", std::process::id()))
+    let file_name = format!("screen-{stamp}-{}.{extension}", std::process::id());
+
+    let temp = std::env::temp_dir().join(&file_name);
+    let temp_error = match policy.check_write(&temp, None) {
+        Ok(()) => return Ok(temp),
+        Err(error) => error,
+    };
+
+    // Sandbox/write-root configurations often leave the OS temp directory
+    // outside the allowed roots. Fall back to the workspace rather than failing
+    // the capture outright; read-only mode still fails through both checks.
+    let fallback = policy.workspace.join(file_name);
+    match policy.check_write(&fallback, None) {
+        Ok(()) => Ok(fallback),
+        Err(_) => Err(temp_error),
+    }
 }
 
 fn fit_within(width: u32, height: u32, max_side: u32) -> (u32, u32) {
@@ -641,7 +684,7 @@ fn read_media_image(
     size: u64,
     max_side: u32,
 ) -> Result<Value, String> {
-    let image = match image::load_from_memory(data) {
+    let image = match decode_image_with_limits(data, mime) {
         Ok(image) => image,
         Err(error) => {
             let warning = format!("this image cannot be decoded here: {error}");
@@ -1671,6 +1714,42 @@ mod tests {
         }
     }
 
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut chunk = Vec::with_capacity(12 + data.len());
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(kind);
+        chunk.extend_from_slice(data);
+        let crc = crc32(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        chunk
+    }
+
+    /// A syntactically valid PNG whose IHDR advertises huge dimensions without
+    /// carrying pixel data: enough to prove the decoder limit is checked first.
+    fn png_with_dimensions(width: u32, height: u32) -> Vec<u8> {
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend(png_chunk(b"IHDR", &ihdr));
+        png.extend(png_chunk(b"IEND", &[]));
+        png
+    }
+
     #[test]
     fn media_tool_definitions_advertise_both_tools() {
         let tools = media_tool_definitions();
@@ -1830,6 +1909,52 @@ mod tests {
         )
         .expect_err("directory must fail");
         assert!(error.contains("directory"), "{error}");
+    }
+
+    #[test]
+    fn image_decoding_rejects_oversized_dimensions_before_allocating() {
+        let mut valid = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            4,
+            3,
+            image::Rgba([1, 2, 3, 255]),
+        ))
+        .write_to(&mut valid, ImageFormat::Png)
+        .expect("encode valid PNG");
+        assert!(decode_image_with_limits(valid.get_ref(), "image/png").is_ok());
+
+        let bomb = png_with_dimensions(MAX_DECODE_SIDE + 1, MAX_DECODE_SIDE + 1);
+        let error = decode_image_with_limits(&bomb, "image/png")
+            .expect_err("oversized image must be rejected by decoder limits");
+        assert!(
+            error.to_string().to_lowercase().contains("limit")
+                || error.to_string().to_lowercase().contains("dimension"),
+            "unexpected decoder error: {error}"
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn default_capture_path_uses_workspace_when_temp_is_outside_write_roots() {
+        let dir = TestDir::new();
+        let mut policy = dir.policy();
+        policy.write_roots = vec![dir.path.clone()];
+
+        let path = default_capture_path(&policy, "png").expect("workspace fallback");
+        assert_eq!(path.parent(), Some(dir.path.as_path()));
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("screen-"));
+
+        let ordinary = default_capture_path(&dir.policy(), "jpeg").expect("temp path");
+        assert_eq!(ordinary.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(ordinary
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".jpg"));
     }
 
     #[test]

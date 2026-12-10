@@ -335,6 +335,15 @@ pub fn check_device_permission(
                 ));
             }
 
+            // Placing a call is PIM (contacts/call log) access even though it
+            // is dispatched through device_control.
+            if tool_name == "device_control" && action == Some("call") && !policy.allow_pim {
+                return Err(format!(
+                    "{tool_name} action 'call' requires PIM access; enable the PIM toggle \
+                     (policy.allow_pim = true) to allow calls"
+                ));
+            }
+
             if read_only && !is_read_only_device_action(action) {
                 return Err(match action {
                     Some(action) => {
@@ -473,6 +482,26 @@ mod tests {
         assert!(
             check_device_permission("device_messages", Some("sms_list"), false, &allowed).is_ok()
         );
+    }
+
+    #[test]
+    fn device_control_call_requires_the_pim_toggle() {
+        let policy = DeviceBridgePolicy::default();
+        let error = check_device_permission("device_control", Some("call"), false, &policy)
+            .expect_err("placing a call should require PIM access");
+        assert!(error.contains("PIM"), "unexpected error: {error}");
+        assert!(error.contains("allow_pim"), "unexpected error: {error}");
+
+        let pim_enabled = DeviceBridgePolicy {
+            allow_pim: true,
+            ..DeviceBridgePolicy::default()
+        };
+        assert!(
+            check_device_permission("device_control", Some("call"), false, &pim_enabled).is_ok()
+        );
+        let read_only = check_device_permission("device_control", Some("call"), true, &pim_enabled)
+            .expect_err("read-only mode must still block calls");
+        assert!(read_only.contains("read-only"), "{read_only}");
     }
 
     #[test]

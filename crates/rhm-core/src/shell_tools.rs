@@ -712,9 +712,11 @@ fn required_job_id(args: &Value) -> Result<String, String> {
 
 pub(crate) fn resolve_cwd(policy: &NodePolicy, args: &Value) -> Result<PathBuf, String> {
     let cwd = match args.get("cwd") {
-        None | Some(Value::Null) => policy.workspace.clone(),
-        Some(Value::String(raw)) if !raw.trim().is_empty() => policy.resolve_path(raw.trim()),
-        Some(Value::String(_)) => policy.workspace.clone(),
+        None | Some(Value::Null) => policy.resolve_path_checked(".")?,
+        Some(Value::String(raw)) if !raw.trim().is_empty() => {
+            policy.resolve_path_checked(raw.trim())?
+        }
+        Some(Value::String(_)) => policy.resolve_path_checked(".")?,
         Some(_) => return Err("cwd must be a string".to_string()),
     };
     if !cwd.is_dir() {
@@ -945,44 +947,39 @@ fn buffer_text(buffer: &Mutex<Vec<u8>>) -> String {
 }
 
 pub(crate) fn sanitize_output(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
+    let mut chars = text.chars().peekable();
     let mut output = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
-        index += 1;
+    while let Some(ch) = chars.next() {
         match ch {
-            '\u{1b}' => match chars.get(index).copied() {
+            '\u{1b}' => match chars.peek().copied() {
                 Some('[') => {
-                    index += 1;
-                    while index < chars.len() {
-                        let code = chars[index];
-                        index += 1;
+                    chars.next();
+                    while let Some(code) = chars.next() {
                         if ('@'..='~').contains(&code) {
                             break;
                         }
                     }
                 }
                 Some(']') => {
-                    index += 1;
-                    while index < chars.len() {
-                        let code = chars[index];
-                        index += 1;
+                    chars.next();
+                    while let Some(code) = chars.next() {
                         if code == '\u{7}' {
                             break;
                         }
-                        if code == '\u{1b}' && chars.get(index) == Some(&'\\') {
-                            index += 1;
+                        if code == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
                             break;
                         }
                     }
                 }
-                Some(_) => index += 1,
+                Some(_) => {
+                    chars.next();
+                }
                 None => {}
             },
             '\r' => {
-                if chars.get(index) == Some(&'\n') {
-                    index += 1;
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
                 }
                 output.push('\n');
             }
@@ -1470,6 +1467,28 @@ mod tests {
             "red\nnext\nline"
         );
         assert_eq!(sanitize_output("a\u{0}b\tc"), "ab\tc");
+    }
+
+    #[test]
+    fn resolve_cwd_applies_policy_read_guards() {
+        let dir = TestDir::new("cwd-guard");
+        let policy = dir.policy();
+
+        assert_eq!(resolve_cwd(&policy, &json!({})).unwrap(), dir.path);
+        assert_eq!(
+            resolve_cwd(&policy, &json!({ "cwd": "   " })).unwrap(),
+            dir.path
+        );
+        assert!(resolve_cwd(&policy, &json!({ "cwd": 7 })).is_err());
+
+        let sensitive = dir.path.join("RemoteHarnessMCP");
+        fs::create_dir_all(&sensitive).expect("create sensitive directory");
+        let error = resolve_cwd(&policy, &json!({ "cwd": sensitive.to_string_lossy() }))
+            .expect_err("sensitive cwd must be rejected");
+        assert!(
+            error.contains("sensitive path"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
