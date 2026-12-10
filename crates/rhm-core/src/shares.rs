@@ -1075,8 +1075,9 @@ fn content_type_for(path: &Path) -> &'static str {
 /// Resolve a shared directory's `index.html`, refusing anything that escapes the
 /// directory or points at a sensitive credential/node-state target (SEC-05).
 fn resolve_share_index(dir: &Path) -> Option<PathBuf> {
-    let index = fs::canonicalize(dir.join("index.html")).ok()?;
-    if !index.is_file() || !path_is_within(dir, &index) {
+    let canonical_dir = fs::canonicalize(dir).ok()?;
+    let index = fs::canonicalize(canonical_dir.join("index.html")).ok()?;
+    if !index.is_file() || !path_is_within(&canonical_dir, &index) {
         return None;
     }
     if crate::policy::is_sensitive_read_path(&index) {
@@ -3556,6 +3557,23 @@ mod tests {
         let sensitive = home.join(".ssh");
         fs::write(sensitive.join("index.html"), b"secret index").expect("write sensitive index");
         assert!(resolve_share_index(&sensitive).is_none());
+    }
+
+    #[test]
+    fn share_index_resolves_non_canonical_directory() {
+        let dir = TestDir::new("non-canonical-index");
+        let site = dir.path.join("site");
+        let sibling = dir.path.join("sibling");
+        fs::create_dir_all(&site).expect("create site");
+        fs::create_dir_all(&sibling).expect("create sibling");
+        let index = site.join("index.html");
+        fs::write(&index, b"<html></html>").expect("write index");
+
+        let non_canonical = sibling.join("..").join("site");
+        assert_eq!(
+            resolve_share_index(&non_canonical),
+            Some(fs::canonicalize(&index).expect("canonicalize index"))
+        );
     }
 
     #[test]

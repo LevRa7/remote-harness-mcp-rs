@@ -193,6 +193,7 @@ fn base_git_command() -> Command {
     command.args([
         "--no-optional-locks",
         "--no-pager",
+        "--literal-pathspecs",
         "-c",
         hooks_path_setting(),
     ]);
@@ -389,7 +390,7 @@ fn git_ceiling_directory(policy: &NodePolicy) -> Option<PathBuf> {
     } else {
         std::env::current_dir().ok()?.join(root)
     };
-    let root = crate::policy::normalize_lexically(&root);
+    let root = crate::policy::canonicalize_lossy(&root);
     root.parent().map(Path::to_path_buf)
 }
 
@@ -397,6 +398,11 @@ fn git_ceiling_directory(policy: &NodePolicy) -> Option<PathBuf> {
 /// The pathspec must stay relative to `cwd`, and its lexical target must pass
 /// the same sandbox and SEC-05 checks as a directly supplied path.
 fn validate_git_pathspec(policy: &NodePolicy, cwd: &Path, pathspec: &str) -> Result<(), String> {
+    if pathspec.starts_with(':') {
+        return Err(format!(
+            "invalid git file pathspec (pathspec magic not allowed): {pathspec}"
+        ));
+    }
     let path = Path::new(pathspec);
     if path.is_absolute()
         || path.has_root()
@@ -864,7 +870,13 @@ mod tests {
         };
         let policy = dir.policy();
 
-        for bad in ["../outside.txt", "/etc/passwd"] {
+        for bad in [
+            "../outside.txt",
+            "/etc/passwd",
+            ":(top)orchestrator.json",
+            ":/orchestrator.json",
+            ":(icase)orchestrator.json",
+        ] {
             let error = git_diff(&policy, &json!({ "file": bad })).unwrap_err();
             assert!(
                 error.contains("invalid git file pathspec"),
@@ -884,6 +896,45 @@ mod tests {
         assert!(
             error.contains("sensitive path"),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn git_diff_treats_glob_pathspecs_literally() {
+        let Some(dir) = repo("diff-literal-glob") else {
+            return;
+        };
+        let policy = dir.policy();
+        fs::write(dir.path().join("orchestrator.json"), "secret-v1\n").expect("write fixture");
+        commit_all(dir.path(), "initial");
+        fs::write(dir.path().join("orchestrator.json"), "secret-v2\n").expect("write fixture");
+
+        let result = git_diff(&policy, &json!({ "file": "orchestrator.jso?" })).unwrap();
+        assert_eq!(result["exit_code"].as_i64(), Some(0));
+        assert_eq!(result["stdout"].as_str(), Some(""));
+    }
+
+    #[test]
+    fn git_ceiling_directory_canonicalizes_workspace() {
+        let dir = TestDir::new("ceiling-canonical");
+        let sub = dir.path().join("sub");
+        let workspace = sub.join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+
+        let non_canonical = dir
+            .path()
+            .join("sub")
+            .join("..")
+            .join("sub")
+            .join("workspace");
+        let policy = NodePolicy {
+            workspace: non_canonical,
+            ..NodePolicy::default()
+        };
+
+        assert_eq!(
+            git_ceiling_directory(&policy),
+            Some(fs::canonicalize(&sub).expect("canonicalize sub"))
         );
     }
 
