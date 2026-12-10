@@ -18,7 +18,6 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::auth_2fa::PasswordStore;
 use super::auth::*;
 use super::compression::*;
 use super::local_control::*;
@@ -27,6 +26,7 @@ use super::runtime_info::*;
 use super::sse::*;
 use super::web::*;
 use super::*;
+use crate::auth_2fa::PasswordStore;
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 static START_NODE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -733,15 +733,10 @@ async fn bearer_failures_are_rate_limited_even_without_2fa() {
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
 
     // Even a correct token is rejected while the bucket is locked.
-    let response = verify_token_and_optional_2fa(
-        &state,
-        &bearer_headers("tok-bearer-rl"),
-        None,
-        None,
-        false,
-    )
-    .await
-    .expect_err("locked-out bearer client must stay rate limited");
+    let response =
+        verify_token_and_optional_2fa(&state, &bearer_headers("tok-bearer-rl"), None, None, false)
+            .await
+            .expect_err("locked-out bearer client must stay rate limited");
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
@@ -1096,9 +1091,7 @@ fn accepts_event_stream_matches_only_sse_clients() {
     let mut browser_headers = HeaderMap::new();
     browser_headers.insert(
         header::ACCEPT,
-        HeaderValue::from_static(
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        ),
+        HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     assert!(!accepts_event_stream(&browser_headers));
     assert!(!accepts_event_stream(&HeaderMap::new()));
@@ -1522,9 +1515,7 @@ fn wait_progress_plan_requires_a_wait_action_a_token_and_a_live_session() {
         "arguments": { "action": "list" },
         "_meta": { "progressToken": 5 },
     });
-    assert!(
-        plan_wait_progress(&state, "orchestrator_jobs", &list, Some(&session_id)).is_none()
-    );
+    assert!(plan_wait_progress(&state, "orchestrator_jobs", &list, Some(&session_id)).is_none());
 
     // Other tools never get heartbeats, token or not.
     let other = json!({
@@ -3626,8 +3617,7 @@ async fn health_redacts_sensitive_fields_for_unauthenticated_external_requests()
     let mut cookied = external_headers.clone();
     cookied.insert(
         header::COOKIE,
-        HeaderValue::from_str(&format!("{WEB_SESSION_COOKIE_NAME}={sid}"))
-            .expect("cookie header"),
+        HeaderValue::from_str(&format!("{WEB_SESSION_COOKIE_NAME}={sid}")).expect("cookie header"),
     );
     let payload = health_body(
         health(
@@ -3999,8 +3989,8 @@ async fn streamable_rpc_sse_emits_keep_alive_comments_and_final_message() {
 }
 
 #[tokio::test]
-async fn post_mcp_upgrades_tools_call_to_sse_for_event_stream_clients_and_preserves_json_fallback(
-) {
+async fn post_mcp_upgrades_tools_call_to_sse_for_event_stream_clients_and_preserves_json_fallback()
+{
     let dir = TestDir::new();
     fs::write(dir.path.join("hello.txt"), "world").expect("write test file");
     let state = test_state(dir.path());
@@ -4096,11 +4086,12 @@ async fn post_mcp_upgrades_tools_call_to_sse_for_event_stream_clients_and_preser
     );
     let sse_body = sse_call_resp.text().await.expect("SSE tools/call body");
     let events = parse_sse_events(&sse_body);
-    assert_eq!(events.len(), 2, "expected priming + message events: {sse_body:?}");
-    let priming_id = events[0]
-        .0
-        .as_deref()
-        .expect("priming id");
+    assert_eq!(
+        events.len(),
+        2,
+        "expected priming + message events: {sse_body:?}"
+    );
+    let priming_id = events[0].0.as_deref().expect("priming id");
     let (stream_id, seq0) = parse_last_event_id(priming_id).expect("valid priming id");
     assert_eq!(seq0, 0);
     let msg_id = events[1].0.as_deref().expect("message id");
@@ -4349,8 +4340,8 @@ fn streamable_sse_buffer_enforces_ttl_cap_and_per_session_and_global_bounds() {
 }
 
 #[tokio::test]
-async fn streamable_rpc_mid_stream_disconnect_preserves_tool_task_and_replays_via_get_and_post_mcp(
-) {
+async fn streamable_rpc_mid_stream_disconnect_preserves_tool_task_and_replays_via_get_and_post_mcp()
+{
     let buffer = Arc::new(StreamableSseBuffer::new(Duration::from_secs(300)));
     let state = AppState::new(
         NodePolicy::default(),
@@ -4416,8 +4407,15 @@ async fn streamable_rpc_mid_stream_disconnect_preserves_tool_task_and_replays_vi
     );
     let get_body = get_replay.text().await.expect("GET replay body");
     let get_events = parse_sse_events(&get_body);
-    assert_eq!(get_events.len(), 1, "expected 1 replayed event: {get_body:?}");
-    assert_eq!(get_events[0].0.as_deref(), Some(format!("{stream_id}:1").as_str()));
+    assert_eq!(
+        get_events.len(),
+        1,
+        "expected 1 replayed event: {get_body:?}"
+    );
+    assert_eq!(
+        get_events[0].0.as_deref(),
+        Some(format!("{stream_id}:1").as_str())
+    );
     assert_eq!(get_events[0].1.as_deref(), Some("message"));
     let payload: Value =
         serde_json::from_str(get_events[0].2.as_deref().unwrap()).expect("replayed JSON");
@@ -4561,11 +4559,21 @@ fn runtime_info_write_and_cleanup_sets_private_permissions_and_leaks_no_secrets(
     assert!(!raw.contains("password"));
 
     // A mismatched owner must not remove a newer instance's runtime.json.
-    remove_runtime_info_if_owned(&runtime_path, info.pid + 1, info.bound_port, info.started_at_unix_ms);
+    remove_runtime_info_if_owned(
+        &runtime_path,
+        info.pid + 1,
+        info.bound_port,
+        info.started_at_unix_ms,
+    );
     assert!(runtime_path.exists());
 
     // Matching owner removes runtime.json cleanly.
-    remove_runtime_info_if_owned(&runtime_path, info.pid, info.bound_port, info.started_at_unix_ms);
+    remove_runtime_info_if_owned(
+        &runtime_path,
+        info.pid,
+        info.bound_port,
+        info.started_at_unix_ms,
+    );
     assert!(!runtime_path.exists());
 }
 
@@ -4602,12 +4610,24 @@ async fn start_node_persists_runtime_json_without_secrets_and_removes_on_shutdow
 
     let runtime_path = default_runtime_info_path();
     assert_eq!(runtime_path, dir.path().join(RUNTIME_INFO_FILENAME));
-    assert!(runtime_path.is_file(), "runtime.json must exist after start_node");
+    assert!(
+        runtime_path.is_file(),
+        "runtime.json must exist after start_node"
+    );
 
     let raw = fs::read_to_string(&runtime_path).expect("read runtime.json");
-    assert!(!raw.contains(secret_token), "runtime.json must never leak bearer tokens");
-    assert!(!raw.contains("token"), "runtime.json must not contain token fields");
-    assert!(!raw.contains("password"), "runtime.json must not contain password hashes");
+    assert!(
+        !raw.contains(secret_token),
+        "runtime.json must never leak bearer tokens"
+    );
+    assert!(
+        !raw.contains("token"),
+        "runtime.json must not contain token fields"
+    );
+    assert!(
+        !raw.contains("password"),
+        "runtime.json must not contain password hashes"
+    );
 
     let payload: Value = serde_json::from_str(&raw).expect("valid runtime.json");
     assert_eq!(payload["requested_port"], json!(0));
@@ -4615,7 +4635,9 @@ async fn start_node_persists_runtime_json_without_secrets_and_removes_on_shutdow
     assert_eq!(payload["port_drifted"], json!(false));
     assert_eq!(payload["host"], json!("127.0.0.1"));
     assert_eq!(payload["pid"], json!(std::process::id()));
-    assert!(payload["started_at_unix_ms"].as_u64().is_some_and(|ms| ms > 0));
+    assert!(payload["started_at_unix_ms"]
+        .as_u64()
+        .is_some_and(|ms| ms > 0));
     assert_eq!(
         payload["mcp_url"],
         json!(format!("http://127.0.0.1:{bound_port}/mcp"))

@@ -499,7 +499,9 @@ fn slim_web_log_entry(entry: &Value) -> Value {
 
 /// Format a lightweight [`RunActionSummary`] for the `/api/web/state` polling
 /// payload, preserving the exact JSON shape expected by the Web UI.
-pub(super) fn slim_web_run_action(action: &rhm_core::orchestrator::runs::RunActionSummary) -> Value {
+pub(super) fn slim_web_run_action(
+    action: &rhm_core::orchestrator::runs::RunActionSummary,
+) -> Value {
     let mut map = serde_json::Map::new();
     map.insert("key".to_string(), json!(&action.key));
     map.insert("timestamp".to_string(), json!(&action.timestamp));

@@ -1817,7 +1817,10 @@ mod tests {
             .expect("read_file must include etag")
             .to_string();
         assert!(etag.starts_with("sha256:"), "unexpected etag: {etag}");
-        assert!(etag.ends_with("-11"), "unexpected etag length suffix: {etag}");
+        assert!(
+            etag.ends_with("-11"),
+            "unexpected etag length suffix: {etag}"
+        );
         assert!(first["not_modified"].is_null());
         assert!(first["content"].as_str().unwrap().contains("alpha"));
         assert_eq!(cached_hits(&target), Some(0));
@@ -2682,10 +2685,7 @@ mod tests {
             .is_some_and(|etag| etag.starts_with("sha256:")));
         for entry in &results[1..] {
             assert_eq!(entry["ok"], false);
-            assert!(entry["error"]
-                .as_str()
-                .unwrap()
-                .contains("sensitive path"));
+            assert!(entry["error"].as_str().unwrap().contains("sensitive path"));
         }
     }
 

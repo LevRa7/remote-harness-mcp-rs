@@ -683,7 +683,11 @@ impl FsIndex {
         let canonical = crate::policy::canonicalize_lossy(&resolved);
         let raw_key = path_key(&resolved);
         let canonical_key = path_key(&canonical);
-        Ok(unwatch_root_by_keys(&self.inner, &canonical_key, Some(&raw_key)))
+        Ok(unwatch_root_by_keys(
+            &self.inner,
+            &canonical_key,
+            Some(&raw_key),
+        ))
     }
 
     /// Stop watching all roots and join the background watcher thread.
@@ -738,8 +742,7 @@ impl FsIndex {
                 if !ext_changed {
                     if let Some(prev) = self.inner.snapshot.load_full() {
                         let mut next = (*prev).clone();
-                        let pruned_set: HashSet<&str> =
-                            pruned.iter().map(String::as_str).collect();
+                        let pruned_set: HashSet<&str> = pruned.iter().map(String::as_str).collect();
                         next.roots
                             .retain(|meta| !pruned_set.contains(meta.root.as_str()));
                         for missing in &pruned {
@@ -1092,9 +1095,8 @@ impl FsIndex {
     fn ensure_fresh_snapshot_for_read(&self) -> Result<Arc<IndexSnapshot>, String> {
         let current = self.inner.snapshot.load_full();
         if let Ok(mut db) = self.inner.db.try_lock() {
-            let need_reload = current.is_none()
-                || db.connection.is_none()
-                || db.external_data_changed();
+            let need_reload =
+                current.is_none() || db.connection.is_none() || db.external_data_changed();
             if need_reload {
                 let connection = db.ensure_connection(&self.inner.db_path)?;
                 let loaded = load_snapshot_from_conn(connection)?;
@@ -1316,13 +1318,7 @@ fn collect_walk_files(
         let is_symlink = entry
             .file_type()
             .is_none_or(|file_type| file_type.is_symlink());
-        if is_sensitive_walk_path(
-            path,
-            is_symlink,
-            root,
-            canonical_root,
-            check_canonical_root,
-        ) {
+        if is_sensitive_walk_path(path, is_symlink, root, canonical_root, check_canonical_root) {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {
@@ -1535,11 +1531,7 @@ fn refresh_root_state(
     }))
 }
 
-fn coverage_from_snapshot(
-    snapshot: &IndexSnapshot,
-    base: &Path,
-    max_age_sec: i64,
-) -> Coverage {
+fn coverage_from_snapshot(snapshot: &IndexSnapshot, base: &Path, max_age_sec: i64) -> Coverage {
     let base_key = path_key(base);
     let now = now_secs();
     let mut stale: Option<(String, i64, bool)> = None;
@@ -1939,7 +1931,7 @@ fn store_snapshot(state: &IndexState, mut snapshot: IndexSnapshot) {
     snapshot.total_files = snapshot.files_by_root.values().map(Vec::len).sum();
     snapshot
         .roots
-        .sort_by(|left, right| right.indexed_at.cmp(&left.indexed_at));
+        .sort_by_key(|left| std::cmp::Reverse(left.indexed_at));
     state.snapshot.store(Some(Arc::new(snapshot)));
 }
 
@@ -2006,7 +1998,9 @@ fn watch_root_state(
                 Ok(handle) => handle,
                 Err(error) => {
                     guard.worker_alive.store(false, AtomicOrdering::Release);
-                    return Err(format!("failed to spawn filesystem watcher thread: {error}"));
+                    return Err(format!(
+                        "failed to spawn filesystem watcher thread: {error}"
+                    ));
                 }
             };
 
@@ -2066,11 +2060,7 @@ fn watch_root_state(
     outcome
 }
 
-fn unwatch_root_by_keys(
-    state: &IndexState,
-    canonical_key: &str,
-    raw_key: Option<&str>,
-) -> bool {
+fn unwatch_root_by_keys(state: &IndexState, canonical_key: &str, raw_key: Option<&str>) -> bool {
     let mut worker_to_join: Option<JoinHandle<()>> = None;
     let removed = {
         let mut guard = state
@@ -2242,8 +2232,9 @@ fn flush_watcher_batch(state: &Arc<IndexState>, batch: Vec<notify::Result<Event>
         return;
     }
 
-    let mut per_root: Vec<PendingRootBatch> =
-        (0..watched_roots.len()).map(|_| Default::default()).collect();
+    let mut per_root: Vec<PendingRootBatch> = (0..watched_roots.len())
+        .map(|_| Default::default())
+        .collect();
 
     for result in batch {
         match result {
@@ -2285,13 +2276,7 @@ fn flush_watcher_batch(state: &Arc<IndexState>, batch: Vec<notify::Result<Event>
                     EventKind::Access(_) => continue,
                     EventKind::Remove(_) => {
                         for path in &event.paths {
-                            push_root_event_path(
-                                path,
-                                &watched_roots,
-                                &mut per_root,
-                                true,
-                                false,
-                            );
+                            push_root_event_path(path, &watched_roots, &mut per_root, true, false);
                         }
                     }
                     EventKind::Modify(ModifyKind::Name(rename_mode)) => match rename_mode {
@@ -2366,13 +2351,7 @@ fn flush_watcher_batch(state: &Arc<IndexState>, batch: Vec<notify::Result<Event>
                     }
                     EventKind::Modify(_) | EventKind::Any | EventKind::Other => {
                         for path in &event.paths {
-                            push_root_event_path(
-                                path,
-                                &watched_roots,
-                                &mut per_root,
-                                false,
-                                false,
-                            );
+                            push_root_event_path(path, &watched_roots, &mut per_root, false, false);
                         }
                     }
                 }
@@ -2386,7 +2365,9 @@ fn flush_watcher_batch(state: &Arc<IndexState>, batch: Vec<notify::Result<Event>
     for (idx, pending_root) in per_root.into_iter().enumerate() {
         let entry = &watched_roots[idx];
         if pending_root.needs_rescan {
-            state.watcher.set_root_needs_rescan(&entry.canonical_key, true);
+            state
+                .watcher
+                .set_root_needs_rescan(&entry.canonical_key, true);
             rescan_roots.push(entry.clone());
             continue;
         }
@@ -2584,7 +2565,11 @@ fn apply_watcher_deltas(state: &IndexState, deltas: Vec<RootDelta>) -> Result<()
 
     for delta in deltas {
         let root_name = delta.entry.stored_root;
-        if !next_snapshot.roots.iter().any(|meta| meta.root == root_name) {
+        if !next_snapshot
+            .roots
+            .iter()
+            .any(|meta| meta.root == root_name)
+        {
             continue;
         }
 
@@ -3896,9 +3881,9 @@ mod tests {
         let sentinel = write_file(&env.root, "sentinel.rs");
         assert!(
             wait_until(Duration::from_secs(8), || {
-                index.snapshot().is_some_and(|snap| {
-                    snapshot_entry(&snap, &sentinel).is_some()
-                })
+                index
+                    .snapshot()
+                    .is_some_and(|snap| snapshot_entry(&snap, &sentinel).is_some())
             }),
             "watcher did not index sentinel.rs in time"
         );
@@ -3923,12 +3908,18 @@ mod tests {
         assert_eq!(db_count, 2);
 
         // Verify directory exclusion and symlink-aware SEC-05 checks directly.
-        assert!(watcher_rel_has_skipped_dir(Path::new("dist/bundle.js"), false));
+        assert!(watcher_rel_has_skipped_dir(
+            Path::new("dist/bundle.js"),
+            false
+        ));
         assert!(watcher_rel_has_skipped_dir(
             Path::new("App.EXE.WebView2/Cache/data"),
             false
         ));
-        assert!(!watcher_rel_has_skipped_dir(Path::new("src/main.rs"), false));
+        assert!(!watcher_rel_has_skipped_dir(
+            Path::new("src/main.rs"),
+            false
+        ));
 
         // If the OS allows creating symlinks without elevation, verify a
         // symlink pointing to a sensitive directory is blocked by the watcher
@@ -3945,9 +3936,7 @@ mod tests {
             let watched = index.inner.watcher.snapshot_roots();
             assert_eq!(watched.len(), 1);
             let mut pending = PendingRootBatch::default();
-            pending
-                .upserts
-                .push(symlink_path.join("gdrive_token.json"));
+            pending.upserts.push(symlink_path.join("gdrive_token.json"));
             let delta = build_root_delta(&watched[0], pending);
             assert!(
                 delta.as_ref().is_none_or(|d| d.upserts.is_empty()),
@@ -3967,7 +3956,10 @@ mod tests {
             .expect("initial refresh");
 
         let canonical_key = path_key(&crate::policy::canonicalize_lossy(&env.root));
-        index.inner.watcher.set_root_needs_rescan(&canonical_key, true);
+        index
+            .inner
+            .watcher
+            .set_root_needs_rescan(&canonical_key, true);
         let status_marked = index.status().expect("status while rescan pending");
         assert_eq!(status_marked["watchers"][0]["needs_rescan"], true);
         assert_eq!(status_marked["roots"][0]["needs_rescan"], true);

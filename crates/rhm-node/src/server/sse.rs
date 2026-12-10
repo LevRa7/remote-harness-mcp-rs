@@ -45,12 +45,12 @@ pub(super) const MAX_BUFFERED_STREAMABLE_STREAMS: usize = 64;
 pub(super) const MAX_BUFFERED_STREAMS_PER_SESSION: usize = 16;
 pub(super) const MAX_BUFFERED_EVENTS_PER_STREAM: usize = 128;
 
-pub(super) struct SsePayload {
+pub(crate) struct SsePayload {
     pub event: Option<&'static str>,
     pub data: String,
 }
 
-pub(super) struct SessionEntry {
+pub(crate) struct SessionEntry {
     pub tx: mpsc::Sender<SsePayload>,
     pub rx: Option<mpsc::Receiver<SsePayload>>,
     pub streaming: bool,
@@ -671,7 +671,7 @@ impl BufferedStreamHandle {
 /// Bounded, thread-safe buffer retaining Streamable HTTP `POST /mcp` `tools/call`
 /// SSE events and final JSON-RPC responses during a grace window so clients
 /// that disconnect mid-stream can reconnect via `Last-Event-ID`.
-pub(super) struct StreamableSseBuffer {
+pub(crate) struct StreamableSseBuffer {
     grace_ttl: Duration,
     max_streams: usize,
     max_per_session: usize,
@@ -715,7 +715,9 @@ impl StreamableSseBuffer {
         self.grace_ttl
     }
 
-    fn lock_streams(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<BufferedStreamHandle>>> {
+    fn lock_streams(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, Arc<BufferedStreamHandle>>> {
         self.streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -834,7 +836,9 @@ impl StreamableSseBuffer {
             while inner.events.len() >= self.max_events_per_stream {
                 inner.events.pop_front();
             }
-            inner.events.push_back(BufferedSseEvent { seq, event, data });
+            inner
+                .events
+                .push_back(BufferedSseEvent { seq, event, data });
             seq
         };
         handle.watch_tx.send_modify(|v| *v = v.wrapping_add(1));

@@ -10,9 +10,9 @@ mod local_control;
 mod mcp;
 mod runtime_info;
 mod sse;
-mod web;
 #[cfg(test)]
 mod tests;
+mod web;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
