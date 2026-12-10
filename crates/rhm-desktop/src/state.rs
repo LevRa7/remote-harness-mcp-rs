@@ -1,7 +1,7 @@
 //! UI state snapshot types serialized across the Rust -> WebView2 IPC bridge.
 
 use rhm_core::orchestrator::config::SanitizedOrchestratorSnapshot;
-use rhm_core::orchestrator::runs::{RunAction, SubagentRunSnapshot};
+use rhm_core::orchestrator::runs::{RunAction, SubagentRunSummary};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{IsolationMode, TunnelMode};
@@ -49,12 +49,15 @@ pub struct LogEntry {
     pub call_id: Option<u64>,
 }
 
-/// Subagent run entry in the desktop snapshot, extending `SubagentRunSnapshot`
-/// with the full untruncated output buffer (capped at 64,000 chars).
+/// Subagent run entry in the desktop snapshot, backed by the lightweight
+/// [`SubagentRunSummary`] returned by desktop polling. The full untruncated
+/// output buffer (capped at 64,000 chars) and complete action history are only
+/// attached for runs the user has expanded, so collapsed cards never carry the
+/// full prompt or unbounded action payloads on every poll tick.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopSubagentRun {
     #[serde(flatten)]
-    pub run: SubagentRunSnapshot,
+    pub run: SubagentRunSummary,
     #[serde(default)]
     pub full_output: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

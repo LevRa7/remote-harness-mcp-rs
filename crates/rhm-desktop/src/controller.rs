@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use rhm_core::orchestrator::config::{CliHarnessConfig, CliHarnessKind, MAX_PARALLEL_RUNS_CAP};
-use rhm_core::orchestrator::runs::RunEvent;
+use rhm_core::orchestrator::runs::{RunAction, RunEvent, SubagentRunSummary};
 use rhm_core::orchestrator::{self, ApiEndpointUpsert, HarnessUpdate};
 use rhm_core::policy::NodePolicy;
 use rhm_node::server::{EventCallback, NodeConfig, NodeEvent, NodeHandle};
@@ -22,6 +22,9 @@ use crate::state::{
 };
 
 const MAX_LOGS: usize = 400;
+/// Number of recent action summaries retained per run on each polling tick.
+/// The complete action history is fetched only for the expanded run.
+const DESKTOP_RUN_ACTIONS_TAIL: usize = 12;
 
 /// Callback fired whenever state changes so the UI & tray can re-render.
 pub type StateChangedCallback = Arc<dyn Fn() + Send + Sync>;
@@ -1639,7 +1642,10 @@ impl NodeController {
         let mut view = lock(&self.runtime);
         let logs: Vec<LogEntry> = lock(&self.logs).iter().cloned().collect();
         let orchestrator_snap = orchestrator::snapshot();
-        let mut raw_runs = orchestrator::list_runs(64, None);
+        // Poll lightweight run summaries instead of cloning every full run
+        // prompt and unbounded action history on each UI tick. The bounded
+        // action tail keeps the monitor's "● RUN" / recent-tool rows live.
+        let mut raw_runs = orchestrator::list_run_summaries(64, DESKTOP_RUN_ACTIONS_TAIL);
         raw_runs.sort_by_key(|a| std::cmp::Reverse(a.started_at_unix_ms));
         const MAX_RUN_OUTPUT_CHARS: usize = 64_000;
         let default_policy = NodePolicy::default();
@@ -1670,11 +1676,7 @@ impl NodeController {
                 } else {
                     (String::new(), Vec::new())
                 };
-                DesktopSubagentRun {
-                    run,
-                    full_output,
-                    actions,
-                }
+                desktop_run_card_from_summary(run, full_output, actions)
             })
             .collect();
 
@@ -1761,6 +1763,25 @@ impl NodeController {
             last_worktree_diff: view.last_worktree_diff.clone(),
             update: rhm_core::updater::live_update_snapshot(),
         }
+    }
+}
+
+/// Build a desktop run card from a lightweight polled [`SubagentRunSummary`].
+///
+/// The summary already carries everything the monitor renders for every card
+/// (status/agent state, elapsed time, output preview, worktree metadata and the
+/// bounded `actions_tail`). `full_output` and the complete `actions` history are
+/// attached only when the user has expanded that run, via the existing
+/// full-output/action IPC paths.
+fn desktop_run_card_from_summary(
+    run: SubagentRunSummary,
+    full_output: String,
+    actions: Vec<RunAction>,
+) -> DesktopSubagentRun {
+    DesktopSubagentRun {
+        run,
+        full_output,
+        actions,
     }
 }
 
@@ -2255,5 +2276,138 @@ mod tests {
         assert!(!ctrl.sync_from_node());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_run_summary() -> SubagentRunSummary {
+        use rhm_core::orchestrator::config::AgentRole;
+        use rhm_core::orchestrator::runs::{AgentState, RunActionSummary, RunStatus};
+
+        SubagentRunSummary {
+            run_id: "run-summary-1".to_string(),
+            batch_id: Some("batch-1".to_string()),
+            target_id: "harness-a".to_string(),
+            target_kind: "cli".to_string(),
+            model: Some("model-x".to_string()),
+            role: AgentRole::Coding,
+            prompt_summary: "summarized prompt".to_string(),
+            status: RunStatus::Running,
+            agent_state: AgentState::Working,
+            blocked_reason: None,
+            seen: true,
+            worktree_path: Some("C:\\tmp\\wt".to_string()),
+            worktree_branch: Some("rhm/run-1".to_string()),
+            diff_stat: Some("1 file changed".to_string()),
+            changed_files: vec!["src/lib.rs".to_string()],
+            started_at_unix_ms: 1_700_000_000_000,
+            elapsed_ms: 42_000,
+            exit_code: None,
+            turns_used: 3,
+            output_preview: "preview text".to_string(),
+            output_chars: 1_234,
+            truncated: false,
+            error: None,
+            actions_total: 30,
+            actions_tail: vec![RunActionSummary {
+                key: "action-29".to_string(),
+                timestamp: "12:00:29".to_string(),
+                level: "RUN".to_string(),
+                tool_name: "grep_search".to_string(),
+                tool_label: "Search code".to_string(),
+                args_summary: "pattern=foo".to_string(),
+                result_summary: "2 matches".to_string(),
+                duration_ms: Some(17),
+                running: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn desktop_polling_maps_run_summaries_to_cards_without_full_prompts() {
+        let card = desktop_run_card_from_summary(sample_run_summary(), String::new(), Vec::new());
+        let json = serde_json::to_value(&card).expect("serialize desktop run card");
+
+        // Every field the monitor renders from a polled card is preserved.
+        assert_eq!(json["run_id"], "run-summary-1");
+        assert_eq!(json["batch_id"], "batch-1");
+        assert_eq!(json["target_id"], "harness-a");
+        assert_eq!(json["target_kind"], "cli");
+        assert_eq!(json["model"], "model-x");
+        assert_eq!(json["role"], "coding");
+        assert_eq!(json["prompt_summary"], "summarized prompt");
+        assert_eq!(json["status"], "running");
+        assert_eq!(json["agent_state"], "working");
+        assert_eq!(json["seen"], true);
+        assert_eq!(json["worktree_path"], "C:\\tmp\\wt");
+        assert_eq!(json["worktree_branch"], "rhm/run-1");
+        assert_eq!(json["diff_stat"], "1 file changed");
+        assert_eq!(json["changed_files"], serde_json::json!(["src/lib.rs"]));
+        assert_eq!(json["started_at_unix_ms"], 1_700_000_000_000_u64);
+        assert_eq!(json["elapsed_ms"], 42_000);
+        assert_eq!(json["turns_used"], 3);
+        assert_eq!(json["output_preview"], "preview text");
+        assert_eq!(json["output_chars"], 1_234);
+        assert_eq!(json["truncated"], false);
+        assert_eq!(json["actions_total"], 30);
+
+        // The bounded action tail drives the live "● RUN" row without the
+        // unbounded full action payloads.
+        let tail = json["actions_tail"].as_array().expect("actions_tail array");
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0]["tool_name"], "grep_search");
+        assert_eq!(tail[0]["args_summary"], "pattern=foo");
+        assert_eq!(tail[0]["result_summary"], "2 matches");
+        assert_eq!(tail[0]["duration_ms"], 17);
+        assert_eq!(tail[0]["running"], true);
+        assert!(tail[0].get("args_full").is_none());
+        assert!(tail[0].get("result_full").is_none());
+
+        // Polling summaries must never leak the full prompt or a full action
+        // history for collapsed cards.
+        assert!(json.get("prompt").is_none());
+        assert!(json.get("actions").is_none());
+        assert!(!json.to_string().contains("args_full"));
+        assert!(!json.to_string().contains("result_full"));
+    }
+
+    #[test]
+    fn desktop_run_cards_keep_lazily_fetched_detail_for_expanded_runs() {
+        use rhm_core::orchestrator::runs::{AgentState, RunAction, RunStatus};
+
+        let mut summary = sample_run_summary();
+        summary.status = RunStatus::Succeeded;
+        summary.agent_state = AgentState::Done;
+        let card = desktop_run_card_from_summary(
+            summary,
+            "line one\nline two".to_string(),
+            vec![RunAction {
+                key: "action-29".to_string(),
+                timestamp: "12:00:29".to_string(),
+                level: "TOOL".to_string(),
+                tool_name: "grep_search".to_string(),
+                tool_label: "Search code".to_string(),
+                args_summary: "pattern=foo".to_string(),
+                args_full: "{\"pattern\":\"foo\"}".to_string(),
+                result_summary: "2 matches".to_string(),
+                result_full: "src/lib.rs:1\nsrc/main.rs:2".to_string(),
+                duration_ms: Some(17),
+                running: false,
+            }],
+        );
+        let json = serde_json::to_value(&card).expect("serialize expanded desktop run card");
+
+        assert_eq!(json["status"], "succeeded");
+        assert_eq!(json["agent_state"], "done");
+        assert_eq!(json["elapsed_ms"], 42_000);
+        assert_eq!(json["output_preview"], "preview text");
+        assert_eq!(json["full_output"], "line one\nline two");
+
+        // Expanded cards keep the full action history (selection is unchanged);
+        // the bounded summary tail remains available alongside it.
+        let actions = json["actions"].as_array().expect("full actions array");
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0]["args_full"], "{\"pattern\":\"foo\"}");
+        assert_eq!(actions[0]["result_full"], "src/lib.rs:1\nsrc/main.rs:2");
+        assert_eq!(json["actions_total"], 30);
+        assert_eq!(json["actions_tail"][0]["tool_name"], "grep_search");
     }
 }
