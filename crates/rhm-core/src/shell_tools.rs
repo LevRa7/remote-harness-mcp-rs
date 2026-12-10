@@ -160,14 +160,15 @@ pub fn bash_exec(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         .spawn()
         .map_err(|error| format!("failed to start command: {error}"))?;
     let pid = child.id();
+    let tree_job = ProcessTreeJob::attach(&child);
 
     let Some(stdout) = child.stdout.take() else {
-        kill_process_tree(pid, &mut child);
+        tree_job.terminate(pid, &mut child);
         let _ = child.wait();
         return Err("failed to capture command stdout".to_string());
     };
     let Some(stderr) = child.stderr.take() else {
-        kill_process_tree(pid, &mut child);
+        tree_job.terminate(pid, &mut child);
         let _ = child.wait();
         return Err("failed to capture command stderr".to_string());
     };
@@ -201,7 +202,7 @@ pub fn bash_exec(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
             Ok(Some(status)) => break (status.code(), false),
             Ok(None) => {
                 if started.elapsed() >= Duration::from_secs(timeout_sec as u64) {
-                    kill_process_tree(pid, &mut child);
+                    tree_job.terminate(pid, &mut child);
                     let _ = child.wait();
                     break (Some(124), true);
                 }
@@ -209,7 +210,7 @@ pub fn bash_exec(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
                 poll_us = (poll_us * 2).min(max_poll_us);
             }
             Err(error) => {
-                kill_process_tree(pid, &mut child);
+                tree_job.terminate(pid, &mut child);
                 let _ = child.wait();
                 return Err(format!("wait for command failed: {error}"));
             }
@@ -272,14 +273,15 @@ pub fn run_job(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         .spawn()
         .map_err(|error| format!("failed to start job: {error}"))?;
     let pid = child.id();
+    let tree_job = ProcessTreeJob::attach(&child);
 
     let Some(stdout) = child.stdout.take() else {
-        kill_process_tree(pid, &mut child);
+        tree_job.terminate(pid, &mut child);
         let _ = child.wait();
         return Err("failed to capture job stdout".to_string());
     };
     let Some(stderr) = child.stderr.take() else {
-        kill_process_tree(pid, &mut child);
+        tree_job.terminate(pid, &mut child);
         let _ = child.wait();
         return Err("failed to capture job stderr".to_string());
     };
@@ -305,6 +307,7 @@ pub fn run_job(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         state: Mutex::new(JobState::running()),
         finished: Condvar::new(),
         child: Arc::new(Mutex::new(child)),
+        tree_job,
         stdout: Arc::clone(&stdout_buffer),
         stderr: Arc::clone(&stderr_buffer),
         stdout_done: Arc::clone(&stdout_done),
@@ -319,7 +322,7 @@ pub fn run_job(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     };
     if let Some(error) = insert_error {
         let mut child = lock_or_recover(&job.child);
-        kill_process_tree(job.pid, &mut child);
+        job.tree_job.terminate(job.pid, &mut child);
         let _ = child.wait();
         return Err(error);
     }
@@ -458,7 +461,7 @@ pub fn job_kill(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
                 job.mark_finished(exit_status.code());
             }
             _ => {
-                kill_process_tree(job.pid, &mut child);
+                job.tree_job.terminate(job.pid, &mut child);
                 // Mark the job while the child lock is still held so the reaper cannot
                 // observe the exit first and report it as `done`.
                 job.mark_killed();
@@ -569,6 +572,7 @@ struct Job {
     state: Mutex<JobState>,
     finished: Condvar,
     child: Arc<Mutex<Child>>,
+    tree_job: ProcessTreeJob,
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     stdout_done: Arc<AtomicBool>,
@@ -659,7 +663,7 @@ fn reap(job: Arc<Job>) {
                 } else if job.started.elapsed() >= MAX_JOB_RUNTIME {
                     killed_at = Some(Instant::now());
                     let mut child = lock_or_recover(&job.child);
-                    kill_process_tree(job.pid, &mut child);
+                    job.tree_job.terminate(job.pid, &mut child);
                     drop(child);
                     job.mark_killed();
                 }
@@ -667,7 +671,7 @@ fn reap(job: Arc<Job>) {
             }
             Err(_) => {
                 let mut child = lock_or_recover(&job.child);
-                kill_process_tree(job.pid, &mut child);
+                job.tree_job.terminate(job.pid, &mut child);
                 drop(child);
                 job.wait_for_readers(READER_GRACE);
                 job.mark_finished(None);
@@ -772,6 +776,220 @@ fn build_shell_command(command: &str) -> Command {
             builder.process_group(0);
         }
         builder
+    }
+}
+
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub(super) type Handle = *mut c_void;
+
+    pub(super) const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    pub(super) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    pub(super) struct JobObjectBasicLimitInformation {
+        pub(super) per_process_user_time_limit: i64,
+        pub(super) per_job_user_time_limit: i64,
+        pub(super) limit_flags: u32,
+        pub(super) minimum_working_set_size: usize,
+        pub(super) maximum_working_set_size: usize,
+        pub(super) active_process_limit: u32,
+        pub(super) affinity: usize,
+        pub(super) priority_class: u32,
+        pub(super) scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    pub(super) struct IoCounters {
+        pub(super) read_operation_count: u64,
+        pub(super) write_operation_count: u64,
+        pub(super) other_operation_count: u64,
+        pub(super) read_transfer_count: u64,
+        pub(super) write_transfer_count: u64,
+        pub(super) other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    pub(super) struct JobObjectExtendedLimitInformation {
+        pub(super) basic_limit_information: JobObjectBasicLimitInformation,
+        pub(super) io_info: IoCounters,
+        pub(super) process_memory_limit: usize,
+        pub(super) job_memory_limit: usize,
+        pub(super) peak_process_memory_used: usize,
+        pub(super) peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub(super) fn CreateJobObjectW(
+            lp_job_attributes: *mut c_void,
+            lp_name: *const u16,
+        ) -> Handle;
+        pub(super) fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        pub(super) fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        pub(super) fn TerminateJobObject(h_job: Handle, u_exit_code: u32) -> i32;
+        pub(super) fn CloseHandle(h_object: Handle) -> i32;
+    }
+}
+
+/// RAII wrapper around a Win32 Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+///
+/// Calling [`Self::terminate`] or dropping the last handle terminates every
+/// process in the job tree.
+#[cfg(windows)]
+pub(crate) struct WinJobObject {
+    handle: win32::Handle,
+}
+
+#[cfg(windows)]
+// SAFETY: A Win32 Job Object `HANDLE` is a kernel object reference safe to send
+// and share across threads; `AssignProcessToJobObject` and `TerminateJobObject`
+// are thread-safe kernel calls, and `CloseHandle` runs exclusively in `Drop`.
+unsafe impl Send for WinJobObject {}
+#[cfg(windows)]
+unsafe impl Sync for WinJobObject {}
+
+#[cfg(windows)]
+impl WinJobObject {
+    /// Create a new anonymous Job Object configured with
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    pub(crate) fn new() -> io::Result<Self> {
+        // SAFETY: Null security attributes and null name create a private
+        // anonymous Job Object; returns NULL on failure.
+        let handle = unsafe { win32::CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = Self { handle };
+
+        let mut info = win32::JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = win32::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `job.handle` is valid and `info` matches the C layout and
+        // size of `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` (class 9).
+        let ok = unsafe {
+            win32::SetInformationJobObject(
+                job.handle,
+                win32::JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&info as *const win32::JobObjectExtendedLimitInformation).cast(),
+                std::mem::size_of::<win32::JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    /// Assign an already-spawned [`Child`] process to this Job Object.
+    pub(crate) fn assign_child(&self, child: &Child) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        self.assign_raw_handle(child.as_raw_handle())
+    }
+
+    /// Assign a raw Win32 process `HANDLE` to this Job Object.
+    pub(crate) fn assign_raw_handle(
+        &self,
+        process_handle: *mut std::ffi::c_void,
+    ) -> io::Result<()> {
+        if process_handle.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "process handle is null",
+            ));
+        }
+        // SAFETY: `self.handle` is a valid Job Object handle owned by `self`
+        // and `process_handle` is a non-null process handle.
+        let ok = unsafe { win32::AssignProcessToJobObject(self.handle, process_handle) };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Terminate all processes currently associated with this Job Object.
+    pub(crate) fn terminate(&self) -> io::Result<()> {
+        // SAFETY: `self.handle` is a valid Job Object handle owned by `self`.
+        let ok = unsafe { win32::TerminateJobObject(self.handle, 1) };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobObject {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` is owned exclusively by `self` and closed once here.
+            unsafe {
+                win32::CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Cross-platform RAII guard for a spawned child's process tree.
+///
+/// On Windows, wraps a [`WinJobObject`] configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. On non-Windows targets, this is a
+/// zero-sized guard that delegates termination to [`kill_process_tree`].
+pub(crate) struct ProcessTreeJob {
+    #[cfg(windows)]
+    win_job: Option<WinJobObject>,
+}
+
+impl ProcessTreeJob {
+    /// Attach a process-tree guard to a freshly spawned `child`.
+    ///
+    /// On Windows, if creating the Job Object or calling
+    /// `AssignProcessToJobObject` fails (e.g. the child exited before
+    /// assignment), this gracefully returns an empty guard so execution
+    /// continues and termination falls back to [`kill_process_tree`].
+    pub(crate) fn attach(child: &Child) -> Self {
+        #[cfg(windows)]
+        {
+            let win_job = WinJobObject::new()
+                .ok()
+                .filter(|job| job.assign_child(child).is_ok());
+            Self { win_job }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Self {}
+        }
+    }
+
+    /// Terminate `child` together with all of its descendant processes.
+    pub(crate) fn terminate(&self, pid: u32, child: &mut Child) {
+        #[cfg(windows)]
+        {
+            if let Some(ref job) = self.win_job {
+                if job.terminate().is_ok() {
+                    let _ = child.kill();
+                    return;
+                }
+            }
+        }
+        kill_process_tree(pid, child);
     }
 }
 
@@ -1527,5 +1745,194 @@ mod tests {
             "expected UTF-8 Cyrillic stdout, got: {:?}",
             result["stdout"]
         );
+    }
+
+    #[cfg(windows)]
+    mod win_job_tests {
+        use std::ffi::c_void;
+        use std::io::{BufRead, BufReader};
+        use std::os::windows::process::CommandExt;
+
+        use super::*;
+
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut c_void;
+            fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        struct OwnedWinHandle(*mut c_void);
+
+        impl Drop for OwnedWinHandle {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        fn open_process_sync(pid: u32) -> OwnedWinHandle {
+            let handle =
+                unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            assert!(!handle.is_null(), "OpenProcess failed for pid {pid}");
+            OwnedWinHandle(handle)
+        }
+
+        fn is_process_alive(handle: &OwnedWinHandle) -> bool {
+            unsafe { WaitForSingleObject(handle.0, 0) == WAIT_TIMEOUT }
+        }
+
+        fn wait_process_exit(handle: &OwnedWinHandle, timeout_ms: u32) -> bool {
+            unsafe { WaitForSingleObject(handle.0, timeout_ms) == WAIT_OBJECT_0 }
+        }
+
+        fn spawn_tree_assigned_to_job() -> (WinJobObject, Child, u32, OwnedWinHandle) {
+            let script = concat!(
+                "$p = Start-Process -FilePath 'powershell' ",
+                "-ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30' ",
+                "-PassThru -WindowStyle Hidden; ",
+                "Write-Output ('GRANDCHILD_PID:' + $p.Id); ",
+                "[Console]::Out.Flush(); ",
+                "Start-Sleep -Seconds 30"
+            );
+            let job = WinJobObject::new().expect("create Win32 Job Object");
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().expect("spawn powershell parent");
+            // Assign immediately after spawn so the grandchild created by `Start-Process`
+            // inherits membership in the Job Object.
+            job.assign_child(&child)
+                .expect("assign spawned child to Job Object");
+
+            let stdout = child.stdout.take().expect("take stdout");
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let grandchild_pid: u32 = loop {
+                line.clear();
+                let n = reader.read_line(&mut line).expect("read stdout line");
+                assert!(n > 0, "parent exited before printing GRANDCHILD_PID");
+                if let Some(rest) = line.trim().strip_prefix("GRANDCHILD_PID:") {
+                    break rest.trim().parse().expect("parse grandchild pid");
+                }
+            };
+            let grandchild_handle = open_process_sync(grandchild_pid);
+            assert!(
+                is_process_alive(&grandchild_handle),
+                "grandchild {grandchild_pid} should be alive before termination"
+            );
+            (job, child, grandchild_pid, grandchild_handle)
+        }
+
+        #[test]
+        fn win_job_object_creates_assigns_and_terminates_process_tree() {
+            let (job, mut child, grandchild_pid, grandchild_handle) = spawn_tree_assigned_to_job();
+
+            job.terminate().expect("TerminateJobObject should succeed");
+            let status = child.wait().expect("wait for terminated parent child");
+            assert!(!status.success());
+            assert!(
+                wait_process_exit(&grandchild_handle, 5_000),
+                "grandchild {grandchild_pid} should be terminated by TerminateJobObject"
+            );
+        }
+
+        #[test]
+        fn win_job_object_kills_process_tree_on_drop() {
+            let (job, mut child, grandchild_pid, grandchild_handle) = spawn_tree_assigned_to_job();
+
+            // Dropping the sole handle triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+            drop(job);
+            let _ = child.wait().expect("wait for parent child after job drop");
+            assert!(
+                wait_process_exit(&grandchild_handle, 5_000),
+                "grandchild {grandchild_pid} should be killed on Job Object drop"
+            );
+        }
+
+        #[test]
+        fn win_job_object_handles_assign_failure_gracefully() {
+            let job = WinJobObject::new().expect("create Win32 Job Object");
+            let err = job
+                .assign_raw_handle(std::ptr::null_mut())
+                .expect_err("null process handle should fail gracefully");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+            // Attaching to an already-exited child must never panic or break execution.
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().expect("spawn short-lived child");
+            let status = child.wait().expect("wait for short-lived child");
+            assert!(status.success());
+
+            let guard = ProcessTreeJob::attach(&child);
+            guard.terminate(child.id(), &mut child);
+        }
+
+        #[test]
+        fn run_job_and_job_kill_terminates_grandchild_via_job_object() {
+            let _guard = job_test_guard();
+            let dir = TestDir::new("job-kill-tree");
+            let policy = dir.policy();
+
+            let script = concat!(
+                "$p = Start-Process -FilePath 'powershell' ",
+                "-ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30' ",
+                "-PassThru -WindowStyle Hidden; ",
+                "Write-Output ('GRANDCHILD_PID:' + $p.Id); ",
+                "[Console]::Out.Flush(); ",
+                "Start-Sleep -Seconds 30"
+            );
+            let started = run_job(&policy, &json!({ "command": script })).unwrap();
+            let job_id = started["job_id"].as_str().unwrap().to_string();
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let grandchild_pid: u32 = loop {
+                let out = job_output(&json!({ "job_id": job_id, "wait_ms": 100 })).unwrap();
+                let stdout = out["stdout"].as_str().unwrap_or("");
+                if let Some(pid_line) = stdout
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("GRANDCHILD_PID:"))
+                {
+                    break pid_line.trim().parse().expect("parse grandchild pid");
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for GRANDCHILD_PID, got stdout={stdout:?}"
+                );
+            };
+
+            let grandchild_handle = open_process_sync(grandchild_pid);
+            assert!(
+                is_process_alive(&grandchild_handle),
+                "grandchild {grandchild_pid} should be alive before job_kill"
+            );
+
+            let killed = job_kill(&policy, &json!({ "job_id": job_id })).unwrap();
+            assert_eq!(killed["status"], "killed");
+            assert!(
+                wait_process_exit(&grandchild_handle, 5_000),
+                "grandchild {grandchild_pid} should be terminated by job_kill"
+            );
+        }
     }
 }
