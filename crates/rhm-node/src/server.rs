@@ -38,6 +38,12 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 const SESSION_CHANNEL_CAPACITY: usize = 64;
 const MAX_SESSIONS: usize = 256;
 const MAX_ACTIVE_SSE_STREAMS: usize = 64;
+/// Detached sessions kept alive for a short grace period so a dropped SSE
+/// connection can reconnect without receiving `404 Not Found`. This cap is a
+/// hard bound independent of the total session cap.
+const MAX_DETACHED_SESSIONS: usize = 64;
+const SESSION_DETACH_GRACE: Duration = Duration::from_secs(45);
+const SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(15);
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_RECENT_LOGS: usize = 60;
 const WEB_SESSION_COOKIE_NAME: &str = "rhm_web_session";
@@ -382,6 +388,7 @@ pub async fn start_node(
         cloudflare,
         token_file,
         state_dir,
+        ..
     } = config;
 
     let mut policy = NodePolicy {
@@ -424,6 +431,7 @@ pub async fn start_node(
     let mut state =
         AppState::with_password_store(policy, effective_token.clone(), no_auth, password_store);
     state.on_event = on_event.clone();
+    state.strict_header_auth = strict_header_auth_env_enabled();
     state.trust_cf_headers = cloudflare;
     state.trust_tailscale_headers = funnel;
     let auth_mode = if state.no_auth {
@@ -550,6 +558,11 @@ pub async fn start_node(
     };
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    // Detached SSE sessions are evicted by a lightweight periodic reaper so
+    // transient disconnects can reconnect within the grace period without
+    // leaking session entries or channels. The task stops when serving stops.
+    let (reaper_stop_tx, reaper_stop_rx) = oneshot::channel::<()>();
+    tokio::spawn(run_session_reaper(Arc::clone(&sessions), reaper_stop_rx));
     let task_events = on_event;
     let join_handle = tokio::spawn(async move {
         let serve_result = axum::serve(
@@ -560,6 +573,9 @@ pub async fn start_node(
             let _ = shutdown_rx.await;
         })
         .await;
+
+        // Stop the session reaper now that the HTTP server has exited.
+        drop(reaper_stop_tx);
 
         if funnel {
             crate::tailscale_ffi::stop_funnel();
@@ -604,6 +620,9 @@ struct SessionEntry {
     created_at: Instant,
     last_seen: Instant,
     generation: u64,
+    /// Set when the active stream drops. While set, the entry is kept for
+    /// [`SESSION_DETACH_GRACE`] so a transient TCP/proxy drop can reconnect.
+    detached_at: Option<Instant>,
 }
 
 /// Removes an SSE session from the registry when its response stream is dropped.
@@ -630,15 +649,30 @@ impl SessionGuard {
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         let mut sessions = lock_sessions(&self.sessions);
-        // Only remove the exact session incarnation this guard represents. A
-        // stale guard must not delete a session that was evicted and recreated
-        // under the same id.
-        if sessions
-            .get(&self.id)
-            .is_some_and(|entry| entry.generation == self.generation)
+        let now = Instant::now();
         {
-            sessions.remove(&self.id);
+            // Only act on the exact session incarnation this guard represents.
+            // A stale guard (superseded by a soft reconnect) must not delete or
+            // detach the newer stream, and a recreated session under the same
+            // id must be left untouched too.
+            let Some(entry) = sessions.get_mut(&self.id) else {
+                return;
+            };
+            if entry.generation != self.generation || !entry.streaming {
+                return;
+            }
+            entry.streaming = false;
+            entry.detached_at = Some(now);
+            entry.last_seen = now;
+            // Replace the dead channel so a reconnect within the grace period
+            // can attach without waiting for the old receiver to be polled.
+            let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+            entry.tx = tx;
+            entry.rx = Some(rx);
         }
+        // The grace period never raises the session cap: evict the oldest
+        // detached sessions immediately when churn crosses the hard limit.
+        evict_excess_detached_sessions(&mut sessions, MAX_DETACHED_SESSIONS);
     }
 }
 
@@ -688,6 +722,9 @@ struct AppState {
     password_store: Arc<PasswordStore>,
     web_sessions: Arc<WebSessionStore>,
     auth_rate_limiter: Arc<AuthRateLimiter>,
+    /// When enabled, bearer tokens are only accepted from the `Authorization`
+    /// header; `?token=` query authentication is ignored.
+    strict_header_auth: bool,
     trust_cf_headers: bool,
     trust_tailscale_headers: bool,
     recent_logs: Arc<Mutex<VecDeque<Value>>>,
@@ -701,7 +738,19 @@ fn initial_landing_lang() -> String {
 impl AppState {
     #[cfg(test)]
     fn new(policy: NodePolicy, token: Option<String>, no_auth: bool) -> Self {
-        Self::with_password_store(policy, token, no_auth, Arc::new(PasswordStore::in_memory()))
+        let mut state =
+            Self::with_password_store(policy, token, no_auth, Arc::new(PasswordStore::in_memory()));
+        // Unit tests must be deterministic regardless of the ambient
+        // environment; tests opt in explicitly via `with_strict_header_auth`.
+        state.strict_header_auth = false;
+        state
+    }
+
+    /// Internal test helper for opting into strict header-only auth.
+    #[cfg(test)]
+    fn with_strict_header_auth(mut self, enabled: bool) -> Self {
+        self.strict_header_auth = enabled;
+        self
     }
 
     fn with_password_store(
@@ -728,6 +777,7 @@ impl AppState {
             password_store,
             web_sessions: Arc::new(WebSessionStore::new()),
             auth_rate_limiter: Arc::new(AuthRateLimiter::new()),
+            strict_header_auth: false,
             trust_cf_headers: false,
             trust_tailscale_headers: false,
             recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOGS))),
@@ -838,9 +888,18 @@ fn web_app_response(
         let token_ok = if state.no_auth {
             true
         } else if let Some(expected) = state.token.as_deref().filter(|t| !t.is_empty()) {
-            params
-                .get("token")
-                .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+            let header_ok = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(bearer_credential)
+                .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
+            // Strict header-only mode must not mint a web session from the
+            // `?token=` query parameter.
+            let query_ok = !state.strict_header_auth
+                && params.get("token").is_some_and(|provided| {
+                    constant_time_eq(provided.as_bytes(), expected.as_bytes())
+                });
+            header_ok || query_ok
         } else {
             true
         };
@@ -938,7 +997,13 @@ fn health_request_is_authenticated(
     {
         return true;
     }
-    request_is_authorized(state.token.as_deref(), state.no_auth, headers, query)
+    request_is_authorized(
+        state.token.as_deref(),
+        state.no_auth,
+        headers,
+        query,
+        state.strict_header_auth,
+    )
 }
 
 fn health_payload(state: &AppState) -> Value {
@@ -1067,6 +1132,22 @@ fn bearer_credential(value: &str) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !credential.is_empty()).then_some(credential)
 }
 
+/// Truthy values accepted for boolean environment flags (`1`/`true`/`yes`,
+/// case-insensitive, surrounding whitespace ignored).
+fn env_flag_is_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+/// Read `RHM_STRICT_HEADER_AUTH` (set by the CLI from `--strict-header-auth`).
+fn strict_header_auth_env_enabled() -> bool {
+    std::env::var("RHM_STRICT_HEADER_AUTH")
+        .ok()
+        .is_some_and(|raw| env_flag_is_truthy(&raw))
+}
+
 /// Constant-time byte comparison for bearer/query tokens.
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -1134,6 +1215,7 @@ fn request_is_authorized(
     no_auth: bool,
     headers: &HeaderMap,
     query: Option<&str>,
+    strict_header_auth: bool,
 ) -> bool {
     if no_auth {
         return true;
@@ -1152,8 +1234,9 @@ fn request_is_authorized(
         return true;
     }
 
-    if query_param(query, "token")
-        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+    if !strict_header_auth
+        && query_param(query, "token")
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
     {
         return true;
     }
@@ -1322,11 +1405,25 @@ async fn verify_token_and_optional_2fa(
     enforce_2fa: bool,
 ) -> Result<(), Response> {
     if !enforce_2fa {
-        return if request_is_authorized(state.token.as_deref(), state.no_auth, headers, query) {
+        return if request_is_authorized(
+            state.token.as_deref(),
+            state.no_auth,
+            headers,
+            query,
+            state.strict_header_auth,
+        ) {
             Ok(())
         } else {
             Err(unauthorized_bearer_response())
         };
+    }
+
+    // Enforce the auth rate limiter before touching the 2FA password store.
+    // Otherwise an attacker could keep guessing 2FA codes without ever being
+    // throttled (and successful/failed hashing would consume CPU unbounded).
+    let rl_key = client_rate_limit_key(state, headers, peer_addr);
+    if let Err(retry_after) = state.auth_rate_limiter.check(&rl_key) {
+        return Err(rate_limited_response(retry_after, true));
     }
 
     let header_pass = headers
@@ -1334,7 +1431,6 @@ async fn verify_token_and_optional_2fa(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string)
         .filter(|v| !v.is_empty());
-    let query_pass = query_param(query, "pass").filter(|v| !v.is_empty());
 
     let mut combined_pass: Option<String> = None;
     let token_ok = if state.no_auth {
@@ -1357,7 +1453,8 @@ async fn verify_token_and_optional_2fa(
                 }
             }
         }
-        if !matched {
+        // Query-string authentication is disabled in strict header-only mode.
+        if !matched && !state.strict_header_auth {
             if let Some(provided) = query_param(query, "token") {
                 if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
                     matched = true;
@@ -1380,12 +1477,10 @@ async fn verify_token_and_optional_2fa(
         return Err(unauthorized_bearer_response());
     }
 
-    let rl_key = client_rate_limit_key(state, headers, peer_addr);
-    if let Err(retry_after) = state.auth_rate_limiter.check(&rl_key) {
-        return Err(rate_limited_response(retry_after, true));
-    }
-
-    let password = header_pass.or(combined_pass).or(query_pass);
+    // `?pass=` is intentionally unsupported: the 2FA password must travel in
+    // the `X-Rhm-Password` header or the `Authorization: Bearer <token>:<pass>`
+    // combined credential so it never appears in URLs, logs, or referrers.
+    let password = header_pass.or(combined_pass);
     let Some(password) = password.filter(|p| !p.is_empty()) else {
         return Err(two_factor_required_response(None));
     };
@@ -1462,9 +1557,16 @@ fn next_session_generation() -> u64 {
 }
 
 fn prune_stale_sessions(sessions: &mut HashMap<String, SessionEntry>, now: Instant) {
-    // Active streams are never pruned; only idle registry entries expire.
+    // Active streams are never pruned. Detached sessions get a short grace
+    // period; sessions that never started streaming expire after the idle TTL.
     sessions.retain(|_, entry| {
-        entry.streaming || now.saturating_duration_since(entry.last_seen) < SESSION_IDLE_TTL
+        if entry.streaming {
+            return true;
+        }
+        if let Some(detached_at) = entry.detached_at {
+            return now.saturating_duration_since(detached_at) < SESSION_DETACH_GRACE;
+        }
+        now.saturating_duration_since(entry.last_seen) < SESSION_IDLE_TTL
     });
 }
 
@@ -1479,6 +1581,57 @@ fn evict_oldest_idle_session(sessions: &mut HashMap<String, SessionEntry>) -> bo
     match oldest {
         Some(id) => sessions.remove(&id).is_some(),
         None => false,
+    }
+}
+
+/// Evict the oldest detached sessions once their count exceeds `max`.
+///
+/// This is the hard memory/channel bound for the grace period: even sustained
+/// connection churn can never keep more than `max` detached sessions alive.
+fn evict_excess_detached_sessions(sessions: &mut HashMap<String, SessionEntry>, max: usize) {
+    let mut detached: Vec<(String, Instant)> = sessions
+        .iter()
+        .filter_map(|(id, entry)| {
+            if entry.streaming {
+                return None;
+            }
+            entry
+                .detached_at
+                .map(|detached_at| (id.clone(), detached_at))
+        })
+        .collect();
+    if detached.len() <= max {
+        return;
+    }
+    let excess = detached.len() - max;
+    detached.sort_by_key(|(_, detached_at)| *detached_at);
+    for (id, _) in detached.into_iter().take(excess) {
+        sessions.remove(&id);
+    }
+}
+
+/// Periodic maintenance: expire detached sessions past the grace period and
+/// prune idle non-streaming registry entries.
+fn reap_sessions(sessions: &Mutex<HashMap<String, SessionEntry>>, now: Instant) {
+    let mut sessions = lock_sessions(sessions);
+    prune_stale_sessions(&mut sessions, now);
+    evict_excess_detached_sessions(&mut sessions, MAX_DETACHED_SESSIONS);
+}
+
+/// Lightweight periodic reaper so detached sessions (and their channels) never
+/// leak when clients disappear without reconnecting.
+async fn run_session_reaper(
+    sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+    mut stop_rx: oneshot::Receiver<()>,
+) {
+    let mut ticker = tokio::time::interval(SESSION_REAPER_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop_rx => break,
+            _ = ticker.tick() => reap_sessions(&sessions, Instant::now()),
+        }
     }
 }
 
@@ -1502,6 +1655,7 @@ fn ensure_session(state: &AppState, preferred: Option<String>) -> String {
     }
 
     while sessions.len() >= MAX_SESSIONS && evict_oldest_idle_session(&mut sessions) {}
+    evict_excess_detached_sessions(&mut sessions, MAX_DETACHED_SESSIONS);
 
     let id = loop {
         let candidate = new_session_id();
@@ -1520,6 +1674,7 @@ fn ensure_session(state: &AppState, preferred: Option<String>) -> String {
             created_at: now,
             last_seen: now,
             generation: next_session_generation(),
+            detached_at: None,
         },
     );
     id
@@ -1538,41 +1693,78 @@ fn attach_sse(
     ),
     StatusCode,
 > {
-    let (id, tx, rx, generation) = if let Some(id) = preferred.filter(|id| !id.is_empty()) {
+    if let Some(id) = preferred.filter(|id| !id.is_empty()) {
+        let now = Instant::now();
         let (tx, rx, generation) = {
             let mut sessions = lock_sessions(&state.sessions);
+            prune_stale_sessions(&mut sessions, now);
             let Some(entry) = sessions.get_mut(&id) else {
                 return Err(StatusCode::NOT_FOUND);
             };
-            let Some(rx) = entry.rx.take() else {
-                return Err(StatusCode::CONFLICT);
-            };
-            entry.streaming = true;
-            entry.last_seen = Instant::now();
-            (entry.tx.clone(), rx, entry.generation)
+
+            if entry.streaming {
+                // Soft reconnect: supersede the (possibly half-open) stream by
+                // bumping the generation and replacing the channel. Dropping
+                // the old sender closes the old receiver cleanly, terminating
+                // the superseded stream whose stale guard becomes a no-op.
+                let generation = next_session_generation();
+                let (new_tx, new_rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+                entry.tx = new_tx;
+                entry.rx = None;
+                entry.streaming = true;
+                entry.detached_at = None;
+                entry.last_seen = now;
+                entry.generation = generation;
+                (entry.tx.clone(), new_rx, generation)
+            } else {
+                // Fresh, detached-within-grace, or previously initialized
+                // session: reuse its channel when available. Every stream
+                // incarnation gets a unique generation so a guard from a
+                // superseded incarnation can never detach this one.
+                let generation = next_session_generation();
+                entry.generation = generation;
+                let rx = match entry.rx.take() {
+                    Some(rx) => rx,
+                    None => {
+                        let (new_tx, new_rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+                        entry.tx = new_tx;
+                        new_rx
+                    }
+                };
+                entry.streaming = true;
+                entry.detached_at = None;
+                entry.last_seen = now;
+                (entry.tx.clone(), rx, generation)
+            }
         };
-        (id, tx, rx, generation)
-    } else {
-        let id = new_session_id();
-        let now = Instant::now();
-        let generation = next_session_generation();
-        let (tx, rx) = {
-            let mut sessions = lock_sessions(&state.sessions);
-            let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
-            sessions.insert(
-                id.clone(),
-                SessionEntry {
-                    tx: tx.clone(),
-                    rx: None,
-                    streaming: true,
-                    created_at: now,
-                    last_seen: now,
-                    generation,
-                },
-            );
-            (tx, rx)
-        };
-        (id, tx, rx, generation)
+        let guard = SessionGuard::new(id.clone(), generation, Arc::clone(&state.sessions));
+        return Ok((id, tx, rx, guard));
+    }
+
+    let id = new_session_id();
+    let now = Instant::now();
+    let generation = next_session_generation();
+    let (tx, rx) = {
+        let mut sessions = lock_sessions(&state.sessions);
+        prune_stale_sessions(&mut sessions, now);
+        while sessions.len() >= MAX_SESSIONS && evict_oldest_idle_session(&mut sessions) {}
+        if sessions.len() >= MAX_SESSIONS {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+        sessions.insert(
+            id.clone(),
+            SessionEntry {
+                tx: tx.clone(),
+                rx: None,
+                streaming: true,
+                created_at: now,
+                last_seen: now,
+                generation,
+                detached_at: None,
+            },
+        );
+        (tx, rx)
     };
 
     let guard = SessionGuard::new(id.clone(), generation, Arc::clone(&state.sessions));
@@ -1802,19 +1994,21 @@ fn finish_tool_call(
         result = %result_summary,
         "mcp tools/call"
     );
-    emit_event(
-        state.on_event.as_ref(),
-        NodeEvent::ToolCall {
-            call_id,
-            tool: name.to_string(),
-            args_summary,
-            args_full,
-            result_summary,
-            result_full,
-            ok,
-            elapsed_ms,
-        },
-    );
+    if state.on_event.is_some() {
+        emit_event(
+            state.on_event.as_ref(),
+            NodeEvent::ToolCall {
+                call_id,
+                tool: name.to_string(),
+                args_summary,
+                args_full,
+                result_summary,
+                result_full,
+                ok,
+                elapsed_ms,
+            },
+        );
+    }
     JsonRpcResponse::ok(id, mcp_call_tool_result_for(name, result))
 }
 
@@ -1869,15 +2063,19 @@ fn dispatch_rpc(
             let arguments = remote_tool_arguments(&params);
             let args_summary = summarize_tool_args(&arguments);
             let args_full = format_tool_args_full(&arguments);
-            emit_event(
-                state.on_event.as_ref(),
-                NodeEvent::ToolCallStarted {
-                    call_id,
-                    tool: name.to_string(),
-                    args_summary: args_summary.clone(),
-                    args_full: args_full.clone(),
-                },
-            );
+            // Avoid cloning the (potentially large) argument snapshots when no
+            // event callback is registered.
+            if state.on_event.is_some() {
+                emit_event(
+                    state.on_event.as_ref(),
+                    NodeEvent::ToolCallStarted {
+                        call_id,
+                        tool: name.to_string(),
+                        args_summary: args_summary.clone(),
+                        args_full: args_full.clone(),
+                    },
+                );
+            }
             let started = Instant::now();
             let result = tools::call_tool_with_policy_lock(state.policy.as_ref(), name, &arguments);
             finish_tool_call(
@@ -1925,15 +2123,19 @@ async fn dispatch_rpc_async(
     let arguments = remote_tool_arguments(&params);
     let args_summary = summarize_tool_args(&arguments);
     let args_full = format_tool_args_full(&arguments);
-    emit_event(
-        state.on_event.as_ref(),
-        NodeEvent::ToolCallStarted {
-            call_id,
-            tool: name.clone(),
-            args_summary: args_summary.clone(),
-            args_full: args_full.clone(),
-        },
-    );
+    // Only clone the argument snapshots when an event callback will consume
+    // them; the no-callback path keeps ownership for `finish_tool_call`.
+    if state.on_event.is_some() {
+        emit_event(
+            state.on_event.as_ref(),
+            NodeEvent::ToolCallStarted {
+                call_id,
+                tool: name.clone(),
+                args_summary: args_summary.clone(),
+                args_full: args_full.clone(),
+            },
+        );
+    }
     let started = Instant::now();
     let rev_before = rhm_core::orchestrator::state_revision();
     let policy = Arc::clone(&state.policy);
@@ -1981,12 +2183,25 @@ async fn mcp_rpc(
         return StatusCode::ACCEPTED.into_response();
     };
 
+    // Serialize exactly once: the same body feeds the SSE forwarder and the
+    // HTTP response, instead of serializing via `to_string` and then again via
+    // `Json(response)`.
+    let body = match serde_json::to_string(&response) {
+        Ok(body) => body,
+        // Serialization of our own response type cannot realistically fail;
+        // fall back to axum's Json so the error semantics stay unchanged.
+        Err(_) => return Json(response).into_response(),
+    };
+
     if let Some(session_id) = requested_session.as_deref() {
-        let body = serde_json::to_string(&response).unwrap_or_default();
         forward_to_session(&state, session_id, &body);
     }
 
-    let mut http_response = Json(response).into_response();
+    let mut http_response = (StatusCode::OK, body).into_response();
+    http_response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
     let session_header = outcome
         .session_id
         .and_then(|session_id| HeaderValue::from_str(session_id.as_str()).ok());
@@ -3858,10 +4073,7 @@ fn parse_web_origin(origin: &str) -> Option<(String, String, u16)> {
             Some((host, digits))
                 if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
             {
-                (
-                    host.to_ascii_lowercase(),
-                    Some(digits.parse::<u16>().ok()?),
-                )
+                (host.to_ascii_lowercase(), Some(digits.parse::<u16>().ok()?))
             }
             Some(_) => return None,
             None => (rest.to_ascii_lowercase(), None),
@@ -4185,6 +4397,24 @@ mod tests {
         )
     }
 
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("valid authorization header"),
+        );
+        headers
+    }
+
+    fn two_factor_state(password: &str) -> AppState {
+        AppState::with_password_store(
+            NodePolicy::default(),
+            Some("tok-2fa-test".to_string()),
+            false,
+            Arc::new(PasswordStore::load_with_env(None, Some(password))),
+        )
+    }
+
     #[test]
     fn successful_tool_results_use_the_call_tool_result_envelope() {
         let result = mcp_call_tool_result(Ok(json!({ "ok": true, "bytes": 7 })));
@@ -4395,6 +4625,7 @@ mod tests {
                     created_at: now,
                     last_seen: now,
                     generation,
+                    detached_at: None,
                 },
             );
             generation
@@ -4406,6 +4637,124 @@ mod tests {
             sessions.get(&id).map(|entry| entry.generation),
             Some(replacement_generation)
         );
+    }
+
+    #[test]
+    fn sse_soft_reconnect_replaces_an_active_stream_without_conflict() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let (id, tx1, mut rx1, guard1) = attach_sse(&state, None).expect("open session");
+        drop(tx1);
+        let old_generation = guard1.generation;
+
+        let (same_id, tx2, mut rx2, guard2) = attach_sse(&state, Some(id.clone()))
+            .expect("soft reconnect must replace the active stream");
+        assert_eq!(same_id, id);
+        assert_ne!(
+            guard2.generation, old_generation,
+            "soft reconnect must bump the generation"
+        );
+
+        // Replacing the channel closes the superseded stream cleanly.
+        assert!(matches!(
+            rx1.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        // The stale guard is a no-op: it must neither detach nor remove the
+        // session now owned by the newer generation.
+        drop(guard1);
+        {
+            let sessions = lock_sessions(&state.sessions);
+            let entry = sessions.get(&id).expect("session still registered");
+            assert!(entry.streaming);
+            assert_eq!(entry.detached_at, None);
+            assert_eq!(entry.generation, guard2.generation);
+        }
+
+        assert!(
+            tx2.try_send(SsePayload {
+                event: None,
+                data: "after-reconnect".to_string(),
+            })
+            .is_ok(),
+            "new stream accepts payloads"
+        );
+        assert_eq!(rx2.try_recv().expect("payload").data, "after-reconnect");
+        drop(guard2);
+    }
+
+    #[test]
+    fn detached_session_reconnects_within_grace_and_is_reaped_after_expiry() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let (id, tx, _rx, guard) = attach_sse(&state, None).expect("open session");
+        drop(tx);
+        drop(guard);
+
+        {
+            let sessions = lock_sessions(&state.sessions);
+            let entry = sessions.get(&id).expect("detached session grace entry");
+            assert!(!entry.streaming);
+            assert!(entry.detached_at.is_some());
+        }
+
+        // Reconnect within the grace period succeeds (no 404) and resumes the
+        // same session id.
+        let (same_id, tx2, _rx2, guard2) =
+            attach_sse(&state, Some(id.clone())).expect("reconnect within grace period");
+        assert_eq!(same_id, id);
+        drop(tx2);
+        drop(guard2);
+
+        // After the grace period the reaper evicts the detached session.
+        let later = Instant::now() + SESSION_DETACH_GRACE + Duration::from_secs(1);
+        reap_sessions(&state.sessions, later);
+        assert!(!lock_sessions(&state.sessions).contains_key(&id));
+        assert!(matches!(
+            attach_sse(&state, Some(id)),
+            Err(StatusCode::NOT_FOUND)
+        ));
+    }
+
+    #[test]
+    fn expired_detached_session_is_pruned_by_attach_sse() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let (id, tx, _rx, guard) = attach_sse(&state, None).expect("open session");
+        drop(tx);
+        drop(guard);
+
+        // Backdate the detach timestamp past the grace period while leaving the
+        // periodic reaper untouched: attach_sse itself must prune the entry.
+        let detached_at = Instant::now() - SESSION_DETACH_GRACE - Duration::from_secs(1);
+        {
+            let mut sessions = lock_sessions(&state.sessions);
+            let entry = sessions.get_mut(&id).expect("detached session entry");
+            assert!(!entry.streaming);
+            entry.detached_at = Some(detached_at);
+        }
+
+        assert!(matches!(
+            attach_sse(&state, Some(id.clone())),
+            Err(StatusCode::NOT_FOUND)
+        ));
+        assert!(!lock_sessions(&state.sessions).contains_key(&id));
+    }
+
+    #[test]
+    fn detached_sessions_respect_the_hard_cap() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        for _ in 0..(MAX_DETACHED_SESSIONS + 5) {
+            let (_id, tx, _rx, guard) = attach_sse(&state, None).expect("open session");
+            drop(tx);
+            drop(guard);
+        }
+
+        let sessions = lock_sessions(&state.sessions);
+        let detached = sessions
+            .values()
+            .filter(|entry| !entry.streaming && entry.detached_at.is_some())
+            .count();
+        assert!(detached <= MAX_DETACHED_SESSIONS);
+        assert!(sessions.len() <= MAX_SESSIONS);
     }
 
     #[test]
@@ -4527,33 +4876,89 @@ mod tests {
     fn token_auth_accepts_bearer_and_query_but_rejects_wrong_credentials() {
         let token = "s3cret-token";
         let empty = HeaderMap::new();
-        assert!(!request_is_authorized(Some(token), false, &empty, None));
+        assert!(!request_is_authorized(
+            Some(token),
+            false,
+            &empty,
+            None,
+            false
+        ));
 
         let mut headers = HeaderMap::new();
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer s3cret-token"),
         );
-        assert!(request_is_authorized(Some(token), false, &headers, None));
+        assert!(request_is_authorized(
+            Some(token),
+            false,
+            &headers,
+            None,
+            false
+        ));
 
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer wrong-token"),
         );
-        assert!(!request_is_authorized(Some(token), false, &headers, None));
+        assert!(!request_is_authorized(
+            Some(token),
+            false,
+            &headers,
+            None,
+            false
+        ));
 
         assert!(request_is_authorized(
             Some(token),
             false,
             &empty,
-            Some("foo=1&token=s3cret-token")
+            Some("foo=1&token=s3cret-token"),
+            false
         ));
         assert!(!request_is_authorized(
             Some(token),
             false,
             &empty,
-            Some("token=wrong")
+            Some("token=wrong"),
+            false
         ));
+    }
+
+    #[test]
+    fn strict_header_auth_ignores_query_tokens() {
+        let token = "s3cret-token";
+        let empty = HeaderMap::new();
+        assert!(!request_is_authorized(
+            Some(token),
+            false,
+            &empty,
+            Some("token=s3cret-token"),
+            true
+        ));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer s3cret-token"),
+        );
+        assert!(request_is_authorized(
+            Some(token),
+            false,
+            &headers,
+            None,
+            true
+        ));
+    }
+
+    #[test]
+    fn strict_header_auth_env_flag_is_case_insensitive() {
+        for value in ["1", "true", "TRUE", "yes", " Yes "] {
+            assert!(env_flag_is_truthy(value), "expected truthy: {value:?}");
+        }
+        for value in ["", "0", "false", "no", "on", "2"] {
+            assert!(!env_flag_is_truthy(value), "expected falsy: {value:?}");
+        }
     }
 
     #[test]
@@ -4562,9 +4967,108 @@ mod tests {
             Some("s3cret-token"),
             true,
             &HeaderMap::new(),
-            None
+            None,
+            false
         ));
-        assert!(request_is_authorized(None, false, &HeaderMap::new(), None));
+        assert!(request_is_authorized(
+            None,
+            false,
+            &HeaderMap::new(),
+            None,
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn auth_rate_limit_is_enforced_before_2fa_verification() {
+        let state = two_factor_state("correct-password");
+        let mut wrong = bearer_headers("tok-2fa-test");
+        wrong.insert("x-rhm-password", HeaderValue::from_static("wrong-password"));
+
+        // Exhaust the limiter (5 failures within the window).
+        for _ in 0..5 {
+            let _ = verify_token_and_optional_2fa(&state, &wrong, None, None, true)
+                .await
+                .expect_err("wrong 2FA password must fail");
+        }
+
+        // Even the correct password must now be rejected by the limiter before
+        // the password store is consulted.
+        let mut correct = bearer_headers("tok-2fa-test");
+        correct.insert(
+            "x-rhm-password",
+            HeaderValue::from_static("correct-password"),
+        );
+        let response = verify_token_and_optional_2fa(&state, &correct, None, None, true)
+            .await
+            .expect_err("locked-out client must be rate limited");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn pass_query_parameter_no_longer_authenticates() {
+        let state = two_factor_state("correct-password");
+        // Query token auth is still allowed in relaxed mode, but `?pass=` must
+        // never satisfy the 2FA password gate.
+        let response = verify_token_and_optional_2fa(
+            &state,
+            &HeaderMap::new(),
+            Some("token=tok-2fa-test&pass=correct-password"),
+            None,
+            true,
+        )
+        .await
+        .expect_err("?pass= must not authenticate");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read 2FA challenge body");
+        let payload: Value = serde_json::from_slice(&body).expect("JSON 2FA challenge");
+        assert_eq!(payload["two_factor_required"], json!(true));
+
+        // The supported header credential still works.
+        let mut headers = bearer_headers("tok-2fa-test");
+        headers.insert(
+            "x-rhm-password",
+            HeaderValue::from_static("correct-password"),
+        );
+        verify_token_and_optional_2fa(&state, &headers, None, None, true)
+            .await
+            .expect("header 2FA password must authenticate");
+    }
+
+    #[tokio::test]
+    async fn strict_header_auth_rejects_query_token_and_accepts_bearer() {
+        let state = AppState::new(NodePolicy::default(), Some("tok-strict".to_string()), false)
+            .with_strict_header_auth(true);
+
+        let response = verify_token_and_optional_2fa(
+            &state,
+            &HeaderMap::new(),
+            Some("token=tok-strict"),
+            None,
+            false,
+        )
+        .await
+        .expect_err("strict mode must ignore ?token=");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        verify_token_and_optional_2fa(&state, &bearer_headers("tok-strict"), None, None, false)
+            .await
+            .expect("Authorization: Bearer must still authenticate in strict mode");
+
+        // The same query credential remains valid when strict mode is off.
+        let relaxed = AppState::new(NodePolicy::default(), Some("tok-strict".to_string()), false)
+            .with_strict_header_auth(false);
+        verify_token_and_optional_2fa(
+            &relaxed,
+            &HeaderMap::new(),
+            Some("token=tok-strict"),
+            None,
+            false,
+        )
+        .await
+        .expect("query token auth is allowed outside strict mode");
     }
 
     #[test]
@@ -6618,6 +7122,29 @@ mod tests {
             .get(header::SET_COOKIE)
             .and_then(|value| value.to_str().ok())
             .expect("Set-Cookie header")
+    }
+
+    #[test]
+    fn strict_header_auth_does_not_mint_web_session_from_query_token() {
+        let token = "tok-strict-web";
+        let strict = AppState::new(NodePolicy::default(), Some(token.to_string()), false)
+            .with_strict_header_auth(true);
+
+        let mut params = HashMap::new();
+        params.insert("token".to_string(), token.to_string());
+        let resp = web_app_response(&strict, &HeaderMap::new(), &params, false);
+        assert!(
+            resp.headers().get(header::SET_COOKIE).is_none(),
+            "strict mode must not turn ?token= into a web session"
+        );
+
+        let mut headers = bearer_headers(token);
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18096"));
+        let resp = web_app_response(&strict, &headers, &HashMap::new(), false);
+        assert!(
+            set_cookie_str(&resp).starts_with("rhm_web_session="),
+            "Authorization: Bearer must still mint a web session in strict mode"
+        );
     }
 
     #[tokio::test]
