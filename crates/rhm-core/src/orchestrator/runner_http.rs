@@ -2,15 +2,19 @@
 //! `prompt_response` and bounded ReAct `tool_use` modes.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, ClientBuilder};
 use reqwest::redirect::Policy;
 use serde_json::{json, Value};
 
-use crate::orchestrator::config::{now_unix_ms, validate_endpoint_url, ApiEndpointConfig};
+use crate::orchestrator::config::{
+    now_unix_ms, resolve_and_validate_endpoint, validate_endpoint_url, validate_resolved_ips,
+    ApiEndpointConfig,
+};
 use crate::orchestrator::discovery::redact_secret;
 use crate::orchestrator::runs::{OutputCallback, RunStatus};
 use crate::policy::NodePolicy;
@@ -20,7 +24,64 @@ pub const MAX_TOOL_USE_TURNS: usize = 16;
 const TOOL_RESULT_MAX_CHARS: usize = 32_768;
 const MAX_TOOL_LOOP_CONTEXT_CHARS: usize = 256_000;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum number of upstream error-body characters included in an error.
+const HTTP_ERROR_PREVIEW_MAX_CHARS: usize = 160;
 const USER_AGENT: &str = concat!("remote-harness-mcp/", env!("CARGO_PKG_VERSION"));
+
+/// Process-wide blocking HTTP client, reused across endpoint requests.
+///
+/// Redirects are never followed (SEC-07), and no global request timeout is
+/// baked in: each `RequestBuilder` applies its own remaining run budget.
+static HTTP_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+
+/// SEC-07: reqwest DNS resolver that re-validates every answer at connect time.
+///
+/// [`resolve_and_validate_endpoint`] fails fast before a request is built, but
+/// that check and the actual connection are separated by a DNS re-resolution.
+/// A short-TTL rebinding answer could therefore swap in a private/link-local/
+/// metadata target in between. Routing resolution through this type closes the
+/// TOCTOU window: every address reqwest is about to dial must pass
+/// [`validate_resolved_ips`], and an empty answer fails closed.
+struct SsrfSafeDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            // Port 0 lets reqwest substitute the scheme/URL port afterwards.
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0_u16))
+                .await
+                .map_err(|err| format!("failed to resolve endpoint host '{host}': {err}"))?
+                .collect();
+            validate_resolved_ips(&host, addrs.iter().map(SocketAddr::ip))?;
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn http_client_builder() -> ClientBuilder {
+    Client::builder()
+        .redirect(Policy::none())
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver))
+        .user_agent(USER_AGENT)
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+}
+
+fn shared_http_client() -> Result<&'static Client, String> {
+    match HTTP_CLIENT.get_or_init(|| {
+        http_client_builder()
+            .build()
+            .map_err(|err| format!("failed to build HTTP client: {err}"))
+    }) {
+        Ok(client) => Ok(client),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+/// Build the bounded preview shown for a non-success upstream response.
+fn error_response_preview(body: &str) -> String {
+    body.chars().take(HTTP_ERROR_PREVIEW_MAX_CHARS).collect()
+}
 
 pub(crate) fn redact_all_secrets(
     text: &str,
@@ -251,6 +312,22 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
         }
     };
 
+    // SEC-07: resolve the endpoint host and reject private/link-local/metadata
+    // destinations before opening any connection.
+    if let Err(err) = resolve_and_validate_endpoint(&base_url) {
+        return HttpRunOutcome {
+            status: RunStatus::Failed,
+            turns_used: 0,
+            output: String::new(),
+            truncated: false,
+            error: Some(redact_all_secrets(
+                &err,
+                api_key,
+                &req.endpoint.extra_headers,
+            )),
+        };
+    }
+
     let session_id = next_session_id();
     let request_headers = build_request_headers(&req.endpoint, &session_id);
     let started = Instant::now();
@@ -354,13 +431,7 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
             };
         }
 
-        let client = match Client::builder()
-            .redirect(Policy::none())
-            .user_agent(USER_AGENT)
-            .connect_timeout(HTTP_CONNECT_TIMEOUT.min(remaining))
-            .timeout(remaining)
-            .build()
-        {
+        let client = match shared_http_client() {
             Ok(c) => c,
             Err(err) => {
                 return HttpRunOutcome {
@@ -369,7 +440,7 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
                     output: last_text,
                     truncated: false,
                     error: Some(redact_all_secrets(
-                        &format!("failed to build HTTP client: {err}"),
+                        &err,
                         api_key,
                         &req.endpoint.extra_headers,
                     )),
@@ -386,7 +457,7 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
             body["tool_choice"] = Value::String("auto".to_string());
         }
 
-        let mut http_req = client.post(&url).json(&body);
+        let mut http_req = client.post(&url).timeout(remaining).json(&body);
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
             http_req = http_req.bearer_auth(key);
         }
@@ -421,7 +492,7 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
         let status_code = resp.status();
         let resp_text = resp.text().unwrap_or_default();
         if !status_code.is_success() {
-            let preview: String = resp_text.chars().take(400).collect();
+            let preview = error_response_preview(&resp_text);
             let msg = redact_all_secrets(
                 &format!("endpoint returned HTTP {}: {preview}", status_code.as_u16()),
                 api_key,
@@ -676,13 +747,7 @@ fn run_decisions_request(
         };
     }
 
-    let client = match Client::builder()
-        .redirect(Policy::none())
-        .user_agent(USER_AGENT)
-        .connect_timeout(HTTP_CONNECT_TIMEOUT.min(remaining))
-        .timeout(remaining)
-        .build()
-    {
+    let client = match shared_http_client() {
         Ok(c) => c,
         Err(err) => {
             return HttpRunOutcome {
@@ -690,11 +755,7 @@ fn run_decisions_request(
                 turns_used: 0,
                 output: String::new(),
                 truncated: false,
-                error: Some(redact_all_secrets(
-                    &format!("failed to build HTTP client: {err}"),
-                    api_key,
-                    extra_headers,
-                )),
+                error: Some(redact_all_secrets(&err, api_key, extra_headers)),
             };
         }
     };
@@ -706,7 +767,7 @@ fn run_decisions_request(
             "/decisions"
         };
     let url = format!("{base_url}{decision_path}");
-    let mut http_req = client.post(&url).json(decision_body);
+    let mut http_req = client.post(&url).timeout(remaining).json(decision_body);
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         http_req = http_req.bearer_auth(key);
     }
@@ -740,7 +801,7 @@ fn run_decisions_request(
     let status_code = resp.status();
     let resp_text = resp.text().unwrap_or_default();
     if !status_code.is_success() {
-        let preview: String = resp_text.chars().take(400).collect();
+        let preview = error_response_preview(&resp_text);
         let msg = redact_all_secrets(
             &format!("endpoint returned HTTP {}: {preview}", status_code.as_u16()),
             api_key,
@@ -947,6 +1008,122 @@ mod tests {
         assert_eq!(
             redacted,
             "HTTP 401 for key <redacted> with header <redacted> and tag short"
+        );
+    }
+
+    #[test]
+    fn error_response_preview_is_truncated_to_160_chars() {
+        let ascii = "x".repeat(10_000);
+        let preview = error_response_preview(&ascii);
+        assert_eq!(preview.chars().count(), 160);
+        assert_eq!(preview.len(), 160);
+
+        // Truncation is char-based so multibyte bodies cannot split a codepoint.
+        let unicode = "участок".repeat(1_000);
+        let preview = error_response_preview(&unicode);
+        assert_eq!(preview.chars().count(), 160);
+        assert!(unicode.starts_with(&preview));
+
+        assert_eq!(error_response_preview("short body"), "short body");
+    }
+
+    #[test]
+    fn shared_client_builder_blocks_redirect_following() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut buf = [0_u8; 1024];
+            let _ = stream.read(&mut buf);
+            let response = b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(response);
+        });
+
+        let client = http_client_builder()
+            .no_proxy()
+            .build()
+            .expect("build redirect-blocking client");
+        let resp = client
+            .get(format!("http://{addr}/redirect"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .expect("send request");
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert!(resp.headers().contains_key("location"));
+        server.join().expect("join test server");
+    }
+
+    #[test]
+    fn ssrf_safe_dns_resolver_and_client_builder_enforce_ssrf_validation() {
+        use reqwest::dns::{Name, Resolve as _};
+        use std::str::FromStr;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let resolver = SsrfSafeDnsResolver;
+
+        // The resolver, not just the up-front URL check, must reject a blocked
+        // answer at connection time (SEC-07 TOCTOU defense).
+        let blocked = match Name::from_str("169.254.169.254") {
+            Ok(name) => name,
+            Err(_) => panic!("IP literal should be a valid DNS name"),
+        };
+        let err = runtime
+            .block_on(resolver.resolve(blocked))
+            .err()
+            .expect("resolver must reject the metadata IP");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("blocked SSRF target"),
+            "unexpected resolver error: {msg}"
+        );
+
+        // Loopback stays permitted for explicitly configured local endpoints.
+        let loopback = match Name::from_str("127.0.0.1") {
+            Ok(name) => name,
+            Err(_) => panic!("IP literal should be a valid DNS name"),
+        };
+        let addrs: Vec<SocketAddr> = runtime
+            .block_on(resolver.resolve(loopback))
+            .expect("loopback resolution should be allowed")
+            .collect();
+        assert!(!addrs.is_empty(), "loopback lookup should return an addr");
+        assert!(addrs.iter().all(|addr| addr.ip().is_loopback()));
+
+        // The shared builder must accept and wire in the hardened resolver.
+        http_client_builder()
+            .no_proxy()
+            .build()
+            .expect("build SSRF-safe HTTP client");
+    }
+
+    #[test]
+    fn run_http_rejects_metadata_ssrf_target_before_connecting() {
+        let req = HttpRunRequest {
+            endpoint: sample_endpoint("https://169.254.169.254/latest/meta-data/", BTreeMap::new()),
+            model: "gpt-4o".to_string(),
+            prompt: "hello".to_string(),
+            system_prompt: None,
+            execution_mode: HttpExecutionMode::PromptResponse,
+            max_turns: 1,
+            timeout_sec: 5,
+            policy: NodePolicy::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            on_output: None,
+        };
+
+        let outcome = run_http(req);
+        assert_eq!(outcome.status, RunStatus::Failed);
+        assert_eq!(outcome.turns_used, 0);
+        let err = outcome.error.expect("SSRF error");
+        assert!(
+            err.contains("blocked SSRF target"),
+            "unexpected error: {err}"
         );
     }
 }
