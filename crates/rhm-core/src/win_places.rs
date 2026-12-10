@@ -12,11 +12,12 @@
 //! * top-level directories per drive, skipping hidden Windows `$*` system
 //!   directories.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sysinfo::Disks;
@@ -101,6 +102,15 @@ const MACOS_SKIP_MOUNT_PREFIXES: &[&str] = &[
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
+/// How long a `win_places` snapshot stays reusable. The tool walks recent
+/// shortcuts and enumerates every drive plus its top-level directories, so
+/// dashboard-style polling reuses the enumeration for a few seconds without
+/// letting the folder list drift far from the live host.
+const WIN_PLACES_CACHE_TTL: Duration = Duration::from_secs(15);
+/// Upper bound on cached snapshots, one per sandbox root/parameter
+/// combination. Sandbox roots change rarely, so a handful is plenty.
+const WIN_PLACES_CACHE_MAX_ENTRIES: usize = 16;
+
 // MS-SHLLINK constants.
 const LNK_HEADER_SIZE: usize = 0x4C;
 const LNK_MAX_BYTES: u64 = 64 * 1024;
@@ -133,6 +143,22 @@ pub fn win_places_tool_definitions() -> Vec<ToolDefinition> {
                     "minimum": 0,
                     "maximum": MAX_TOP_LEVEL_LIMIT,
                     "description": "Maximum top-level directories per drive (default 30)."
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Force a fresh enumeration, bypassing the short-lived \
+        snapshot cache. `fresh` is an alias; `no_cache` bypasses the cache without updating it."
+                },
+                "fresh": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Bypass the short-lived snapshot cache (alias for `refresh`)."
+                },
+                "no_cache": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Bypass the short-lived cache without overwriting the cached snapshot."
                 }
             },
             "additionalProperties": false
@@ -142,6 +168,14 @@ pub fn win_places_tool_definitions() -> Vec<ToolDefinition> {
 
 /// `win_places` MCP tool implementation.
 pub fn win_places(args: &Value) -> Result<Value, String> {
+    let sandbox_root = crate::node_tools::active_sandbox_root();
+    win_places_with_sandbox(args, sandbox_root.as_deref())
+}
+
+/// Implementation with an explicit sandbox root so the cache key is derived
+/// from the sandbox that is actually in force for this call, and so tests can
+/// exercise sandbox changes deterministically.
+fn win_places_with_sandbox(args: &Value, sandbox_root: Option<&Path>) -> Result<Value, String> {
     if !args.is_object() && !args.is_null() {
         return Err("arguments must be a JSON object".to_string());
     }
@@ -161,15 +195,38 @@ pub fn win_places(args: &Value) -> Result<Value, String> {
         0,
         MAX_TOP_LEVEL_LIMIT,
     )?;
+    // `refresh` re-reads and replaces the cached snapshot; `no_cache` neither
+    // reads nor stores one.
+    let refresh = bool_arg(args, "refresh", false)? || bool_arg(args, "fresh", false)?;
+    let no_cache = bool_arg(args, "no_cache", false)?;
+
+    let cache_key = win_places_cache_key(
+        sandbox_root,
+        only_existing_recent,
+        recent_limit,
+        top_level_limit,
+    );
+
+    if !refresh && !no_cache {
+        if let Some(mut cached) = win_places_cache_guard().get(&cache_key, Instant::now()) {
+            // SEC-05 and the sandbox guard are re-run on every cache hit. The
+            // key already includes the sandbox root, but re-filtering makes the
+            // guarantee explicit: no cached recent target can escape the
+            // sandbox or point at credential material, even if the sandbox or
+            // the sensitive-path rules changed since the snapshot was stored.
+            enforce_cached_recent_guards(&mut cached, sandbox_root);
+            return Ok(cached);
+        }
+    }
 
     let started = Instant::now();
     let known_folders_json = known_folders_json();
-    let recent = recent_files(recent_limit, only_existing_recent);
+    let recent = recent_files_with_sandbox(recent_limit, only_existing_recent, sandbox_root);
     let recent_count = recent.len();
     let drives = drives_overview(top_level_limit);
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
-    Ok(json!({
+    let value = json!({
         "platform": std::env::consts::OS,
         "known_folders": known_folders_json,
         "recent": recent,
@@ -177,7 +234,137 @@ pub fn win_places(args: &Value) -> Result<Value, String> {
         "drives": drives,
         "elapsed_ms": elapsed_ms,
         "note": "[VERIFIED BY TOOL] places come from the real host",
-    }))
+    });
+
+    if !no_cache {
+        win_places_cache_guard().insert(cache_key, value.clone(), Instant::now());
+    }
+
+    Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// Short-TTL snapshot cache
+// ---------------------------------------------------------------------------
+
+/// Everything that changes what a `win_places` snapshot may contain. The
+/// sandbox root is part of the key, so enabling, disabling, narrowing, or
+/// moving the sandbox can never return entries from the previous root.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WinPlacesCacheKey {
+    sandbox_root: Option<PathBuf>,
+    only_existing_recent: bool,
+    recent_limit: usize,
+    top_level_limit: usize,
+}
+
+fn win_places_cache_key(
+    sandbox_root: Option<&Path>,
+    only_existing_recent: bool,
+    recent_limit: usize,
+    top_level_limit: usize,
+) -> WinPlacesCacheKey {
+    WinPlacesCacheKey {
+        // Canonicalise so equivalent spellings of the same root share a cache
+        // entry while a genuinely different root never does.
+        sandbox_root: sandbox_root.map(crate::policy::canonicalize_lossy),
+        only_existing_recent,
+        recent_limit,
+        top_level_limit,
+    }
+}
+
+struct CachedWinPlaces {
+    value: Value,
+    stored_at: Instant,
+}
+
+impl CachedWinPlaces {
+    fn is_fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.stored_at) < WIN_PLACES_CACHE_TTL
+    }
+}
+
+#[derive(Default)]
+struct WinPlacesCache {
+    entries: HashMap<WinPlacesCacheKey, CachedWinPlaces>,
+}
+
+impl WinPlacesCache {
+    fn get(&mut self, key: &WinPlacesCacheKey, now: Instant) -> Option<Value> {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|entry| !entry.is_fresh(now))
+        {
+            self.entries.remove(key);
+        }
+        self.entries.get(key).map(|entry| entry.value.clone())
+    }
+
+    fn insert(&mut self, key: WinPlacesCacheKey, value: Value, now: Instant) {
+        self.entries.retain(|_, entry| entry.is_fresh(now));
+        if !self.entries.contains_key(&key) && self.entries.len() >= WIN_PLACES_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.stored_at)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            key,
+            CachedWinPlaces {
+                value,
+                stored_at: now,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+static WIN_PLACES_CACHE: OnceLock<Mutex<WinPlacesCache>> = OnceLock::new();
+
+fn win_places_cache() -> &'static Mutex<WinPlacesCache> {
+    WIN_PLACES_CACHE.get_or_init(|| Mutex::new(WinPlacesCache::default()))
+}
+
+fn win_places_cache_guard() -> MutexGuard<'static, WinPlacesCache> {
+    win_places_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Re-apply SEC-05 and sandbox containment to recent entries served from the
+/// cache, then keep `recent_count` consistent with what is actually returned.
+fn enforce_cached_recent_guards(value: &mut Value, sandbox_root: Option<&Path>) {
+    let Some(recent) = value.get_mut("recent").and_then(Value::as_array_mut) else {
+        return;
+    };
+
+    recent.retain(|entry| {
+        entry
+            .get("target")
+            .and_then(Value::as_str)
+            .is_some_and(|target| recent_path_allowed(Path::new(target), sandbox_root))
+    });
+
+    let count = recent.len();
+    if let Some(object) = value.as_object_mut() {
+        object.insert("recent_count".to_string(), json!(count));
+    }
+}
+
+/// Drop every cached snapshot, for tests that need a clean slate.
+#[cfg(test)]
+fn clear_win_places_cache() {
+    win_places_cache_guard().clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -617,11 +804,6 @@ fn top_level_dirs(root: &Path, limit: usize) -> Vec<String> {
 // ---------------------------------------------------------------------------
 // Recent files (Windows .lnk shortcuts)
 // ---------------------------------------------------------------------------
-
-fn recent_files(limit: usize, only_existing: bool) -> Vec<Value> {
-    let sandbox_root = crate::node_tools::active_sandbox_root();
-    recent_files_with_sandbox(limit, only_existing, sandbox_root.as_deref())
-}
 
 fn recent_files_with_sandbox(
     limit: usize,
@@ -1214,6 +1396,13 @@ mod tests {
                 "missing schema property: {key}"
             );
         }
+        for key in ["refresh", "fresh", "no_cache"] {
+            assert_eq!(
+                properties[key]["type"].as_str(),
+                Some("boolean"),
+                "missing or invalid boolean schema property: {key}"
+            );
+        }
         assert_eq!(
             tool.input_schema["properties"]["recent_limit"]["maximum"],
             json!(100)
@@ -1780,5 +1969,193 @@ mod tests {
         );
         assert!(parse_macos_recent_files("", 20, true, Some(&home)).is_empty());
         assert!(parse_macos_recent_files(&mdfind_with_notes, 0, true, Some(&home)).is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Snapshot cache
+    // -----------------------------------------------------------------------
+
+    static WIN_PLACES_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serializes cache tests and clears the process-wide cache on entry and
+    /// exit so no test observes another test's snapshot.
+    struct WinPlacesCacheTestGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl WinPlacesCacheTestGuard {
+        fn new() -> Self {
+            let _lock = WIN_PLACES_CACHE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            clear_win_places_cache();
+            Self { _lock }
+        }
+    }
+
+    impl Drop for WinPlacesCacheTestGuard {
+        fn drop(&mut self) {
+            clear_win_places_cache();
+        }
+    }
+
+    fn cache_key_for(root: Option<&Path>) -> WinPlacesCacheKey {
+        win_places_cache_key(root, true, DEFAULT_RECENT_LIMIT, DEFAULT_TOP_LEVEL_LIMIT)
+    }
+
+    #[test]
+    fn cache_hit_within_ttl_and_refresh_aliases_bypass_it() {
+        let _guard = WinPlacesCacheTestGuard::new();
+        let dir = TestDir::new("cache-hit");
+        let root = dir.path.join("sandbox");
+        fs::create_dir_all(&root).expect("create sandbox root");
+
+        win_places_cache_guard().insert(
+            cache_key_for(Some(root.as_path())),
+            json!({ "cache_test_marker": true }),
+            Instant::now(),
+        );
+
+        let hit =
+            win_places_with_sandbox(&json!({}), Some(root.as_path())).expect("cached win_places");
+        assert_eq!(hit["cache_test_marker"], json!(true));
+
+        for args in [
+            json!({ "refresh": true }),
+            json!({ "fresh": true }),
+            json!({ "no_cache": true }),
+        ] {
+            // Re-seed before every case: `refresh`/`fresh` replace the cached
+            // snapshot, so a single seed would make later cases vacuous.
+            win_places_cache_guard().insert(
+                cache_key_for(Some(root.as_path())),
+                json!({ "cache_test_marker": true }),
+                Instant::now(),
+            );
+
+            let fresh = win_places_with_sandbox(&args, Some(root.as_path()))
+                .expect("fresh win_places snapshot");
+            assert!(
+                fresh.get("cache_test_marker").is_none(),
+                "cache bypass failed for {args}"
+            );
+            assert_eq!(fresh["platform"], json!(std::env::consts::OS));
+
+            if args["no_cache"].as_bool() == Some(true) {
+                // `no_cache` bypasses reads but must not overwrite the seed.
+                let cached = win_places_cache_guard()
+                    .get(&cache_key_for(Some(root.as_path())), Instant::now())
+                    .expect("seeded snapshot should still be cached");
+                assert_eq!(cached["cache_test_marker"], json!(true));
+            }
+        }
+    }
+
+    #[test]
+    fn expired_cache_entries_are_ignored() {
+        let _guard = WinPlacesCacheTestGuard::new();
+        let dir = TestDir::new("cache-expired");
+        let root = dir.path.join("sandbox");
+        fs::create_dir_all(&root).expect("create sandbox root");
+
+        let key = cache_key_for(Some(root.as_path()));
+        let stored_at = Instant::now();
+        win_places_cache_guard().insert(
+            key.clone(),
+            json!({ "cache_test_marker": true }),
+            stored_at,
+        );
+
+        // Probe with a synthetic post-TTL instant instead of subtracting from
+        // `Instant::now()`, which can panic on hosts with very low uptime.
+        let after_ttl = stored_at + WIN_PLACES_CACHE_TTL + Duration::from_secs(1);
+        assert!(
+            win_places_cache_guard().get(&key, after_ttl).is_none(),
+            "expired snapshot must not be served"
+        );
+    }
+
+    #[test]
+    fn cache_entries_are_isolated_by_sandbox_root_and_parameters() {
+        let _guard = WinPlacesCacheTestGuard::new();
+        let dir = TestDir::new("cache-roots");
+        let root_a = dir.path.join("sandbox-a");
+        let root_b = dir.path.join("sandbox-b");
+        fs::create_dir_all(&root_a).expect("create sandbox a");
+        fs::create_dir_all(&root_b).expect("create sandbox b");
+
+        win_places_cache_guard().insert(
+            cache_key_for(Some(root_a.as_path())),
+            json!({ "cache_test_marker": "root-a" }),
+            Instant::now(),
+        );
+
+        // A different sandbox root must miss the cached entry entirely, so no
+        // root-a path can leak into a root-b response.
+        let other_root = win_places_with_sandbox(&json!({}), Some(root_b.as_path()))
+            .expect("win_places for the other sandbox root");
+        assert!(
+            other_root.get("cache_test_marker").is_none(),
+            "cached snapshot leaked across sandbox roots"
+        );
+
+        // Changing request parameters is a different key as well.
+        let changed_limit =
+            win_places_with_sandbox(&json!({ "recent_limit": 5 }), Some(root_a.as_path()))
+                .expect("win_places with a different limit");
+        assert!(
+            changed_limit.get("cache_test_marker").is_none(),
+            "cached snapshot leaked across request parameters"
+        );
+
+        // The original key still hits.
+        let same_root =
+            win_places_with_sandbox(&json!({}), Some(root_a.as_path())).expect("cached win_places");
+        assert_eq!(same_root["cache_test_marker"], json!("root-a"));
+    }
+
+    #[test]
+    fn cached_recent_entries_re_enforce_sandbox_and_sensitive_guards() {
+        let _guard = WinPlacesCacheTestGuard::new();
+        let dir = TestDir::new("cache-guards");
+        let root = dir.path.join("sandbox");
+        let outside = dir.path.join("outside");
+        fs::create_dir_all(&root).expect("create sandbox");
+        fs::create_dir_all(&outside).expect("create outside");
+
+        let inside = root.join("inside.txt");
+        let outside_file = outside.join("outside.txt");
+        let sensitive_dir = root.join("RemoteHarnessMCP");
+        let sensitive = sensitive_dir.join("orchestrator.json");
+        fs::write(&inside, b"inside").expect("write inside");
+        fs::write(&outside_file, b"outside").expect("write outside");
+        fs::create_dir_all(&sensitive_dir).expect("create sensitive dir");
+        fs::write(&sensitive, b"secret").expect("write sensitive file");
+
+        let cached = json!({
+            "platform": std::env::consts::OS,
+            "known_folders": {},
+            "recent": [
+                { "name": "inside.txt", "target": env_value(&inside), "exists": true },
+                { "name": "outside.txt", "target": env_value(&outside_file), "exists": true },
+                { "name": "orchestrator.json", "target": env_value(&sensitive), "exists": true }
+            ],
+            "recent_count": 3,
+            "drives": [],
+            "elapsed_ms": 1,
+            "note": "cached",
+        });
+        win_places_cache_guard().insert(
+            cache_key_for(Some(root.as_path())),
+            cached,
+            Instant::now(),
+        );
+
+        let value =
+            win_places_with_sandbox(&json!({}), Some(root.as_path())).expect("cached win_places");
+        let recent = value["recent"].as_array().expect("recent array");
+        assert_eq!(recent.len(), 1, "{recent:?}");
+        assert_eq!(recent[0]["name"], json!("inside.txt"));
+        assert_eq!(value["recent_count"], json!(1));
     }
 }
