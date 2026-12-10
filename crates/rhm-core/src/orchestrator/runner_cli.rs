@@ -452,10 +452,10 @@ pub fn build_cli_invocation(
                     }
                 }
 
+                let patch_yaml = build_dsh_patch_yaml(provider, model_name, &prov_cfg)?;
                 let seq = PATCH_SEQ.fetch_add(1, Ordering::Relaxed);
                 let patch_path = std::env::temp_dir()
                     .join(format!("rhm-dsh-patch-{}-{seq}.yml", std::process::id()));
-                let patch_yaml = build_dsh_patch_yaml(provider, model_name, &prov_cfg);
                 fs::write(&patch_path, patch_yaml)
                     .map_err(|e| format!("failed to write dsh patch file: {e}"))?;
                 args.push("--patch".to_string());
@@ -696,22 +696,46 @@ fn load_dsh_credential_refs(dsh_home: &Path) -> std::collections::HashMap<String
     }
 }
 
-fn build_dsh_patch_yaml(provider: &str, model_name: &str, cfg: &DshProviderConfig) -> String {
+fn yaml_quote_scalar(field: &str, value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err(format!("invalid dsh patch {field}: value cannot be empty"));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+    {
+        return Err(format!(
+            "invalid dsh patch {field}: control characters and newlines are not allowed"
+        ));
+    }
+    serde_json::to_string(value)
+        .map_err(|err| format!("failed to quote dsh patch {field}: {err}"))
+}
+
+fn build_dsh_patch_yaml(
+    provider: &str,
+    model_name: &str,
+    cfg: &DshProviderConfig,
+) -> Result<String, String> {
+    let q_provider = yaml_quote_scalar("provider", provider)?;
+    let q_model = yaml_quote_scalar("model", model_name)?;
     let mut provider_block = String::new();
     if cfg.api_key_env.is_none() && cfg.base_url.is_none() {
-        provider_block.push_str(&format!("      {provider}: {{}}\n"));
+        provider_block.push_str(&format!("      {q_provider}: {{}}\n"));
     } else {
-        provider_block.push_str(&format!("      {provider}:\n"));
+        provider_block.push_str(&format!("      {q_provider}:\n"));
         if let Some(env_var) = cfg.api_key_env.as_deref() {
-            provider_block.push_str(&format!("        apiKeyEnv: {env_var}\n"));
+            let q_env_var = yaml_quote_scalar("apiKeyEnv", env_var)?;
+            provider_block.push_str(&format!("        apiKeyEnv: {q_env_var}\n"));
         }
         if let Some(base_url) = cfg.base_url.as_deref() {
-            provider_block.push_str(&format!("        baseUrl: {base_url}\n"));
+            let q_base_url = yaml_quote_scalar("baseUrl", base_url)?;
+            provider_block.push_str(&format!("        baseUrl: {q_base_url}\n"));
         }
     }
-    format!(
-        "- id: llm-pi-ai\n  config:\n    providers:\n{provider_block}- id: agent-default-model\n  config:\n    provider: {provider}\n    model: {model_name}\n"
-    )
+    Ok(format!(
+        "- id: llm-pi-ai\n  config:\n    providers:\n{provider_block}- id: agent-default-model\n  config:\n    provider: {q_provider}\n    model: {q_model}\n"
+    ))
 }
 
 fn load_opencode_auth_key(provider: &str) -> Option<String> {
@@ -3005,11 +3029,68 @@ refs:
         );
         assert_eq!(refs.get("ANOTHER_KEY").map(String::as_str), Some("abc"));
 
-        let generated = build_dsh_patch_yaml("opencode-go", "deepseek-v4.1-flash", &parsed);
-        assert!(generated.contains("apiKeyEnv: OPENCODE_GO_API_KEY"));
-        assert!(generated.contains("baseUrl: https://example.invalid/v1"));
-        assert!(generated.contains("model: deepseek-v4.1-flash"));
+        let generated = build_dsh_patch_yaml("opencode-go", "deepseek-v4.1-flash", &parsed)
+            .expect("should generate quoted patch yaml");
+        assert!(generated.contains("apiKeyEnv: \"OPENCODE_GO_API_KEY\""));
+        assert!(generated.contains("baseUrl: \"https://example.invalid/v1\""));
+        assert!(generated.contains("provider: \"opencode-go\""));
+        assert!(generated.contains("model: \"deepseek-v4.1-flash\""));
         assert!(!generated.contains("test_secret_123"));
+    }
+
+    #[test]
+    fn build_dsh_patch_yaml_rejects_control_chars_and_escapes_yaml_scalars() {
+        let valid_cfg = DshProviderConfig {
+            api_key_env: Some("MY_KEY".to_string()),
+            base_url: Some("https://example.invalid/v1#frag".to_string()),
+        };
+
+        // Escapes quotes, backslashes, colons, hashes as JSON-style double-quoted YAML scalars.
+        let escaped = build_dsh_patch_yaml("prov: \"x\"\\y", "model #1: \"fast\"", &valid_cfg)
+            .expect("special printable chars should be safely quoted");
+        assert!(escaped.contains("\"prov: \\\"x\\\"\\\\y\":\n"));
+        assert!(escaped.contains("provider: \"prov: \\\"x\\\"\\\\y\""));
+        assert!(escaped.contains("model: \"model #1: \\\"fast\\\"\""));
+        assert!(escaped.contains("baseUrl: \"https://example.invalid/v1#frag\""));
+
+        // Rejects newlines, CR, NUL, tabs, and Unicode line/paragraph separators in every field.
+        for bad in [
+            "a\nb",
+            "a\rb",
+            "a\0b",
+            "a\tb",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "   ",
+        ] {
+            assert!(build_dsh_patch_yaml(bad, "model", &valid_cfg).is_err());
+            assert!(build_dsh_patch_yaml("prov", bad, &valid_cfg).is_err());
+            let bad_env = DshProviderConfig {
+                api_key_env: Some(bad.to_string()),
+                base_url: None,
+            };
+            assert!(build_dsh_patch_yaml("prov", "model", &bad_env).is_err());
+            let bad_url = DshProviderConfig {
+                api_key_env: None,
+                base_url: Some(bad.to_string()),
+            };
+            assert!(build_dsh_patch_yaml("prov", "model", &bad_url).is_err());
+        }
+
+        // End-to-end via build_cli_invocation rejects YAML injection in model argument.
+        let h = test_harness(CliHarnessKind::Dsh, "dsh", Vec::new());
+        let err = build_cli_invocation(
+            &h,
+            "hello",
+            Some("deepseek/chat\n  evil: true"),
+            Path::new("/repo"),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("control characters"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
