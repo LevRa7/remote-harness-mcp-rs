@@ -1,11 +1,12 @@
 //! Filesystem write/edit tools plus the `batch_read` / `batch_edit`
 //! multiplexers built on top of them.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +31,180 @@ const BATCH_READ_MAX_CHARS: i64 = 200_000;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum number of files kept by [`FileContentCache`].
+const FILE_CACHE_MAX_ENTRIES: usize = 64;
+/// Maximum total bytes of cached file text (16 MiB).
+const FILE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// One cached file, fingerprinted with the metadata captured when it was read.
+struct CachedFileContent {
+    content: Arc<str>,
+    len: u64,
+    modified: SystemTime,
+    /// Logical clock used for LRU eviction; larger is more recently used.
+    last_used: u64,
+    #[cfg(test)]
+    hits: u64,
+}
+
+/// Bounded, thread-safe cache of file text keyed by canonicalized path.
+///
+/// Entries are only reused when both the file length and modification time
+/// still match the values captured at insertion time. Callers must run the
+/// policy checks (SEC-05 / sandbox) and `fs::metadata` before consulting the
+/// cache; the cache itself performs no path validation.
+struct FileContentCache {
+    entries: HashMap<PathBuf, CachedFileContent>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl FileContentCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            clock: 0,
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    /// Return the cached text when its fingerprint still matches, evicting a
+    /// stale entry instead of leaving it to consume the byte budget.
+    fn get(&mut self, key: &Path, len: u64, modified: SystemTime) -> Option<Arc<str>> {
+        let stale = {
+            let entry = self.entries.get(key)?;
+            entry.len != len || entry.modified != modified
+        };
+        if stale {
+            self.remove(key);
+            return None;
+        }
+
+        let tick = self.tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        #[cfg(test)]
+        {
+            entry.hits += 1;
+        }
+        Some(Arc::clone(&entry.content))
+    }
+
+    fn insert(&mut self, key: PathBuf, content: Arc<str>, len: u64, modified: SystemTime) {
+        // A single oversized file can never fit in the byte budget.
+        if content.len() > FILE_CACHE_MAX_BYTES {
+            self.remove(&key);
+            return;
+        }
+
+        let size = content.len();
+        if let Some(previous) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(previous.content.len());
+        }
+        let tick = self.tick();
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.entries.insert(
+            key,
+            CachedFileContent {
+                content,
+                len,
+                modified,
+                last_used: tick,
+                #[cfg(test)]
+                hits: 0,
+            },
+        );
+        self.evict_to_limits();
+    }
+
+    fn remove(&mut self, key: &Path) -> bool {
+        if let Some(entry) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.content.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drop the least-recently-used entries until both bounds are satisfied.
+    fn evict_to_limits(&mut self) {
+        while self.entries.len() > FILE_CACHE_MAX_ENTRIES || self.total_bytes > FILE_CACHE_MAX_BYTES
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+    }
+}
+
+static FILE_CONTENT_CACHE: OnceLock<Mutex<FileContentCache>> = OnceLock::new();
+
+fn file_content_cache() -> &'static Mutex<FileContentCache> {
+    FILE_CONTENT_CACHE.get_or_init(|| Mutex::new(FileContentCache::new()))
+}
+
+fn file_cache_guard() -> std::sync::MutexGuard<'static, FileContentCache> {
+    file_content_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Canonical cache key. `read_file` already required a successful
+/// `fs::metadata` call, so canonicalization normally succeeds as well; when it
+/// does not the caller bypasses the cache rather than caching a non-canonical
+/// alias that explicit invalidation might miss.
+fn file_cache_key(target: &Path) -> Option<PathBuf> {
+    fs::canonicalize(target).ok()
+}
+
+/// Drop any cached text for `target`, both as supplied and after resolving
+/// symlinks. Mutating tools call this after a successful on-disk write.
+fn invalidate_file_cache(target: &Path) {
+    let mut cache = file_cache_guard();
+    cache.remove(target);
+    if let Ok(canonical) = fs::canonicalize(target) {
+        cache.remove(&canonical);
+    }
+}
+
+/// Load `target` through the cache when its mtime is available; otherwise
+/// bypass the cache entirely. The caller has already enforced policy, metadata
+/// and size limits.
+fn cached_file_text(target: &Path, metadata: &fs::Metadata) -> Result<Arc<str>, String> {
+    let Some(modified) = metadata.modified().ok() else {
+        let raw = fs::read(target).map_err(|error| format!("read_file failed: {error}"))?;
+        return Ok(Arc::from(String::from_utf8_lossy(&raw).into_owned()));
+    };
+    let len = metadata.len();
+    let Some(key) = file_cache_key(target) else {
+        let raw = fs::read(target).map_err(|error| format!("read_file failed: {error}"))?;
+        return Ok(Arc::from(String::from_utf8_lossy(&raw).into_owned()));
+    };
+
+    if let Some(content) = file_cache_guard().get(&key, len, modified) {
+        return Ok(content);
+    }
+
+    let raw = fs::read(target).map_err(|error| format!("read_file failed: {error}"))?;
+    let content: Arc<str> = Arc::from(String::from_utf8_lossy(&raw).into_owned());
+    // Only cache when the on-disk metadata still describes the bytes we read.
+    if raw.len() as u64 == len && content.len() <= FILE_CACHE_MAX_BYTES {
+        file_cache_guard().insert(key, Arc::clone(&content), len, modified);
+    }
+    Ok(content)
+}
 
 /// Lowercase SHA-256 of `data`, matching the Python tools' `sha256` field.
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -231,6 +406,7 @@ pub fn write_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
 
     let data = content.as_bytes();
     atomic_write_with_mode(&target, data, requested_mode)?;
+    invalidate_file_cache(&target);
 
     let mut result = json!({
         "ok": true,
@@ -329,6 +505,7 @@ pub fn edit_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     };
 
     atomic_write(&target, &data)?;
+    invalidate_file_cache(&target);
     Ok(json!({
         "ok": true,
         "path": target.to_string_lossy(),
@@ -397,8 +574,8 @@ fn read_file_with_limit(
             max_bytes
         ));
     }
-    let raw = fs::read(&target).map_err(|error| format!("read_file failed: {error}"))?;
-    let content = String::from_utf8_lossy(&raw);
+    let raw = cached_file_text(&target, &metadata)?;
+    let content: &str = raw.as_ref();
 
     let start = args
         .get("start_line")
@@ -876,20 +1053,34 @@ fn execute_batch_edit_op(
 
     // Enforce the sandbox for every batch operation before dispatch (the
     // individual write/edit helpers check again before touching disk).
-    if let Some(raw) = object
+    let raw_target = object
         .get("path")
         .and_then(Value::as_str)
-        .filter(|raw| !raw.trim().is_empty())
-    {
+        .filter(|raw| !raw.trim().is_empty());
+    if let Some(raw) = raw_target {
         policy.resolve_path_checked(raw.trim())?;
     }
 
     if dry_run {
-        dry_run_op(policy, op_type, object)
-    } else if op_type == "write" {
+        return dry_run_op(policy, op_type, object);
+    }
+
+    let result = if op_type == "write" {
         write_file(policy, item)
     } else {
         edit_file(policy, item)
+    };
+    match result {
+        Ok(value) => {
+            // `write_file` / `edit_file` already invalidate, but keep the batch
+            // path explicit so a future dispatcher change cannot leave stale
+            // text cached.
+            if let Some(raw) = raw_target {
+                invalidate_file_cache(&policy.resolve_path(raw));
+            }
+            Ok(value)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1096,6 +1287,22 @@ mod tests {
         })
     }
 
+    fn cached_hits(path: &Path) -> Option<u64> {
+        let key = file_cache_key(path)?;
+        let cache = file_cache_guard();
+        cache.entries.get(&key).map(|entry| entry.hits)
+    }
+
+    /// Insert an entry as if a previous read had cached `path`, to prove the
+    /// policy guards run before the cache is consulted.
+    fn seed_cache_entry(path: &Path) {
+        let metadata = fs::metadata(path).expect("metadata for seeded cache entry");
+        let modified = metadata.modified().expect("mtime for seeded cache entry");
+        let content: Arc<str> = Arc::from(fs::read_to_string(path).expect("read seeded file"));
+        let key = file_cache_key(path).expect("canonical key for seeded cache entry");
+        file_cache_guard().insert(key, content, metadata.len(), modified);
+    }
+
     fn with_index_db<T>(db: &Path, run: impl FnOnce() -> T) -> T {
         let _guard = crate::fs_index::TEST_ENV_LOCK
             .lock()
@@ -1262,6 +1469,158 @@ mod tests {
         assert_eq!(result["start_line"], 2);
         assert_eq!(result["end_line"], 2);
         assert_eq!(result["total_lines"], 3);
+    }
+
+    #[test]
+    fn read_file_reuses_cached_content_for_paginated_reads() {
+        let dir = TestDir::new("cache-hit");
+        let policy = dir.policy();
+        let target = dir.path().join("paged.txt");
+        fs::write(&target, "alpha\nbeta\ngamma\n").unwrap();
+
+        let first = read_file(
+            &policy,
+            &json!({
+                "path": path_string(&target),
+                "start_line": 1,
+                "end_line": 1
+            }),
+        )
+        .unwrap();
+        assert!(first["content"].as_str().unwrap().contains("alpha"));
+        assert_eq!(cached_hits(&target), Some(0));
+
+        // The next page must reuse the cached text rather than re-reading disk.
+        let second = read_file(
+            &policy,
+            &json!({
+                "path": path_string(&target),
+                "start_line": 2,
+                "end_line": 2
+            }),
+        )
+        .unwrap();
+        assert!(second["content"].as_str().unwrap().contains("beta"));
+        assert_eq!(cached_hits(&target), Some(1));
+
+        let third = read_file(
+            &policy,
+            &json!({
+                "path": path_string(&target),
+                "start_line": 3,
+                "end_line": 3
+            }),
+        )
+        .unwrap();
+        assert!(third["content"].as_str().unwrap().contains("gamma"));
+        assert_eq!(cached_hits(&target), Some(2));
+    }
+
+    #[test]
+    fn read_file_revalidates_cached_content_against_size_and_mtime() {
+        let dir = TestDir::new("cache-revalidate");
+        let policy = dir.policy();
+        let target = dir.path().join("changing.txt");
+        fs::write(&target, "alpha\n").unwrap();
+
+        let first = read_file(&policy, &json!({ "path": path_string(&target) })).unwrap();
+        assert!(first["content"].as_str().unwrap().contains("alpha"));
+        assert_eq!(cached_hits(&target), Some(0));
+
+        // Same-size content change: the mtime fingerprint must notice it.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&target, "bravo\n").unwrap();
+        let file = OpenOptions::new().write(true).open(&target).unwrap();
+        let times = fs::FileTimes::new().set_modified(SystemTime::now() + Duration::from_secs(5));
+        let _ = file.set_times(times);
+        drop(file);
+
+        let second = read_file(&policy, &json!({ "path": path_string(&target) })).unwrap();
+        let second_content = second["content"].as_str().unwrap();
+        assert!(second_content.contains("bravo"), "got: {second_content}");
+        assert!(!second_content.contains("alpha"), "got: {second_content}");
+        assert_eq!(cached_hits(&target), Some(0));
+
+        // A size change must invalidate even when the mtime is unchanged.
+        fs::write(&target, "charlie\ndelta\n").unwrap();
+        let third = read_file(&policy, &json!({ "path": path_string(&target) })).unwrap();
+        let third_content = third["content"].as_str().unwrap();
+        assert!(third_content.contains("delta"), "got: {third_content}");
+        assert!(!third_content.contains("bravo"), "got: {third_content}");
+        assert_eq!(cached_hits(&target), Some(0));
+    }
+
+    #[test]
+    fn write_file_and_edit_file_invalidate_cached_content() {
+        let dir = TestDir::new("cache-invalidate");
+        let policy = dir.policy();
+        let target = dir.path().join("mutated.txt");
+        fs::write(&target, "one\n").unwrap();
+
+        let first = read_file(&policy, &json!({ "path": path_string(&target) })).unwrap();
+        assert!(first["content"].as_str().unwrap().contains("one"));
+        assert_eq!(cached_hits(&target), Some(0));
+
+        write_file(&policy, &write_args(&target, "two\n")).unwrap();
+        assert_eq!(cached_hits(&target), None);
+        let after_write = read_file(&policy, &json!({ "path": path_string(&target) })).unwrap();
+        assert!(after_write["content"].as_str().unwrap().contains("two"));
+        assert_eq!(cached_hits(&target), Some(0));
+
+        edit_file(&policy, &edit_args(&target, "two", "three")).unwrap();
+        assert_eq!(cached_hits(&target), None);
+        let after_edit = read_file(&policy, &json!({ "path": path_string(&target) })).unwrap();
+        assert!(after_edit["content"].as_str().unwrap().contains("three"));
+        assert_eq!(cached_hits(&target), Some(0));
+    }
+
+    #[test]
+    fn batch_edit_invalidation_drops_cached_content_after_a_real_edit() {
+        let dir = TestDir::new("cache-batch-invalidate");
+        let policy = dir.policy();
+        let target = dir.path().join("batched.txt");
+        fs::write(&target, "before\n").unwrap();
+
+        read_file(&policy, &json!({ "path": path_string(&target) })).unwrap();
+        assert_eq!(cached_hits(&target), Some(0));
+
+        let result = batch_edit(
+            &policy,
+            &json!({
+                "ops": [{
+                    "id": "write",
+                    "op": "write",
+                    "path": path_string(&target),
+                    "content": "after\n"
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["completed"], 1);
+        assert_eq!(cached_hits(&target), None);
+
+        let read = read_file(&policy, &json!({ "path": path_string(&target) })).unwrap();
+        assert!(read["content"].as_str().unwrap().contains("after"));
+        assert_eq!(cached_hits(&target), Some(0));
+    }
+
+    #[test]
+    fn sensitive_paths_are_rejected_before_the_content_cache_is_consulted() {
+        let dir = TestDir::new("cache-security");
+        let policy = dir.policy();
+        let sensitive_dir = dir.path().join("RemoteHarnessMCP");
+        fs::create_dir_all(&sensitive_dir).unwrap();
+        let secret = sensitive_dir.join("token.json");
+        fs::write(&secret, "top-secret\n").unwrap();
+
+        // Seed the cache as if an earlier read had cached the sensitive target.
+        seed_cache_entry(&secret);
+        assert_eq!(cached_hits(&secret), Some(0));
+
+        let error = read_file(&policy, &json!({ "path": path_string(&secret) })).unwrap_err();
+        assert!(error.contains("sensitive path"), "got: {error}");
+        // SEC-05 must run first: a cache lookup would have incremented `hits`.
+        assert_eq!(cached_hits(&secret), Some(0));
     }
 
     #[test]
