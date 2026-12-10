@@ -444,10 +444,12 @@ async fn main() -> anyhow::Result<()> {
     // environment before constructing NodeConfig, mirroring the RHM_PASSWORD
     // pattern above. The server and the in-process Go Funnel helper read
     // `RHM_STRICT_HEADER_AUTH` directly; NodeConfig deliberately carries no
-    // field for it.
-    if cli.strict_header_auth {
-        std::env::set_var("RHM_STRICT_HEADER_AUTH", "1");
-    }
+    // field for it. Always write the value so an explicit
+    // `--strict-header-auth=false` overrides an inherited env var.
+    std::env::set_var(
+        "RHM_STRICT_HEADER_AUTH",
+        if cli.strict_header_auth { "1" } else { "0" },
+    );
 
     let config = NodeConfig {
         host: cli.host,

@@ -184,11 +184,11 @@ mod imp {
 
         static DLL_HANDLE: AtomicUsize = AtomicUsize::new(0);
 
-        /// `LOAD_WITH_ALTERED_SEARCH_PATH` (winbase.h): for an explicit
-        /// absolute DLL path the loader resolves that exact file and searches
-        /// the DLL's own directory first for its dependencies, instead of the
-        /// process CWD / PATH.
-        const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+        /// `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` (winbase.h): for an explicit
+        /// absolute DLL path, search the DLL's own directory for its
+        /// dependencies. Combined with `LOAD_LIBRARY_SEARCH_SYSTEM32`, the
+        /// loader never falls back to the process CWD or PATH.
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
         /// `LOAD_LIBRARY_SEARCH_APPLICATION_DIR` (winbase.h): restrict the
         /// search to the directory the executable was launched from.
         const LOAD_LIBRARY_SEARCH_APPLICATION_DIR: u32 = 0x0000_0200;
@@ -226,19 +226,30 @@ mod imp {
 
         /// SEC-13: choose loader flags that defeat DLL search-order hijacking.
         /// An absolute path pins the load to that exact file and resolves its
-        /// dependencies from its own directory; a bare name searches only the
-        /// application directory and System32 — never the CWD or PATH.
+        /// dependencies from its own directory plus System32; a bare name
+        /// searches only the application directory and System32 — never the
+        /// CWD or PATH.
         fn dll_load_flags(dll_path: &Path) -> u32 {
             if dll_path.is_absolute() {
-                LOAD_WITH_ALTERED_SEARCH_PATH
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
             } else {
                 LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
             }
         }
 
         fn load_tsfunnel_dll(dll_path: &Path) -> *mut c_void {
+            // `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR` requires a fully-qualified
+            // Windows path, so normalize any `/` separators to `\` before
+            // encoding (a forward slash would defeat the pinned load dir).
             let wide: Vec<u16> = OsStr::new(dll_path)
                 .encode_wide()
+                .map(|unit| {
+                    if unit == u16::from(b'/') {
+                        u16::from(b'\\')
+                    } else {
+                        unit
+                    }
+                })
                 .chain(std::iter::once(0))
                 .collect();
             // SAFETY: `wide` is a valid NUL-terminated UTF-16 path and
@@ -330,27 +341,31 @@ mod imp {
                 // Guard the raw flag values against typos: they are passed
                 // straight to LoadLibraryExW and a wrong bit silently reopens
                 // the default (hijackable) search order.
-                assert_eq!(LOAD_WITH_ALTERED_SEARCH_PATH, 0x0000_0008);
+                assert_eq!(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, 0x0000_0100);
                 assert_eq!(LOAD_LIBRARY_SEARCH_APPLICATION_DIR, 0x0000_0200);
                 assert_eq!(LOAD_LIBRARY_SEARCH_SYSTEM32, 0x0000_0800);
             }
 
             #[test]
-            fn absolute_dll_path_pins_altered_search() {
+            fn absolute_dll_path_pins_dll_load_dir_and_system32() {
                 let exe_dir = resolve_dll_path();
                 // Whatever resolve_dll_path() returns, an absolute path must
-                // load with LOAD_WITH_ALTERED_SEARCH_PATH (dependencies
-                // resolve from the DLL's own directory, never CWD/PATH).
+                // load with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+                // LOAD_LIBRARY_SEARCH_SYSTEM32 (dependencies resolve from the
+                // DLL's own directory and System32, never CWD/PATH).
                 if exe_dir.is_absolute() {
-                    assert_eq!(dll_load_flags(&exe_dir), LOAD_WITH_ALTERED_SEARCH_PATH);
+                    assert_eq!(
+                        dll_load_flags(&exe_dir),
+                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+                    );
                 }
                 assert_eq!(
                     dll_load_flags(Path::new(r"C:\apps\rhm\tsfunnel.dll")),
-                    LOAD_WITH_ALTERED_SEARCH_PATH
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
                 );
                 assert_eq!(
                     dll_load_flags(Path::new(r"\\server\share\tsfunnel.dll")),
-                    LOAD_WITH_ALTERED_SEARCH_PATH
+                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
                 );
             }
 
