@@ -1,9 +1,10 @@
 //! Native Windows, Linux & macOS GUI & System Tray event loop (`tao` + `wry` WebView + `tray-icon`).
 
+use std::borrow::Cow;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -138,9 +139,34 @@ pub fn run() -> anyhow::Result<()> {
         );
     }
     let ipc_proxy = proxy.clone();
-    let webview_builder = WebViewBuilder::new()
+    #[cfg(windows)]
+    let mut web_context = {
+        let data_dir = webview2_data_dir();
+        if let Some(ref dir) = data_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        wry::WebContext::new(data_dir)
+    };
+    #[cfg(windows)]
+    let webview_builder = WebViewBuilder::with_web_context(&mut web_context);
+    #[cfg(not(windows))]
+    let webview_builder = WebViewBuilder::new();
+    let webview_builder = webview_builder
         .with_background_color((0x0E, 0x14, 0x14, 0xFF))
+        .with_devtools(cfg!(debug_assertions))
         .with_html(initial_html)
+        .with_navigation_handler(|url| {
+            let allowed = is_allowed_webview_navigation(&url);
+            if !allowed {
+                tracing::warn!(%url, "Blocked unexpected WebView navigation");
+            }
+            allowed
+        })
+        .with_new_window_req_handler(|url| {
+            tracing::warn!(%url, "Blocked WebView popup window request");
+            false
+        })
+        .with_drag_drop_handler(|_| true)
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::IpcMessage(req.into_body()));
         });
@@ -633,31 +659,211 @@ fn copy_to_clipboard(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> 
     Ok(())
 }
 
+const MAX_BROWSER_URL_LEN: usize = 2048;
+
+#[cfg(windows)]
+fn webview2_data_dir() -> Option<PathBuf> {
+    webview2_data_dir_from(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("APPDATA").as_deref(),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn webview2_data_dir_from(
+    local_app_data: Option<&std::ffi::OsStr>,
+    app_data: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    local_app_data
+        .filter(|v| !v.is_empty())
+        .or_else(|| app_data.filter(|v| !v.is_empty()))
+        .map(|base| PathBuf::from(base).join("RemoteHarnessMCP").join("WebView2"))
+}
+
+/// Allow only the WebView's initial document (`about:blank`) and loopback/app
+/// origins; block arbitrary external URLs, `file://`, `javascript:`, and `data:`.
+fn is_allowed_webview_navigation(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    let rest = if trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        &trimmed[8..]
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return false;
+        };
+        let after = &authority[end + 1..];
+        if let Some(port) = after.strip_prefix(':') {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+        } else if !after.is_empty() {
+            return false;
+        }
+        &authority[..=end]
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                    return false;
+                }
+                h
+            }
+            None => authority,
+        }
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "[::1]" | "wry.localhost"
+    )
+}
+
+/// Validate a URL before it is handed to an OS browser launcher (SEC-09).
+///
+/// Enforces an `http(s)://` scheme, a dot-qualified host authority without
+/// userinfo, and a byte-level allowlist of RFC 3986 URL characters with
+/// well-formed `%HH` percent-encodings.
+fn is_safe_browser_url(url: &str) -> bool {
+    if url.len() > MAX_BROWSER_URL_LEN {
+        return false;
+    }
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    if host.is_empty() || !host.contains('.') || host.split('.').any(|seg| seg.is_empty()) {
+        return false;
+    }
+    url.as_bytes().iter().all(|&b| {
+        matches!(
+            b,
+            b'a'..=b'z'
+                | b'A'..=b'Z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'~'
+                | b'%'
+                | b':'
+                | b'/'
+                | b'?'
+                | b'#'
+                | b'['
+                | b']'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+    }) && percent_encoding_is_well_formed(url)
+}
+
+/// Every `%` in a browser-opened URL must introduce a strict `%HH` encoding.
+fn percent_encoding_is_well_formed(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    true
+}
+
+#[cfg(any(windows, test))]
+fn windows_rundll32_path(system_root: Option<&std::ffi::OsStr>) -> PathBuf {
+    match system_root.filter(|s| !s.is_empty()) {
+        Some(root) => {
+            let mut path = PathBuf::from(root);
+            path.push("System32");
+            path.push("rundll32.exe");
+            path
+        }
+        None => PathBuf::from("rundll32.exe"),
+    }
+}
+
 fn open_url_in_browser(url: &str) {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return;
-    }
-    if trimmed
-        .chars()
-        .any(|c| matches!(c, '\r' | '\n' | '\0' | '"') || c.is_whitespace())
-    {
+    if !is_safe_browser_url(trimmed) {
+        tracing::warn!("Blocked unsafe browser URL");
         return;
     }
     #[cfg(windows)]
     {
-        let _ = Command::new("rundll32.exe")
+        let rundll32 = windows_rundll32_path(std::env::var_os("SystemRoot").as_deref());
+        let _ = Command::new(&rundll32)
             .args(["url.dll,FileProtocolHandler", trimmed])
             .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn();
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("xdg-open").arg(trimmed).spawn();
+        let _ = Command::new("xdg-open")
+            .arg(trimmed)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("open").arg(trimmed).spawn();
+        let _ = Command::new("open")
+            .arg(trimmed)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
     }
 }
 
@@ -825,10 +1031,42 @@ fn pick_folder_linux_fallback(title: &str, initial_dir: Option<&Path>) -> Option
 }
 
 /// Resolve the optional `RHM_DEV_UI` path from the process environment.
+/// Only active in debug builds so release binaries cannot be redirected via env.
 fn dev_ui_path() -> Option<PathBuf> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
     std::env::var_os(DEV_UI_ENV)
         .filter(|val| !val.is_empty())
         .map(PathBuf::from)
+}
+
+/// Neutralize case-insensitive `</style` sequences inside custom CSS so the
+/// injected `<style id="rhm-custom-css">` element cannot be closed early.
+fn escape_style_close(css: &str) -> Cow<'_, str> {
+    const NEEDLE: &[u8] = b"</style";
+    let bytes = css.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    let mut i = 0;
+    while i + NEEDLE.len() <= bytes.len() {
+        if bytes[i..i + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(css.len() + 16));
+            buf.push_str(&css[last..i]);
+            buf.push_str(r"\3c /style");
+            i += NEEDLE.len();
+            last = i;
+        } else {
+            i += 1;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&css[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(css),
+    }
 }
 
 /// Inject an optional custom CSS overlay into `base_html` right before `</head>`
@@ -838,7 +1076,8 @@ fn compose_ui_html(base_html: &str, custom_css: Option<&str>) -> String {
     let Some(css) = custom_css.filter(|s| !s.trim().is_empty()) else {
         return base_html.to_string();
     };
-    let style_tag = format!("<style id=\"rhm-custom-css\">\n{css}\n</style>");
+    let safe_css = escape_style_close(css);
+    let style_tag = format!("<style id=\"rhm-custom-css\">\n{safe_css}\n</style>");
     if let Some(pos) = base_html
         .find("</head>")
         .or_else(|| base_html.find("</HEAD>"))
@@ -900,17 +1139,30 @@ fn assemble_desktop_html(base_html: &str) -> String {
         .replace("__CONNECT_SSE_URL__", "")
 }
 
-/// Load the desktop UI HTML with live override & custom CSS overlay support.
+/// Load the desktop UI HTML with live override & custom CSS overlay support
+/// (enabled only in debug builds).
 ///
-/// Base HTML source priority:
+/// Base HTML source priority (debug builds only):
 /// 1. `RHM_DEV_UI` environment variable (if set and readable UTF-8 file)
 /// 2. `<app_data_dir>/ui-override.html` (if present and readable UTF-8 file)
 /// 3. Compiled-in `INDEX_HTML`
 ///
 /// Returns `(html, is_overridden)`.
 fn load_ui_html(app_data_dir: &Path) -> (String, bool) {
+    load_ui_html_with_overrides(app_data_dir, cfg!(debug_assertions), dev_ui_path())
+}
+
+fn load_ui_html_with_overrides(
+    app_data_dir: &Path,
+    allow_overrides: bool,
+    dev_ui: Option<PathBuf>,
+) -> (String, bool) {
+    if !allow_overrides {
+        return (assemble_desktop_html(INDEX_HTML), false);
+    }
+
     let mut overridden = false;
-    let base_html = dev_ui_path()
+    let base_html = dev_ui
         .and_then(|path| std::fs::read_to_string(&path).ok())
         .inspect(|_| overridden = true)
         .or_else(|| {
@@ -946,7 +1198,11 @@ fn file_fingerprint(path: &Path) -> FileFingerprint {
 
 /// Poll watched UI override files (`RHM_DEV_UI`, `ui-override.html`, `custom.css`)
 /// every 300ms and emit `UserEvent::ReloadUi` whenever any fingerprint changes.
+/// Disabled in release builds.
 fn spawn_ui_watcher(app_data_dir: PathBuf, proxy: EventLoopProxy<UserEvent>) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
     let mut watched: Vec<PathBuf> = Vec::with_capacity(3);
     if let Some(dev_path) = dev_ui_path() {
         watched.push(dev_path);
@@ -1134,5 +1390,152 @@ mod tests {
             "exactly one concurrent caller must win the lock"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compose_ui_html_escapes_style_close_tags() {
+        let base = "<html><head></head><body>ok</body></html>";
+        let css = "body{} </style><script>alert(1)</script> </STYLE> </StYlE > </sty</stylele>";
+        let out = compose_ui_html(base, Some(css));
+        assert!(
+            !out.to_ascii_lowercase().contains("</style><script>"),
+            "injected </style> must be escaped: {out}"
+        );
+        // Only the wrapper's own closing </style> tag should remain.
+        assert_eq!(
+            out.to_ascii_lowercase().matches("</style").count(),
+            1,
+            "only the outer </style> tag may remain: {out}"
+        );
+        assert!(out.contains(r"\3c /style"));
+    }
+
+    #[test]
+    fn load_ui_html_gates_overrides_when_disabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "rhm-desktop-ui-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dev_file = dir.join("dev-ui.html");
+        std::fs::write(&dev_file, "<html><head></head><body>DEV_UI_SENTINEL</body></html>")
+            .expect("write dev file");
+        std::fs::write(
+            dir.join(UI_OVERRIDE_FILENAME),
+            "<html><head></head><body>OVERRIDE_SENTINEL</body></html>",
+        )
+        .expect("write override file");
+        std::fs::write(dir.join(CUSTOM_CSS_FILENAME), "body { color: #123456; }")
+            .expect("write custom css");
+
+        let (release_html, release_overridden) =
+            load_ui_html_with_overrides(&dir, false, Some(dev_file.clone()));
+        assert!(!release_overridden);
+        assert!(!release_html.contains("DEV_UI_SENTINEL"));
+        assert!(!release_html.contains("OVERRIDE_SENTINEL"));
+        assert!(!release_html.contains("rhm-custom-css"));
+
+        let (debug_html, debug_overridden) =
+            load_ui_html_with_overrides(&dir, true, Some(dev_file));
+        assert!(debug_overridden);
+        assert!(debug_html.contains("DEV_UI_SENTINEL"));
+        assert!(debug_html.contains("rhm-custom-css"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webview_navigation_allows_only_app_and_loopback_urls() {
+        assert!(is_allowed_webview_navigation("about:blank"));
+        assert!(is_allowed_webview_navigation("ABOUT:BLANK"));
+        assert!(is_allowed_webview_navigation("http://127.0.0.1:18096/mcp"));
+        assert!(is_allowed_webview_navigation("http://localhost:18096/"));
+        assert!(is_allowed_webview_navigation("http://[::1]:18096/health"));
+        assert!(is_allowed_webview_navigation("https://wry.localhost/index.html"));
+
+        assert!(!is_allowed_webview_navigation("https://example.com"));
+        assert!(!is_allowed_webview_navigation("http://localhost.evil.com/"));
+        assert!(!is_allowed_webview_navigation("http://127.0.0.1.evil.com/"));
+        assert!(!is_allowed_webview_navigation("http://localhost@evil.com/"));
+        assert!(!is_allowed_webview_navigation("http://localhost:bad/"));
+        assert!(!is_allowed_webview_navigation("http://[::1]:bad/"));
+        assert!(!is_allowed_webview_navigation("file:///C:/Windows/win.ini"));
+        assert!(!is_allowed_webview_navigation("javascript:alert(1)"));
+        assert!(!is_allowed_webview_navigation("data:text/html,<script>alert(1)</script>"));
+    }
+
+    #[test]
+    fn webview2_data_dir_prefers_local_app_data() {
+        use std::ffi::OsStr;
+        let dir = webview2_data_dir_from(
+            Some(OsStr::new(r"C:\Users\Test\AppData\Local")),
+            Some(OsStr::new(r"C:\Users\Test\AppData\Roaming")),
+        )
+        .expect("resolved data dir");
+        assert_eq!(
+            dir,
+            PathBuf::from(r"C:\Users\Test\AppData\Local")
+                .join("RemoteHarnessMCP")
+                .join("WebView2")
+        );
+        assert!(webview2_data_dir_from(Some(OsStr::new("")), None).is_none());
+    }
+
+    #[test]
+    fn windows_rundll32_path_uses_system_root_when_present() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            windows_rundll32_path(Some(OsStr::new(r"C:\Windows"))),
+            PathBuf::from(r"C:\Windows")
+                .join("System32")
+                .join("rundll32.exe")
+        );
+        assert_eq!(
+            windows_rundll32_path(None),
+            PathBuf::from("rundll32.exe")
+        );
+        assert_eq!(
+            windows_rundll32_path(Some(OsStr::new(""))),
+            PathBuf::from("rundll32.exe")
+        );
+    }
+
+    #[test]
+    fn safe_browser_url_validation_accepts_valid_and_rejects_unsafe() {
+        assert!(is_safe_browser_url("https://login.tailscale.com/admin/dns"));
+        assert!(is_safe_browser_url(
+            "https://login.tailscale.com/a/abc123?device=machine"
+        ));
+        assert!(is_safe_browser_url("https://example.com/a%20b"));
+        assert!(is_safe_browser_url("http://127.0.0.1:18096/health"));
+        assert!(is_safe_browser_url("https://example.com/a?b=1&c=2"));
+
+        assert!(!is_safe_browser_url(""));
+        assert!(!is_safe_browser_url("javascript:alert(1)"));
+        assert!(!is_safe_browser_url("ftp://example.com/x"));
+        assert!(!is_safe_browser_url("HTTPS://EXAMPLE.COM/x"));
+        assert!(!is_safe_browser_url("https:///no-host"));
+        assert!(!is_safe_browser_url("https://localhost/x"));
+        assert!(!is_safe_browser_url("https://./x"));
+        assert!(!is_safe_browser_url("https://user@example.com/"));
+        assert!(!is_safe_browser_url("https://example.com:bad/x"));
+        assert!(!is_safe_browser_url("https://example.com/a b"));
+        assert!(!is_safe_browser_url("https://example.com/a\"b"));
+        assert!(!is_safe_browser_url(
+            "https://example.com/<script>alert(1)</script>"
+        ));
+        assert!(!is_safe_browser_url("https://example.com/a\\b"));
+        assert!(!is_safe_browser_url("https://example.com/a|calc"));
+        assert!(!is_safe_browser_url("https://example.com/a`calc`"));
+        assert!(!is_safe_browser_url("https://example.com/^&calc"));
+        assert!(!is_safe_browser_url("https://example.com/%VAR%"));
+        assert!(!is_safe_browser_url("https://example.com/\u{7}/x"));
+        assert!(!is_safe_browser_url("https://example.com/\u{202e}/x"));
+        assert!(!is_safe_browser_url("https://example.com/%zz"));
+        assert!(!is_safe_browser_url("https://example.com/a%4"));
     }
 }

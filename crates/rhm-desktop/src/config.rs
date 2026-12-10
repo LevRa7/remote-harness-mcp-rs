@@ -214,19 +214,67 @@ impl DesktopConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        use std::io::Write;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create config dir {}", parent.display()))?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, format!("{json}\n"))
-            .with_context(|| format!("failed to write temp config {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).or_else(|_| {
+        let content = format!("{json}\n");
+
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let tmp = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        let mut file = opts
+            .open(&tmp)
+            .with_context(|| format!("failed to create temp config {}", tmp.display()))?;
+
+        if let Err(err) = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err)
+                .with_context(|| format!("failed to write temp config {}", tmp.display()));
+        }
+        drop(file);
+
+        // Enforce exact 0o600 regardless of process umask before exposing at target path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err)
+                    .with_context(|| format!("failed to set 0600 permissions on {}", tmp.display()));
+            }
+        }
+
+        if let Err(rename_err) = std::fs::rename(&tmp, path).or_else(|_| {
             // Windows rename can fail if destination exists on some filesystems; fall back.
             let _ = std::fs::remove_file(path);
             std::fs::rename(&tmp, path)
-        })?;
+        }) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(rename_err)
+                .with_context(|| format!("failed to persist config to {}", path.display()));
+        }
         Ok(())
     }
 }
@@ -321,5 +369,61 @@ mod tests {
             IsolationMode::from_flags(true, true),
             IsolationMode::WithNetwork
         );
+    }
+
+    #[test]
+    fn save_to_overwrites_atomically_without_leaving_temp_files() {
+        let path = temp_config_path("atomic-overwrite");
+        let dir = path.parent().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+
+        let mut cfg = DesktopConfig {
+            server_name: "first-name".to_string(),
+            token: Some("secret-token-1".to_string()),
+            ..DesktopConfig::default()
+        };
+        cfg.save_to(&path).expect("initial save");
+
+        cfg.server_name = "second-name".to_string();
+        cfg.token = Some("secret-token-2".to_string());
+        cfg.save_to(&path).expect("overwrite save");
+
+        let loaded = DesktopConfig::load_from(&path).expect("load overwritten");
+        assert_eq!(loaded.server_name, "second-name");
+        assert_eq!(loaded.token.as_deref(), Some("secret-token-2"));
+
+        let entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read config dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.json".to_string()]);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_sets_0600_permissions_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_config_path("unix-perms");
+        let dir = path.parent().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+
+        let cfg = DesktopConfig {
+            token: Some("secret-bearer-token".to_string()),
+            ..DesktopConfig::default()
+        };
+        cfg.save_to(&path).expect("save config");
+
+        let mode = std::fs::metadata(&path)
+            .expect("stat saved config")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "config.json must have 0600 permissions");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

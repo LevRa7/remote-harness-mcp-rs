@@ -663,11 +663,11 @@ impl NodeController {
         let mut changed = false;
 
         // Check orchestrator revision & live running subagents even when the
-        // embedded HTTP node isn't started yet.
+        // embedded HTTP node isn't started yet. Use lightweight `health_summary`
+        // (backed by `RunManager::counts()`) instead of cloning up to 64 full
+        // `SubagentRunSnapshot` structs every second.
         let orch_rev = orchestrator::state_revision();
-        let has_active_runs = orchestrator::list_runs(64, None)
-            .iter()
-            .any(|r| !r.status.is_terminal());
+        let has_active_runs = has_active_runs_in_summary(&orchestrator::health_summary());
         {
             let mut view = lock(&self.runtime);
             if view.last_orch_revision != orch_rev {
@@ -1829,6 +1829,13 @@ fn slugify_id(raw: &str, fallback: &str, existing: &[&str]) -> String {
     format!("{root}-{}", uuid::Uuid::new_v4().simple())
 }
 
+fn has_active_runs_in_summary(summary: &serde_json::Value) -> bool {
+    summary
+        .get("active_runs")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|count| count > 0)
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -2222,6 +2229,30 @@ mod tests {
         assert!(!snap.credentials_ready);
         assert!(snap.tailscale_auth_url.is_none());
         assert_eq!(snap.last_error.as_deref(), Some("funnel timeout"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_from_node_detects_revision_change_and_active_run_summary() {
+        assert!(!has_active_runs_in_summary(&serde_json::json!({})));
+        assert!(!has_active_runs_in_summary(&serde_json::json!({
+            "active_runs": 0,
+            "total_runs": 4
+        })));
+        assert!(has_active_runs_in_summary(&serde_json::json!({
+            "active_runs": 1,
+            "total_runs": 4
+        })));
+
+        let (ctrl, dir) = test_controller("sync-rev");
+        // Initial revision matches orchestrator::state_revision(), and no runs are active.
+        assert!(!ctrl.sync_from_node());
+
+        // Simulate an external orchestrator state bump.
+        lock(&ctrl.runtime).last_orch_revision = 0;
+        assert!(ctrl.sync_from_node());
+        assert!(!ctrl.sync_from_node());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
