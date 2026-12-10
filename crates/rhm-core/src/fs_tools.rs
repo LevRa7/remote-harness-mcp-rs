@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,6 +27,8 @@ const BATCH_READ_DEFAULT_BUDGET_MS: i64 = 18_000;
 const BATCH_READ_MAX_BUDGET_MS: i64 = 20_000;
 const BATCH_READ_DEFAULT_MAX_CHARS: i64 = 40_000;
 const BATCH_READ_MAX_CHARS: i64 = 200_000;
+const BATCH_READ_DEFAULT_WORKERS: usize = 4;
+const BATCH_READ_MAX_WORKERS: usize = 8;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -40,12 +42,24 @@ const FILE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// One cached file, fingerprinted with the metadata captured when it was read.
 struct CachedFileContent {
     content: Arc<str>,
+    etag: Arc<str>,
     len: u64,
     modified: SystemTime,
     /// Logical clock used for LRU eviction; larger is more recently used.
     last_used: u64,
     #[cfg(test)]
     hits: u64,
+}
+
+/// Deterministic strong ETag (`"sha256:<first-16-hex>-<len>"`) for cached file text.
+fn compute_etag(data: &[u8]) -> Arc<str> {
+    let digest = Sha256::digest(data);
+    let mut hex16 = String::with_capacity(16);
+    for byte in &digest[..8] {
+        hex16.push(HEX[(byte >> 4) as usize] as char);
+        hex16.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Arc::from(format!("sha256:{hex16}-{}", data.len()))
 }
 
 /// Bounded, thread-safe cache of file text keyed by canonicalized path.
@@ -74,9 +88,9 @@ impl FileContentCache {
         self.clock
     }
 
-    /// Return the cached text when its fingerprint still matches, evicting a
-    /// stale entry instead of leaving it to consume the byte budget.
-    fn get(&mut self, key: &Path, len: u64, modified: SystemTime) -> Option<Arc<str>> {
+    /// Return the cached text and ETag when its fingerprint still matches,
+    /// evicting a stale entry instead of leaving it to consume the byte budget.
+    fn get(&mut self, key: &Path, len: u64, modified: SystemTime) -> Option<(Arc<str>, Arc<str>)> {
         let stale = {
             let entry = self.entries.get(key)?;
             entry.len != len || entry.modified != modified
@@ -93,14 +107,21 @@ impl FileContentCache {
         {
             entry.hits += 1;
         }
-        Some(Arc::clone(&entry.content))
+        Some((Arc::clone(&entry.content), Arc::clone(&entry.etag)))
     }
 
-    fn insert(&mut self, key: PathBuf, content: Arc<str>, len: u64, modified: SystemTime) {
+    fn insert(
+        &mut self,
+        key: PathBuf,
+        content: Arc<str>,
+        len: u64,
+        modified: SystemTime,
+    ) -> Arc<str> {
+        let etag = compute_etag(content.as_bytes());
         // A single oversized file can never fit in the byte budget.
         if content.len() > FILE_CACHE_MAX_BYTES {
             self.remove(&key);
-            return;
+            return etag;
         }
 
         let size = content.len();
@@ -113,6 +134,7 @@ impl FileContentCache {
             key,
             CachedFileContent {
                 content,
+                etag: Arc::clone(&etag),
                 len,
                 modified,
                 last_used: tick,
@@ -121,6 +143,7 @@ impl FileContentCache {
             },
         );
         self.evict_to_limits();
+        etag
     }
 
     fn remove(&mut self, key: &Path) -> bool {
@@ -172,38 +195,48 @@ fn file_cache_key(target: &Path) -> Option<PathBuf> {
 /// Drop any cached text for `target`, both as supplied and after resolving
 /// symlinks. Mutating tools call this after a successful on-disk write.
 fn invalidate_file_cache(target: &Path) {
+    let canonical = fs::canonicalize(target).ok();
     let mut cache = file_cache_guard();
     cache.remove(target);
-    if let Ok(canonical) = fs::canonicalize(target) {
+    if let Some(canonical) = canonical {
         cache.remove(&canonical);
     }
 }
 
-/// Load `target` through the cache when its mtime is available; otherwise
-/// bypass the cache entirely. The caller has already enforced policy, metadata
-/// and size limits.
-fn cached_file_text(target: &Path, metadata: &fs::Metadata) -> Result<Arc<str>, String> {
+/// Load `target` and its ETag through the cache when its mtime is available;
+/// otherwise bypass the cache entirely. The caller has already enforced policy,
+/// metadata and size limits.
+fn cached_file_text(
+    target: &Path,
+    metadata: &fs::Metadata,
+) -> Result<(Arc<str>, Arc<str>), String> {
     let Some(modified) = metadata.modified().ok() else {
         let raw = fs::read(target).map_err(|error| format!("read_file failed: {error}"))?;
-        return Ok(Arc::from(String::from_utf8_lossy(&raw).into_owned()));
+        let content: Arc<str> = Arc::from(String::from_utf8_lossy(&raw).into_owned());
+        let etag = compute_etag(content.as_bytes());
+        return Ok((content, etag));
     };
     let len = metadata.len();
     let Some(key) = file_cache_key(target) else {
         let raw = fs::read(target).map_err(|error| format!("read_file failed: {error}"))?;
-        return Ok(Arc::from(String::from_utf8_lossy(&raw).into_owned()));
+        let content: Arc<str> = Arc::from(String::from_utf8_lossy(&raw).into_owned());
+        let etag = compute_etag(content.as_bytes());
+        return Ok((content, etag));
     };
 
-    if let Some(content) = file_cache_guard().get(&key, len, modified) {
-        return Ok(content);
+    if let Some(cached) = file_cache_guard().get(&key, len, modified) {
+        return Ok(cached);
     }
 
     let raw = fs::read(target).map_err(|error| format!("read_file failed: {error}"))?;
     let content: Arc<str> = Arc::from(String::from_utf8_lossy(&raw).into_owned());
     // Only cache when the on-disk metadata still describes the bytes we read.
-    if raw.len() as u64 == len && content.len() <= FILE_CACHE_MAX_BYTES {
-        file_cache_guard().insert(key, Arc::clone(&content), len, modified);
-    }
-    Ok(content)
+    let etag = if raw.len() as u64 == len && content.len() <= FILE_CACHE_MAX_BYTES {
+        file_cache_guard().insert(key, Arc::clone(&content), len, modified)
+    } else {
+        compute_etag(content.as_bytes())
+    };
+    Ok((content, etag))
 }
 
 /// Lowercase SHA-256 of `data`, matching the Python tools' `sha256` field.
@@ -555,6 +588,12 @@ pub fn list_dir(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
 /// inverted: `end_line` is clamped to `total_lines` and then raised to at least
 /// `start_line`, so a request such as `start_line=10` on a 3-line file reports
 /// `start_line: 10, end_line: 10, total_lines: 3` with empty content.
+///
+/// Responses include a deterministic `etag` (`"sha256:<first-16-hex>-<len>"`).
+/// When the optional `if_none_match` string matches the file's current `etag`
+/// (after SEC-05 / sandbox and metadata checks succeed), a compact
+/// `{ "path", "etag", "not_modified": true, "bytes" }` response is returned
+/// without resending file content.
 pub fn read_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     read_file_with_limit(policy, args, MAX_READ_FILE_BYTES)
 }
@@ -574,7 +613,22 @@ fn read_file_with_limit(
             max_bytes
         ));
     }
-    let raw = cached_file_text(&target, &metadata)?;
+    let (raw, etag) = cached_file_text(&target, &metadata)?;
+    if let Some(if_none_match) = args
+        .get("if_none_match")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if if_none_match == etag.as_ref() {
+            return Ok(json!({
+                "path": target.to_string_lossy(),
+                "etag": etag.as_ref(),
+                "not_modified": true,
+                "bytes": metadata.len(),
+            }));
+        }
+    }
     let content: &str = raw.as_ref();
 
     let start = args
@@ -623,6 +677,7 @@ fn read_file_with_limit(
         "start_line": start,
         "end_line": end_line,
         "total_lines": total_lines,
+        "etag": etag.as_ref(),
     }))
 }
 
@@ -635,8 +690,31 @@ struct ReadOp {
     error: Option<String>,
 }
 
+struct QueuedReadOp {
+    index: usize,
+    tool: String,
+    args: Value,
+}
+
+fn serialized_char_len(entry: &Value) -> usize {
+    serde_json::to_string(entry)
+        .map(|serialized| serialized.chars().count())
+        .unwrap_or(usize::MAX)
+}
+
 /// `batch_read` MCP tool implementation.
 pub fn batch_read(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    batch_read_with_executor(policy, args, execute_read_op)
+}
+
+fn batch_read_with_executor<F>(
+    policy: &NodePolicy,
+    args: &Value,
+    executor: F,
+) -> Result<Value, String>
+where
+    F: Fn(&NodePolicy, &str, &Value) -> Result<Value, String> + Send + Sync + 'static,
+{
     let started = Instant::now();
     let ops = args
         .get("ops")
@@ -661,6 +739,12 @@ pub fn batch_read(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         BATCH_READ_MAX_CHARS,
         BATCH_READ_DEFAULT_MAX_CHARS,
     ) as usize;
+    let concurrency_cap = clamp_i64(
+        args.get("concurrency"),
+        1,
+        BATCH_READ_MAX_WORKERS as i64,
+        BATCH_READ_DEFAULT_WORKERS as i64,
+    ) as usize;
     let deadline = started + Duration::from_millis(budget_ms as u64);
 
     let parsed: Vec<ReadOp> = ops
@@ -670,8 +754,7 @@ pub fn batch_read(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         .collect();
 
     let mut slots: Vec<Option<Value>> = vec![None; parsed.len()];
-    let (sender, receiver) = mpsc::channel::<(usize, Result<Value, String>)>();
-    let mut pending = 0usize;
+    let mut queued = Vec::with_capacity(parsed.len());
 
     for op in &parsed {
         let Some(slot) = slots.get_mut(op.index) else {
@@ -693,48 +776,136 @@ pub fn batch_read(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
                 "id": op.id.clone(),
                 "tool": op.tool.clone().unwrap_or_default(),
                 "ok": false,
-                "error": "time_budget_ms exceeded before start",
+                "error": "cancelled: time_budget_ms exceeded before start",
             }));
             continue;
         }
 
-        let index = op.index;
-        let policy = policy.clone();
-        let tool = op.tool.clone().unwrap_or_default();
-        let op_args = op.args.clone().unwrap_or_else(|| json!({}));
-        let sender = sender.clone();
-        thread::spawn(move || {
-            let result = execute_read_op(&policy, &tool, &op_args);
-            let _ = sender.send((index, result));
+        queued.push(QueuedReadOp {
+            index: op.index,
+            tool: op.tool.clone().unwrap_or_default(),
+            args: op.args.clone().unwrap_or_else(|| json!({})),
         });
-        pending += 1;
     }
-    drop(sender);
 
-    while pending > 0 {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        match receiver.recv_timeout(deadline - now) {
-            Ok((index, result)) => {
-                if let Some(slot) = slots.get_mut(index) {
-                    *slot = Some(read_result_entry(&parsed[index], result));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut char_budget_exhausted = false;
+    let mut time_budget_exhausted = false;
+
+    if !queued.is_empty() {
+        let mut pending = queued.len();
+        let worker_count = queued.len().min(concurrency_cap);
+        let tasks = Arc::new(queued);
+        let next_index = Arc::new(AtomicUsize::new(0));
+        let policy = Arc::new(policy.clone());
+        let executor = Arc::new(executor);
+        let (sender, receiver) = mpsc::channel::<(usize, Result<Value, String>)>();
+        let mut handles = Vec::with_capacity(worker_count);
+
+        for _ in 0..worker_count {
+            let tasks = Arc::clone(&tasks);
+            let next_index = Arc::clone(&next_index);
+            let cancelled = Arc::clone(&cancelled);
+            let policy = Arc::clone(&policy);
+            let executor = Arc::clone(&executor);
+            let sender = sender.clone();
+            handles.push(thread::spawn(move || loop {
+                if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    cancelled.store(true, Ordering::Release);
+                    break;
                 }
-                pending -= 1;
+                let pos = next_index.fetch_add(1, Ordering::AcqRel);
+                let Some(task) = tasks.get(pos) else {
+                    break;
+                };
+                if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    cancelled.store(true, Ordering::Release);
+                    break;
+                }
+                let result = executor(&policy, &task.tool, &task.args);
+                if sender.send((task.index, result)).is_err() {
+                    cancelled.store(true, Ordering::Release);
+                    break;
+                }
+            }));
+        }
+        drop(sender);
+
+        let mut prefix_idx = 0usize;
+        let mut prefix_chars = 0usize;
+        let mut prefix_has_entry = false;
+
+        while pending > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                time_budget_exhausted = true;
+                cancelled.store(true, Ordering::Release);
+                break;
             }
-            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => break,
+            match receiver.recv_timeout(deadline - now) {
+                Ok((index, result)) => {
+                    if let Some(slot) = slots.get_mut(index) {
+                        *slot = Some(read_result_entry(&parsed[index], result));
+                    }
+                    pending -= 1;
+
+                    while prefix_idx < slots.len() {
+                        let Some(entry) = slots[prefix_idx].as_ref() else {
+                            break;
+                        };
+                        let serialized_len = serialized_char_len(entry);
+                        if !(prefix_chars.saturating_add(serialized_len) > max_total_chars
+                            && prefix_has_entry)
+                        {
+                            prefix_chars = prefix_chars.saturating_add(serialized_len);
+                            prefix_has_entry = true;
+                        }
+                        prefix_idx += 1;
+                        if prefix_has_entry && prefix_chars >= max_total_chars {
+                            char_budget_exhausted = true;
+                            cancelled.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    if char_budget_exhausted {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    time_budget_exhausted = true;
+                    cancelled.store(true, Ordering::Release);
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        // Drop the receiver before deciding whether to join: if we cancelled
+        // early due to deadline or char budget exhaustion, do not block on any
+        // single slow in-flight operation; otherwise all workers are finished.
+        drop(receiver);
+        if pending == 0 && !time_budget_exhausted && !char_budget_exhausted {
+            for handle in handles {
+                let _ = handle.join();
+            }
         }
     }
 
     for op in &parsed {
         if let Some(slot) = slots.get_mut(op.index) {
             if slot.is_none() {
+                let error = if char_budget_exhausted {
+                    format!("max_total_chars budget exceeded ({max_total_chars} chars)")
+                } else if time_budget_exhausted || cancelled.load(Ordering::Acquire) {
+                    "cancelled: time_budget_ms exceeded".to_string()
+                } else {
+                    "time_budget_ms exceeded".to_string()
+                };
                 *slot = Some(json!({
                     "id": op.id.clone(),
                     "tool": op.tool.clone().unwrap_or_default(),
                     "ok": false,
-                    "error": "time_budget_ms exceeded",
+                    "error": error,
                 }));
             }
         }
@@ -754,11 +925,9 @@ pub fn batch_read(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
                 "error": "internal batch error",
             })
         });
-        let serialized_len = serde_json::to_string(&entry)
-            .map(|serialized| serialized.chars().count())
-            .unwrap_or(usize::MAX);
+        let serialized_len = serialized_char_len(&entry);
 
-        if used_chars + serialized_len > max_total_chars && !results.is_empty() {
+        if used_chars.saturating_add(serialized_len) > max_total_chars && !results.is_empty() {
             truncated = true;
             results.push(json!({
                 "id": entry.get("id").cloned().unwrap_or_else(|| Value::String("?".to_string())),
@@ -769,7 +938,7 @@ pub fn batch_read(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
             continue;
         }
 
-        used_chars += serialized_len;
+        used_chars = used_chars.saturating_add(serialized_len);
         if entry.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             completed += 1;
         }
@@ -1230,7 +1399,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -1295,12 +1464,14 @@ mod tests {
 
     /// Insert an entry as if a previous read had cached `path`, to prove the
     /// policy guards run before the cache is consulted.
-    fn seed_cache_entry(path: &Path) {
+    fn seed_cache_entry(path: &Path) -> String {
         let metadata = fs::metadata(path).expect("metadata for seeded cache entry");
         let modified = metadata.modified().expect("mtime for seeded cache entry");
         let content: Arc<str> = Arc::from(fs::read_to_string(path).expect("read seeded file"));
         let key = file_cache_key(path).expect("canonical key for seeded cache entry");
-        file_cache_guard().insert(key, content, metadata.len(), modified);
+        file_cache_guard()
+            .insert(key, content, metadata.len(), modified)
+            .to_string()
     }
 
     fn with_index_db<T>(db: &Path, run: impl FnOnce() -> T) -> T {
@@ -1614,13 +1785,95 @@ mod tests {
         fs::write(&secret, "top-secret\n").unwrap();
 
         // Seed the cache as if an earlier read had cached the sensitive target.
-        seed_cache_entry(&secret);
+        let seeded_etag = seed_cache_entry(&secret);
         assert_eq!(cached_hits(&secret), Some(0));
 
         let error = read_file(&policy, &json!({ "path": path_string(&secret) })).unwrap_err();
         assert!(error.contains("sensitive path"), "got: {error}");
         // SEC-05 must run first: a cache lookup would have incremented `hits`.
         assert_eq!(cached_hits(&secret), Some(0));
+
+        // Even when a matching `if_none_match` ETag is supplied, SEC-05 must
+        // reject sensitive paths before consulting the cache or returning 304.
+        let error = read_file(
+            &policy,
+            &json!({ "path": path_string(&secret), "if_none_match": seeded_etag }),
+        )
+        .unwrap_err();
+        assert!(error.contains("sensitive path"), "got: {error}");
+        assert_eq!(cached_hits(&secret), Some(0));
+    }
+
+    #[test]
+    fn read_file_returns_etag_and_honors_if_none_match() {
+        let dir = TestDir::new("read-etag");
+        let policy = dir.policy();
+        let target = dir.path().join("etag.txt");
+        fs::write(&target, "alpha\nbeta\n").unwrap();
+
+        let first = read_file(&policy, &json!({ "path": path_string(&target) })).unwrap();
+        let etag = first["etag"]
+            .as_str()
+            .expect("read_file must include etag")
+            .to_string();
+        assert!(etag.starts_with("sha256:"), "unexpected etag: {etag}");
+        assert!(etag.ends_with("-11"), "unexpected etag length suffix: {etag}");
+        assert!(first["not_modified"].is_null());
+        assert!(first["content"].as_str().unwrap().contains("alpha"));
+        assert_eq!(cached_hits(&target), Some(0));
+
+        // Matching `if_none_match` reuses the cached ETag and omits content.
+        let not_modified = read_file(
+            &policy,
+            &json!({ "path": path_string(&target), "if_none_match": etag }),
+        )
+        .unwrap();
+        assert_eq!(not_modified["path"], path_string(&target));
+        assert_eq!(not_modified["etag"], etag);
+        assert_eq!(not_modified["not_modified"], true);
+        assert_eq!(not_modified["bytes"], 11);
+        assert!(not_modified.get("content").is_none());
+        assert_eq!(cached_hits(&target), Some(1));
+
+        // Mismatched `if_none_match` returns the full rendered content.
+        let mismatched = read_file(
+            &policy,
+            &json!({
+                "path": path_string(&target),
+                "if_none_match": "sha256:0000000000000000-0"
+            }),
+        )
+        .unwrap();
+        assert!(mismatched["not_modified"].is_null());
+        assert!(mismatched["content"].as_str().unwrap().contains("beta"));
+        assert_eq!(mismatched["etag"], etag);
+
+        // When the file changes, the old ETag no longer matches and full
+        // content is returned with a new ETag.
+        write_file(&policy, &write_args(&target, "alpha\ngamma updated\n")).unwrap();
+        let updated = read_file(
+            &policy,
+            &json!({ "path": path_string(&target), "if_none_match": etag }),
+        )
+        .unwrap();
+        assert!(updated["not_modified"].is_null());
+        assert!(updated["content"]
+            .as_str()
+            .unwrap()
+            .contains("gamma updated"));
+        let new_etag = updated["etag"].as_str().unwrap().to_string();
+        assert_ne!(new_etag, etag);
+        assert!(new_etag.ends_with("-20"), "got: {new_etag}");
+
+        let second_not_modified = read_file(
+            &policy,
+            &json!({ "path": path_string(&target), "if_none_match": new_etag }),
+        )
+        .unwrap();
+        assert_eq!(second_not_modified["not_modified"], true);
+        assert_eq!(second_not_modified["etag"], new_etag);
+        assert_eq!(second_not_modified["bytes"], 20);
+        assert!(second_not_modified.get("content").is_none());
     }
 
     #[test]
@@ -2207,6 +2460,233 @@ mod tests {
             clamp_i64(None, 100, BATCH_READ_MAX_BUDGET_MS, 18_000),
             18_000
         );
+    }
+
+    #[test]
+    fn batch_read_uses_bounded_worker_pool_and_preserves_order() {
+        let dir = TestDir::new("batch-read-pool");
+        let policy = dir.policy();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let active_exec = Arc::clone(&active);
+        let max_active_exec = Arc::clone(&max_active);
+
+        let ops: Vec<Value> = (0..12)
+            .map(|idx| {
+                // Earlier ops sleep longer so completion happens out of order.
+                let delay_ms = if idx < 3 { 40 } else { 5 };
+                json!({
+                    "id": format!("op-{idx}"),
+                    "tool": "list_dir",
+                    "args": { "idx": idx, "delay_ms": delay_ms }
+                })
+            })
+            .collect();
+
+        let result = batch_read_with_executor(
+            &policy,
+            &json!({ "ops": ops, "concurrency": 3, "time_budget_ms": 10_000 }),
+            move |_policy, _tool, op_args| {
+                let current = active_exec.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active_exec.fetch_max(current, Ordering::SeqCst);
+                let delay_ms = op_args.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
+                if delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                }
+                active_exec.fetch_sub(1, Ordering::SeqCst);
+                Ok(json!({ "idx": op_args["idx"] }))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result["completed"], 12);
+        assert_eq!(result["total"], 12);
+        let peak = max_active.load(Ordering::SeqCst);
+        assert!(peak <= 3, "expected bounded concurrency <= 3, got {peak}");
+        assert!(peak >= 2, "expected concurrent execution >= 2, got {peak}");
+
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results.len(), 12);
+        for (idx, entry) in results.iter().enumerate() {
+            assert_eq!(entry["id"], format!("op-{idx}"));
+            assert_eq!(entry["ok"], true);
+            assert_eq!(entry["data"]["idx"], idx);
+        }
+    }
+
+    #[test]
+    fn batch_read_caps_concurrency_at_eight_workers() {
+        let dir = TestDir::new("batch-read-cap8");
+        let policy = dir.policy();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let active_exec = Arc::clone(&active);
+        let max_active_exec = Arc::clone(&max_active);
+
+        let ops: Vec<Value> = (0..16)
+            .map(|idx| json!({ "id": format!("op-{idx}"), "tool": "list_dir", "args": { "idx": idx } }))
+            .collect();
+
+        let result = batch_read_with_executor(
+            &policy,
+            &json!({ "ops": ops, "concurrency": 64, "time_budget_ms": 10_000 }),
+            move |_policy, _tool, op_args| {
+                let current = active_exec.fetch_add(1, Ordering::SeqCst) + 1;
+                max_active_exec.fetch_max(current, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(20));
+                active_exec.fetch_sub(1, Ordering::SeqCst);
+                Ok(json!({ "idx": op_args["idx"] }))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result["completed"], 16);
+        let peak = max_active.load(Ordering::SeqCst);
+        assert!(
+            peak <= BATCH_READ_MAX_WORKERS,
+            "expected concurrency cap <= {BATCH_READ_MAX_WORKERS}, got {peak}"
+        );
+    }
+
+    #[test]
+    fn batch_read_cancels_queued_ops_when_time_budget_expires() {
+        let dir = TestDir::new("batch-read-cancel-timeout");
+        let policy = dir.policy();
+        let started = Arc::new(AtomicUsize::new(0));
+        let started_exec = Arc::clone(&started);
+
+        let ops: Vec<Value> = (0..12)
+            .map(|idx| json!({ "id": format!("op-{idx}"), "tool": "list_dir", "args": {} }))
+            .collect();
+
+        let result = batch_read_with_executor(
+            &policy,
+            &json!({ "ops": ops, "concurrency": 2, "time_budget_ms": 100 }),
+            move |_policy, _tool, _op_args| {
+                started_exec.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(220));
+                Ok(json!({ "done": true }))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result["total"], 12);
+        assert_eq!(result["completed"], 0);
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results.len(), 12);
+        for (idx, entry) in results.iter().enumerate() {
+            assert_eq!(entry["id"], format!("op-{idx}"));
+            assert_eq!(entry["ok"], false);
+            let error = entry["error"].as_str().unwrap();
+            assert!(
+                error.contains("time_budget_ms exceeded"),
+                "unexpected error for {idx}: {error}"
+            );
+        }
+
+        // Only the 2 worker slots could start before the 100ms deadline; wait
+        // past their sleep to verify workers exited without running queued ops.
+        thread::sleep(Duration::from_millis(260));
+        let total_started = started.load(Ordering::SeqCst);
+        assert!(
+            total_started <= 2,
+            "expected cooperative cancellation to skip queued ops, but {total_started} started"
+        );
+    }
+
+    #[test]
+    fn batch_read_cancels_queued_ops_when_char_budget_exhausted() {
+        let dir = TestDir::new("batch-read-cancel-chars");
+        let policy = dir.policy();
+        let executed = Arc::new(AtomicUsize::new(0));
+        let executed_exec = Arc::clone(&executed);
+
+        let ops: Vec<Value> = (0..12)
+            .map(|idx| json!({ "id": format!("op-{idx}"), "tool": "list_dir", "args": { "idx": idx } }))
+            .collect();
+
+        let result = batch_read_with_executor(
+            &policy,
+            &json!({ "ops": ops, "concurrency": 2, "max_total_chars": 1_000 }),
+            move |_policy, _tool, op_args| {
+                let idx = op_args["idx"].as_u64().unwrap();
+                if idx > 1 {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                executed_exec.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "payload": "x".repeat(2_000) }))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result["completed"], 1);
+        assert_eq!(result["total"], 12);
+        assert_eq!(result["truncated"], true);
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results[0]["ok"], true);
+        for entry in &results[1..] {
+            assert_eq!(entry["ok"], false);
+            assert!(entry["error"]
+                .as_str()
+                .unwrap()
+                .contains("max_total_chars budget exceeded"));
+        }
+
+        thread::sleep(Duration::from_millis(120));
+        let total_executed = executed.load(Ordering::SeqCst);
+        assert!(
+            total_executed < 12,
+            "expected remaining queued ops to be skipped after char budget exhaustion, got {total_executed}"
+        );
+    }
+
+    #[test]
+    fn batch_read_enforces_sec05_across_worker_pool() {
+        let dir = TestDir::new("batch-read-sec05");
+        let allowed = dir.path().join("allowed");
+        let sensitive_dir = allowed.join("RemoteHarnessMCP");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&sensitive_dir).unwrap();
+
+        let ok_file = allowed.join("ok.txt");
+        let sensitive_file = sensitive_dir.join("token.json");
+        let token_file = allowed.join(".mcp_token");
+        fs::write(&ok_file, "visible\n").unwrap();
+        fs::write(&sensitive_file, "token\n").unwrap();
+        fs::write(&token_file, "secret-token\n").unwrap();
+
+        let policy = NodePolicy {
+            workspace: allowed,
+            ..NodePolicy::default()
+        };
+
+        let result = batch_read(
+            &policy,
+            &json!({
+                "ops": [
+                    { "id": "ok", "tool": "read_file", "args": { "path": path_string(&ok_file) } },
+                    { "id": "sec05-dir", "tool": "read_file", "args": { "path": path_string(&sensitive_file) } },
+                    { "id": "sec05-file", "tool": "read_file", "args": { "path": path_string(&token_file) } },
+                    { "id": "sec05-ls", "tool": "list_dir", "args": { "path": path_string(&sensitive_dir) } }
+                ]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(result["completed"], 1);
+        assert_eq!(result["total"], 4);
+        let results = result["results"].as_array().unwrap();
+        assert_eq!(results[0]["ok"], true);
+        assert!(results[0]["data"]["etag"]
+            .as_str()
+            .is_some_and(|etag| etag.starts_with("sha256:")));
+        for entry in &results[1..] {
+            assert_eq!(entry["ok"], false);
+            assert!(entry["error"]
+                .as_str()
+                .unwrap()
+                .contains("sensitive path"));
+        }
     }
 
     #[test]
