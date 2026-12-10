@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -205,7 +205,7 @@ pub fn stop_all_shares() -> usize {
         let Some(server) = &entry.server else {
             continue;
         };
-        server.stop.store(true, Ordering::Relaxed);
+        server.stop.store(true, Ordering::Release);
     }
     let mut stopped = 0;
     for entry in entries {
@@ -320,8 +320,14 @@ pub fn share_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     ensure_mutable(policy, "publishing files")?;
 
     let raw = required_string(args, "path")?;
-    let source =
-        resolve_existing_path(policy, raw).map_err(|_| format!("file not found: {raw}"))?;
+    let source = resolve_existing_path(policy, raw).map_err(|error| {
+        // SEC-05: surface sensitive-path refusals instead of masking them.
+        if error.contains("sensitive path") {
+            error
+        } else {
+            format!("file not found: {raw}: {error}")
+        }
+    })?;
     let metadata =
         fs::metadata(&source).map_err(|error| format!("file not found: {raw}: {error}"))?;
     if metadata.is_dir() {
@@ -441,7 +447,14 @@ pub fn serve_dir(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     ensure_mutable(policy, "publishing directories")?;
 
     let raw = required_string(args, "path")?;
-    let root = resolve_existing_path(policy, raw).map_err(|_| format!("not a directory: {raw}"))?;
+    let root = resolve_existing_path(policy, raw).map_err(|error| {
+        // SEC-05: surface sensitive-path refusals instead of masking them.
+        if error.contains("sensitive path") {
+            error
+        } else {
+            format!("not a directory: {raw}: {error}")
+        }
+    })?;
     let metadata =
         fs::metadata(&root).map_err(|error| format!("not a directory: {raw}: {error}"))?;
     if !metadata.is_dir() {
@@ -698,7 +711,7 @@ fn resolve_slug(registry: &ShareRegistry, target: &str) -> Option<String> {
 
 fn server_running(server: &Option<ShareServer>) -> bool {
     server.as_ref().is_some_and(|server| {
-        !server.stop.load(Ordering::Relaxed)
+        !server.stop.load(Ordering::Acquire)
             && server
                 .handle
                 .as_ref()
@@ -710,7 +723,13 @@ fn stop_server(server: Option<ShareServer>) -> bool {
     let Some(server) = server else {
         return false;
     };
-    server.stop.store(true, Ordering::Relaxed);
+    server.stop.store(true, Ordering::Release);
+    // The accept loop is blocked inside `accept()` (zero CPU while idle), so
+    // wake it with a loopback probe connection instead of relying on the next
+    // real client request. A refused/failed probe means the listener is
+    // already gone and the thread is about to exit.
+    let probe = SocketAddr::from(([127, 0, 0, 1], server.port));
+    let _ = TcpStream::connect_timeout(&probe, Duration::from_millis(500));
     if let Some(handle) = server.handle {
         let _ = handle.join();
     }
@@ -741,11 +760,11 @@ fn remove_owned_copy(root: &Path) -> io::Result<()> {
 }
 
 fn start_share_server(root: PathBuf, slug: String) -> Result<ShareServer, String> {
+    // The listener stays BLOCKING: `accept()` parks in the kernel until a
+    // client connects or the shutdown probe wakes it, so an idle share server
+    // uses no CPU (no busy-polling).
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .map_err(|error| format!("could not bind the local share server: {error}"))?;
-    listener
-        .set_nonblocking(true)
-        .map_err(|error| format!("could not configure the local share server: {error}"))?;
     let port = listener
         .local_addr()
         .map_err(|error| format!("could not read the local share port: {error}"))?
@@ -764,25 +783,25 @@ fn start_share_server(root: PathBuf, slug: String) -> Result<ShareServer, String
 }
 
 fn run_share_server(listener: TcpListener, root: PathBuf, slug: String, stop: Arc<AtomicBool>) {
-    while !stop.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                // Some platforms let an accepted socket inherit the listener's
-                // non-blocking mode; make each request connection blocking.
-                let _ = stream.set_nonblocking(false);
-                let root = root.clone();
-                let slug = slug.clone();
-                let _ = thread::Builder::new()
-                    .name("rhm-share-request".to_string())
-                    .spawn(move || {
-                        let _ = handle_share_client(stream, &root, &slug);
-                    });
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break,
+    while !stop.load(Ordering::Acquire) {
+        let Ok((stream, _)) = listener.accept() else {
+            break;
+        };
+        // The shutdown probe arrives only after the stop flag is set; a real
+        // client racing with shutdown is simply dropped.
+        if stop.load(Ordering::Acquire) {
+            break;
         }
+        // Some platforms let an accepted socket inherit the listener's
+        // non-blocking mode; make each request connection blocking.
+        let _ = stream.set_nonblocking(false);
+        let root = root.clone();
+        let slug = slug.clone();
+        let _ = thread::Builder::new()
+            .name("rhm-share-request".to_string())
+            .spawn(move || {
+                let _ = handle_share_client(stream, &root, &slug);
+            });
     }
 }
 
@@ -972,6 +991,11 @@ fn render_directory_listing_html(dir: &Path, request_path: &str) -> io::Result<S
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().to_string();
+        // SEC-05: hide sensitive credential/node-state entries; fetching them
+        // would 404 through `resolve_share_path` anyway.
+        if crate::policy::is_sensitive_read_path(&entry.path()) {
+            continue;
+        }
         let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
         entries.push((name, is_dir));
     }
@@ -1054,7 +1078,8 @@ fn content_type_for(path: &Path) -> &'static str {
 }
 
 /// Resolve a request path under a canonical share root. Any `..` segment, NUL,
-/// drive prefix, or symlink that leaves the root is rejected.
+/// drive prefix, symlink that leaves the root, or sensitive credential/config
+/// target (SEC-05) is rejected.
 pub fn resolve_share_path(root: &Path, request_path: &str) -> Option<PathBuf> {
     let decoded = percent_decode(request_path)?;
     if decoded.contains('\0') {
@@ -1074,6 +1099,12 @@ pub fn resolve_share_path(root: &Path, request_path: &str) -> Option<PathBuf> {
     }
     let canonical = fs::canonicalize(candidate).ok()?;
     if !path_is_within(&canonical_root, &canonical) {
+        return None;
+    }
+    // SEC-05: a published share must never serve sensitive credential or
+    // node-state files, even when they live inside the shared root. This is
+    // the same guard as `NodePolicy::check_read`.
+    if crate::policy::is_sensitive_read_path(&canonical) {
         return None;
     }
     Some(canonical)
@@ -1220,8 +1251,17 @@ fn resolve_existing_path(policy: &NodePolicy, raw: &str) -> Result<PathBuf, Stri
     } else {
         policy.resolve_path(raw)
     };
+    // SEC-05: never resolve (or later publish) sensitive credential/config
+    // targets, even when they do not exist on disk yet. The refusal is
+    // categorical and runs before the sandbox check so it cannot depend on
+    // transient sandbox state.
+    policy.check_read(&candidate)?;
     policy.check_sandbox_path(&candidate)?;
-    fs::canonicalize(&candidate).map_err(|error| format!("path not found: {raw}: {error}"))
+    let canonical =
+        fs::canonicalize(&candidate).map_err(|error| format!("path not found: {raw}: {error}"))?;
+    // A symlink can hide a sensitive target; re-check the resolved location.
+    policy.check_read(&canonical)?;
+    Ok(canonical)
 }
 
 fn expand_user_path(raw: &str) -> PathBuf {
@@ -2517,6 +2557,9 @@ fn collect_archive_entries(
     for input in inputs {
         let canonical = fs::canonicalize(input)
             .map_err(|error| format!("path not found: {}: {error}", input.display()))?;
+        // SEC-05: refuse to archive sensitive credential/config inputs.
+        // `check_read_path` applies the same rule as `NodePolicy::check_read`.
+        crate::policy::check_read_path(&canonical)?;
         if canonical.is_file() {
             if is_inside_protected_config(&canonical) {
                 return Err(
@@ -2576,6 +2619,12 @@ fn walk_archive_dir(
             continue;
         }
         if !file_type.is_file() || is_inside_protected_config(&child) {
+            continue;
+        }
+        // SEC-05: never archive nested sensitive files (credentials, node
+        // state). Skipped exactly like symlinks; direct inputs are refused
+        // outright in `collect_archive_entries`.
+        if crate::policy::check_read_path(&child).is_err() {
             continue;
         }
         let relative = child.strip_prefix(root).unwrap_or(&child);
@@ -2670,6 +2719,9 @@ fn write_zip(entries: &[ArchiveEntry], zip_path: &Path) -> Result<(), String> {
     let mut used_names: HashSet<String> = HashSet::new();
 
     for entry in entries {
+        // SEC-05 defense in depth: a sensitive file must never reach the
+        // ZipWriter, whatever the collection layer decided.
+        crate::policy::check_read_path(&entry.path)?;
         let mut arcname = sanitize_arcname(&entry.arcname);
         if !used_names.insert(arcname.clone()) {
             let (stem, extension) = match arcname.rsplit_once('.') {
@@ -2766,10 +2818,8 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::OnceLock;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
-    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
     struct TestDir {
         path: PathBuf,
@@ -3048,8 +3098,7 @@ mod tests {
         let missing = dir.path.join("missing-token.json");
         assert!(!missing.exists());
         let policy = policy_for(&dir.path);
-        let _guard = ENV_LOCK
-            .get_or_init(|| Mutex::new(()))
+        let _guard = crate::policy::TEST_HOME_ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous = std::env::var_os("MESH_GDRIVE_TOKEN_FILE");
@@ -3089,8 +3138,7 @@ mod tests {
     #[test]
     fn share_gdrive_load_client_credentials_requires_config_when_not_embedded() {
         let dir = TestDir::new("gdrive-creds");
-        let _guard = ENV_LOCK
-            .get_or_init(|| Mutex::new(()))
+        let _guard = crate::policy::TEST_HOME_ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -3213,5 +3261,264 @@ mod tests {
             names,
             vec!["tree/a.txt".to_string(), "tree/nested/b.txt".to_string()]
         );
+    }
+
+    // ------------------------------------------------------------------
+    // SEC-05: sensitive paths cannot be shared, archived, or uploaded
+    // ------------------------------------------------------------------
+
+    fn fake_home_with_credentials(label: &str) -> (TestDir, PathBuf) {
+        let dir = TestDir::new(label);
+        let home = dir.path.join("home");
+        std::fs::create_dir_all(home.join(".ssh")).expect("create .ssh");
+        std::fs::create_dir_all(home.join("projects")).expect("create projects");
+        std::fs::write(home.join(".ssh/id_rsa"), b"PRIVATE KEY").expect("write key");
+        std::fs::write(home.join("projects/notes.md"), b"ok").expect("write notes");
+        (dir, home)
+    }
+
+    /// Points HOME/USERPROFILE at `home` for the duration of the returned
+    /// guard's scope. Must be held together with the shared home-env lock.
+    struct ScopedHomeEnv {
+        previous_home: Option<std::ffi::OsString>,
+        previous_profile: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedHomeEnv {
+        fn install(home: &Path) -> Self {
+            let env = Self {
+                previous_home: std::env::var_os("HOME"),
+                previous_profile: std::env::var_os("USERPROFILE"),
+            };
+            std::env::set_var("HOME", home.as_os_str());
+            std::env::set_var("USERPROFILE", home.as_os_str());
+            env
+        }
+    }
+
+    impl Drop for ScopedHomeEnv {
+        fn drop(&mut self) {
+            match self.previous_home.take() {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match self.previous_profile.take() {
+                Some(value) => std::env::set_var("USERPROFILE", value),
+                None => std::env::remove_var("USERPROFILE"),
+            }
+        }
+    }
+
+    #[test]
+    fn shares_refuse_sensitive_sources() {
+        let _guard = crate::policy::TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (dir, home) = fake_home_with_credentials("sensitive-share");
+        let _env = ScopedHomeEnv::install(&home);
+        std::fs::write(dir.path.join(".mcp_token"), b"token").expect("write token");
+        let policy = policy_for(&dir.path);
+
+        let key = home.join(".ssh/id_rsa").to_string_lossy().to_string();
+        let error = share_file(&policy, &json!({ "path": key })).unwrap_err();
+        assert!(error.contains("sensitive path"), "{error}");
+
+        let ssh_dir = home.join(".ssh").to_string_lossy().to_string();
+        let error = serve_dir(&policy, &json!({ "path": ssh_dir })).unwrap_err();
+        assert!(error.contains("sensitive path"), "{error}");
+
+        let token = dir.path.join(".mcp_token").to_string_lossy().to_string();
+        let error = share_file(&policy, &json!({ "path": token })).unwrap_err();
+        assert!(error.contains("sensitive path"), "{error}");
+    }
+
+    #[test]
+    fn resolve_existing_path_blocks_sensitive_targets_and_symlinks() {
+        let _guard = crate::policy::TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (dir, home) = fake_home_with_credentials("sensitive-resolve");
+        let _env = ScopedHomeEnv::install(&home);
+        let policy = policy_for(&dir.path);
+
+        let key = home.join(".ssh/id_rsa").to_string_lossy().to_string();
+        let error = resolve_existing_path(&policy, &key).unwrap_err();
+        assert!(error.contains("sensitive path"), "{error}");
+
+        // `~` expansion resolves through the same guard.
+        let error = resolve_existing_path(&policy, "~/.ssh/id_rsa").unwrap_err();
+        assert!(error.contains("sensitive path"), "{error}");
+
+        // Ordinary paths keep resolving (the share lifecycle suites cover the
+        // benign case end-to-end); a symlink that hides a sensitive target is
+        // rejected via the canonicalized re-check.
+        #[cfg(unix)]
+        {
+            let link = dir.path.join("looks-harmless.txt");
+            std::os::unix::fs::symlink(home.join(".ssh/id_rsa"), &link).expect("create symlink");
+            let error = resolve_existing_path(&policy, &link.to_string_lossy()).unwrap_err();
+            assert!(error.contains("sensitive path"), "{error}");
+        }
+    }
+
+    #[test]
+    fn zip_packing_blocks_sensitive_entries() {
+        let _guard = crate::policy::TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (dir, home) = fake_home_with_credentials("sensitive-zip");
+        let _env = ScopedHomeEnv::install(&home);
+        std::fs::create_dir_all(home.join("proj/.tsnet-state")).expect("create tsnet state");
+        std::fs::write(home.join("readme.txt"), b"ok").expect("write readme");
+        std::fs::write(home.join("proj/orchestrator.json"), b"{}").expect("write config");
+        std::fs::write(home.join("proj/.tsnet-state/state.json"), b"{}")
+            .expect("write tsnet state");
+
+        // Direct sensitive inputs are refused outright.
+        let out = dir.path.join("out");
+        let key = home.join(".ssh/id_rsa");
+        let error = pack_paths_into_zip_chunks([key.clone()], 1, &out, "keys").unwrap_err();
+        assert!(error.contains("sensitive path"), "{error}");
+        let ssh_dir = home.join(".ssh");
+        let error = pack_paths_into_zip_chunks([ssh_dir], 1, &out, "keys").unwrap_err();
+        assert!(error.contains("sensitive path"), "{error}");
+
+        // Nested sensitive entries are skipped; everything else is archived.
+        let zips =
+            pack_paths_into_zip_chunks([home.clone()], 1, &out, "bundle").expect("pack home");
+        assert_eq!(zips.len(), 1);
+        let mut archive =
+            zip::ZipArchive::new(File::open(&zips[0]).expect("open zip")).expect("read zip");
+        let mut names = Vec::new();
+        for index in 0..archive.len() {
+            names.push(
+                archive
+                    .by_index(index)
+                    .expect("zip entry")
+                    .name()
+                    .to_string(),
+            );
+        }
+        names.sort();
+        assert!(names.contains(&"home/readme.txt".to_string()), "{names:?}");
+        assert!(
+            names.contains(&"home/projects/notes.md".to_string()),
+            "{names:?}"
+        );
+        for name in &names {
+            assert!(!name.contains("id_rsa"), "sensitive file archived: {name}");
+            assert!(
+                !name.contains("orchestrator.json"),
+                "sensitive file archived: {name}"
+            );
+            assert!(
+                !name.contains(".tsnet-state"),
+                "sensitive state archived: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_gdrive_refuses_sensitive_inputs_before_auth() {
+        let _guard = crate::policy::TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (dir, home) = fake_home_with_credentials("sensitive-gdrive");
+        let _env = ScopedHomeEnv::install(&home);
+        let policy = policy_for(&dir.path);
+
+        // Path resolution happens before any OAuth/Drive network call, so a
+        // sensitive input is refused without touching the network.
+        let key = home.join(".ssh/id_rsa").to_string_lossy().to_string();
+        let error = share_gdrive(
+            &policy,
+            &json!({ "action": "upload", "paths": [key.clone()] }),
+        )
+        .unwrap_err();
+        assert!(error.contains("sensitive path"), "{error}");
+
+        let error = share_gdrive(&policy, &json!({ "action": "upload", "path": key })).unwrap_err();
+        assert!(error.contains("sensitive path"), "{error}");
+    }
+
+    #[test]
+    fn share_requests_never_serve_sensitive_files() {
+        let dir = TestDir::new("sensitive-serve");
+        let root = dir.path.join("root");
+        fs::create_dir_all(root.join(".tsnet-state")).expect("create tsnet state");
+        fs::write(root.join("ok.txt"), b"ok").expect("write ok");
+        fs::write(root.join("orchestrator.json"), b"{}").expect("write config");
+        fs::write(root.join(".tsnet-state/state.json"), b"{}").expect("write state");
+
+        assert!(resolve_share_path(&root, "/ok.txt").is_some());
+        assert!(resolve_share_path(&root, "/orchestrator.json").is_none());
+        assert!(resolve_share_path(&root, "/.tsnet-state/state.json").is_none());
+
+        // Directory listings hide the sensitive entries as well.
+        let html = render_directory_listing_html(&root, "/").expect("render listing");
+        assert!(html.contains("ok.txt"), "{html}");
+        assert!(!html.contains("orchestrator.json"), "{html}");
+        assert!(!html.contains("tsnet-state"), "{html}");
+    }
+
+    // ------------------------------------------------------------------
+    // Share server shutdown (no busy-polling accept loop)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn share_servers_shut_down_promptly_even_when_idle() {
+        let dir = TestDir::new("server-stop-idle");
+        let root = dir.path.join("public");
+        fs::create_dir_all(&root).expect("create root");
+
+        let slug = unique_name("stop-idle");
+        let server = start_share_server(root, slug).expect("start share server");
+        // No request at all: the accept loop is blocked inside accept(), and
+        // the shutdown probe must wake it immediately instead of waiting for
+        // a poll interval or the next client request.
+        let started = std::time::Instant::now();
+        assert!(stop_server(Some(server)));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "idle shutdown took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn share_servers_serve_and_shut_down_promptly_and_stop_accepting() {
+        let dir = TestDir::new("server-stop");
+        let root = dir.path.join("public");
+        fs::create_dir_all(&root).expect("create root");
+        fs::write(root.join("a.txt"), b"a").expect("write file");
+
+        let slug = unique_name("stop");
+        let server = start_share_server(root.clone(), slug).expect("start share server");
+        let port = server.port;
+
+        // A request issued right after startup must be served immediately:
+        // the accept loop is blocked in accept(), not parked on a timer.
+        let (status, body) = http_get(port, "/a.txt");
+        assert_eq!(status, 200);
+        assert_eq!(body, "a");
+
+        let started = std::time::Instant::now();
+        assert!(stop_server(Some(server)));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown should not wait for a poll interval, took {elapsed:?}"
+        );
+
+        // The listener socket is gone: new connections are refused.
+        let mut refused = false;
+        for _ in 0..100 {
+            if TcpStream::connect(("127.0.0.1", port)).is_err() {
+                refused = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(refused, "port {port} still accepts after shutdown");
     }
 }
