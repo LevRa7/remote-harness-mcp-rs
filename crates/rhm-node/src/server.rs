@@ -1697,6 +1697,7 @@ fn attach_sse(
         let now = Instant::now();
         let (tx, rx, generation) = {
             let mut sessions = lock_sessions(&state.sessions);
+            prune_stale_sessions(&mut sessions, now);
             let Some(entry) = sessions.get_mut(&id) else {
                 return Err(StatusCode::NOT_FOUND);
             };
@@ -1717,8 +1718,11 @@ fn attach_sse(
                 (entry.tx.clone(), new_rx, generation)
             } else {
                 // Fresh, detached-within-grace, or previously initialized
-                // session: reuse its channel when available.
-                let generation = entry.generation;
+                // session: reuse its channel when available. Every stream
+                // incarnation gets a unique generation so a guard from a
+                // superseded incarnation can never detach this one.
+                let generation = next_session_generation();
+                entry.generation = generation;
                 let rx = match entry.rx.take() {
                     Some(rx) => rx,
                     None => {
@@ -1742,6 +1746,7 @@ fn attach_sse(
     let generation = next_session_generation();
     let (tx, rx) = {
         let mut sessions = lock_sessions(&state.sessions);
+        prune_stale_sessions(&mut sessions, now);
         while sessions.len() >= MAX_SESSIONS && evict_oldest_idle_session(&mut sessions) {}
         if sessions.len() >= MAX_SESSIONS {
             return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -4708,6 +4713,30 @@ mod tests {
             attach_sse(&state, Some(id)),
             Err(StatusCode::NOT_FOUND)
         ));
+    }
+
+    #[test]
+    fn expired_detached_session_is_pruned_by_attach_sse() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let (id, tx, _rx, guard) = attach_sse(&state, None).expect("open session");
+        drop(tx);
+        drop(guard);
+
+        // Backdate the detach timestamp past the grace period while leaving the
+        // periodic reaper untouched: attach_sse itself must prune the entry.
+        let detached_at = Instant::now() - SESSION_DETACH_GRACE - Duration::from_secs(1);
+        {
+            let mut sessions = lock_sessions(&state.sessions);
+            let entry = sessions.get_mut(&id).expect("detached session entry");
+            assert!(!entry.streaming);
+            entry.detached_at = Some(detached_at);
+        }
+
+        assert!(matches!(
+            attach_sse(&state, Some(id.clone())),
+            Err(StatusCode::NOT_FOUND)
+        ));
+        assert!(!lock_sessions(&state.sessions).contains_key(&id));
     }
 
     #[test]
