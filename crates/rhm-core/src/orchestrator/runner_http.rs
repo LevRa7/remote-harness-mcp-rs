@@ -2,6 +2,7 @@
 //! `prompt_response` and bounded ReAct `tool_use` modes.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -11,7 +12,8 @@ use reqwest::redirect::Policy;
 use serde_json::{json, Value};
 
 use crate::orchestrator::config::{
-    now_unix_ms, resolve_and_validate_endpoint, validate_endpoint_url, ApiEndpointConfig,
+    now_unix_ms, resolve_and_validate_endpoint, validate_endpoint_url, validate_resolved_ips,
+    ApiEndpointConfig,
 };
 use crate::orchestrator::discovery::redact_secret;
 use crate::orchestrator::runs::{OutputCallback, RunStatus};
@@ -32,9 +34,35 @@ const USER_AGENT: &str = concat!("remote-harness-mcp/", env!("CARGO_PKG_VERSION"
 /// baked in: each `RequestBuilder` applies its own remaining run budget.
 static HTTP_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
 
+/// SEC-07: reqwest DNS resolver that re-validates every answer at connect time.
+///
+/// [`resolve_and_validate_endpoint`] fails fast before a request is built, but
+/// that check and the actual connection are separated by a DNS re-resolution.
+/// A short-TTL rebinding answer could therefore swap in a private/link-local/
+/// metadata target in between. Routing resolution through this type closes the
+/// TOCTOU window: every address reqwest is about to dial must pass
+/// [`validate_resolved_ips`], and an empty answer fails closed.
+struct SsrfSafeDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            // Port 0 lets reqwest substitute the scheme/URL port afterwards.
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0_u16))
+                .await
+                .map_err(|err| format!("failed to resolve endpoint host '{host}': {err}"))?
+                .collect();
+            validate_resolved_ips(&host, addrs.iter().map(SocketAddr::ip))?;
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 fn http_client_builder() -> ClientBuilder {
     Client::builder()
         .redirect(Policy::none())
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver))
         .user_agent(USER_AGENT)
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
 }
@@ -1026,6 +1054,52 @@ mod tests {
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
         assert!(resp.headers().contains_key("location"));
         server.join().expect("join test server");
+    }
+
+    #[test]
+    fn ssrf_safe_dns_resolver_and_client_builder_enforce_ssrf_validation() {
+        use reqwest::dns::{Name, Resolve as _};
+        use std::str::FromStr;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let resolver = SsrfSafeDnsResolver;
+
+        // The resolver, not just the up-front URL check, must reject a blocked
+        // answer at connection time (SEC-07 TOCTOU defense).
+        let blocked = match Name::from_str("169.254.169.254") {
+            Ok(name) => name,
+            Err(_) => panic!("IP literal should be a valid DNS name"),
+        };
+        let err = runtime
+            .block_on(resolver.resolve(blocked))
+            .err()
+            .expect("resolver must reject the metadata IP");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("blocked SSRF target"),
+            "unexpected resolver error: {msg}"
+        );
+
+        // Loopback stays permitted for explicitly configured local endpoints.
+        let loopback = match Name::from_str("127.0.0.1") {
+            Ok(name) => name,
+            Err(_) => panic!("IP literal should be a valid DNS name"),
+        };
+        let addrs: Vec<SocketAddr> = runtime
+            .block_on(resolver.resolve(loopback))
+            .expect("loopback resolution should be allowed")
+            .collect();
+        assert!(!addrs.is_empty(), "loopback lookup should return an addr");
+        assert!(addrs.iter().all(|addr| addr.ip().is_loopback()));
+
+        // The shared builder must accept and wire in the hardened resolver.
+        http_client_builder()
+            .no_proxy()
+            .build()
+            .expect("build SSRF-safe HTTP client");
     }
 
     #[test]
