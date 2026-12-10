@@ -249,7 +249,7 @@ impl NodeHandle {
             Some(node_tools::SandboxState {
                 enabled: true,
                 workspace: Some(workspace),
-                runtime: "docker".to_string(),
+                runtime: "workspace-guard".to_string(),
                 container: String::new(),
                 network,
             })
