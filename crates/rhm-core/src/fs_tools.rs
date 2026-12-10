@@ -205,7 +205,7 @@ pub fn write_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     };
 
     let requested_mode = parse_mode(args.get("mode"))?;
-    let target = policy.resolve_path(&raw_path);
+    let target = policy.resolve_path_checked(&raw_path)?;
     policy.check_write(&target, Some(&raw_path))?;
 
     let create_dirs = args
@@ -273,7 +273,7 @@ pub fn edit_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         _ => return Err("new_string is required and must be a string".to_string()),
     };
 
-    let target = policy.resolve_path(&raw_path);
+    let target = policy.resolve_path_checked(&raw_path)?;
     policy.check_write(&target, Some(&raw_path))?;
     if !target.is_file() {
         return Err(format!(
@@ -328,8 +328,14 @@ pub fn edit_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
 /// `list_dir` MCP tool implementation.
 pub fn list_dir(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let target = match args.get("path").and_then(Value::as_str) {
-        Some(path) => policy.resolve_path(path),
-        None => policy.workspace.clone(),
+        Some(path) => policy.resolve_path_checked(path)?,
+        None => {
+            // No explicit path means "the workspace"; still enforce an active
+            // sandbox because the policy workspace may lie outside it.
+            let workspace = policy.workspace.clone();
+            policy.check_sandbox_path(&workspace)?;
+            workspace
+        }
     };
 
     let mut entries = Vec::new();
@@ -362,7 +368,7 @@ fn read_file_with_limit(
     max_bytes: u64,
 ) -> Result<Value, String> {
     let raw_path = required_path(args, "path")?;
-    let target = policy.resolve_path(&raw_path);
+    let target = policy.resolve_path_checked(&raw_path)?;
     let metadata = fs::metadata(&target).map_err(|error| format!("read_file failed: {error}"))?;
     if metadata.len() > max_bytes {
         return Err(format!(
@@ -702,6 +708,15 @@ call fs_index directly for '{action}'"
 }
 
 fn execute_read_op(policy: &NodePolicy, tool: &str, args: &Value) -> Result<Value, String> {
+    // `batch_read` fans out to read-only tools; enforce the sandbox up front for
+    // any operation that carries a caller path before dispatching.
+    if let Some(raw) = args
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|raw| !raw.trim().is_empty())
+    {
+        policy.resolve_path_checked(raw.trim())?;
+    }
     match tool {
         "list_dir" => list_dir(policy, args),
         "read_file" => read_file(policy, args),
@@ -835,6 +850,16 @@ fn execute_batch_edit_op(
         _ => return Err("op must be 'edit' or 'write'".to_string()),
     };
 
+    // Enforce the sandbox for every batch operation before dispatch (the
+    // individual write/edit helpers check again before touching disk).
+    if let Some(raw) = object
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|raw| !raw.trim().is_empty())
+    {
+        policy.resolve_path_checked(raw.trim())?;
+    }
+
     if dry_run {
         dry_run_op(policy, op_type, object)
     } else if op_type == "write" {
@@ -854,7 +879,7 @@ fn dry_run_op(
         _ => return Err("path is required".to_string()),
     };
 
-    let target = policy.resolve_path(raw_path);
+    let target = policy.resolve_path_checked(raw_path)?;
     policy.check_write(&target, Some(raw_path))?;
 
     if op_type == "write" {

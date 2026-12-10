@@ -684,6 +684,15 @@ pub(crate) fn ensure_shell_allowed(policy: &NodePolicy) -> Result<(), String> {
     if !policy.allow_shell {
         return Err(SHELL_DISABLED_ERROR.to_string());
     }
+    if let Some(sandbox) = crate::node_tools::active_sandbox_state() {
+        if sandbox.enabled && sandbox.container.is_empty() {
+            return Err(
+                "sandbox_shell_blocked: shell execution is disabled while workspace \
+sandbox is active without a container runtime"
+                    .to_string(),
+            );
+        }
+    }
     Ok(())
 }
 

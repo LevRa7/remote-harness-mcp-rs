@@ -343,9 +343,15 @@ fn resolve_directory(policy: &NodePolicy, args: &Value) -> Result<PathBuf, Strin
 
 fn resolve_optional_path(policy: &NodePolicy, args: &Value) -> Result<PathBuf, String> {
     match args.get("path") {
-        None | Some(Value::Null) => Ok(policy.workspace.clone()),
-        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(policy.workspace.clone()),
-        Some(Value::String(raw)) => Ok(policy.resolve_path(raw.trim())),
+        None | Some(Value::Null) => {
+            policy.check_sandbox_path(&policy.workspace)?;
+            Ok(policy.workspace.clone())
+        }
+        Some(Value::String(raw)) if raw.trim().is_empty() => {
+            policy.check_sandbox_path(&policy.workspace)?;
+            Ok(policy.workspace.clone())
+        }
+        Some(Value::String(raw)) => policy.resolve_path_checked(raw.trim()),
         Some(_) => Err("path must be a string".to_string()),
     }
 }

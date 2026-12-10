@@ -93,11 +93,46 @@ impl NodePolicy {
         normalize_lexically(&joined)
     }
 
+    /// Reject a target that is outside the active workspace sandbox.
+    ///
+    /// The comparison canonicalizes both sides (resolving symlinked parents)
+    /// and then checks component-wise containment, so `..` traversal and
+    /// symlinks that point out of the sandbox are rejected. When no sandbox is
+    /// enabled this is a no-op.
+    pub fn check_sandbox_path(&self, target: &Path) -> Result<(), String> {
+        let Some(workspace) = crate::node_tools::active_sandbox_root() else {
+            return Ok(());
+        };
+        let workspace = canonicalize_lossy(&workspace);
+        let target = canonicalize_lossy(target);
+        if path_contains(&workspace, &target) {
+            Ok(())
+        } else {
+            Err(format!(
+                "sandbox: path is outside the sandboxed workspace {}: {}",
+                workspace.display(),
+                target.display()
+            ))
+        }
+    }
+
+    /// [`NodePolicy::resolve_path`] followed by [`NodePolicy::check_sandbox_path`].
+    ///
+    /// Every tool that accepts a caller-supplied path should use this instead of
+    /// resolving the path directly, so the active sandbox cannot be bypassed.
+    pub fn resolve_path_checked(&self, raw: &str) -> Result<PathBuf, String> {
+        let target = self.resolve_path(raw);
+        self.check_sandbox_path(&target)?;
+        Ok(target)
+    }
+
     /// Shared guard for every mutating filesystem operation.
     pub fn check_write(&self, target: &Path, raw_path: Option<&str>) -> Result<(), String> {
         if self.read_only {
             return Err("server is in read-only mode".to_string());
         }
+
+        self.check_sandbox_path(target)?;
 
         let protected =
             is_protected_git_path(target) || raw_path.is_some_and(is_protected_git_path);

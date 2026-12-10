@@ -205,7 +205,10 @@ pub fn screen_capture(policy: &NodePolicy, args: &Value) -> Result<Value, String
     #[cfg(not(target_os = "android"))]
     {
         let target = match &request.path {
-            Some(raw) => policy.resolve_path(raw),
+            Some(raw) => match policy.resolve_path_checked(raw) {
+                Ok(target) => target,
+                Err(error) => return Ok(error_answer(error, started)),
+            },
             None => default_capture_path(request.format),
         };
         if let Err(error) = policy.check_write(&target, request.path.as_deref()) {
@@ -311,7 +314,10 @@ fn screen_capture_via_device_bridge(
 ) -> Result<Value, String> {
     let target_path_str = match &request.path {
         Some(raw) => {
-            let resolved = policy.resolve_path(raw);
+            let resolved = match policy.resolve_path_checked(raw) {
+                Ok(resolved) => resolved,
+                Err(error) => return Ok(error_answer(error, started)),
+            };
             if let Err(error) = policy.check_write(&resolved, Some(raw)) {
                 return Ok(error_answer(error, started));
             }
@@ -501,7 +507,7 @@ pub fn read_media(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     };
     let encoding = optional_string(args, "encoding")?.unwrap_or_default();
 
-    let target = policy.resolve_path(&raw_path);
+    let target = policy.resolve_path_checked(&raw_path)?;
     let metadata = fs::metadata(&target).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             format!("file not found: {} (nothing to read)", target.display())

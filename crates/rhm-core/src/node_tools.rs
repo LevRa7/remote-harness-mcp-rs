@@ -245,6 +245,58 @@ pub fn current_node_workspace() -> PathBuf {
     lock_node_state().policy.workspace.clone()
 }
 
+/// The current sandbox switch, whether it is enabled or not.
+///
+/// Tools use this to distinguish "no sandbox configured" from "sandbox
+/// configured but currently off"; path guards should normally use
+/// [`active_sandbox_root`] instead.
+pub(crate) fn active_sandbox_state() -> Option<SandboxState> {
+    #[cfg(test)]
+    if cross_thread_test_sandbox_read() {
+        return None;
+    }
+    lock_node_state().sandbox.clone()
+}
+
+/// The sandboxed workspace, but only while the sandbox is actually enabled.
+///
+/// Returns `Some(workspace)` only when a sandbox exists, is enabled, and has a
+/// workspace root; every path guard treats `None` as "no sandbox".
+pub(crate) fn active_sandbox_root() -> Option<PathBuf> {
+    active_sandbox_state()
+        .filter(|sandbox| sandbox.enabled)
+        .and_then(|sandbox| sandbox.workspace)
+}
+
+// Sandbox tests temporarily flip process-wide state. Under `cfg(test)` the
+// sandbox only applies to the thread that enabled it, so unrelated tests that
+// run concurrently cannot observe (or fail because of) another test's sandbox.
+// Production builds always enforce the process-wide sandbox.
+#[cfg(test)]
+static TEST_SANDBOX_OWNER: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+#[cfg(test)]
+fn set_test_sandbox_owner() {
+    *TEST_SANDBOX_OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::thread::current().id());
+}
+
+#[cfg(test)]
+fn clear_test_sandbox_owner() {
+    *TEST_SANDBOX_OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+#[cfg(test)]
+fn cross_thread_test_sandbox_read() -> bool {
+    TEST_SANDBOX_OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some_and(|owner| owner != std::thread::current().id())
+}
+
 fn adopt_policy(state: &mut NodeRuntimeState, policy: &NodePolicy) {
     state.policy.workspace.clone_from(&policy.workspace);
     state.policy.read_only = policy.read_only;
@@ -481,6 +533,8 @@ Disable it at the machine (rhm) or in the cabinet."
                     );
                 }
                 state.sandbox = None;
+                #[cfg(test)]
+                clear_test_sandbox_owner();
                 control_ok("sandbox", &actor, "isolation disabled", &state, json!({}))
             } else {
                 let network = args
@@ -509,10 +563,12 @@ access in the isolated container. Enable it at the machine (rhm) or in the cabin
                 state.sandbox = Some(SandboxState {
                     enabled: true,
                     workspace: Some(workspace),
-                    runtime: "in-memory".to_string(),
+                    runtime: "workspace-guard".to_string(),
                     container: String::new(),
                     network,
                 });
+                #[cfg(test)]
+                set_test_sandbox_owner();
                 control_ok(
                     "sandbox",
                     &actor,
@@ -1865,6 +1921,8 @@ mod tests {
         state.policy.workspace = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
         state.paused = false;
         state.sandbox = None;
+        #[cfg(test)]
+        clear_test_sandbox_owner();
         state.remote_control = true;
         state.schedules = ScheduleStore::default();
     }
@@ -1874,6 +1932,242 @@ mod tests {
             workspace: workspace.to_path_buf(),
             ..NodePolicy::default()
         }
+    }
+
+    /// Serialize sandbox tests and always restore the process-wide state.
+    ///
+    /// Holding the shared test guard keeps every sandbox test out of each
+    /// other's way; the `Drop` cleanup makes a panicking test harmless to the
+    /// rest of the suite.
+    struct SandboxTestScope {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl SandboxTestScope {
+        fn new() -> Self {
+            let guard = state_guard();
+            reset_runtime_state();
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for SandboxTestScope {
+        fn drop(&mut self) {
+            let mut state = lock_node_state();
+            state.sandbox = None;
+            state.paused = false;
+            clear_test_sandbox_owner();
+        }
+    }
+
+    fn enable_sandbox(policy: &NodePolicy, workspace: &Path) {
+        let lock = Mutex::new(policy.clone());
+        node_control(
+            &lock,
+            &json!({
+                "action": "sandbox",
+                "enabled": true,
+                "workspace": workspace.to_string_lossy(),
+                "_origin": "local"
+            }),
+        )
+        .expect("enable sandbox");
+    }
+
+    fn disable_sandbox(policy: &NodePolicy) {
+        let lock = Mutex::new(policy.clone());
+        node_control(
+            &lock,
+            &json!({ "action": "sandbox", "enabled": false, "_origin": "local" }),
+        )
+        .expect("disable sandbox");
+    }
+
+    #[cfg(unix)]
+    fn create_dir_symlink(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn create_dir_symlink(target: &Path, link: &Path) -> bool {
+        std::os::windows::fs::symlink_dir(target, link).is_ok()
+    }
+
+    fn sandbox_fixture() -> (TestDir, PathBuf, PathBuf) {
+        let base = TestDir::new();
+        let workspace = base.path.join("workspace");
+        let outside = base.path.join("outside");
+        fs::create_dir_all(&workspace).expect("create sandbox workspace");
+        fs::create_dir_all(&outside).expect("create outside directory");
+        fs::write(workspace.join("inside.txt"), "hello inside").expect("write inside file");
+        fs::write(outside.join("secret.txt"), "outside secret").expect("write outside file");
+        (base, workspace, outside)
+    }
+
+    #[test]
+    fn sandbox_allows_reads_and_writes_inside_the_workspace() {
+        let _scope = SandboxTestScope::new();
+        let (_base, workspace, _outside) = sandbox_fixture();
+        let policy = test_policy(&workspace);
+        enable_sandbox(&policy, &workspace);
+        let root = active_sandbox_root().expect("sandbox root must be active");
+        let expected = crate::policy::canonicalize_lossy(&workspace);
+        assert!(
+            crate::policy::path_contains(&root, &expected)
+                && crate::policy::path_contains(&expected, &root),
+            "unexpected sandbox root: {}",
+            root.display()
+        );
+        assert_eq!(
+            active_sandbox_state().map(|sandbox| sandbox.runtime),
+            Some("workspace-guard".to_string())
+        );
+
+        crate::fs_tools::read_file(&policy, &json!({ "path": "inside.txt" }))
+            .expect("read inside sandbox");
+        crate::fs_tools::list_dir(&policy, &json!({}))
+            .expect("list sandbox workspace without a path");
+        crate::fs_tools::write_file(
+            &policy,
+            &json!({ "path": "created.txt", "content": "created inside" }),
+        )
+        .expect("write inside sandbox");
+        crate::fs_tools::edit_file(
+            &policy,
+            &json!({
+                "path": "inside.txt",
+                "old_string": "hello",
+                "new_string": "goodbye"
+            }),
+        )
+        .expect("edit inside sandbox");
+
+        let read = crate::fs_tools::read_file(&policy, &json!({ "path": "inside.txt" }))
+            .expect("read edited file");
+        assert!(read["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("goodbye"));
+
+        let glob =
+            crate::fs_search::glob_find(&policy, &json!({ "pattern": "*.txt", "path": "." }))
+                .expect("glob inside sandbox");
+        assert!(glob["count"].as_u64().unwrap_or_default() >= 2);
+
+        let grep =
+            crate::fs_search::grep_search(&policy, &json!({ "pattern": "goodbye", "path": "." }))
+                .expect("grep inside sandbox");
+        assert!(grep["count"].as_u64().unwrap_or_default() >= 1);
+    }
+
+    #[test]
+    fn sandbox_rejects_traversal_absolute_and_symlink_escapes() {
+        let _scope = SandboxTestScope::new();
+        let (_base, workspace, outside) = sandbox_fixture();
+        let policy = test_policy(&workspace);
+        enable_sandbox(&policy, &workspace);
+
+        let traversal =
+            crate::fs_tools::read_file(&policy, &json!({ "path": "../outside/secret.txt" }))
+                .expect_err("parent traversal must be rejected");
+        assert!(
+            traversal.contains("sandbox"),
+            "unexpected error: {traversal}"
+        );
+
+        let traversal_write = crate::fs_tools::write_file(
+            &policy,
+            &json!({ "path": "../outside/evil.txt", "content": "nope" }),
+        )
+        .expect_err("parent traversal write must be rejected");
+        assert!(
+            traversal_write.contains("sandbox"),
+            "unexpected error: {traversal_write}"
+        );
+
+        let absolute = crate::fs_tools::read_file(
+            &policy,
+            &json!({ "path": outside.join("secret.txt").to_string_lossy() }),
+        )
+        .expect_err("absolute path outside the sandbox must be rejected");
+        assert!(absolute.contains("sandbox"), "unexpected error: {absolute}");
+
+        let absolute_write = crate::fs_tools::write_file(
+            &policy,
+            &json!({
+                "path": outside.join("evil.txt").to_string_lossy(),
+                "content": "nope"
+            }),
+        )
+        .expect_err("absolute write outside the sandbox must be rejected");
+        assert!(
+            absolute_write.contains("sandbox"),
+            "unexpected error: {absolute_write}"
+        );
+
+        let link = workspace.join("escape-link");
+        if create_dir_symlink(&outside, &link) {
+            let symlink =
+                crate::fs_tools::read_file(&policy, &json!({ "path": "escape-link/secret.txt" }))
+                    .expect_err("symlink escaping the sandbox must be rejected");
+            assert!(symlink.contains("sandbox"), "unexpected error: {symlink}");
+        }
+    }
+
+    #[test]
+    fn sandbox_blocks_shell_tools_without_a_container() {
+        let _scope = SandboxTestScope::new();
+        let (_base, workspace, _outside) = sandbox_fixture();
+        let policy = test_policy(&workspace);
+        enable_sandbox(&policy, &workspace);
+
+        let bash = crate::shell_tools::bash_exec(&policy, &json!({ "command": "echo hi" }))
+            .expect_err("bash_exec must be blocked by the sandbox");
+        assert!(
+            bash.contains("sandbox_shell_blocked"),
+            "unexpected error: {bash}"
+        );
+
+        let job = crate::shell_tools::run_job(&policy, &json!({ "command": "echo hi" }))
+            .expect_err("run_job must be blocked by the sandbox");
+        assert!(
+            job.contains("sandbox_shell_blocked"),
+            "unexpected error: {job}"
+        );
+    }
+
+    #[test]
+    fn disabling_sandbox_restores_normal_path_and_shell_behavior() {
+        let _scope = SandboxTestScope::new();
+        let (_base, workspace, outside) = sandbox_fixture();
+        let policy = test_policy(&workspace);
+        enable_sandbox(&policy, &workspace);
+        assert!(active_sandbox_root().is_some());
+
+        disable_sandbox(&policy);
+        assert!(active_sandbox_root().is_none());
+
+        let read = crate::fs_tools::read_file(
+            &policy,
+            &json!({ "path": outside.join("secret.txt").to_string_lossy() }),
+        )
+        .expect("reading outside is allowed once the sandbox is off");
+        assert!(read["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("outside secret"));
+
+        crate::fs_tools::write_file(
+            &policy,
+            &json!({
+                "path": outside.join("allowed.txt").to_string_lossy(),
+                "content": "allowed"
+            }),
+        )
+        .expect("writing outside is allowed once the sandbox is off");
+
+        crate::shell_tools::ensure_shell_allowed(&policy)
+            .expect("shell tools are available once the sandbox is off");
     }
 
     #[test]

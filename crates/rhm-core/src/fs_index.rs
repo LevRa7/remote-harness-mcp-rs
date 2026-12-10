@@ -995,7 +995,7 @@ pub fn fs_index(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
             if policy.read_only {
                 return Err("server is in read-only mode".to_string());
             }
-            let roots = roots_from_args(policy, args);
+            let roots = roots_from_args(policy, args)?;
             let budget = clamp_time_budget(clamp_arg(
                 args,
                 "time_budget_ms",
@@ -1068,7 +1068,7 @@ pub fn fs_index(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
                 .filter(|label| !label.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| "fs-index-refresh".to_string());
-            let roots = roots_from_args(policy, args);
+            let roots = roots_from_args(policy, args)?;
             let root_strings: Vec<String> = roots
                 .iter()
                 .map(|root| root.to_string_lossy().into_owned())
@@ -1111,7 +1111,7 @@ pub fn query_index(
 // Argument and path helpers
 // ---------------------------------------------------------------------------
 
-fn roots_from_args(policy: &NodePolicy, args: &Value) -> Vec<PathBuf> {
+fn roots_from_args(policy: &NodePolicy, args: &Value) -> Result<Vec<PathBuf>, String> {
     let mut roots = Vec::new();
     match args.get("roots") {
         Some(Value::Array(items)) => {
@@ -1119,7 +1119,7 @@ fn roots_from_args(policy: &NodePolicy, args: &Value) -> Vec<PathBuf> {
                 if let Some(text) = item.as_str() {
                     let text = text.trim();
                     if !text.is_empty() {
-                        roots.push(absolute_path(&policy.resolve_path(text)));
+                        roots.push(absolute_path(&policy.resolve_path_checked(text)?));
                     }
                 }
             }
@@ -1127,14 +1127,14 @@ fn roots_from_args(policy: &NodePolicy, args: &Value) -> Vec<PathBuf> {
         Some(Value::String(text)) => {
             let text = text.trim();
             if !text.is_empty() {
-                roots.push(absolute_path(&policy.resolve_path(text)));
+                roots.push(absolute_path(&policy.resolve_path_checked(text)?));
             }
         }
         _ => {}
     }
 
     if roots.is_empty() {
-        roots.push(absolute_path(&policy.resolve_path(".")));
+        roots.push(absolute_path(&policy.resolve_path_checked(".")?));
     }
 
     let mut seen = Vec::new();
@@ -1147,7 +1147,7 @@ fn roots_from_args(policy: &NodePolicy, args: &Value) -> Vec<PathBuf> {
             true
         }
     });
-    roots
+    Ok(roots)
 }
 
 fn numeric_i64(value: &Value) -> Option<i64> {

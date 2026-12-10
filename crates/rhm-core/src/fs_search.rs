@@ -157,10 +157,10 @@ fn required_pattern(args: &Value) -> Result<String, String> {
     }
 }
 
-fn resolve_base(policy: &NodePolicy, args: &Value) -> PathBuf {
+fn resolve_base(policy: &NodePolicy, args: &Value) -> Result<PathBuf, String> {
     match args.get("path").and_then(Value::as_str) {
-        Some(path) if !path.trim().is_empty() => policy.resolve_path(path),
-        _ => policy.resolve_path("."),
+        Some(path) if !path.trim().is_empty() => policy.resolve_path_checked(path),
+        _ => policy.resolve_path_checked("."),
     }
 }
 
@@ -380,7 +380,7 @@ impl GlobPattern {
 pub fn glob_find(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let started = Instant::now();
     let pattern_text = required_pattern(args)?;
-    let base = resolve_base(policy, args);
+    let base = resolve_base(policy, args)?;
     if !base.exists() {
         return Err(format!("Path not found: {}", base.display()));
     }
@@ -552,7 +552,7 @@ impl Sink for GrepSink<'_> {
 pub fn grep_search(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let started = Instant::now();
     let pattern_text = required_pattern(args)?;
-    let base = resolve_base(policy, args);
+    let base = resolve_base(policy, args)?;
     if !base.exists() {
         return Err(format!("Path not found: {}", base.display()));
     }

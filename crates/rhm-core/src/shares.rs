@@ -1190,6 +1190,7 @@ fn resolve_existing_path(policy: &NodePolicy, raw: &str) -> Result<PathBuf, Stri
     } else {
         policy.resolve_path(raw)
     };
+    policy.check_sandbox_path(&candidate)?;
     fs::canonicalize(&candidate).map_err(|error| format!("path not found: {raw}: {error}"))
 }
 

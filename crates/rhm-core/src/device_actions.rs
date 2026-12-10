@@ -398,7 +398,7 @@ fn resolved_path(policy: &NodePolicy, raw: &str) -> Result<PathBuf, String> {
     if raw.contains('\0') {
         return Err("path must not contain NUL".to_string());
     }
-    let target = policy.resolve_path(raw);
+    let target = policy.resolve_path_checked(raw)?;
     if target.to_string_lossy().starts_with('-') {
         return Err("path must not start with '-'".to_string());
     }
@@ -535,7 +535,11 @@ fn capture_path(
             policy.check_write(&target, Some(&raw))?;
             Ok(target)
         }
-        None => Ok(default_capture_path(kind, extension)),
+        None => {
+            let target = default_capture_path(kind, extension);
+            policy.check_sandbox_path(&target)?;
+            Ok(target)
+        }
     }
 }
 
