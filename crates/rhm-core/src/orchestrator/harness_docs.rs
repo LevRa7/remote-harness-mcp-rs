@@ -53,9 +53,12 @@ pub fn harness_usage_note(kind: CliHarnessKind) -> &'static str {
         CliHarnessKind::Agy => {
             "Antigravity (`cli:agy`): pass exact model slug from `agy models` (e.g. \
              `gemini-4-hydrogen-high`). Runs via `agy -p <prompt> --model <slug> --mode auto \
-             --output-format json`. Always check both exit code and JSON status because unapproved \
-             tool calls can soft-deny with exit 0. Non-sandboxed: rejects per-task \
-             `read_only: true`."
+             --dangerously-skip-permissions --add-dir <cwd> --output-format stream-json`. \
+             `--dangerously-skip-permissions` auto-approves headless tool calls and `--add-dir` \
+             trusts isolated `.rhm-worktrees/...` workspace roots. Always check both exit code \
+             and stream status because denied tool calls can soft-fail with exit 0; runs whose \
+             tool mutations were all denied are surfaced as errors. Non-sandboxed: rejects \
+             per-task `read_only: true`."
         }
         CliHarnessKind::Codex => {
             "OpenAI Codex CLI (`cli:codex`): pass model ID from `codex debug models` (e.g. \

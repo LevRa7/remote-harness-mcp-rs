@@ -244,6 +244,15 @@ pub fn build_cli_invocation(
             }
             args.push("--mode".to_string());
             args.push("auto".to_string());
+            // Headless `-p` mode does not auto-approve unsandboxed shell/write tools
+            // (e.g. `run_command`, `write_file`), so grant them explicitly.
+            if !read_only {
+                args.push("--dangerously-skip-permissions".to_string());
+            }
+            // Isolated `.rhm-worktrees/...` cwd is outside `agy`'s default workspace
+            // roots; add it explicitly so file writes there are permitted.
+            args.push("--add-dir".to_string());
+            args.push(cwd_str);
             args.push("--output-format".to_string());
             args.push("stream-json".to_string());
         }
@@ -964,6 +973,16 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
         if let Some(json_err) = detect_json_cli_error(req.harness.kind, &raw_stdout) {
             status = RunStatus::Failed;
             error = Some(json_err);
+        }
+    }
+    // `agy` can soft-deny every tool call yet still exit 0; surface that as a
+    // failure instead of a clean empty run.
+    if status == RunStatus::Succeeded {
+        if let Some(denial) =
+            detect_agy_permission_denial(req.harness.kind, &raw_stdout, &raw_stderr)
+        {
+            status = RunStatus::Failed;
+            error = Some(denial);
         }
     }
     let final_output =
@@ -2102,6 +2121,131 @@ fn json_value_error(val: &Value) -> Option<String> {
     }
 }
 
+/// `agy` stream-json reports denied tool calls as per-step errors (usually in
+/// `step_update.tool_info.error`, e.g. `permission check failed ... user denied
+/// permission`) while still exiting with code 0. Detect the case where every
+/// attempted tool mutation was denied so callers never mistake it for a clean
+/// empty run. A run where at least one mutating tool completed is left alone.
+fn detect_agy_permission_denial(
+    kind: CliHarnessKind,
+    raw_stdout: &str,
+    raw_stderr: &str,
+) -> Option<String> {
+    if kind != CliHarnessKind::Agy {
+        return None;
+    }
+
+    let mut denials: Vec<String> = Vec::new();
+    let mut completed_mutations = 0usize;
+
+    for line in raw_stdout.lines().chain(raw_stderr.lines()) {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(su) = val.get("step_update") else {
+            continue;
+        };
+        let state = su
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let tool_name = su
+            .get("tool_name")
+            .or_else(|| su.pointer("/tool_info/name"))
+            .or_else(|| su.get("tool"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let error_text = agy_step_error_text(su);
+        let denied = state == "DENIED" || is_permission_denial_text(&error_text);
+        if denied {
+            let detail = if error_text.is_empty() {
+                "tool call denied by permission layer".to_string()
+            } else {
+                error_text
+            };
+            denials.push(format!(
+                "{}: {detail}",
+                if tool_name.is_empty() {
+                    "tool"
+                } else {
+                    tool_name
+                }
+            ));
+        } else if matches!(state.as_str(), "DONE" | "COMPLETED" | "SUCCESS")
+            && is_mutating_cli_tool(tool_name)
+        {
+            completed_mutations += 1;
+        }
+    }
+
+    // Fallback for stderr-only denials (no parsable tool step events).
+    if denials.is_empty() {
+        if let Some(line) = raw_stderr
+            .lines()
+            .find(|line| is_permission_denial_text(line))
+            .filter(|_| completed_mutations == 0)
+        {
+            denials.push(line.trim().to_string());
+        }
+    }
+
+    if denials.is_empty() || completed_mutations > 0 {
+        return None;
+    }
+    Some(format!(
+        "agy denied all tool mutations (headless run exited 0): {}",
+        denials[0]
+    ))
+}
+
+fn agy_step_error_text(su: &Value) -> String {
+    for pointer in [
+        "/tool_info/error",
+        "/tool_info/output",
+        "/tool_info/result",
+        "/error",
+        "/output",
+        "/result",
+    ] {
+        let Some(val) = su.pointer(pointer) else {
+            continue;
+        };
+        let text = match val {
+            Value::String(s) => s.trim().to_string(),
+            Value::Object(_) => val
+                .get("message")
+                .or_else(|| val.get("error"))
+                .or_else(|| val.get("detail"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
+            _ => String::new(),
+        };
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn is_permission_denial_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("permission check failed") || lower.contains("user denied permission")
+}
+
+fn is_mutating_cli_tool(tool: &str) -> bool {
+    matches!(
+        human_subagent_tool_label(tool),
+        "Run shell" | "Write file" | "Edit file" | "Batch edit" | "Command input"
+    )
+}
+
 /// Best-effort extraction of assistant response text from JSON-formatted CLI
 /// harnesses (`claude`, `agy`, `opencode`, `omp`), falling back to raw stdout.
 fn extract_cli_output(kind: CliHarnessKind, raw: &str) -> String {
@@ -2365,6 +2509,92 @@ mod tests {
                 r#"{"type":"final","reason":{"kind":"completed"},"text":"done"}"#
             ),
             None
+        );
+    }
+
+    #[test]
+    fn agy_passes_dangerous_skip_permissions_and_workspace_dir() {
+        let agy = test_harness(CliHarnessKind::Agy, "agy", Vec::new());
+        let cwd = Path::new("/repo/.rhm-worktrees/task-1");
+        let inv = build_cli_invocation(&agy, "hello", Some("gemini-2.5"), cwd, false)
+            .expect("agy should build");
+
+        assert!(inv
+            .args
+            .contains(&"--dangerously-skip-permissions".to_string()));
+        let add_dir_idx = inv
+            .args
+            .iter()
+            .position(|a| a == "--add-dir")
+            .expect("agy must pass --add-dir");
+        assert_eq!(
+            inv.args.get(add_dir_idx + 1).map(String::as_str),
+            Some("/repo/.rhm-worktrees/task-1")
+        );
+        assert_eq!(
+            inv.args,
+            vec![
+                "-p",
+                "hello",
+                "--model",
+                "gemini-2.5",
+                "--mode",
+                "auto",
+                "--dangerously-skip-permissions",
+                "--add-dir",
+                "/repo/.rhm-worktrees/task-1",
+                "--output-format",
+                "stream-json"
+            ]
+        );
+
+        // `agy` rejects read_only, but the skip flag must never be added there.
+        let inv_ro = build_cli_invocation(&agy, "hello", None, cwd, true)
+            .expect("agy read-only invocation should still build");
+        assert!(!inv_ro
+            .args
+            .contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(inv_ro.args.contains(&"--add-dir".to_string()));
+    }
+
+    #[test]
+    fn agy_permission_denial_on_clean_exit_is_surfaced() {
+        let denied = r#"{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"run_command","state":"ERROR","tool_info":{"name":"run_command","error":"permission check failed for tool run_command: user denied permission"}}}"#;
+        let succeeded = r#"{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","tool_name":"write_file","state":"DONE","tool_info":{"name":"write_file","output":"wrote 3 lines"}}}"#;
+
+        let hint = detect_agy_permission_denial(CliHarnessKind::Agy, denied, "")
+            .expect("all-denied agy run must be surfaced");
+        assert!(hint.contains("permission check failed"));
+        assert!(hint.contains("run_command"));
+
+        assert_eq!(
+            detect_agy_permission_denial(CliHarnessKind::Agy, succeeded, ""),
+            None,
+            "successful mutation must remain a clean run"
+        );
+        assert_eq!(
+            detect_agy_permission_denial(
+                CliHarnessKind::Agy,
+                &format!("{denied}\n{succeeded}"),
+                ""
+            ),
+            None,
+            "a completed mutation after a denial means work still landed"
+        );
+        assert_eq!(
+            detect_agy_permission_denial(
+                CliHarnessKind::Agy,
+                "",
+                "permission check failed: user denied permission"
+            )
+            .is_some(),
+            true,
+            "stderr-only denial must also be surfaced"
+        );
+        assert_eq!(
+            detect_agy_permission_denial(CliHarnessKind::ClaudeCode, denied, ""),
+            None,
+            "only agy uses this soft-denial format"
         );
     }
 
