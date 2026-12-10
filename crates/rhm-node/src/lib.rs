@@ -6,3 +6,4 @@ pub mod setup;
 pub mod tailscale_api;
 pub mod tailscale_ffi;
 pub mod tui;
+pub mod tunnel;

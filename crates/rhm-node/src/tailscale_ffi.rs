@@ -257,12 +257,17 @@ impl FunnelStopSignal {
         Self::default()
     }
 
-    pub fn stop(&self) {
+    /// Request shutdown and wake all sleepers. Returns `true` if this call
+    /// transitioned the signal from not-stopped to stopped.
+    pub fn stop(&self) -> bool {
         let (lock, cvar) = &*self.inner;
         let mut stopped = lock.lock().unwrap_or_else(|p| p.into_inner());
         if !*stopped {
             *stopped = true;
             cvar.notify_all();
+            true
+        } else {
+            false
         }
     }
 
@@ -366,7 +371,7 @@ impl FunnelHealthTracker {
 /// joins the watchdog thread cleanly without spurious restarts.
 pub struct FunnelWatchdogHandle {
     stop_signal: FunnelStopSignal,
-    stop_hook: Arc<dyn Fn() + Send + Sync>,
+    stop_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     thread: Option<JoinHandle<()>>,
     restart_count: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
@@ -442,7 +447,7 @@ impl FunnelWatchdogHandle {
 
         Self {
             stop_signal,
-            stop_hook,
+            stop_hook: Some(stop_hook),
             thread: Some(handle),
             restart_count,
             running,
@@ -464,7 +469,9 @@ impl FunnelWatchdogHandle {
     /// Cancel the watchdog, tear down the active Funnel, and join the thread.
     pub fn stop(&mut self) {
         self.stop_signal.stop();
-        (self.stop_hook)();
+        if let Some(stop_hook) = self.stop_hook.take() {
+            stop_hook();
+        }
         if let Some(handle) = self.thread.take() {
             if handle.thread().id() != thread::current().id() {
                 let _ = handle.join();
@@ -485,6 +492,19 @@ fn active_watchdog_slot() -> &'static Mutex<Option<FunnelWatchdogHandle>> {
     ACTIVE_WATCHDOG.get_or_init(|| Mutex::new(None))
 }
 
+fn install_health_hook(tracker: FunnelHealthTracker) {
+    set_health_hook(Some(Arc::new(move |event| match event {
+        TailscaleEvent::FunnelReady(_) => tracker.mark_healthy(),
+        TailscaleEvent::State(state) if state == "Verified" => {
+            tracker.mark_healthy();
+        }
+        TailscaleEvent::State(state) if state == "Reconnecting" || state == "Unhealthy" => {
+            tracker.mark_unhealthy();
+        }
+        _ => {}
+    })));
+}
+
 /// Spawn the in-process Tailscale Funnel helper under an auto-restart watchdog.
 ///
 /// `state_dir` selects where tsnet persists its node identity; an empty value
@@ -499,13 +519,12 @@ pub fn spawn_funnel_ex(
     on_event: Option<TailscaleEventCallback>,
 ) {
     stop_funnel();
-    set_event_callback(on_event.clone());
+    set_event_callback(on_event);
 
     let hostname = hostname.to_string();
     let auth_key = auth_key.to_string();
     let state_dir = state_dir.map(str::to_string);
     let auth_token = auth_token.to_string();
-    let has_event_cb = on_event.is_some();
 
     let handle = FunnelWatchdogHandle::spawn(
         FunnelBackoffConfig::default(),
@@ -515,17 +534,7 @@ pub fn spawn_funnel_ex(
             emit_event(TailscaleEvent::State("Reconnecting".to_string()));
         }),
         move |stop_signal, tracker| {
-            let tracker_for_hook = tracker.clone();
-            set_health_hook(Some(Arc::new(move |event| match event {
-                TailscaleEvent::FunnelReady(_) => tracker_for_hook.mark_healthy(),
-                TailscaleEvent::State(state) if state == "Verified" => {
-                    tracker_for_hook.mark_healthy();
-                }
-                TailscaleEvent::State(state) if state == "Reconnecting" || state == "Unhealthy" => {
-                    tracker_for_hook.mark_unhealthy();
-                }
-                _ => {}
-            })));
+            install_health_hook(tracker.clone());
 
             let outcome = imp::run_funnel_blocking(
                 &hostname,
@@ -533,7 +542,6 @@ pub fn spawn_funnel_ex(
                 state_dir.as_deref(),
                 mcp_port,
                 &auth_token,
-                has_event_cb,
                 stop_signal,
             );
             set_health_hook(None);
@@ -830,7 +838,6 @@ mod imp {
         state_dir: Option<&str>,
         mcp_port: u16,
         auth_token: &str,
-        has_event_cb: bool,
         stop_signal: &FunnelStopSignal,
     ) -> FunnelRunOutcome {
         if stop_signal.is_stopped() {
@@ -845,9 +852,11 @@ mod imp {
                 return FunnelRunOutcome::Fatal(message);
             }
         };
+        // Always register the Rust trampoline so Go events continue driving
+        // HEALTH_HOOK even when no user EVENT_CALLBACK is set.
         let event_cb: Option<
             extern "C" fn(*const std::os::raw::c_char, *const std::os::raw::c_char),
-        > = has_event_cb.then_some(ts_event_trampoline as _);
+        > = Some(ts_event_trampoline as _);
 
         let outcome = unsafe {
             win_loader::call_start_funnel_ex(
@@ -908,7 +917,6 @@ mod imp {
         state_dir: Option<&str>,
         mcp_port: u16,
         auth_token: &str,
-        has_event_cb: bool,
         stop_signal: &FunnelStopSignal,
     ) -> FunnelRunOutcome {
         if stop_signal.is_stopped() {
@@ -923,8 +931,10 @@ mod imp {
                 return FunnelRunOutcome::Fatal(message);
             }
         };
+        // Always register the Rust trampoline so Go events continue driving
+        // HEALTH_HOOK even when no user EVENT_CALLBACK is set.
         let event_cb: Option<extern "C" fn(*const c_char, *const c_char)> =
-            has_event_cb.then_some(ts_event_trampoline as _);
+            Some(ts_event_trampoline as _);
 
         unsafe {
             StartTailscaleFunnelEx(
@@ -1063,7 +1073,6 @@ mod imp {
         state_dir: Option<&str>,
         mcp_port: u16,
         auth_token: &str,
-        _has_event_cb: bool,
         stop_signal: &FunnelStopSignal,
     ) -> FunnelRunOutcome {
         if stop_signal.is_stopped() {
@@ -1207,7 +1216,6 @@ mod imp {
         _state_dir: Option<&str>,
         mcp_port: u16,
         _auth_token: &str,
-        _has_event_cb: bool,
         _stop_signal: &FunnelStopSignal,
     ) -> FunnelRunOutcome {
         eprintln!(
@@ -1662,5 +1670,159 @@ mod watchdog_tests {
 
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(handle.restart_count(), 0);
+    }
+
+    static GLOBAL_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CallbackResetGuard;
+
+    impl Drop for CallbackResetGuard {
+        fn drop(&mut self) {
+            set_health_hook(None);
+            set_event_callback(None);
+        }
+    }
+
+    #[test]
+    fn health_hook_tracks_uptime_and_resets_backoff_when_event_callback_is_none() {
+        let _lock = GLOBAL_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _reset_guard = CallbackResetGuard;
+        set_event_callback(None);
+
+        let clock = Arc::new(FakeFunnelClock::new());
+        let run_clock = Arc::clone(&clock);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = Arc::clone(&attempts);
+        let scheduled = Arc::new(Mutex::new(Vec::<(u32, Duration)>::new()));
+        let scheduled_cb = Arc::clone(&scheduled);
+
+        let backoff = FunnelBackoffConfig {
+            delays: vec![
+                Duration::from_millis(5),
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+            ],
+            healthy_reset_after: Duration::from_secs(120),
+            max_restarts: Some(4),
+        };
+
+        let mut handle = FunnelWatchdogHandle::spawn(
+            backoff,
+            clock,
+            || {},
+            Some(move |attempt: u32, delay: Duration, _reason: &str| {
+                scheduled_cb.lock().unwrap().push((attempt, delay));
+            }),
+            move |stop_signal, tracker| {
+                let idx = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                if stop_signal.is_stopped() {
+                    return FunnelRunOutcome::Stopped;
+                }
+                match idx {
+                    0 | 1 => FunnelRunOutcome::Exited("connect failed".to_string()),
+                    2 => {
+                        install_health_hook(tracker.clone());
+                        emit_event(TailscaleEvent::FunnelReady(
+                            "https://node.tail.ts.net".to_string(),
+                        ));
+                        run_clock.advance(Duration::from_secs(110));
+                        emit_event(TailscaleEvent::State("Unhealthy".to_string()));
+                        run_clock.advance(Duration::from_secs(20));
+                        emit_event(TailscaleEvent::State("Verified".to_string()));
+                        run_clock.advance(Duration::from_secs(15));
+                        set_health_hook(None);
+                        FunnelRunOutcome::Exited("post-sleep teardown".to_string())
+                    }
+                    3 => FunnelRunOutcome::Exited("transient error".to_string()),
+                    _ => {
+                        stop_signal.stop();
+                        FunnelRunOutcome::Stopped
+                    }
+                }
+            },
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle.is_running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        handle.stop();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            *scheduled.lock().unwrap(),
+            vec![
+                (1, Duration::from_millis(5)),
+                (2, Duration::from_millis(10)),
+                (1, Duration::from_millis(5)),
+                (2, Duration::from_millis(10)),
+            ]
+        );
+    }
+
+    #[cfg(all(feature = "tsnet", not(target_os = "android")))]
+    #[test]
+    fn ts_event_trampoline_updates_health_tracker_when_event_callback_is_none() {
+        let _lock = GLOBAL_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _reset_guard = CallbackResetGuard;
+        set_event_callback(None);
+
+        let clock = Arc::new(FakeFunnelClock::new());
+        let tracker = FunnelHealthTracker::new(clock.clone());
+        install_health_hook(tracker.clone());
+
+        ts_event_trampoline(
+            b"funnel_ready\0".as_ptr().cast::<c_char>(),
+            b"https://node.tail.ts.net\0".as_ptr().cast::<c_char>(),
+        );
+        clock.advance(Duration::from_secs(125));
+        ts_event_trampoline(
+            b"state\0".as_ptr().cast::<c_char>(),
+            b"Reconnecting\0".as_ptr().cast::<c_char>(),
+        );
+        clock.advance(Duration::from_secs(30));
+        assert_eq!(tracker.healthy_uptime(), Duration::from_secs(125));
+
+        ts_event_trampoline(
+            b"state\0".as_ptr().cast::<c_char>(),
+            b"Verified\0".as_ptr().cast::<c_char>(),
+        );
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(tracker.healthy_uptime(), Duration::from_secs(130));
+    }
+
+    #[test]
+    fn funnel_watchdog_stop_hook_called_once_across_stop_and_drop() {
+        let signal = FunnelStopSignal::new();
+        assert!(signal.stop());
+        assert!(!signal.stop());
+
+        let clock = Arc::new(FakeFunnelClock::new());
+        let stop_hook_calls = Arc::new(AtomicUsize::new(0));
+        let stop_hook_clone = Arc::clone(&stop_hook_calls);
+
+        let mut handle = FunnelWatchdogHandle::spawn(
+            FunnelBackoffConfig::default(),
+            clock,
+            move || {
+                stop_hook_clone.fetch_add(1, Ordering::SeqCst);
+            },
+            None::<fn(u32, Duration, &str)>,
+            move |stop_signal, _tracker| {
+                let _ = stop_signal.wait_timeout(Duration::from_secs(10));
+                FunnelRunOutcome::Stopped
+            },
+        );
+
+        handle.stop();
+        handle.stop();
+        drop(handle);
+
+        assert_eq!(stop_hook_calls.load(Ordering::SeqCst), 1);
     }
 }
