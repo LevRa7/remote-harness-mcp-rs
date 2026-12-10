@@ -31,6 +31,25 @@ fn resolve_go_bin(target_os: &str) -> PathBuf {
     PathBuf::from(exe_name)
 }
 
+/// Map a Rust target OS to the corresponding Go `GOOS` value.
+fn go_os(target_os: &str) -> &str {
+    match target_os {
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
+/// Map a Rust target architecture to the corresponding Go `GOARCH` value.
+fn go_arch(target_arch: &str) -> &str {
+    match target_arch {
+        "x86_64" => "amd64",
+        "x86" => "386",
+        "aarch64" => "arm64",
+        "powerpc64" => "ppc64",
+        other => other,
+    }
+}
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -72,13 +91,6 @@ fn main() {
     let go_bin = resolve_go_bin(&target_os);
 
     if target_os == "windows" {
-        let go_arch = match target_arch.as_str() {
-            "x86_64" => "amd64",
-            "x86" => "386",
-            "aarch64" => "arm64",
-            other => other,
-        };
-
         // On Windows with MSVC, static linking a MinGW c-archive skips GCC's .ctors
         // section so the Go runtime never initializes and CGO calls deadlock.
         // Building a c-shared DLL ensures DllMain initializes the Go runtime cleanly.
@@ -91,8 +103,8 @@ fn main() {
             .env("TMP", &out_dir)
             .env("TEMP", &out_dir)
             .env("PATH", new_path)
-            .env("GOOS", "windows")
-            .env("GOARCH", go_arch)
+            .env("GOOS", go_os(&target_os))
+            .env("GOARCH", go_arch(&target_arch))
             .env("CGO_ENABLED", "1");
 
         // Use RHM_GO_CC when set so Go CGO gets the arch-specific MinGW/Clang compiler
@@ -120,8 +132,18 @@ fn main() {
         }
 
         // Copy tsfunnel.dll next to target/<profile>/rhm-node.exe so it is portable.
+        // A running rhm-node.exe can hold the previous DLL open; never swallow that
+        // failure silently, otherwise the build succeeds with a stale/missing DLL.
         if let Some(profile_dir) = out_dir.ancestors().nth(3) {
-            let _ = fs::copy(&dll_path, profile_dir.join("tsfunnel.dll"));
+            let destination = profile_dir.join("tsfunnel.dll");
+            if let Err(error) = fs::copy(&dll_path, &destination) {
+                println!(
+                    "cargo:warning=failed to copy tsfunnel.dll to {}: {error}. Close any running \
+                     rhm-node/rhm-desktop process and rebuild, or copy {} manually.",
+                    destination.display(),
+                    dll_path.display()
+                );
+            }
         }
 
         // Embed a Windows 10/11 compatibility manifest into rhm-node.exe so
@@ -156,16 +178,9 @@ fn main() {
             .env("TMP", &out_dir)
             .env("TEMP", &out_dir)
             .env("PATH", new_path)
+            .env("GOOS", go_os(&target_os))
+            .env("GOARCH", go_arch(&target_arch))
             .env("CGO_ENABLED", "1");
-
-        if target_os == "macos" {
-            let go_arch = match target_arch.as_str() {
-                "x86_64" => "amd64",
-                "aarch64" => "arm64",
-                other => other,
-            };
-            cmd.env("GOOS", "darwin").env("GOARCH", go_arch);
-        }
 
         let status = cmd
             .args([

@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
@@ -175,8 +176,9 @@ impl SystemHooks for RealSystemHooks {
     }
 
     fn stop_running_processes(&self) -> Result<()> {
+        let taskkill = system32_path("taskkill.exe");
         for image in ["rhm-desktop.exe", "rhm-node.exe"] {
-            let _ = Command::new("taskkill")
+            let _ = Command::new(&taskkill)
                 .args(["/IM", image, "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
@@ -196,24 +198,106 @@ impl SystemHooks for RealSystemHooks {
     }
 
     fn schedule_self_cleanup(&self, install_dir: &Path) -> Result<()> {
-        let uninstaller = install_dir.join(UNINSTALLER_FILENAME);
-        let cmd_script = format!(
-            "ping 127.0.0.1 -n 3 > nul & del /f /q \"{}\" & rmdir \"{}\"",
-            uninstaller.display(),
-            install_dir.display()
-        );
-        let _ = Command::new("cmd")
-            .args(["/C", &cmd_script])
+        let script = self_cleanup_script(install_dir);
+        let encoded = encode_powershell_command(&script);
+        let _ = Command::new(powershell_exe())
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                &encoded,
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
         Ok(())
     }
 }
 
+/// Build a self-deletion PowerShell script for `install_dir`.
+///
+/// Paths are embedded as single-quoted PowerShell literals (with embedded `'`
+/// doubled) so spaces, `&`, `$`, backticks and other shell metacharacters are
+/// inert. The script is launched with `-EncodedCommand`, never `cmd /C`.
+fn self_cleanup_script(install_dir: &Path) -> String {
+    let uninstaller = install_dir.join(UNINSTALLER_FILENAME);
+    format!(
+        "Start-Sleep -Seconds 2\n\
+         Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue\n\
+         try {{ [System.IO.Directory]::Delete({}, $false) }} catch {{}}\n",
+        ps_single_quote(&uninstaller.display().to_string()),
+        ps_single_quote(&install_dir.display().to_string()),
+    )
+}
+
+/// Encode a PowerShell script the way `powershell.exe -EncodedCommand` expects:
+/// UTF-16LE bytes encoded as standard base64.
+fn encode_powershell_command(script: &str) -> String {
+    let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64_encode(&utf16le)
+}
+
+/// Minimal standard (RFC 4648) base64 encoder.
+///
+/// `rhm-installer` deliberately keeps its dependency tree small and does not
+/// otherwise need a base64 crate.
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        encoded.push(ALPHABET[((triple >> 18) & 0x3f) as usize] as char);
+        encoded.push(ALPHABET[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() >= 2 {
+            encoded.push(ALPHABET[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+        if chunk.len() == 3 {
+            encoded.push(ALPHABET[(triple & 0x3f) as usize] as char);
+        } else {
+            encoded.push('=');
+        }
+    }
+    encoded
+}
+
+/// Quote a value as a PowerShell single-quoted string literal.
+fn ps_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// `%SystemRoot%`, falling back to the conventional Windows installation path.
+fn system_root() -> PathBuf {
+    env::var_os("SystemRoot")
+        .or_else(|| env::var_os("SYSTEMROOT"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// Resolve a binary under `%SystemRoot%\System32`, never through `PATH`.
+fn system32_path(binary: &str) -> PathBuf {
+    system_root().join("System32").join(binary)
+}
+
+/// Absolute path to the in-box Windows PowerShell executable.
+fn powershell_exe() -> PathBuf {
+    system_root()
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
 /// Returns true when the current process is running at Windows Low Integrity Level (S-1-16-4096),
 /// which blocks writes to Medium Integrity directories (%LOCALAPPDATA%, Desktop, Start Menu) and HKCU keys.
 pub fn is_low_integrity_process() -> bool {
-    let Ok(output) = Command::new("whoami")
+    let Ok(output) = Command::new(system32_path("whoami.exe"))
         .args(["/groups"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -327,5 +411,85 @@ fn broadcast_environment_change() {
             2000,
             std::ptr::null_mut(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_encoded_command(encoded: &str) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bytes = Vec::new();
+        let mut buffer = 0u32;
+        let mut bits = 0u32;
+        for byte in encoded.bytes() {
+            if byte == b'=' {
+                break;
+            }
+            let value = ALPHABET
+                .iter()
+                .position(|candidate| *candidate == byte)
+                .expect("valid base64 character") as u32;
+            buffer = (buffer << 6) | value;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push((buffer >> bits) as u8);
+                buffer &= (1 << bits) - 1;
+            }
+        }
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&units).expect("valid UTF-16")
+    }
+
+    #[test]
+    fn base64_encoder_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn powershell_encoded_command_is_utf16le_base64() {
+        assert_eq!(encode_powershell_command("A"), "QQA=");
+        assert_eq!(encode_powershell_command("AB"), "QQBCAA==");
+        assert_eq!(decode_encoded_command("QQBCAA=="), "AB");
+    }
+
+    #[test]
+    fn cleanup_script_uses_literal_single_quoted_paths() {
+        let script = self_cleanup_script(Path::new(r"C:\Temp\it's a trap & $(calc)"));
+        assert!(script.contains(&format!(
+            "Remove-Item -LiteralPath 'C:\\Temp\\it''s a trap & $(calc)\\{UNINSTALLER_FILENAME}'"
+        )));
+        assert!(script.contains(
+            "try { [System.IO.Directory]::Delete('C:\\Temp\\it''s a trap & $(calc)', $false) } catch {}"
+        ));
+        assert!(!script.contains("-Recurse"));
+        assert!(!script.contains("cmd /C"));
+        assert!(!script.contains("ping 127.0.0.1"));
+    }
+
+    #[test]
+    fn system_binaries_are_resolved_beneath_system32() {
+        let taskkill = system32_path("taskkill.exe");
+        let whoami = system32_path("whoami.exe");
+        assert!(taskkill.is_absolute());
+        assert!(whoami.is_absolute());
+        assert!(taskkill.ends_with(Path::new("System32").join("taskkill.exe")));
+        assert!(whoami.ends_with(Path::new("System32").join("whoami.exe")));
+        assert!(powershell_exe().ends_with(
+            Path::new("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        ));
     }
 }

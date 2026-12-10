@@ -1192,10 +1192,25 @@ fn download_checksums(url: &str, token: Option<&str>) -> Result<BTreeMap<String,
     Ok(parse_sha256sums(&text))
 }
 
+/// Returns true only when `url` parses as `https://` and its host is exactly `api.github.com`.
+///
+/// Substring checks are unsafe: `https://evil.example/api.github.com`,
+/// `https://api.github.com.evil.example` and `https://api.github.com@evil.example`
+/// all contain the string but are not GitHub's API host. Userinfo is rejected
+/// because `url::Url::host_str` correctly returns the host after `@`.
+fn is_github_api_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|parsed| {
+        parsed.scheme() == "https"
+            && parsed
+                .host_str()
+                .is_some_and(|host| host.eq_ignore_ascii_case("api.github.com"))
+    })
+}
+
 fn download_limited(url: &str, token: Option<&str>, max_bytes: u64) -> Result<Vec<u8>, String> {
     let client = http_client(DOWNLOAD_TIMEOUT)?;
     let mut request = client.get(url).header("Accept", "application/octet-stream");
-    if let Some(token) = token.filter(|_| url.contains("api.github.com")) {
+    if let Some(token) = token.filter(|_| is_github_api_url(url)) {
         request = request.bearer_auth(token);
     }
     let response = request
@@ -1288,7 +1303,7 @@ where
 {
     let client = http_client(DOWNLOAD_TIMEOUT)?;
     let mut request = client.get(url).header("Accept", "application/octet-stream");
-    if let Some(token) = token.filter(|_| url.contains("api.github.com")) {
+    if let Some(token) = token.filter(|_| is_github_api_url(url)) {
         request = request.bearer_auth(token);
     }
     let mut response = request
@@ -2824,6 +2839,30 @@ mod tests {
         assert_eq!(parse_host_port("https://"), None);
         assert_eq!(parse_host_port("https://example.com:0"), None);
         assert_eq!(parse_host_port("not-a-url"), None);
+    }
+
+    #[test]
+    fn github_token_is_only_attached_for_the_exact_github_api_host() {
+        for accepted in [
+            "https://api.github.com/repos/LevRa7/remote-harness-mcp-rs/releases/assets/1",
+            "https://API.GITHUB.COM/repos/x",
+        ] {
+            assert!(is_github_api_url(accepted), "rejected {accepted}");
+        }
+
+        for rejected in [
+            "http://api.github.com/repos/x",
+            "https://evil.example/api.github.com/asset",
+            "https://evil.example/?redirect=https://api.github.com",
+            "https://api.github.com.evil.example/asset",
+            "https://api.github.com@evil.example/asset",
+            "https://evil.example#api.github.com",
+            "https://notapi.github.com/asset",
+            "not-a-url",
+            "",
+        ] {
+            assert!(!is_github_api_url(rejected), "accepted {rejected}");
+        }
     }
 
     #[test]
