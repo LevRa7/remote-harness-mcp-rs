@@ -16,7 +16,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use globset::{GlobBuilder, GlobMatcher};
@@ -136,6 +136,14 @@ pub fn fs_index_tool_definitions() -> Vec<ToolDefinition> {
 // Database location
 // ---------------------------------------------------------------------------
 
+/// Resolved fallback database path (the non-environment branch).
+///
+/// Resolving the user config directory performs a writable-directory probe, so
+/// the result is cached for the process lifetime. `FS_INDEX_DB_ENV` is checked
+/// before this cache on every call: tests and embedding processes must still be
+/// able to redirect the index by changing the environment variable.
+static DEFAULT_DB_FALLBACK: OnceLock<PathBuf> = OnceLock::new();
+
 /// Resolve the index database path, honouring `MESH_FS_INDEX_DB`.
 ///
 /// Falls back to [`std::env::temp_dir`] when the resolved base directory is not
@@ -150,14 +158,18 @@ pub fn default_db_path() -> PathBuf {
         }
     }
 
-    let primary_dir = user_config_dir().join("remote-harness-mcp");
-    if is_dir_writable(&primary_dir) {
-        return primary_dir.join("file_index.db");
-    }
-
-    std::env::temp_dir()
-        .join("remote-harness-mcp")
-        .join("file_index.db")
+    DEFAULT_DB_FALLBACK
+        .get_or_init(|| {
+            let primary_dir = user_config_dir().join("remote-harness-mcp");
+            if is_dir_writable(&primary_dir) {
+                primary_dir.join("file_index.db")
+            } else {
+                std::env::temp_dir()
+                    .join("remote-harness-mcp")
+                    .join("file_index.db")
+            }
+        })
+        .clone()
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
@@ -621,7 +633,11 @@ impl FsIndex {
         }
 
         let base = absolute_path(root);
-        let coverage = self.coverage_info(&base, DEFAULT_MAX_AGE_SEC)?;
+        // One connection serves coverage lookup, candidate loading and every
+        // fallback query below.  Opening SQLite (and re-running the schema
+        // bootstrap) once per query was measurable on large indexes.
+        let connection = self.connect()?;
+        let coverage = coverage_info(&connection, &base, DEFAULT_MAX_AGE_SEC)?;
         if !coverage.covered {
             return Ok(None);
         }
@@ -659,7 +675,6 @@ impl FsIndex {
             format!("{}/", base_key.trim_end_matches('/'))
         };
 
-        let connection = self.connect()?;
         // Tokens inside alternation/bracket groups must not narrow the FTS
         // pre-filter: `*.{rs,toml}` would otherwise require both extensions.
         let tokens = if pattern_text
@@ -741,67 +756,70 @@ impl FsIndex {
             "note": "[VERIFIED BY TOOL] paths come from the local SQLite file index",
         })))
     }
+}
 
-    fn coverage_info(&self, base: &Path, max_age_sec: i64) -> Result<Coverage, String> {
-        let connection = self.connect()?;
-        let base_key = path_key(base);
-        let now = now_secs();
-        let mut statement = connection
-            .prepare("SELECT root, indexed_at, partial FROM roots ORDER BY indexed_at DESC")
-            .map_err(db_err)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(db_err)?;
+fn coverage_info(
+    connection: &Connection,
+    base: &Path,
+    max_age_sec: i64,
+) -> Result<Coverage, String> {
+    let base_key = path_key(base);
+    let now = now_secs();
+    let mut statement = connection
+        .prepare("SELECT root, indexed_at, partial FROM roots ORDER BY indexed_at DESC")
+        .map_err(db_err)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(db_err)?;
 
-        let mut stale: Option<(String, i64, bool)> = None;
-        for row in rows {
-            let (root, indexed_at, partial) = row.map_err(db_err)?;
-            let root_key = path_key(Path::new(root.as_str()));
-            if !path_covers(&root_key, &base_key) {
-                continue;
-            }
-            let age_sec = (now - indexed_at).max(0);
-            if max_age_sec <= 0 || age_sec <= max_age_sec {
-                return Ok(Coverage {
-                    covered: true,
-                    fresh: true,
-                    stale: false,
-                    root: Some(root),
-                    age_sec,
-                    partial: partial != 0,
-                });
-            }
-            if stale.is_none() {
-                stale = Some((root, age_sec, partial != 0));
-            }
+    let mut stale: Option<(String, i64, bool)> = None;
+    for row in rows {
+        let (root, indexed_at, partial) = row.map_err(db_err)?;
+        let root_key = path_key(Path::new(root.as_str()));
+        if !path_covers(&root_key, &base_key) {
+            continue;
         }
-
-        if let Some((root, age_sec, partial)) = stale {
+        let age_sec = (now - indexed_at).max(0);
+        if max_age_sec <= 0 || age_sec <= max_age_sec {
             return Ok(Coverage {
                 covered: true,
-                fresh: false,
-                stale: true,
+                fresh: true,
+                stale: false,
                 root: Some(root),
                 age_sec,
-                partial,
+                partial: partial != 0,
             });
         }
-
-        Ok(Coverage {
-            covered: false,
-            fresh: false,
-            stale: false,
-            root: None,
-            age_sec: 0,
-            partial: false,
-        })
+        if stale.is_none() {
+            stale = Some((root, age_sec, partial != 0));
+        }
     }
+
+    if let Some((root, age_sec, partial)) = stale {
+        return Ok(Coverage {
+            covered: true,
+            fresh: false,
+            stale: true,
+            root: Some(root),
+            age_sec,
+            partial,
+        });
+    }
+
+    Ok(Coverage {
+        covered: false,
+        fresh: false,
+        stale: false,
+        root: None,
+        age_sec: 0,
+        partial: false,
+    })
 }
 
 struct Coverage {
@@ -1702,6 +1720,29 @@ mod tests {
         assert_eq!(result["label"], "nightly");
         let roots = result["roots"].as_array().expect("roots array");
         assert_eq!(roots.len(), 1);
+    }
+
+    #[test]
+    fn default_db_path_honours_env_override_without_poisoning_the_cache() {
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os(FS_INDEX_DB_ENV);
+
+        let first = std::env::temp_dir().join("rhm-default-db-first.db");
+        std::env::set_var(FS_INDEX_DB_ENV, &first);
+        assert_eq!(default_db_path(), first);
+
+        // The fallback path is cached, but the environment override must be
+        // re-read each call so tests/embeddings can redirect the index.
+        let second = std::env::temp_dir().join("rhm-default-db-second.db");
+        std::env::set_var(FS_INDEX_DB_ENV, &second);
+        assert_eq!(default_db_path(), second);
+
+        match previous {
+            Some(value) => std::env::set_var(FS_INDEX_DB_ENV, value),
+            None => std::env::remove_var(FS_INDEX_DB_ENV),
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use memchr::memmem;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -18,6 +19,8 @@ pub const BATCH_READ_MAX_OPS: usize = 16;
 pub const BATCH_EDIT_MAX_OPS: usize = 16;
 /// Maximum file size (in bytes) that `read_file` will load into RAM (10 MiB).
 pub const MAX_READ_FILE_BYTES: u64 = 10 * 1024 * 1024;
+/// Maximum file size (in bytes) that `edit_file` will load into RAM (16 MiB).
+pub const MAX_EDIT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 const BATCH_READ_DEFAULT_BUDGET_MS: i64 = 18_000;
 const BATCH_READ_MAX_BUDGET_MS: i64 = 20_000;
@@ -279,6 +282,15 @@ pub fn edit_file(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         return Err(format!(
             "[TOOL ERROR] File not found: {} -- does not exist, do not report it as real.",
             target.display()
+        ));
+    }
+
+    let metadata = fs::metadata(&target).map_err(|error| format!("read failed: {error}"))?;
+    if metadata.len() > MAX_EDIT_FILE_BYTES {
+        return Err(format!(
+            "edit_file failed: file size ({} bytes) exceeds {} byte limit; split the edit or use write_file for large files",
+            metadata.len(),
+            MAX_EDIT_FILE_BYTES
         ));
     }
 
@@ -965,21 +977,12 @@ fn clamp_i64(value: Option<&Value>, low: i64, high: i64, default: i64) -> i64 {
 }
 
 fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
-    if needle.is_empty() || needle.len() > haystack.len() {
+    if needle.is_empty() {
         return 0;
     }
-
-    let mut count = 0usize;
-    let mut cursor = 0usize;
-    while cursor + needle.len() <= haystack.len() {
-        if &haystack[cursor..cursor + needle.len()] == needle {
-            count += 1;
-            cursor += needle.len();
-        } else {
-            cursor += 1;
-        }
-    }
-    count
+    // `find_iter` yields non-overlapping matches, matching the edit semantics
+    // (a replacement never re-scans the bytes it just inserted).
+    memmem::find_iter(haystack, needle).count()
 }
 
 fn replace_first_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Option<Vec<u8>> {
@@ -1005,12 +1008,10 @@ fn replace_all_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
+    if needle.is_empty() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    memmem::find(haystack, needle)
 }
 
 #[cfg(test)]
@@ -1284,6 +1285,74 @@ mod tests {
         assert_eq!(result["replacements"], 2);
         assert_eq!(result["sha256"], sha256_hex(b"baz baz bar"));
         assert_eq!(fs::read_to_string(&target).unwrap(), "baz baz bar");
+    }
+
+    #[test]
+    fn edit_file_rejects_files_over_max_edit_file_bytes() {
+        let dir = TestDir::new("edit-too-large");
+        let policy = dir.policy();
+        let target = dir.path().join("large.txt");
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&target)
+            .unwrap();
+        file.set_len(MAX_EDIT_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        let error = edit_file(&policy, &edit_args(&target, "a", "b")).unwrap_err();
+        assert!(error.contains("exceeds"), "got: {error}");
+        assert!(
+            error.contains(&MAX_EDIT_FILE_BYTES.to_string()),
+            "got: {error}"
+        );
+        // The oversized file must be left untouched (metadata check happened
+        // before any read or temporary-file write).
+        assert_eq!(
+            fs::metadata(&target).unwrap().len(),
+            MAX_EDIT_FILE_BYTES + 1
+        );
+    }
+
+    #[test]
+    fn edit_file_uses_memmem_for_single_and_multiple_matches() {
+        let dir = TestDir::new("edit-memmem");
+        let policy = dir.policy();
+        let target = dir.path().join("memmem.txt");
+        fs::write(&target, "zero needle one needle two").unwrap();
+
+        let result = edit_file(&policy, &edit_args(&target, "zero", "ZERO")).unwrap();
+        assert_eq!(result["replacements"], 1);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "ZERO needle one needle two"
+        );
+
+        let error = edit_file(&policy, &edit_args(&target, "needle", "NEEDLE")).unwrap_err();
+        assert!(error.contains("not unique"), "got: {error}");
+
+        let mut replace_all = edit_args(&target, "needle", "NEEDLE");
+        replace_all["replace_all"] = json!(true);
+        let result = edit_file(&policy, &replace_all).unwrap();
+        assert_eq!(result["replacements"], 2);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "ZERO NEEDLE one NEEDLE two"
+        );
+    }
+
+    #[test]
+    fn memmem_backed_helpers_match_single_and_multiple_occurrences() {
+        assert_eq!(count_occurrences(b"one needle two needle", b"needle"), 2);
+        assert_eq!(count_occurrences(b"aaaa", b"aa"), 2);
+        assert_eq!(count_occurrences(b"short", b"needle"), 0);
+        assert_eq!(count_occurrences(b"anything", b""), 0);
+
+        assert_eq!(find_subslice(b"prefix needle suffix", b"needle"), Some(7));
+        assert_eq!(find_subslice(b"needle at start", b"needle"), Some(0));
+        assert_eq!(find_subslice(b"absent", b"needle"), None);
+        assert_eq!(find_subslice(b"anything", b""), None);
     }
 
     #[test]

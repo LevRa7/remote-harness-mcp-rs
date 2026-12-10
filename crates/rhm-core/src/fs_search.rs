@@ -250,11 +250,16 @@ fn build_walker(
             if entry.depth() == 0 {
                 return true;
             }
-            let path = entry.path();
-            if !path.is_dir() {
+            // `file_type()` comes from the directory entry the walker already
+            // read, so pruning does not cost an extra stat per entry.
+            if !entry
+                .file_type()
+                .is_some_and(|file_type| file_type.is_dir())
+            {
                 return true;
             }
-            let name = path
+            let name = entry
+                .path()
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
@@ -433,30 +438,75 @@ pub fn glob_find(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     );
     let deadline = started + Duration::from_millis(budget_ms as u64);
 
-    let mut files: Vec<String> = Vec::new();
-    let mut truncated = false;
-    let mut partial = false;
+    // Walk in parallel, then sort before applying the caller's limit.  The
+    // walker visits directories concurrently, so collecting and sorting the
+    // candidate set (bounded by the documented GLOB_MAX_RESULTS ceiling) is
+    // what keeps the returned slice deterministic.
+    let collected = Mutex::new(Vec::<String>::new());
+    let overflow = AtomicBool::new(false);
+    let partial_flag = AtomicBool::new(false);
+    let stop_now = AtomicBool::new(false);
+    let threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(2, 8);
 
-    for entry in build_walker(&base, include_ignored, effective_depth).build() {
-        if Instant::now() >= deadline {
-            partial = true;
-            break;
-        }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let path = entry.path();
-        if !path.is_file() || !pattern.is_match(&base, path) {
-            continue;
-        }
-        if files.len() >= max_results {
-            truncated = true;
-            break;
-        }
-        files.push(path.to_string_lossy().into_owned());
-    }
+    let mut walker = build_walker(&base, include_ignored, effective_depth);
+    walker.threads(threads);
+    walker.build_parallel().run(|| {
+        let collected = &collected;
+        let overflow = &overflow;
+        let partial_flag = &partial_flag;
+        let stop_now = &stop_now;
+        let pattern = &pattern;
+        let base = &base;
 
+        Box::new(move |entry| {
+            if stop_now.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
+            if Instant::now() >= deadline {
+                partial_flag.store(true, Ordering::Relaxed);
+                stop_now.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            // Use the walker-provided file type instead of an extra stat.
+            if !entry
+                .file_type()
+                .is_some_and(|file_type| file_type.is_file())
+            {
+                return WalkState::Continue;
+            }
+            let path = entry.path();
+            if !pattern.is_match(base, path) {
+                return WalkState::Continue;
+            }
+
+            let mut files = match collected.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if files.len() >= GLOB_MAX_RESULTS {
+                overflow.store(true, Ordering::Relaxed);
+                stop_now.store(true, Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            files.push(path.to_string_lossy().into_owned());
+            WalkState::Continue
+        })
+    });
+
+    let mut files = collected
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     files.sort();
+    files.dedup();
+    let truncated = overflow.load(Ordering::Relaxed) || files.len() > max_results;
+    files.truncate(max_results);
+    let partial = partial_flag.load(Ordering::Relaxed);
     let count = files.len();
     Ok(json!({
         "files": files,
@@ -999,6 +1049,45 @@ mod tests {
         let names = file_names(&result);
         assert_eq!(names.len(), 5);
         assert!(names.iter().all(|name| name.starts_with("file")));
+    }
+
+    #[test]
+    fn glob_find_parallel_walk_is_sorted_and_deterministic() {
+        let dir = TestDir::new("glob-parallel");
+        for index in 0..80 {
+            write_test_file(
+                dir.path(),
+                &format!("tree/d{}/nested/file{index:03}.rs", index % 7),
+                b"",
+            );
+        }
+        let policy = dir.policy();
+        let args = json!({ "pattern": "**/*.rs", "use_index": "off", "max_results": 200 });
+
+        let first = glob_find(&policy, &args).unwrap();
+        let second = glob_find(&policy, &args).unwrap();
+        assert_eq!(first["files"], second["files"]);
+        assert_eq!(first["count"], 80);
+        assert_eq!(first["truncated"], false);
+
+        let files: Vec<&str> = first["files"]
+            .as_array()
+            .expect("files array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(files.windows(2).all(|window| window[0] <= window[1]));
+
+        // Applying a limit must keep the sorted prefix rather than whichever
+        // subset the parallel workers happened to visit first.
+        let limited = glob_find(
+            &policy,
+            &json!({ "pattern": "**/*.rs", "use_index": "off", "max_results": 5 }),
+        )
+        .unwrap();
+        assert_eq!(limited["count"], 5);
+        assert_eq!(limited["truncated"], true);
+        assert_eq!(limited["files"], json!(files[..5]));
     }
 
     #[test]
