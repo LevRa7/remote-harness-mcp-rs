@@ -20,6 +20,11 @@ const DEFAULT_MAX_FAILURES: usize = 5;
 const DEFAULT_RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_RATE_LIMIT_KEYS: usize = 1024;
 
+/// Maximum number of cached positive password-verification results.
+pub const MAX_VERIFY_CACHE_ENTRIES: usize = 64;
+/// Time-to-live for cached positive password-verification results.
+pub const VERIFY_CACHE_TTL: Duration = Duration::from_secs(60);
+
 pub const MAX_WEB_SESSIONS: usize = 64;
 pub const WEB_SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 
@@ -160,6 +165,122 @@ fn is_valid_hash_format(encoded: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// VerifyCache
+// ---------------------------------------------------------------------------
+
+/// Bounded, thread-safe cache for successful password verifications.
+///
+/// Entries are keyed by a single SHA-256 digest of
+/// `(stored_hash, "\0", candidate_password)`, so plaintext passwords are never
+/// retained. Only positive results are cached; failed attempts always fall
+/// through to the full 100,000-round stretched hash.
+struct VerifyCache {
+    max_entries: usize,
+    ttl: Duration,
+    entries: Mutex<HashMap<[u8; 32], Instant>>,
+    #[cfg(test)]
+    hits: std::sync::atomic::AtomicUsize,
+}
+
+impl VerifyCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            ttl,
+            entries: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            hits: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Return `true` when `key` has a live, non-expired entry.
+    fn get(&self, key: &[u8; 32], now: Instant) -> bool {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match entries.get(key).copied() {
+            Some(inserted_at) if now.saturating_duration_since(inserted_at) < self.ttl => {
+                #[cfg(test)]
+                self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            }
+            Some(_) => {
+                // Lazily drop the expired entry on lookup.
+                entries.remove(key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Insert a positive result, first evicting expired entries and then the
+    /// oldest entries when the cache is at capacity.
+    fn insert(&self, key: [u8; 32], now: Instant) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.retain(|_, inserted_at| now.saturating_duration_since(*inserted_at) < self.ttl);
+        if !entries.contains_key(&key) {
+            while entries.len() >= self.max_entries {
+                let oldest = entries
+                    .iter()
+                    .min_by_key(|(_, inserted_at)| **inserted_at)
+                    .map(|(key, _)| *key);
+                match oldest {
+                    Some(oldest) => {
+                        entries.remove(&oldest);
+                    }
+                    None => break,
+                }
+            }
+        }
+        entries.insert(key, now);
+    }
+
+    fn clear(&self) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: [u8; 32]) -> bool {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.contains_key(&key)
+    }
+
+    #[cfg(test)]
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Fast one-way cache key for `(stored_hash, candidate_password)`.
+fn verify_cache_key(stored_hash: &str, candidate_password: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(stored_hash.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(candidate_password.as_bytes());
+    hasher.finalize().into()
+}
+
+// ---------------------------------------------------------------------------
 // PasswordStore
 // ---------------------------------------------------------------------------
 
@@ -171,9 +292,17 @@ struct PasswordStoreInner {
 /// Thread-safe store for the optional 2FA password hash.
 pub struct PasswordStore {
     inner: Mutex<PasswordStoreInner>,
+    verify_cache: VerifyCache,
 }
 
 impl PasswordStore {
+    fn with_state(file_path: Option<PathBuf>, hash: Option<String>) -> Self {
+        Self {
+            inner: Mutex::new(PasswordStoreInner { file_path, hash }),
+            verify_cache: VerifyCache::new(MAX_VERIFY_CACHE_ENTRIES, VERIFY_CACHE_TTL),
+        }
+    }
+
     /// Load persisted hash from `<token_file_parent>/.mcp_password_hash`, then
     /// apply `RHM_PASSWORD` / `RHM_2FA_PASSWORD` env override in memory if set.
     pub fn load(token_file: &Path) -> Self {
@@ -191,12 +320,7 @@ impl PasswordStore {
 
     /// Create an in-memory-only password store (no disk file, no env check).
     pub fn in_memory() -> Self {
-        Self {
-            inner: Mutex::new(PasswordStoreInner {
-                file_path: None,
-                hash: None,
-            }),
-        }
+        Self::with_state(None, None)
     }
 
     /// Load from an explicit hash file path with an optional env password override.
@@ -212,9 +336,7 @@ impl PasswordStore {
             hash = Some(hash_password(pw));
         }
 
-        Self {
-            inner: Mutex::new(PasswordStoreInner { file_path, hash }),
-        }
+        Self::with_state(file_path, hash)
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -233,10 +355,28 @@ impl PasswordStore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.hash.clone()
         };
-        match hash {
-            Some(ref encoded) => verify_password_hash(password, encoded),
-            None => false,
+        let Some(ref encoded) = hash else {
+            return false;
+        };
+
+        let key = verify_cache_key(encoded, password);
+        if self.verify_cache.get(&key, Instant::now()) {
+            return true;
         }
+
+        if verify_password_hash(password, encoded) {
+            // Only positive matches are cached; failures keep hitting the full
+            // stretched hash so rate limiting and lockout semantics are unchanged.
+            self.verify_cache.insert(key, Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drop every cached positive verification result.
+    pub fn clear_verify_cache(&self) {
+        self.verify_cache.clear();
     }
 
     pub fn set_password(&self, password: &str) -> Result<(), String> {
@@ -268,6 +408,8 @@ impl PasswordStore {
         }
 
         guard.hash = Some(encoded);
+        drop(guard);
+        self.verify_cache.clear();
         Ok(())
     }
 
@@ -288,7 +430,30 @@ impl PasswordStore {
         }
 
         guard.hash = None;
+        drop(guard);
+        self.verify_cache.clear();
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn in_memory_with_cache_limits(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(PasswordStoreInner {
+                file_path: None,
+                hash: None,
+            }),
+            verify_cache: VerifyCache::new(max_entries, ttl),
+        }
+    }
+
+    #[cfg(test)]
+    fn verify_cache_len(&self) -> usize {
+        self.verify_cache.len()
+    }
+
+    #[cfg(test)]
+    fn verify_cache_hits(&self) -> usize {
+        self.verify_cache.hits()
     }
 }
 
@@ -621,6 +786,110 @@ mod tests {
         assert!(!hash_file.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_valid_password_verification_hits_cache() {
+        let store = PasswordStore::in_memory();
+        store.set_password("cache-me").expect("set password");
+
+        assert!(store.verify("cache-me"));
+        assert_eq!(store.verify_cache_hits(), 0, "first check is a miss");
+        assert_eq!(store.verify_cache_len(), 1);
+
+        assert!(store.verify("cache-me"));
+        assert_eq!(store.verify_cache_hits(), 1, "second check must hit");
+        assert_eq!(store.verify_cache_len(), 1);
+
+        assert!(store.verify("cache-me"));
+        assert_eq!(store.verify_cache_hits(), 2);
+
+        // The explicit helper drops cached positives and forces re-verification.
+        store.clear_verify_cache();
+        assert_eq!(store.verify_cache_len(), 0);
+        assert!(store.verify("cache-me"));
+        assert_eq!(store.verify_cache_hits(), 2, "cleared entry was a miss");
+        assert_eq!(store.verify_cache_len(), 1);
+    }
+
+    #[test]
+    fn failed_password_verification_is_never_cached() {
+        let store = PasswordStore::in_memory();
+        store.set_password("right-password").expect("set password");
+
+        for _ in 0..3 {
+            assert!(!store.verify("wrong-password"));
+            assert_eq!(store.verify_cache_len(), 0, "failures must not be cached");
+            assert_eq!(store.verify_cache_hits(), 0);
+        }
+    }
+
+    #[test]
+    fn expired_verify_cache_entry_reverifies_cleanly() {
+        let store = PasswordStore::in_memory_with_cache_limits(
+            MAX_VERIFY_CACHE_ENTRIES,
+            Duration::from_millis(100),
+        );
+        store.set_password("ttl-password").expect("set password");
+
+        assert!(store.verify("ttl-password"));
+        assert!(store.verify("ttl-password"));
+        assert_eq!(store.verify_cache_hits(), 1);
+
+        std::thread::sleep(Duration::from_millis(200));
+
+        // The expired entry is dropped and the password is verified from scratch.
+        assert!(store.verify("ttl-password"));
+        assert_eq!(
+            store.verify_cache_hits(),
+            1,
+            "an expired entry must not count as a hit"
+        );
+        assert_eq!(store.verify_cache_len(), 1, "entry must be re-inserted");
+
+        assert!(store.verify("ttl-password"));
+        assert_eq!(store.verify_cache_hits(), 2);
+    }
+
+    #[test]
+    fn changing_or_clearing_password_invalidates_verify_cache() {
+        let store = PasswordStore::in_memory();
+        store.set_password("old-password").expect("set password");
+        assert!(store.verify("old-password"));
+        assert_eq!(store.verify_cache_len(), 1);
+
+        // Changing the password must invalidate cached positives immediately.
+        store.set_password("new-password").expect("change password");
+        assert_eq!(store.verify_cache_len(), 0);
+        assert!(!store.verify("old-password"));
+        assert_eq!(store.verify_cache_len(), 0, "failures must not be cached");
+
+        assert!(store.verify("new-password"));
+        assert_eq!(store.verify_cache_len(), 1);
+
+        // Clearing the password must invalidate cached positives immediately.
+        store.clear_password().expect("clear password");
+        assert_eq!(store.verify_cache_len(), 0);
+        assert!(!store.verify("new-password"));
+        assert_eq!(store.verify_cache_len(), 0);
+    }
+
+    #[test]
+    fn verify_cache_is_bounded_and_evicts_oldest_entries() {
+        let cache = VerifyCache::new(2, VERIFY_CACHE_TTL);
+        let now = Instant::now();
+        let key = |byte: u8| [byte; 32];
+
+        cache.insert(key(1), now);
+        cache.insert(key(2), now + Duration::from_millis(1));
+        assert_eq!(cache.len(), 2);
+
+        // A third live entry evicts the oldest insertion.
+        cache.insert(key(3), now + Duration::from_millis(2));
+        assert_eq!(cache.len(), 2);
+        assert!(!cache.contains(key(1)));
+        assert!(cache.contains(key(2)));
+        assert!(cache.contains(key(3)));
     }
 
     #[test]
