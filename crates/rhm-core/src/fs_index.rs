@@ -13,6 +13,7 @@
 //! * Query helpers never panic on malformed SQLite state; they return a
 //!   `Result` and callers fall back to a live scan.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
@@ -52,6 +53,11 @@ const SKIP_DIRS: &[&str] = &[
     ".svn",
     "node_modules",
     "target",
+    "dist",
+    "build",
+    ".next",
+    "out",
+    "coverage",
     "__pycache__",
     ".venv",
     "venv",
@@ -371,6 +377,18 @@ impl FsIndex {
         let partial = refreshed
             .iter()
             .any(|metadata| metadata["partial"].as_bool() == Some(true));
+        let updated_files: i64 = refreshed
+            .iter()
+            .map(|metadata| metadata["updated_files"].as_i64().unwrap_or(0))
+            .sum();
+        let unchanged_files: i64 = refreshed
+            .iter()
+            .map(|metadata| metadata["unchanged_files"].as_i64().unwrap_or(0))
+            .sum();
+        let removed_files: i64 = refreshed
+            .iter()
+            .map(|metadata| metadata["removed_files"].as_i64().unwrap_or(0))
+            .sum();
         let refreshed_count = refreshed.len();
         let pruned_count = pruned.len();
         let ok = errors.is_empty();
@@ -384,6 +402,10 @@ impl FsIndex {
             "refreshed": refreshed_count,
             "file_count": file_count,
             "total_files": file_count,
+            "updated_files": updated_files,
+            "unchanged_files": unchanged_files,
+            "removed_files": removed_files,
+            "pruned_files": removed_files,
             "partial": partial,
             "errors": errors,
             "pruned_roots": pruned_count,
@@ -436,6 +458,15 @@ impl FsIndex {
 
         let pruned_dirs = Arc::new(AtomicUsize::new(0));
         let pruned_counter = Arc::clone(&pruned_dirs);
+        // `absolute_path` only normalizes lexically (preserving the caller's
+        // prefix in query results), so resolve the walk root once here.  Entries
+        // below a symlinked/junctioned root can then be checked against their
+        // canonical mapping without a per-entry canonicalization syscall.
+        let canonical_root = crate::policy::canonicalize_lossy(&root);
+        let check_canonical_root = canonical_root != root;
+        let walk_root = root.clone();
+        let walk_canonical_root = canonical_root.clone();
+
         let mut builder = WalkBuilder::new(&root);
         builder.standard_filters(false);
         builder.follow_links(false);
@@ -447,8 +478,20 @@ impl FsIndex {
             let path = entry.path();
             // SEC-05: never descend into sensitive credential/config
             // directories and never index sensitive files, regardless of any
-            // skip-dir/inclusion rules.
-            if crate::policy::is_sensitive_read_path(path) {
+            // skip-dir/inclusion rules.  The fast, symlink-aware check keeps
+            // large roots fast; unknown-type entries fail closed and are
+            // canonicalized so an innocuously named link cannot point the walk
+            // at a protected location.
+            let is_symlink = entry
+                .file_type()
+                .is_none_or(|file_type| file_type.is_symlink());
+            if is_sensitive_walk_path(
+                path,
+                is_symlink,
+                &walk_root,
+                &walk_canonical_root,
+                check_canonical_root,
+            ) {
                 if entry
                     .file_type()
                     .is_some_and(|file_type| file_type.is_dir())
@@ -471,7 +514,9 @@ impl FsIndex {
             }
         });
 
-        let mut scanned_files: Vec<(String, String)> = Vec::new();
+        // Each entry carries its `mtime` (nanoseconds) and size so a refresh
+        // can leave unchanged SQLite rows and their FTS entries untouched.
+        let mut scanned_files: Vec<(String, String, i64, i64)> = Vec::new();
         let mut scanned_dirs = 0usize;
         let mut partial = false;
 
@@ -504,14 +549,27 @@ impl FsIndex {
             let path = entry.path();
             // Defense-in-depth for walker configurations that bypass
             // `filter_entry`: a sensitive path must never reach SQLite.
-            if crate::policy::is_sensitive_read_path(path) {
+            let is_symlink = entry
+                .file_type()
+                .is_none_or(|file_type| file_type.is_symlink());
+            if is_sensitive_walk_path(
+                path,
+                is_symlink,
+                &root,
+                &canonical_root,
+                check_canonical_root,
+            ) {
                 continue;
             }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let (mtime, size) = file_stamp(&metadata);
             let name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            scanned_files.push((path.to_string_lossy().into_owned(), name));
+            scanned_files.push((path.to_string_lossy().into_owned(), name, mtime, size));
         }
 
         let file_count = scanned_files.len();
@@ -520,23 +578,72 @@ impl FsIndex {
 
         let mut connection = self.connect()?;
         let stored_root = existing_root(&connection, &root_key)?.unwrap_or(root_text);
+        let existing = load_root_signatures(&connection, &stored_root)?;
         let transaction = connection.transaction().map_err(db_err)?;
-        transaction
-            .execute(
-                "DELETE FROM files WHERE root = ?1",
-                params![stored_root.as_str()],
-            )
-            .map_err(db_err)?;
+
+        let mut updated_files = 0usize;
+        let mut unchanged_files = 0usize;
         {
             let mut statement = transaction
-                .prepare("INSERT OR REPLACE INTO files(path, root, name) VALUES (?1, ?2, ?3)")
+                .prepare(
+                    r#"INSERT INTO files(path, root, name, mtime, size)
+                       VALUES (?1, ?2, ?3, ?4, ?5)
+                       ON CONFLICT(path) DO UPDATE SET
+                           root = excluded.root,
+                           name = excluded.name,
+                           mtime = excluded.mtime,
+                           size = excluded.size"#,
+                )
                 .map_err(db_err)?;
-            for (path, name) in &scanned_files {
+            for (path, name, mtime, size) in &scanned_files {
+                // Incremental refresh: an unchanged path with the same
+                // nanosecond mtime and byte size is already correct in SQLite
+                // (and therefore in the FTS index), so skip the write.
+                if existing
+                    .get(path.as_str())
+                    .is_some_and(|(old_mtime, old_size)| {
+                        *old_mtime == Some(*mtime) && *old_size == Some(*size)
+                    })
+                {
+                    unchanged_files += 1;
+                    continue;
+                }
                 statement
-                    .execute(params![path.as_str(), stored_root.as_str(), name.as_str()])
+                    .execute(params![
+                        path.as_str(),
+                        stored_root.as_str(),
+                        name.as_str(),
+                        mtime,
+                        size
+                    ])
                     .map_err(db_err)?;
+                updated_files += 1;
             }
         }
+
+        // Prune files deleted since the previous refresh.  Only a complete walk
+        // can distinguish "deleted" from "not reached because the budget was
+        // exhausted", so a partial refresh keeps the old rows instead of losing
+        // index coverage.
+        let mut removed_files = 0usize;
+        if !partial {
+            let scanned: HashSet<&str> = scanned_files
+                .iter()
+                .map(|(path, _, _, _)| path.as_str())
+                .collect();
+            let mut statement = transaction
+                .prepare("DELETE FROM files WHERE path = ?1 AND root = ?2")
+                .map_err(db_err)?;
+            for path in existing.keys() {
+                if !scanned.contains(path.as_str()) {
+                    statement
+                        .execute(params![path.as_str(), stored_root.as_str()])
+                        .map_err(db_err)?;
+                    removed_files += 1;
+                }
+            }
+        }
+
         transaction
             .execute(
                 r#"INSERT OR REPLACE INTO roots
@@ -559,6 +666,10 @@ impl FsIndex {
             "ok": true,
             "root": stored_root,
             "file_count": file_count,
+            "updated_files": updated_files,
+            "unchanged_files": unchanged_files,
+            "removed_files": removed_files,
+            "pruned_files": removed_files,
             "scanned_dirs": scanned_dirs,
             "pruned_dirs": pruned_dirs.load(AtomicOrdering::Relaxed),
             "partial": partial,
@@ -862,6 +973,78 @@ fn db_err(error: rusqlite::Error) -> String {
     format!("file index database error: {error}")
 }
 
+/// Sensitive-path check for one directory-walk entry.
+///
+/// Mirrors `fs_search`'s walker: the cheap lexical check is enough for ordinary
+/// entries because `filter_entry` is combined with `follow_links(false)` and a
+/// vetted root.  Symlinks and unknown-type entries are canonicalized, and a
+/// lexically-normalized root that resolves through a symlink/junction is also
+/// checked via its canonical mapping so an innocuous visible path cannot hide a
+/// protected credential directory.
+fn is_sensitive_walk_path(
+    path: &Path,
+    is_symlink: bool,
+    root: &Path,
+    canonical_root: &Path,
+    check_canonical_root: bool,
+) -> bool {
+    if crate::policy::is_sensitive_read_path_fast(path, is_symlink) {
+        return true;
+    }
+    if check_canonical_root {
+        if let Ok(relative) = path.strip_prefix(root) {
+            let canonical_path = canonical_root.join(relative);
+            if crate::policy::is_sensitive_read_path_fast(&canonical_path, is_symlink) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Nanosecond mtime plus byte size, stored in SQLite to detect changed files.
+///
+/// Nanosecond precision matters here: a same-size edit within the same second
+/// must still invalidate the cached row on filesystems that expose it.
+fn file_stamp(metadata: &fs::Metadata) -> (i64, i64) {
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    let size = i64::try_from(metadata.len()).unwrap_or(i64::MAX);
+    (mtime, size)
+}
+
+/// Stored `(mtime, size)` pair for a file row.  `None` marks rows written by an
+/// older schema revision before incremental refresh existed.
+type FileSignature = (Option<i64>, Option<i64>);
+
+fn load_root_signatures(
+    connection: &Connection,
+    root: &str,
+) -> Result<HashMap<String, FileSignature>, String> {
+    let mut statement = connection
+        .prepare("SELECT path, mtime, size FROM files WHERE root = ?1")
+        .map_err(db_err)?;
+    let rows = statement
+        .query_map(params![root], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })
+        .map_err(db_err)?;
+    let mut signatures = HashMap::new();
+    for row in rows {
+        let (path, mtime, size) = row.map_err(db_err)?;
+        signatures.insert(path, (mtime, size));
+    }
+    Ok(signatures)
+}
+
 fn ensure_schema(connection: &Connection) -> Result<(), String> {
     let had_fts: bool = connection
         .query_row(
@@ -883,7 +1066,9 @@ fn ensure_schema(connection: &Connection) -> Result<(), String> {
                CREATE TABLE IF NOT EXISTS files (
                    path TEXT PRIMARY KEY,
                    root TEXT NOT NULL,
-                   name TEXT NOT NULL
+                   name TEXT NOT NULL,
+                   mtime INTEGER,
+                   size INTEGER
                );
                CREATE INDEX IF NOT EXISTS idx_files_root ON files(root);
                CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
@@ -910,10 +1095,46 @@ fn ensure_schema(connection: &Connection) -> Result<(), String> {
         )
         .map_err(db_err)?;
 
+    // Older databases predate the incremental-refresh stamp columns.  Add them
+    // in place; existing rows have NULL stamps and are simply re-indexed once.
+    ensure_file_columns(connection)?;
+
     // If the virtual table did not exist yet but content rows did (for example
     // an old database from before FTS was enabled), populate it once.
     if !had_fts {
         rebuild_fts(connection)?;
+    }
+    Ok(())
+}
+
+fn ensure_file_columns(connection: &Connection) -> Result<(), String> {
+    let mut has_mtime = false;
+    let mut has_size = false;
+    {
+        let mut statement = connection
+            .prepare("PRAGMA table_info(files)")
+            .map_err(db_err)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(db_err)?;
+        for row in rows {
+            match row.map_err(db_err)?.as_str() {
+                "mtime" => has_mtime = true,
+                "size" => has_size = true,
+                _ => {}
+            }
+        }
+    }
+
+    if !has_mtime {
+        connection
+            .execute("ALTER TABLE files ADD COLUMN mtime INTEGER", [])
+            .map_err(db_err)?;
+    }
+    if !has_size {
+        connection
+            .execute("ALTER TABLE files ADD COLUMN size INTEGER", [])
+            .map_err(db_err)?;
     }
     Ok(())
 }
@@ -1229,6 +1450,13 @@ fn bool_arg(args: &Value, key: &str) -> bool {
 }
 
 fn should_skip_dir(name: &str) -> bool {
+    // Chromium/WebView2 user-data directories are named after the host
+    // executable (`<App>.exe.WebView2`) and contain hundreds of cache files.
+    // Match the suffix case-insensitively on every platform, matching
+    // `fs_search`.
+    if name.to_ascii_lowercase().ends_with(".webview2") {
+        return true;
+    }
     if cfg!(windows) {
         SKIP_DIRS.iter().any(|skip| name.eq_ignore_ascii_case(skip))
     } else {
@@ -1837,5 +2065,127 @@ mod tests {
         assert!(path_covers("/tmp/indexed", "/tmp/indexed"));
         assert!(path_covers("/tmp/indexed", "/tmp/indexed/nested/file.rs"));
         assert!(!path_covers("/tmp/indexed", "/tmp/indexed-other/file.rs"));
+    }
+
+    #[test]
+    fn refresh_skips_dist_build_and_webview2_noise_directories() {
+        let env = TestEnv::new("noise");
+        env.write("root_hit.rs");
+        for skipped in ["dist", "build", ".next", "out", "coverage"] {
+            env.write(&format!("{skipped}/noise_hit.rs"));
+        }
+        env.write("rhm-desktop.exe.WebView2/cache_hit.rs");
+        env.write("nested/App.EXE.WebView2/cache_hit.rs");
+
+        // Direct helper assertions cover the case-insensitive WebView2 rule
+        // without depending on filesystem case sensitivity.
+        for name in [
+            "dist",
+            "build",
+            ".next",
+            "out",
+            "coverage",
+            "rhm-desktop.exe.WebView2",
+            "app.EXE.webview2",
+        ] {
+            assert!(should_skip_dir(name), "expected {name} to be skipped");
+        }
+        for name in [
+            "src",
+            "builds",
+            "outbox",
+            "coverage-report",
+            "webview2-tools",
+        ] {
+            assert!(!should_skip_dir(name), "expected {name} to stay indexed");
+        }
+
+        let index = env.index();
+        let refreshed = index
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("refresh root");
+        assert_eq!(refreshed["ok"], true);
+        assert_eq!(refreshed["file_count"], 1);
+
+        let result = index
+            .query(&env.root, "**/*", None, 100, false)
+            .expect("query")
+            .expect("covered root");
+        assert_eq!(result_names(&result), vec!["root_hit.rs"]);
+    }
+
+    #[test]
+    fn incremental_refresh_skips_unchanged_and_detects_modified_and_deleted_files() {
+        let env = TestEnv::new("incremental");
+        let alpha = write_file(&env.root, "alpha.rs");
+        let beta = write_file(&env.root, "beta.rs");
+        env.write("nested/gamma.rs");
+
+        let index = env.index();
+        let first = index
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("initial refresh");
+        assert_eq!(first["file_count"], 3);
+        assert_eq!(first["updated_files"], 3);
+        assert_eq!(first["unchanged_files"], 0);
+        assert_eq!(first["removed_files"], 0);
+
+        // A second refresh with identical mtime/size must not rewrite rows.
+        let second = index
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("unchanged refresh");
+        assert_eq!(second["file_count"], 3);
+        assert_eq!(second["updated_files"], 0);
+        assert_eq!(second["unchanged_files"], 3);
+        assert_eq!(second["removed_files"], 0);
+
+        // Same byte size, newer mtime: still a modification.
+        assert_eq!(fs::metadata(&alpha).expect("alpha metadata").len(), 17);
+        fs::write(&alpha, b"modified content!").expect("rewrite alpha");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&alpha)
+            .expect("open modified alpha");
+        file.set_modified(SystemTime::now() + Duration::from_secs(10))
+            .expect("advance alpha mtime");
+        drop(file);
+
+        let modified = index
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("modified refresh");
+        assert_eq!(modified["file_count"], 3);
+        assert_eq!(modified["updated_files"], 1);
+        assert_eq!(modified["unchanged_files"], 2);
+        assert_eq!(modified["removed_files"], 0);
+
+        // Deleting a file prunes its content row (and therefore its FTS row).
+        fs::remove_file(&beta).expect("delete beta");
+        let pruned = index
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("pruned refresh");
+        assert_eq!(pruned["file_count"], 2);
+        assert_eq!(pruned["updated_files"], 0);
+        assert_eq!(pruned["unchanged_files"], 2);
+        assert_eq!(pruned["removed_files"], 1);
+        assert_eq!(pruned["pruned_files"], 1);
+
+        let result = index
+            .query(&env.root, "*.rs", None, 100, false)
+            .expect("query after incremental refresh")
+            .expect("covered root");
+        let mut names = result_names(&result);
+        names.sort();
+        assert_eq!(names, vec!["alpha.rs", "gamma.rs"]);
+
+        let connection = Connection::open(env.index().db_path()).expect("open db");
+        let (mtime, size): (Option<i64>, Option<i64>) = connection
+            .query_row(
+                "SELECT mtime, size FROM files WHERE path = ?1",
+                rusqlite::params![alpha.to_string_lossy().into_owned()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("indexed signature row");
+        assert!(mtime.is_some(), "mtime must be stored");
+        assert_eq!(size, Some(17));
     }
 }
