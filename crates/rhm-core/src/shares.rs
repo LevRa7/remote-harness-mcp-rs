@@ -3228,7 +3228,7 @@ mod tests {
             total_entries += archive.len();
             for index in 0..archive.len() {
                 let mut entry = archive.by_index(index).expect("zip entry");
-                let name = entry.name().to_string();
+                let name = entry.name().expect("zip entry name").to_string();
                 assert!(!name.contains(".."));
                 let mut content = String::new();
                 entry.read_to_string(&mut content).expect("read zip entry");
@@ -3254,7 +3254,14 @@ mod tests {
         let mut archive = zip::ZipArchive::new(File::open(&zips[0]).expect("open")).expect("read");
         let mut names = Vec::new();
         for index in 0..archive.len() {
-            names.push(archive.by_index(index).expect("entry").name().to_string());
+            names.push(
+                archive
+                    .by_index(index)
+                    .expect("entry")
+                    .name()
+                    .expect("zip entry name")
+                    .to_string(),
+            );
         }
         names.sort();
         assert_eq!(
@@ -3396,6 +3403,7 @@ mod tests {
                     .by_index(index)
                     .expect("zip entry")
                     .name()
+                    .expect("zip entry name")
                     .to_string(),
             );
         }

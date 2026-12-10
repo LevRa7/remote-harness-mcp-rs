@@ -592,7 +592,8 @@ fn extract_payload_zip(bytes: &[u8], install_dir: &Path) -> Result<Vec<String>> 
     let mut installed = Vec::new();
     for i in 0..archive.len() {
         let mut file = archive.by_index(i)?;
-        let Some(file_name) = Path::new(file.name())
+        let file_name = file.name()?;
+        let Some(file_name) = Path::new(file_name.as_ref())
             .file_name()
             .and_then(|s| s.to_str())
             .map(ToString::to_string)
@@ -885,7 +886,8 @@ fn download_latest_release_binaries(install_dir: &Path) -> Result<Vec<String>> {
 
         for i in 0..archive.len() {
             let mut file = archive.by_index(i)?;
-            let Some(file_name) = Path::new(file.name())
+            let file_name = file.name()?;
+            let Some(file_name) = Path::new(file_name.as_ref())
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map(ToString::to_string)
