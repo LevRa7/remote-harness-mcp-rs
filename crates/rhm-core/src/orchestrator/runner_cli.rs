@@ -100,13 +100,21 @@ pub fn detect_blocked_reason(
     error: Option<&str>,
     extra_patterns: &[String],
 ) -> Option<String> {
-    let mut haystacks = Vec::with_capacity(2);
+    let mut haystacks: Vec<(String, String)> = Vec::with_capacity(2);
     if let Some(err) = error.map(str::trim).filter(|s| !s.is_empty()) {
-        haystacks.push((err, err.to_ascii_lowercase()));
+        haystacks.push((err.to_string(), err.to_ascii_lowercase()));
     }
     let out = raw_output.trim();
     if !out.is_empty() {
-        haystacks.push((out, out.to_ascii_lowercase()));
+        // Tool payloads can echo arbitrary file contents (including source code
+        // that mentions approval/permission phrases). Only failed tool error
+        // fields are safe to scan; successful tool output is not evidence that
+        // the run itself was blocked.
+        let filtered = blocked_scan_text(out);
+        let filtered = filtered.trim();
+        if !filtered.is_empty() {
+            haystacks.push((filtered.to_string(), filtered.to_ascii_lowercase()));
+        }
     }
     if haystacks.is_empty() {
         return None;
@@ -134,6 +142,51 @@ pub fn detect_blocked_reason(
     }
 
     None
+}
+
+/// Build the text scanned for soft-deny patterns. Successful `tool_call` /
+/// `tool_result` events are dropped entirely; failed tool events contribute
+/// only their `error` field (never their result/output payload).
+fn blocked_scan_text(raw_output: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for line in raw_output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') {
+            kept.push(line.to_string());
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            kept.push(line.to_string());
+            continue;
+        };
+        let is_tool_event = val.get("type").and_then(Value::as_str).is_some_and(|ty| {
+            ty.eq_ignore_ascii_case("tool_result") || ty.eq_ignore_ascii_case("tool_call")
+        });
+        if !is_tool_event {
+            kept.push(line.to_string());
+            continue;
+        }
+        let status = val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let err_val = val.get("error").filter(|v| is_non_empty_error_val(v));
+        let is_error_flag = val.get("is_error").and_then(Value::as_bool) == Some(true);
+        let is_failed = matches!(status.as_str(), "error" | "failed" | "denied")
+            || err_val.is_some()
+            || is_error_flag;
+        if !is_failed {
+            continue;
+        }
+        let payload = err_val.or_else(|| val.get("content").filter(|v| is_non_empty_error_val(v)));
+        match payload {
+            Some(Value::String(s)) => kept.push(s.clone()),
+            Some(other) => kept.push(other.to_string()),
+            None => kept.push(format!("tool status {status}")),
+        }
+    }
+    kept.join("\n")
 }
 
 fn extract_matching_line(text: &str, pattern_lower: &str) -> String {
@@ -976,7 +1029,8 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
         }
     }
     // `agy` can soft-deny every tool call yet still exit 0; surface that as a
-    // failure instead of a clean empty run.
+    // failure instead of a clean empty run. A recovered denial (at least one
+    // completed mutation) is intentionally left alone.
     if status == RunStatus::Succeeded {
         if let Some(denial) =
             detect_agy_permission_denial(req.harness.kind, &raw_stdout, &raw_stderr)
@@ -1927,12 +1981,7 @@ fn parse_stream_json_events(
                     .or_else(|| val.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
-                let key = val
-                    .get("call_id")
-                    .or_else(|| val.get("id"))
-                    .and_then(Value::as_str)
-                    .map(|id| format!("call:{id}"))
-                    .unwrap_or_default();
+                let key = extract_call_key(&val);
                 let (line_text, action) = build_run_action(
                     key,
                     ts,
@@ -1964,12 +2013,7 @@ fn parse_stream_json_events(
                     .or_else(|| val.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or("tool");
-                let key = val
-                    .get("call_id")
-                    .or_else(|| val.get("id"))
-                    .and_then(Value::as_str)
-                    .map(|id| format!("call:{id}"))
-                    .unwrap_or_default();
+                let key = extract_call_key(&val);
                 let duration_ms = val.get("duration_ms").and_then(Value::as_u64).or_else(|| {
                     val.get("duration_seconds")
                         .and_then(Value::as_f64)
@@ -2017,6 +2061,194 @@ fn format_stream_json_line_with_ts(kind: CliHarnessKind, line: &str, ts: &str) -
     parse_stream_json_events(kind, line, ts).0
 }
 
+/// Common field names carrying a tool-call correlation ID across harnesses
+/// (notably dsh's camelCase `callId`). Both string and integer IDs are accepted.
+const CALL_KEY_FIELDS: &[&str] = &[
+    "call_id",
+    "callId",
+    "tool_call_id",
+    "toolCallId",
+    "tool_use_id",
+    "id",
+];
+
+fn call_key_id_value(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_call_key(val: &Value) -> String {
+    CALL_KEY_FIELDS
+        .iter()
+        .find_map(|field| val.get(*field).and_then(call_key_id_value))
+        .map(|id| format!("call:{id}"))
+        .unwrap_or_default()
+}
+
+/// True when the event is a successful terminal event for a streaming CLI run.
+fn is_terminal_success_event(val: &Value) -> bool {
+    let ty = val.get("type").and_then(Value::as_str).unwrap_or("");
+    if ty.eq_ignore_ascii_case("final")
+        && val
+            .pointer("/reason/kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("completed"))
+    {
+        return true;
+    }
+    if val
+        .get("event")
+        .and_then(Value::as_str)
+        .is_some_and(|event| event.eq_ignore_ascii_case("result"))
+        && val
+            .pointer("/result/status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status.eq_ignore_ascii_case("SUCCESS"))
+    {
+        return true;
+    }
+    ty.eq_ignore_ascii_case("result")
+        && val.get("is_error").and_then(Value::as_bool) == Some(false)
+        && json_value_error(val).is_none()
+}
+
+fn is_intermediate_tool_event(val: &Value) -> bool {
+    val.get("type").and_then(Value::as_str).is_some_and(|ty| {
+        ty.eq_ignore_ascii_case("tool_result") || ty.eq_ignore_ascii_case("tool_call")
+    })
+}
+
+/// `agy` stream-json reports denied tool calls as per-step errors (usually in
+/// `step_update.tool_info.error`, e.g. `permission check failed ... user denied
+/// permission`) while still exiting with code 0. Detect the case where every
+/// attempted tool mutation was denied so callers never mistake it for a clean
+/// empty run. A run where at least one mutating tool completed is left alone.
+fn detect_agy_permission_denial(
+    kind: CliHarnessKind,
+    raw_stdout: &str,
+    raw_stderr: &str,
+) -> Option<String> {
+    if kind != CliHarnessKind::Agy {
+        return None;
+    }
+
+    let mut denials: Vec<String> = Vec::new();
+    let mut completed_mutations = 0usize;
+
+    for line in raw_stdout.lines().chain(raw_stderr.lines()) {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(su) = val.get("step_update") else {
+            continue;
+        };
+        let state = su
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let tool_name = su
+            .get("tool_name")
+            .or_else(|| su.pointer("/tool_info/name"))
+            .or_else(|| su.get("tool"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let error_text = agy_step_error_text(su);
+        let denied = state == "DENIED" || is_permission_denial_text(&error_text);
+        if denied {
+            let detail = if error_text.is_empty() {
+                "tool call denied by permission layer".to_string()
+            } else {
+                error_text
+            };
+            denials.push(format!(
+                "{}: {detail}",
+                if tool_name.is_empty() {
+                    "tool"
+                } else {
+                    tool_name
+                }
+            ));
+        } else if matches!(state.as_str(), "DONE" | "COMPLETED" | "SUCCESS")
+            && is_mutating_cli_tool(tool_name)
+        {
+            completed_mutations += 1;
+        }
+    }
+
+    // Fallback for stderr-only denials (no parsable tool step events).
+    if denials.is_empty() {
+        if let Some(line) = raw_stderr
+            .lines()
+            .find(|line| is_permission_denial_text(line))
+            .filter(|_| completed_mutations == 0)
+        {
+            denials.push(line.trim().to_string());
+        }
+    }
+
+    if denials.is_empty() || completed_mutations > 0 {
+        return None;
+    }
+    Some(format!(
+        "agy denied all tool mutations (headless run exited 0): {}",
+        denials[0]
+    ))
+}
+
+fn agy_step_error_text(su: &Value) -> String {
+    for pointer in [
+        "/tool_info/error",
+        "/tool_info/output",
+        "/tool_info/result",
+        "/error",
+        "/output",
+        "/result",
+    ] {
+        let Some(val) = su.pointer(pointer) else {
+            continue;
+        };
+        let text = match val {
+            Value::String(s) => s.trim().to_string(),
+            Value::Object(_) => val
+                .get("message")
+                .or_else(|| val.get("error"))
+                .or_else(|| val.get("detail"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
+            _ => String::new(),
+        };
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn is_permission_denial_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("permission check failed") || lower.contains("user denied permission")
+}
+
+fn is_mutating_cli_tool(tool: &str) -> bool {
+    matches!(
+        human_subagent_tool_label(tool),
+        "Run shell" | "Write file" | "Edit file" | "Batch edit" | "Command input"
+    )
+}
+
 /// Inspect JSON (or NDJSON) stdout from JSON-formatted CLI harnesses for
 /// structured error payloads (`is_error: true`, `status` in ERROR/FAILED/DENIED,
 /// or a non-empty `error` field), returning the extracted error message if found.
@@ -2029,16 +2261,26 @@ fn detect_json_cli_error(kind: CliHarnessKind, raw: &str) -> Option<String> {
         return None;
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if is_terminal_success_event(&val) {
+            return None;
+        }
         return json_value_error(&val);
     }
-    // Fallback for newline-delimited JSON streams (e.g., OpenCode / Omp):
-    // scan from the last line backwards so the terminal error event wins.
+    // Fallback for newline-delimited JSON streams (e.g. dsh / OpenCode / Omp):
+    // scan from the last line backwards, but a successful terminal event wins
+    // over intermediate tool errors the agent recovered from.
     for line in trimmed.lines().rev() {
         let line = line.trim();
         if !line.starts_with('{') {
             continue;
         }
         if let Ok(val) = serde_json::from_str::<Value>(line) {
+            if is_terminal_success_event(&val) {
+                return None;
+            }
+            if is_intermediate_tool_event(&val) {
+                continue;
+            }
             if let Some(err) = json_value_error(&val) {
                 return Some(err);
             }
@@ -2596,6 +2838,129 @@ mod tests {
             None,
             "only agy uses this soft-denial format"
         );
+    }
+
+    #[test]
+    fn dsh_call_id_events_share_key_and_collapse_run_row() {
+        use crate::orchestrator::config::AgentRole;
+        use crate::orchestrator::runs::RunManager;
+
+        assert_eq!(
+            extract_call_key(&serde_json::json!({"callId": 42})),
+            "call:42"
+        );
+        assert_eq!(
+            extract_call_key(&serde_json::json!({"tool_call_id": "tc-1"})),
+            "call:tc-1"
+        );
+
+        let call = r#"{"type":"tool_call","callId":"call_e8467391dafa49508ef5140e","tool":"read_file","input":{"path":"src/lib.rs"}}"#;
+        let result = r#"{"type":"tool_result","callId":"call_e8467391dafa49508ef5140e","status":"completed","result":"fn main() {}"}"#;
+        let (_, call_actions) = parse_stream_json_events(CliHarnessKind::Dsh, call, "01:02:08");
+        let (_, result_actions) = parse_stream_json_events(CliHarnessKind::Dsh, result, "01:02:09");
+        assert_eq!(call_actions.len(), 1);
+        assert_eq!(result_actions.len(), 1);
+        assert_eq!(call_actions[0].key, result_actions[0].key);
+        assert_eq!(call_actions[0].key, "call:call_e8467391dafa49508ef5140e");
+        assert_eq!(call_actions[0].tool_label, "Read file");
+        // dsh omits the tool name on tool_result, so the completion row is generic.
+        assert_eq!(result_actions[0].tool_name, "tool");
+
+        let mgr = RunManager::new(1);
+        let entry = mgr
+            .register_run(
+                None,
+                "dsh".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "read a file",
+            )
+            .expect("register dsh run");
+        mgr.record_action(&entry, call_actions.into_iter().next().unwrap());
+        mgr.record_action(&entry, result_actions.into_iter().next().unwrap());
+
+        let actions = entry.read_actions();
+        assert_eq!(actions.len(), 1, "RUN and TOOL rows must collapse in place");
+        assert!(!actions[0].running);
+        assert_eq!(actions[0].level, "TOOL");
+        assert_eq!(actions[0].tool_name, "read_file");
+        assert_eq!(actions[0].tool_label, "Read file");
+        assert_eq!(actions[0].result_summary, "fn main() {}");
+    }
+
+    #[test]
+    fn dsh_intermediate_tool_error_does_not_fail_completed_stream() {
+        let ndjson = concat!(
+            "{\"type\":\"tool_result\",\"callId\":\"call_1\",\"status\":\"completed\",\"error\":{\"code\":\"SEARCH_FAILED\",\"name\":\"SearchError\"}}\n",
+            "{\"type\":\"final\",\"reason\":{\"kind\":\"completed\"},\"text\":\"done\"}\n",
+        );
+        assert_eq!(detect_json_cli_error(CliHarnessKind::Dsh, ndjson), None);
+    }
+
+    #[test]
+    fn dsh_file_read_permission_text_does_not_fail_or_block() {
+        let raw = r#"{"type":"tool_result","callId":"call_1","status":"completed","result":"fn check() { panic!(\"permission check failed\"); }"}
+{"type":"final","reason":{"kind":"completed"},"text":"done"}"#;
+        assert_eq!(detect_json_cli_error(CliHarnessKind::Dsh, raw), None);
+        assert_eq!(detect_blocked_reason(raw, None, &[]), None);
+        assert_eq!(
+            detect_blocked_reason(raw, None, &["permission check failed".to_string()]),
+            None,
+            "tool result payload text must not be scanned for blocked patterns"
+        );
+        // A genuine failed tool error field is still inspected.
+        let failed_tool = r#"{"type":"tool_result","callId":"call_1","status":"error","error":"permission check failed"}
+{"type":"final","reason":{"kind":"completed"},"text":"done"}"#;
+        assert_eq!(
+            detect_blocked_reason(failed_tool, None, &["permission check failed".to_string()]),
+            Some("permission check failed".to_string())
+        );
+        // `is_error: true` marks a failed tool event even without an error
+        // status; fall back to `content` when no `error` field is present.
+        let is_error_tool = r#"{"type":"tool_result","callId":"call_1","is_error":true,"content":"permission check failed"}
+{"type":"final","reason":{"kind":"completed"},"text":"done"}"#;
+        assert_eq!(
+            detect_blocked_reason(
+                is_error_tool,
+                None,
+                &["permission check failed".to_string()]
+            ),
+            Some("permission check failed".to_string())
+        );
+    }
+
+    #[test]
+    fn agy_recovered_permission_denial_does_not_fail_successful_run() {
+        let recovered = concat!(
+            "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"state\":\"ERROR\",\"tool_info\":{\"error\":\"permission check failed\"}}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"tool_name\":\"write_file\",\"state\":\"DONE\",\"tool_info\":{\"output\":\"wrote 3 lines\"}}}\n",
+            "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"done\"}}\n",
+        );
+        assert_eq!(
+            detect_json_cli_error(CliHarnessKind::Agy, recovered),
+            None,
+            "terminal success must win in the JSON error detector"
+        );
+        assert_eq!(
+            detect_agy_permission_denial(CliHarnessKind::Agy, recovered, ""),
+            None,
+            "a completed mutation means the denial was recovered from"
+        );
+
+        let all_denied = concat!(
+            "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"state\":\"ERROR\",\"tool_info\":{\"error\":\"permission check failed: user denied permission\"}}}\n",
+            "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"done\"}}\n",
+        );
+        assert_eq!(
+            detect_json_cli_error(CliHarnessKind::Agy, all_denied),
+            None,
+            "agy soft denials are only surfaced by detect_agy_permission_denial"
+        );
+        let denial = detect_agy_permission_denial(CliHarnessKind::Agy, all_denied, "")
+            .expect("all-denied agy run must still be surfaced");
+        assert!(denial.contains("permission check failed"));
+        assert!(denial.contains("run_command"));
     }
 
     #[test]
