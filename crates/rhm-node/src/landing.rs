@@ -1453,7 +1453,7 @@ __CUSTOM_CLI_MODAL_HTML__
   let sigHarnesses = "";
   let sigEndpoints = "";
   let activeWorktreeDiff = null;
-  let sigLogs = "";
+  let lastLogsSig = "";
   const openHarnesses = new Set();
   const openEndpoints = new Set();
   const harnessFilters = {};
@@ -1473,6 +1473,10 @@ __CUSTOM_CLI_MODAL_HTML__
   const expandedLogs = new Set();
   const copiedLogTimers = new Map();
   let renderedLogEntries = [];
+  // Rich tool details re-run JSON parsing plus regex highlighting. Cache the
+  // rendered result so the 2s poll never repeats that work for unchanged rows.
+  const TOOL_DETAIL_CACHE_LIMIT = 200;
+  const toolDetailCache = new Map();
 
   const RUN_FILTERS_STORAGE_KEY = "rhm_run_filters_v1";
   let runFilters = (function () {
@@ -1648,7 +1652,7 @@ __CUSTOM_CLI_MODAL_HTML__
     sigNode = "";
     sigHarnesses = "";
     sigEndpoints = "";
-    sigLogs = "";
+    lastLogsSig = "";
     if (appState.authenticated) {
       renderAllDashboard();
     }
@@ -2692,7 +2696,7 @@ __CUSTOM_CLI_MODAL_HTML__
   function toggleLogExpand(key) {
     if (expandedLogs.has(key)) expandedLogs.delete(key);
     else { expandedLogs.clear(); expandedLogs.add(key); }
-    sigLogs = "";
+    lastLogsSig = "";
     renderLogs();
   }
   window.toggleLogExpand = toggleLogExpand;
@@ -3310,6 +3314,9 @@ __CUSTOM_CLI_MODAL_HTML__
 
   function highlightCode(code, lang) {
     const src = String(code == null ? "" : code);
+    // Massive minified bundles make the tokenizer regex crawl; show them as
+    // escaped plain text instead of freezing the tab during polling.
+    if (src.length > 32000) return escHtml(src);
     const spec = HL_SPECS[lang] || HL_SPECS.plain;
     const re = new RegExp(spec.source, "g");
     let out = "";
@@ -3333,7 +3340,12 @@ __CUSTOM_CLI_MODAL_HTML__
   }
 
   function unescapeLiteralNewlines(value) {
-    return String(value == null ? "" : value)
+    const s = String(value == null ? "" : value);
+    // A string that already contains real newlines came from JSON.parse (or a
+    // real multiline payload). Literal "\n" sequences in it are source code,
+    // e.g. println!("a\nb"), so unescaping would corrupt it.
+    if (s.indexOf("\n") !== -1) return s;
+    return s
       .replace(/\\r\\n/g, "\n")
       .replace(/\\n/g, "\n")
       .replace(/\\r/g, "\n")
@@ -3859,7 +3871,51 @@ __CUSTOM_CLI_MODAL_HTML__
     return { text: textParts.join("\n\n"), html: parts.join("") };
   }
 
+  function toolDetailCachePart(value) {
+    if (typeof value === "string") return "s" + value.length + ":" + value;
+    if (value === undefined) return "u";
+    try { return "j" + JSON.stringify(value); } catch (_) { return "r" + String(value); }
+  }
+
+  function buildToolDetailCacheKey(toolName, argsRaw, resultRaw, options) {
+    return [
+      String(toolName || ""),
+      String(options.status || ""),
+      String(options.error || ""),
+      currentLang,
+      toolDetailCachePart(argsRaw),
+      toolDetailCachePart(resultRaw)
+    ].join("\u0001");
+  }
+
+  function getCachedToolDetails(key) {
+    if (!toolDetailCache.has(key)) return null;
+    const cached = toolDetailCache.get(key);
+    // Refresh recency so the bounded eviction below keeps hot entries.
+    toolDetailCache.delete(key);
+    toolDetailCache.set(key, cached);
+    return cached;
+  }
+
+  function cacheToolDetails(key, detail) {
+    toolDetailCache.set(key, detail);
+    while (toolDetailCache.size > TOOL_DETAIL_CACHE_LIMIT) {
+      const oldest = toolDetailCache.keys().next().value;
+      if (oldest === undefined) break;
+      toolDetailCache.delete(oldest);
+    }
+    return detail;
+  }
+
   function buildToolDetails(toolName, argsRaw, resultRaw, opts) {
+    const options = opts || {};
+    const cacheKey = buildToolDetailCacheKey(toolName, argsRaw, resultRaw, options);
+    const cached = getCachedToolDetails(cacheKey);
+    if (cached) return cached;
+    return cacheToolDetails(cacheKey, buildToolDetailsUncached(toolName, argsRaw, resultRaw, options));
+  }
+
+  function buildToolDetailsUncached(toolName, argsRaw, resultRaw, opts) {
     const options = opts || {};
     const argsInfo = parseStructuredValue(argsRaw);
     const resultInfo = parseStructuredValue(resultRaw);
@@ -4786,13 +4842,13 @@ __SHARED_UI_JS__
     try {
       await sendControl({ action: "clear_logs" });
       expandedLogs.clear();
-      sigLogs = "";
+      lastLogsSig = "";
       await fetchState(true);
     } catch (e) { showToast(e.message); }
   }
   window.onClearLogs = onClearLogs;
 
-  function renderLogs() {
+  function renderLogs(force) {
     const logs = Array.isArray(appState.recentLogs) ? appState.recentLogs : [];
     const countBadge = document.getElementById("logCountBadge");
     if (countBadge) countBadge.textContent = String(logs.length);
@@ -4808,7 +4864,10 @@ __SHARED_UI_JS__
       }
     }
 
-    const nextEntries = logs.map(function (entry, idx) {
+    // Build only the lightweight raw rows first: the 2s poll must be able to
+    // detect "nothing changed" without parsing JSON or running the regex
+    // highlighter for every visible log entry.
+    const rawEntries = logs.map(function (entry, idx) {
       const key = String(entry.id || entry.call_id || entry.seq || ((entry.timestamp || entry.ts_ms || "") + "-" + idx));
       const ts = formatLogTimestamp(entry);
       const ok = entry.ok !== false && !entry.error;
@@ -4833,29 +4892,44 @@ __SHARED_UI_JS__
         : (entry.result !== undefined
           ? (typeof entry.result === "string" ? entry.result : JSON.stringify(entry.result, null, 2))
           : (entry.result_preview || entry.error || ""));
-      const detailInfo = buildLogDetailsForEntry(entry, toolName, argsFull, resFull);
-      const details = detailInfo.text;
-      const detailsHtml = detailInfo.html;
-      const head = (ts ? ("[" + ts + "] ") : "") + "[" + lvl + "] " + msg;
-      const fullText = details ? (head + "\n" + details) : head;
       return {
+        entry: entry,
         key: key,
         ts: ts,
         lvl: lvl,
         msg: msg,
+        toolName: toolName,
+        argsFull: argsFull,
+        resFull: resFull,
+        running: Boolean(entry.running)
+      };
+    });
+
+    const nextSig = rawEntries.map(function (e) {
+      return [e.key, e.ts, e.lvl, (e.running ? 1 : 0), e.toolName, e.msg, e.argsFull, e.resFull].join("\u0001");
+    }).join("\n") + "|" + currentLang;
+    if (nextSig === lastLogsSig && !force) return;
+    lastLogsSig = nextSig;
+
+    const nextEntries = rawEntries.map(function (raw) {
+      const detailInfo = buildLogDetailsForEntry(raw.entry, raw.toolName, raw.argsFull, raw.resFull);
+      const details = detailInfo.text;
+      const detailsHtml = detailInfo.html;
+      const head = (raw.ts ? ("[" + raw.ts + "] ") : "") + "[" + raw.lvl + "] " + raw.msg;
+      const fullText = details ? (head + "\n" + details) : head;
+      return {
+        key: raw.key,
+        ts: raw.ts,
+        lvl: raw.lvl,
+        msg: raw.msg,
         details: details,
         detailsHtml: detailsHtml,
-        running: Boolean(entry.running),
+        running: raw.running,
         fullText: fullText
       };
     });
 
-    const nextSig = nextEntries.map(function (e) {
-      return e.key + "|" + e.lvl + "|" + (e.running ? 1 : 0) + "|" + e.msg + "|" + e.details;
-    }).join("\n") + "|" + currentLang;
     renderedLogEntries = nextEntries;
-    if (nextSig === sigLogs) return;
-    sigLogs = nextSig;
 
     const listEl = document.getElementById("logsList");
     if (!listEl) return;
@@ -4897,11 +4971,11 @@ __SHARED_UI_JS__
     else listEl.scrollTop = prevScrollTop;
   }
 
-  function renderAllDashboard() {
+  function renderAllDashboard(force) {
     renderNode();
     renderOrchestrator();
     renderRuns();
-    renderLogs();
+    renderLogs(force);
   }
 
   async function fetchState(force) {
@@ -4941,7 +5015,7 @@ __SHARED_UI_JS__
       else if (Array.isArray(data.orchestrator_runs)) appState.recentRuns = data.orchestrator_runs;
       if (Array.isArray(data.recent_logs)) appState.recentLogs = data.recent_logs;
       else if (Array.isArray(data.logs)) appState.recentLogs = data.logs;
-      renderAllDashboard();
+      renderAllDashboard(force);
       if (typeof window.renderUpdateBar === "function") window.renderUpdateBar(data);
       if (updateFastPollTimer) {
         clearTimeout(updateFastPollTimer);
@@ -5368,6 +5442,78 @@ mod tests {
         // Rich details are used by both run action rows and MCP log rows.
         assert!(html.contains("buildLogDetailsForEntry"));
         assert!(html.contains("detailsHtml"));
+    }
+
+    #[test]
+    fn landing_guards_literal_newlines_caps_highlight_input_and_memoizes_details() {
+        let html = render_web_app(&WebAppPageContext {
+            server_name: "Workstation",
+            version: "0.9.0",
+            base_url: "https://work.ts.net/",
+            lang: "en",
+            authenticated: true,
+            token_verified: true,
+            two_factor_enabled: false,
+            no_auth: false,
+            auto_open_connect: false,
+        });
+
+        // Already-multiline payloads (JSON.parse output) must be returned
+        // untouched so literal "\n" inside source strings survives. The guard
+        // must run before any replacement.
+        let unescape_start = html
+            .find("function unescapeLiteralNewlines(value) {")
+            .expect("unescapeLiteralNewlines must be embedded");
+        let unescape_tail = &html[unescape_start..];
+        let guard_at = unescape_tail
+            .find("if (s.indexOf(\"\\n\") !== -1) return s;")
+            .expect("unescapeLiteralNewlines must bail out on real newlines");
+        let replace_at = unescape_tail
+            .find(".replace(")
+            .expect("unescapeLiteralNewlines must keep the fallback replacements");
+        assert!(
+            guard_at < replace_at,
+            "real-newline guard must precede literal \\n replacement"
+        );
+
+        // Oversized inputs are escaped verbatim instead of entering the regex
+        // tokenizer, keeping 2s polling responsive on minified bundles.
+        let highlight_start = html
+            .find("function highlightCode(code, lang) {")
+            .expect("highlightCode must be embedded");
+        let highlight_tail = &html[highlight_start..];
+        let cap_at = highlight_tail
+            .find("if (src.length > 32000) return escHtml(src);")
+            .expect("highlightCode must cap oversized input");
+        let tokenizer_at = highlight_tail
+            .find("const spec = HL_SPECS")
+            .expect("highlightCode must keep the tokenizer");
+        assert!(
+            cap_at < tokenizer_at,
+            "size cap must run before regex tokenization"
+        );
+
+        // Unchanged log rows are detected from raw fields before any detail
+        // rendering, and rendered details are memoized in a bounded Map.
+        let logs_start = html
+            .find("function renderLogs(force) {")
+            .expect("renderLogs must accept a force flag");
+        let logs_tail = &html[logs_start..];
+        let sig_at = logs_tail
+            .find("if (nextSig === lastLogsSig && !force) return;")
+            .expect("renderLogs must early-return on an unchanged signature");
+        let build_at = logs_tail
+            .find("buildLogDetailsForEntry(")
+            .expect("renderLogs must render rich details");
+        assert!(
+            sig_at < build_at,
+            "signature check must happen before buildLogDetailsForEntry"
+        );
+        assert!(logs_tail.contains("e.argsFull, e.resFull"));
+        assert!(html.contains("const TOOL_DETAIL_CACHE_LIMIT = 200;"));
+        assert!(html.contains("const toolDetailCache = new Map();"));
+        assert!(html.contains("function buildToolDetailsUncached("));
+        assert!(html.contains("toolDetailCache.size > TOOL_DETAIL_CACHE_LIMIT"));
     }
 
     #[test]
