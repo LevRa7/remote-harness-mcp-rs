@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn tool_level_errors_are_returned_as_data() {
-        let _state_guard = node_tools::test_state_guard();
+        let _guard = OrchestratorLeaseTestGuard::acquire();
         let policy = NodePolicy::default();
         let result = call_tool(&policy, "write_file", &json!({})).unwrap();
         assert!(result["error"]
@@ -889,7 +889,7 @@ mod tests {
 
     #[test]
     fn call_tool_dispatches_all_filesystem_tools() {
-        let _state_guard = node_tools::test_state_guard();
+        let _guard = OrchestratorLeaseTestGuard::acquire();
         let dir = TestDir::new();
         let policy = NodePolicy {
             workspace: dir.path.clone(),
@@ -1578,7 +1578,7 @@ mod tests {
         let enabled = call_tool(
             &policy,
             "orchestrator_config",
-            &json!({ "action": "set_enabled", "enabled": true }),
+            &json!({ "action": "set_enabled", "enabled": true, "_origin": "local" }),
         )
         .unwrap();
         assert_eq!(enabled["enabled"], true);
@@ -1587,7 +1587,7 @@ mod tests {
         let lease_res = call_tool(
             &policy,
             "orchestrator_config",
-            &json!({ "action": "update_settings", "enforcement_mode": "lease" }),
+            &json!({ "action": "update_settings", "enforcement_mode": "lease", "_origin": "local" }),
         )
         .unwrap();
         assert_eq!(lease_res["enforcement_mode"], "lease");
@@ -1596,7 +1596,7 @@ mod tests {
         call_tool(
             &policy,
             "orchestrator_lease",
-            &json!({ "action": "create", "label": "mcp-dispatch-lease" }),
+            &json!({ "action": "create", "label": "mcp-dispatch-lease", "_origin": "local" }),
         )
         .unwrap();
         assert_eq!(orchestrator::leases().active_count(), 1);
@@ -1618,7 +1618,7 @@ mod tests {
         let adv_res = call_tool(
             &policy,
             "orchestrator_config",
-            &json!({ "action": "update_settings", "enforcement_mode": "advisory" }),
+            &json!({ "action": "update_settings", "enforcement_mode": "advisory", "_origin": "local" }),
         )
         .unwrap();
         assert_eq!(adv_res["enforcement_mode"], "advisory");
@@ -1639,7 +1639,7 @@ mod tests {
         let back_to_lease = call_tool(
             &policy,
             "orchestrator_config",
-            &json!({ "action": "update_settings", "enforcement_mode": "lease" }),
+            &json!({ "action": "update_settings", "enforcement_mode": "lease", "_origin": "local" }),
         )
         .unwrap();
         assert_eq!(back_to_lease["enforcement_mode"], "lease");
