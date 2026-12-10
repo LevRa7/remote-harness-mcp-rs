@@ -330,6 +330,33 @@ fn js_string_escape(input: &str) -> String {
     out
 }
 
+/// Original read-only `Active: N` status pill emitted by the shared
+/// orchestrator fragment.
+const ACTIVE_FILTER_PILL_HTML: &str = r#"<span id="orchActiveCountPill" class="monitor-stat-pill"><span data-i18n="orchActiveLabel">Active</span>: <span id="orchActiveCountVal">0</span></span>"#;
+
+/// Interactive replacement for the shared `Active: N` status pill. The shared
+/// fragment is owned by another module, so the dashboard upgrade is applied
+/// here (inside the landing page renderer) without touching that file.
+const ACTIVE_FILTER_BUTTON_HTML: &str = r#"<button type="button" id="orchActiveCountPill" class="monitor-stat-pill run-filter-toggle is-on" data-run-filter="active" aria-pressed="true" title="Show or hide active subagent runs" data-i18n-title="orchFilterActiveTitle" onclick="toggleRunFilter('active')"><span data-i18n="orchActiveLabel">Active</span>: <span id="orchActiveCountVal">0</span></button>"#;
+
+/// Original read-only `Completed: N` status pill emitted by the shared
+/// orchestrator fragment.
+const COMPLETED_FILTER_PILL_HTML: &str = r#"<span id="orchCompletedCountPill" class="monitor-stat-pill"><span data-i18n="orchCompletedLabel">Completed</span>: <span id="orchCompletedCountVal">0</span></span>"#;
+
+/// Interactive replacement for the shared `Completed: N` status pill.
+const COMPLETED_FILTER_BUTTON_HTML: &str = r#"<button type="button" id="orchCompletedCountPill" class="monitor-stat-pill run-filter-toggle is-on" data-run-filter="completed" aria-pressed="true" title="Show or hide completed subagent runs" data-i18n-title="orchFilterCompletedTitle" onclick="toggleRunFilter('completed')"><span data-i18n="orchCompletedLabel">Completed</span>: <span id="orchCompletedCountVal">0</span></button>"#;
+
+/// Upgrade the shared subagent summary pills into accessible toggle buttons.
+///
+/// The markup lives in `rhm_core::ui::orchestrator.html`, which is outside this
+/// file's ownership. The static replacement keeps the very first rendered HTML
+/// interactive; `ensureRunFilterButtons()` in the page script is an idempotent
+/// runtime fallback for older/newer shared fragments.
+fn upgrade_run_filter_markup(html: String) -> String {
+    html.replace(ACTIVE_FILTER_PILL_HTML, ACTIVE_FILTER_BUTTON_HTML)
+        .replace(COMPLETED_FILTER_PILL_HTML, COMPLETED_FILTER_BUTTON_HTML)
+}
+
 /// Render the full responsive Material 3 Dark Teal Web Dashboard UI (EN & RU)
 /// with the Login / 2FA Password Gate and Connect MCP Client modal popup.
 pub fn render_web_app(ctx: &WebAppPageContext<'_>) -> String {
@@ -420,7 +447,7 @@ pub fn render_web_app(ctx: &WebAppPageContext<'_>) -> String {
     // Expand shared UI fragments first, then structural/boolean placeholders,
     // and user-supplied values last so user input can never trigger secondary
     // placeholder expansion.
-    rhm_core::ui::inject_shared_ui(WEB_APP_TEMPLATE)
+    upgrade_run_filter_markup(rhm_core::ui::inject_shared_ui(WEB_APP_TEMPLATE))
         .replace("__HTML_LANG__", lang)
         .replace("__LOGIN_HIDDEN__", login_hidden)
         .replace("__DASH_HIDDEN__", dash_hidden)
@@ -482,6 +509,247 @@ const WEB_APP_TEMPLATE: &str = r##"<!doctype html>
 <title>__SERVER_NAME_HTML__ — Remote Harness MCP</title>
 <style>
 __SHARED_CSS__
+</style>
+<style>
+  /* Rich log / subagent action viewer (self-contained, no external assets). */
+  .log-details-rich {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    white-space: normal;
+    word-break: normal;
+  }
+  .detail-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 8px 0 4px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  .detail-tool-name {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .detail-status {
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: 10px;
+    letter-spacing: 0.03em;
+  }
+  .detail-status.is-ok { color: #6EE7B7; border-color: rgba(52, 211, 153, 0.32); background: rgba(16, 185, 129, 0.10); }
+  .detail-status.is-running { color: #93C5FD; border-color: rgba(96, 165, 250, 0.34); background: rgba(59, 130, 246, 0.10); }
+  .detail-status.is-error { color: #FCA5A5; border-color: rgba(248, 113, 113, 0.34); background: rgba(239, 68, 68, 0.10); }
+  .detail-section { margin: 8px 0; }
+  .detail-section-title {
+    margin: 0 0 4px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .detail-card {
+    margin: 8px 0;
+    border: 1px solid rgba(143, 168, 164, 0.22);
+    border-radius: 8px;
+    overflow: hidden;
+    background: rgba(0, 0, 0, 0.25);
+  }
+  .detail-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    padding: 6px 10px;
+    border-bottom: 1px solid rgba(143, 168, 164, 0.16);
+    background: rgba(15, 31, 28, 0.72);
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  .detail-path {
+    color: #7DD3FC;
+    font-weight: 600;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .detail-meta { color: var(--text-muted); font-size: 10.5px; }
+  .code-viewer {
+    max-height: 420px;
+    overflow: auto;
+    padding: 6px 0;
+    background: rgba(0, 0, 0, 0.22);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+    tab-size: 4;
+  }
+  .code-row {
+    display: flex;
+    align-items: flex-start;
+    min-width: max-content;
+  }
+  .code-ln {
+    flex: 0 0 auto;
+    min-width: 46px;
+    padding: 0 9px 0 6px;
+    border-right: 1px solid rgba(143, 168, 164, 0.14);
+    margin-right: 9px;
+    text-align: right;
+    color: rgba(148, 163, 184, 0.7);
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .code-sign {
+    flex: 0 0 18px;
+    text-align: center;
+    -webkit-user-select: none;
+    user-select: none;
+    font-weight: 700;
+  }
+  .code-src {
+    flex: 1 1 auto;
+    padding-right: 14px;
+    white-space: pre;
+    color: #D7E3E0;
+  }
+  .code-row.diff-ctx { background: transparent; }
+  .code-row.diff-del { background: rgba(239, 68, 68, 0.12); }
+  .code-row.diff-del .code-sign { color: #FCA5A5; }
+  .code-row.diff-add { background: rgba(34, 197, 94, 0.12); }
+  .code-row.diff-add .code-sign { color: #86EFAC; }
+  .shell-command {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 9px 12px;
+    border-bottom: 1px solid rgba(143, 168, 164, 0.14);
+    background: rgba(0, 0, 0, 0.4);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .shell-prompt { color: #6EE7B7; font-weight: 700; user-select: none; }
+  .shell-command-text { color: #E5E7EB; white-space: pre-wrap; }
+  .stream-label {
+    padding: 5px 12px 0;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+  .stream-label.is-err { color: #FCA5A5; }
+  .stream-block {
+    margin: 4px 10px 8px;
+    padding: 8px 10px;
+    border: 1px solid rgba(143, 168, 164, 0.16);
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.32);
+    color: #D1D5DB;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 320px;
+    overflow: auto;
+  }
+  .stream-block.is-err { color: #FCA5A5; border-color: rgba(248, 113, 113, 0.24); background: rgba(127, 29, 29, 0.12); }
+  .json-view {
+    margin: 0;
+    padding: 9px 12px;
+    overflow: auto;
+    max-height: 420px;
+    background: rgba(0, 0, 0, 0.22);
+    color: #D7E3E0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+    white-space: pre;
+    tab-size: 2;
+  }
+  .detail-plain {
+    margin: 4px 0;
+    padding: 9px 12px;
+    border: 1px solid rgba(143, 168, 164, 0.16);
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.26);
+    color: #D7E3E0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .detail-plain.is-err { color: #FCA5A5; border-color: rgba(248, 113, 113, 0.24); }
+  .detail-empty { padding: 12px; color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; }
+  .tok-kw { color: #C792EA; font-weight: 600; }
+  .tok-str { color: #A7E8B5; }
+  .tok-com { color: #6B8F89; font-style: italic; }
+  .tok-num { color: #F6BD60; }
+  .tok-type { color: #7DD3FC; }
+  .tok-tag { color: #F0A6CA; }
+  .tok-key { color: #7FDBFF; }
+
+  /* Interactive Active / Completed run filters. */
+  button.run-filter-toggle {
+    appearance: none;
+    -webkit-appearance: none;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.4;
+    cursor: pointer;
+    transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out, opacity 150ms ease-out;
+  }
+  .run-filter-toggle.is-on {
+    background: rgba(16, 185, 129, 0.15);
+    border-color: rgba(52, 211, 153, 0.45);
+    color: #A7F3D0;
+    opacity: 1;
+  }
+  .run-filter-toggle.is-on:hover {
+    background: rgba(16, 185, 129, 0.24);
+    border-color: rgba(52, 211, 153, 0.7);
+  }
+  .run-filter-toggle.is-off {
+    background: rgba(255, 255, 255, 0.02);
+    border-color: rgba(143, 168, 164, 0.26);
+    border-style: dashed;
+    color: var(--text-muted);
+    opacity: 0.55;
+    filter: saturate(0.35);
+  }
+  .run-filter-toggle.is-off:hover {
+    opacity: 0.85;
+    border-color: rgba(143, 168, 164, 0.5);
+  }
+  .run-filter-toggle:focus-visible {
+    outline: 2px solid #34D399;
+    outline-offset: 2px;
+  }
+  .run-filter-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 18px 14px;
+    border: 1px dashed rgba(52, 211, 153, 0.25);
+    border-radius: 8px;
+    background: rgba(15, 31, 28, 0.55);
+    color: var(--text-muted);
+    font-size: 12px;
+    text-align: center;
+  }
 </style>
 </head>
 <body>
@@ -809,6 +1077,10 @@ __CUSTOM_CLI_MODAL_HTML__
       orchSubagentsUnit: "SUBAGENTS",
       orchActiveLabel: "Active",
       orchCompletedLabel: "Completed",
+      orchFilterActiveTitle: "Show or hide active subagent runs",
+      orchFilterCompletedTitle: "Show or hide completed subagent runs",
+      orchFilterShowAll: "Show all runs",
+      orchFilterAllHidden: "All subagent runs are hidden by the filters.",
       orchAutoScroll: "Auto-scroll",
       orchMonitorFooterOn: "• Connected to Orchestrator • Auto-scrolling to bottom •",
       orchMonitorFooterOff: "• Connected to Orchestrator • Auto-scroll paused •",
@@ -1032,6 +1304,10 @@ __CUSTOM_CLI_MODAL_HTML__
       orchSubagentsUnit: "СУБАГЕНТОВ",
       orchActiveLabel: "Активно",
       orchCompletedLabel: "Завершено",
+      orchFilterActiveTitle: "Показать или скрыть активные запуски субагентов",
+      orchFilterCompletedTitle: "Показать или скрыть завершённые запуски субагентов",
+      orchFilterShowAll: "Показать все запуски",
+      orchFilterAllHidden: "Все запуски субагентов скрыты фильтрами.",
       orchAutoScroll: "Автопрокрутка",
       orchMonitorFooterOn: "• Подключено к оркестратору • Автопрокрутка вниз •",
       orchMonitorFooterOff: "• Подключено к оркестратору • Автопрокрутка приостановлена •",
@@ -1197,6 +1473,87 @@ __CUSTOM_CLI_MODAL_HTML__
   const expandedLogs = new Set();
   const copiedLogTimers = new Map();
   let renderedLogEntries = [];
+
+  const RUN_FILTERS_STORAGE_KEY = "rhm_run_filters_v1";
+  let runFilters = (function () {
+    try {
+      const raw = localStorage.getItem(RUN_FILTERS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          return {
+            active: parsed.active !== false,
+            completed: parsed.completed !== false
+          };
+        }
+      }
+    } catch (_) {}
+    return { active: true, completed: true };
+  })();
+
+  function saveRunFilters() {
+    try {
+      localStorage.setItem(RUN_FILTERS_STORAGE_KEY, JSON.stringify({
+        active: runFilters.active !== false,
+        completed: runFilters.completed !== false
+      }));
+    } catch (_) {}
+  }
+
+  function isActiveRun(run) {
+    const status = String((run && run.status) || "").toLowerCase();
+    return status === "running" || status === "queued";
+  }
+
+  function applyRunFilterButton(btn, kind, enabled) {
+    if (!btn) return;
+    const on = enabled !== false;
+    btn.classList.add("run-filter-toggle");
+    btn.classList.toggle("is-on", on);
+    btn.classList.toggle("is-off", !on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    const title = t(kind === "active" ? "orchFilterActiveTitle" : "orchFilterCompletedTitle");
+    btn.setAttribute("title", title);
+    btn.setAttribute("aria-label", title);
+  }
+
+  function ensureRunFilterButtons() {
+    [["orchActiveCountPill", "active"], ["orchCompletedCountPill", "completed"]].forEach(function (pair) {
+      const el = document.getElementById(pair[0]);
+      if (!el) return;
+      if (el.tagName === "BUTTON") {
+        if (!el.getAttribute("data-run-filter")) el.setAttribute("data-run-filter", pair[1]);
+        if (typeof el.onclick !== "function") {
+          el.onclick = function () { toggleRunFilter(pair[1]); };
+        }
+        return;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = el.id;
+      btn.className = (el.className ? el.className + " " : "") + "run-filter-toggle";
+      btn.setAttribute("data-run-filter", pair[1]);
+      btn.innerHTML = el.innerHTML;
+      btn.onclick = function () { toggleRunFilter(pair[1]); };
+      if (el.parentNode) el.parentNode.replaceChild(btn, el);
+    });
+  }
+
+  function toggleRunFilter(kind) {
+    if (kind !== "active" && kind !== "completed") return;
+    runFilters[kind] = !(runFilters[kind] !== false);
+    saveRunFilters();
+    renderRuns();
+  }
+  window.toggleRunFilter = toggleRunFilter;
+
+  function showAllRunFilters() {
+    runFilters.active = true;
+    runFilters.completed = true;
+    saveRunFilters();
+    renderRuns();
+  }
+  window.showAllRunFilters = showAllRunFilters;
 
   function t(key) {
     const dict = I18N[currentLang] || I18N.en;
@@ -2861,6 +3218,723 @@ __CUSTOM_CLI_MODAL_HTML__
     return String(v);
   }
 
+  // ---- Human-readable tool / log rendering (self-contained, XSS-safe) ----
+  //
+  // Everything below builds HTML from escaped text only: `escHtml` is applied
+  // to every literal chunk before it is wrapped in a token span. Internal
+  // `_origin`-style fields are stripped before display, JSON payloads are
+  // parsed (with a safe plain-text fallback), and the highlighter has no
+  // external dependencies.
+
+  const HL_KEYWORDS = {
+    rust: "fn let mut pub use crate mod impl trait struct enum match if else for while loop return self Self where async await move ref dyn unsafe const static type as in break continue extern true false",
+    js: "function const let var return if else for while do switch case break continue new class extends import export from default async await try catch finally throw typeof instanceof in of null undefined true false this super",
+    go: "package import func var const type struct interface map chan go defer select case switch for range if else return break continue fallthrough goto nil true false",
+    python: "def class return if elif else for while in not and or import from as try except finally with lambda yield async await pass raise global nonlocal assert del is None True False",
+    json: "true false null",
+    toml: "true false",
+    yaml: "true false null yes no on off",
+    shell: "if then else elif fi for while do done case esac function in select until return local export readonly declare set unset source alias echo cd sudo printf exit",
+    sql: "select from where insert into update delete create table drop alter join left right inner outer on group by order having limit offset and or not null as values set distinct union all case when then else end",
+    html: "html head body div span script style link meta title a p ul li table tr td th button input form label",
+    css: "important media supports keyframes import charset font-face from to",
+    md: "",
+    clike: "class struct public private protected static void int char float double long short unsigned signed if else for while do switch case break continue return new delete try catch throw import package namespace using const auto true false null",
+    plain: ""
+  };
+
+  function makeHighlightSpec(commentRe, keywords, extraRe) {
+    const comment = commentRe ? commentRe.source : "__rhm_no_comment__";
+    const extra = extraRe ? extraRe.source : "__rhm_no_extra__";
+    const words = String(keywords || "").trim().split(/\s+/).filter(Boolean);
+    const kw = words.length ? words.join("|") : "__rhm_no_keyword__";
+    return new RegExp(
+      "(" + comment + ")|(\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'|`(?:\\\\.|[^`\\\\])*`)|(\\b\\d+(?:\\.\\d+)?\\b)|(\\b(?:" + kw + ")\\b)|(\\b[A-Z][A-Za-z0-9_]*\\b)|(" + extra + ")",
+      "g"
+    );
+  }
+
+  const HL_SPECS = {
+    rust: makeHighlightSpec(/\/\/[^\n]*|\/\*[\s\S]*?\*\//, HL_KEYWORDS.rust, null),
+    js: makeHighlightSpec(/\/\/[^\n]*|\/\*[\s\S]*?\*\//, HL_KEYWORDS.js, null),
+    go: makeHighlightSpec(/\/\/[^\n]*|\/\*[\s\S]*?\*\//, HL_KEYWORDS.go, null),
+    python: makeHighlightSpec(/#[^\n]*/, HL_KEYWORDS.python, null),
+    json: makeHighlightSpec(null, HL_KEYWORDS.json, null),
+    toml: makeHighlightSpec(/#[^\n]*/, HL_KEYWORDS.toml, null),
+    yaml: makeHighlightSpec(/#[^\n]*/, HL_KEYWORDS.yaml, null),
+    shell: makeHighlightSpec(/#[^\n]*/, HL_KEYWORDS.shell, null),
+    sql: makeHighlightSpec(/--[^\n]*|\/\*[\s\S]*?\*\//, HL_KEYWORDS.sql, null),
+    html: makeHighlightSpec(/<!--[\s\S]*?-->/, HL_KEYWORDS.html, /<\/?[A-Za-z][A-Za-z0-9:-]*|\/?>/),
+    css: makeHighlightSpec(/\/\*[\s\S]*?\*\//, HL_KEYWORDS.css, /#[0-9A-Fa-f]{3,8}\b|--[A-Za-z0-9-]+/),
+    md: makeHighlightSpec(null, HL_KEYWORDS.md, /^#{1,6}[^\n]*/),
+    clike: makeHighlightSpec(/\/\/[^\n]*|\/\*[\s\S]*?\*\//, HL_KEYWORDS.clike, null),
+    plain: makeHighlightSpec(null, HL_KEYWORDS.plain, null)
+  };
+
+  const HL_EXTENSIONS = {
+    ".rs": "rust",
+    ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "js", ".ts": "js", ".tsx": "js",
+    ".go": "go",
+    ".py": "python", ".pyw": "python",
+    ".json": "json", ".jsonc": "json",
+    ".toml": "toml",
+    ".yaml": "yaml", ".yml": "yaml",
+    ".sh": "shell", ".bash": "shell", ".zsh": "shell", ".ps1": "shell", ".cmd": "shell", ".bat": "shell",
+    ".html": "html", ".htm": "html", ".xml": "html", ".svg": "html", ".vue": "html",
+    ".css": "css", ".scss": "css", ".less": "css",
+    ".md": "md", ".markdown": "md",
+    ".sql": "sql",
+    ".c": "clike", ".h": "clike", ".cc": "clike", ".cpp": "clike", ".cxx": "clike", ".hpp": "clike", ".cs": "clike",
+    ".java": "clike", ".kt": "clike", ".kts": "clike", ".swift": "clike", ".php": "clike",
+    ".rb": "plain", ".lua": "plain", ".dart": "clike"
+  };
+
+  function detectLanguage(path, fallback) {
+    const p = String(path || "").toLowerCase().split("?")[0];
+    const dot = p.lastIndexOf(".");
+    const ext = dot >= 0 ? p.slice(dot) : "";
+    if (HL_EXTENSIONS[ext]) return HL_EXTENSIONS[ext];
+    if (fallback === "json" || fallback === "shell") return fallback;
+    return "plain";
+  }
+
+  function detectLanguageForContent(path, content) {
+    const byExt = detectLanguage(path, "");
+    if (byExt !== "plain") return byExt;
+    const trimmed = String(content || "").trim();
+    if (trimmed.charAt(0) === "{" || trimmed.charAt(0) === "[") {
+      try { JSON.parse(trimmed); return "json"; } catch (_) {}
+    }
+    return "plain";
+  }
+
+  function highlightCode(code, lang) {
+    const src = String(code == null ? "" : code);
+    const spec = HL_SPECS[lang] || HL_SPECS.plain;
+    const re = new RegExp(spec.source, "g");
+    let out = "";
+    let last = 0;
+    let m;
+    while ((m = re.exec(src))) {
+      if (m[0].length === 0) { re.lastIndex++; continue; }
+      if (m.index > last) out += escHtml(src.slice(last, m.index));
+      let cls = "";
+      if (m[1] != null) cls = "tok-com";
+      else if (m[2] != null) cls = "tok-str";
+      else if (m[3] != null) cls = "tok-num";
+      else if (m[4] != null) cls = "tok-kw";
+      else if (m[5] != null) cls = "tok-type";
+      else if (m[6] != null) cls = "tok-tag";
+      out += cls ? ('<span class="' + cls + '">' + escHtml(m[0]) + "</span>") : escHtml(m[0]);
+      last = m.index + m[0].length;
+    }
+    out += escHtml(src.slice(last));
+    return out;
+  }
+
+  function unescapeLiteralNewlines(value) {
+    return String(value == null ? "" : value)
+      .replace(/\\r\\n/g, "\n")
+      .replace(/\\n/g, "\n")
+      .replace(/\\r/g, "\n")
+      .replace(/\\t/g, "\t");
+  }
+
+  function parseStructuredValue(value) {
+    if (value === undefined || value === null) return { value: null, isJson: false, text: "" };
+    if (typeof value === "object") return { value: value, isJson: true, text: "" };
+    const raw = String(value);
+    const trimmed = raw.trim();
+    if (!trimmed) return { value: null, isJson: false, text: "" };
+    const tryParse = function (candidate) {
+      try {
+        const parsed = JSON.parse(candidate);
+        if (parsed !== null && typeof parsed === "object") return parsed;
+        if (typeof parsed === "string" && parsed.trim() && (parsed.trim().charAt(0) === "{" || parsed.trim().charAt(0) === "[")) {
+          try { return JSON.parse(parsed); } catch (_) {}
+        }
+      } catch (_) {}
+      return undefined;
+    };
+    if (trimmed.charAt(0) === "{" || trimmed.charAt(0) === "[" || trimmed.charAt(0) === "\"") {
+      let parsed = tryParse(trimmed);
+      if (parsed === undefined) {
+        const withoutTail = trimmed.replace(/\n?\[\.\.\.truncated[^\]]*\]\s*$/i, "");
+        if (withoutTail !== trimmed) parsed = tryParse(withoutTail);
+      }
+      if (parsed !== undefined) return { value: parsed, isJson: true, text: trimmed };
+    }
+    return { value: unescapeLiteralNewlines(raw), isJson: false, text: unescapeLiteralNewlines(raw) };
+  }
+
+  function stripInternalFields(value) {
+    if (Array.isArray(value)) return value.map(stripInternalFields);
+    if (value && typeof value === "object") {
+      const out = {};
+      for (const key of Object.keys(value)) {
+        if (key.charAt(0) === "_") continue;
+        out[key] = stripInternalFields(value[key]);
+      }
+      return out;
+    }
+    return value;
+  }
+
+  function hasJsonFields(value) {
+    if (Array.isArray(value)) return value.length > 0;
+    return Boolean(value && typeof value === "object" && Object.keys(value).length > 0);
+  }
+
+  function jsonPrimitiveHtml(value) {
+    if (value === undefined || value === null) return '<span class="tok-kw">null</span>';
+    if (typeof value === "boolean") return '<span class="tok-kw">' + (value ? "true" : "false") + "</span>";
+    if (typeof value === "number") return '<span class="tok-num">' + escHtml(String(value)) + "</span>";
+    const str = String(value);
+    if (str.indexOf("\n") !== -1) {
+      return '<span class="tok-str">"' + str.split("\n").map(escHtml).join("\n") + '"</span>';
+    }
+    return '<span class="tok-str">"' + escHtml(str) + '"</span>';
+  }
+
+  function renderJsonValue(value, indent) {
+    const pad = "  ".repeat(indent);
+    const padInner = "  ".repeat(indent + 1);
+    if (Array.isArray(value)) {
+      if (!value.length) return "[]";
+      const parts = value.map(function (item) { return padInner + renderJsonValue(item, indent + 1); });
+      return "[\n" + parts.join(",\n") + "\n" + pad + "]";
+    }
+    if (value && typeof value === "object") {
+      const keys = Object.keys(value);
+      if (!keys.length) return "{}";
+      const parts = keys.map(function (key) {
+        return padInner + '<span class="tok-key">"' + escHtml(key) + '"</span>: ' + renderJsonValue(value[key], indent + 1);
+      });
+      return "{\n" + parts.join(",\n") + "\n" + pad + "}";
+    }
+    return jsonPrimitiveHtml(value);
+  }
+
+  function prettyJsonHtml(value) {
+    return '<div class="json-view">' + renderJsonValue(value, 0) + "</div>";
+  }
+
+  function prettyJsonText(value) {
+    try { return JSON.stringify(value, null, 2); } catch (_) { return String(value); }
+  }
+
+  function splitTextLines(text) {
+    const s = String(text == null ? "" : text).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    if (!s) return [];
+    const lines = s.split("\n");
+    if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+    return lines;
+  }
+
+  function pickValue(obj, keys) {
+    if (!obj || typeof obj !== "object") return undefined;
+    for (const key of keys) {
+      if (Object.prototype.hasOwnProperty.call(obj, key) && obj[key] !== undefined && obj[key] !== null) {
+        return obj[key];
+      }
+    }
+    return undefined;
+  }
+
+  function pickString(obj, keys) {
+    const value = pickValue(obj, keys);
+    return typeof value === "string" ? value : "";
+  }
+
+  function toIntOrNull(value) {
+    if (value === undefined || value === null || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.trunc(n) : null;
+  }
+
+  function hasLineNumbers(text) {
+    return /(^|\n)\s*\d+\s*\|\s/.test(String(text || ""));
+  }
+
+  function extractTaggedPath(text) {
+    const m = String(text || "").match(/<path>([\s\S]*?)<\/path>/i);
+    return m ? m[1].trim() : "";
+  }
+
+  function extractTaggedContent(text) {
+    const m = String(text || "").match(/<content>([\s\S]*?)<\/content>/i);
+    return m ? m[1] : "";
+  }
+
+  function parseLineNumberedText(text) {
+    const lines = String(text || "").split("\n");
+    const parsed = [];
+    let numbered = 0;
+    for (const line of lines) {
+      const match = line.match(/^\s*(\d+)\s*\|\s?(.*)$/);
+      if (match) {
+        parsed.push({ n: parseInt(match[1], 10), text: match[2] });
+        numbered++;
+      } else {
+        parsed.push({ n: null, text: line });
+      }
+    }
+    return numbered > 0 ? parsed : null;
+  }
+
+  function findContentCandidate(value, depth) {
+    const level = depth || 0;
+    if (value === undefined || value === null || level > 5) return null;
+    if (typeof value === "string") {
+      if (/<path>/i.test(value) || hasLineNumbers(value)) {
+        return {
+          content: extractTaggedContent(value) || value,
+          path: extractTaggedPath(value),
+          start_line: null,
+          end_line: null,
+          total_lines: null
+        };
+      }
+      return null;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const found = findContentCandidate(item, level + 1);
+        if (found) return found;
+      }
+      return null;
+    }
+    if (typeof value === "object") {
+      if (Array.isArray(value.content)) {
+        const texts = value.content.map(function (item) {
+          if (typeof item === "string") return item;
+          if (item && typeof item.text === "string") return item.text;
+          return "";
+        }).filter(Boolean);
+        if (texts.length) {
+          return {
+            content: texts.join("\n"),
+            path: value.path || "",
+            start_line: value.start_line,
+            end_line: value.end_line,
+            total_lines: value.total_lines
+          };
+        }
+      }
+      if (typeof value.content === "string" &&
+          (value.path || value.start_line != null || value.end_line != null || value.total_lines != null || hasLineNumbers(value.content))) {
+        return {
+          content: value.content,
+          path: value.path || "",
+          start_line: value.start_line,
+          end_line: value.end_line,
+          total_lines: value.total_lines
+        };
+      }
+      for (const key of ["result", "results", "data"]) {
+        if (Object.prototype.hasOwnProperty.call(value, key)) {
+          const found = findContentCandidate(value[key], level + 1);
+          if (found) {
+            if (!found.path && value.path) found.path = value.path;
+            return found;
+          }
+        }
+      }
+      if (value.output && typeof value.output === "object") {
+        const found = findContentCandidate(value.output, level + 1);
+        if (found) {
+          if (!found.path && value.path) found.path = value.path;
+          return found;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findReadData(resultVal, argsVal, resultText, argsText, isReadTool) {
+    const hit = findContentCandidate(resultVal);
+    if (hit) return hit;
+    if (typeof resultVal === "string") {
+      const text = unescapeLiteralNewlines(resultVal);
+      if (/<path>/i.test(text) || hasLineNumbers(text)) {
+        return {
+          content: extractTaggedContent(text) || text,
+          path: extractTaggedPath(text),
+          start_line: null,
+          end_line: null,
+          total_lines: null
+        };
+      }
+    }
+    if (isReadTool) {
+      if (resultVal && typeof resultVal === "object" && typeof resultVal.content === "string") {
+        return {
+          content: resultVal.content,
+          path: resultVal.path || pickString(argsVal, ["path", "file_path", "Path", "FilePath", "AbsolutePath", "TargetFile", "target_file"]),
+          start_line: resultVal.start_line,
+          end_line: resultVal.end_line,
+          total_lines: resultVal.total_lines
+        };
+      }
+      const argsHit = findContentCandidate(argsVal);
+      if (argsHit) return argsHit;
+    }
+    if (resultText && (/<path>/i.test(resultText) || hasLineNumbers(resultText))) {
+      return {
+        content: extractTaggedContent(resultText) || unescapeLiteralNewlines(resultText),
+        path: extractTaggedPath(resultText),
+        start_line: null,
+        end_line: null,
+        total_lines: null
+      };
+    }
+    if (argsText && isReadTool && (/<path>/i.test(argsText) || hasLineNumbers(argsText))) {
+      return {
+        content: extractTaggedContent(argsText) || unescapeLiteralNewlines(argsText),
+        path: extractTaggedPath(argsText),
+        start_line: null,
+        end_line: null,
+        total_lines: null
+      };
+    }
+    return null;
+  }
+
+  function detailCardHtml(path, meta, inner) {
+    const label = path || "details";
+    return '<div class="detail-card">' +
+      '<div class="detail-card-head">' +
+        '<span class="detail-path" title="' + escHtml(label) + '">' + escHtml(label) + "</span>" +
+        '<span class="detail-meta">' + escHtml(meta || "") + "</span>" +
+      "</div>" + inner + "</div>";
+  }
+
+  function codeViewerHtml(codeLines, lang, startLine) {
+    if (!codeLines.length) return '<div class="detail-empty">(empty)</div>';
+    const base = startLine == null ? 1 : startLine;
+    const rows = codeLines.map(function (line, idx) {
+      const number = line.n != null ? line.n : (base + idx);
+      return '<div class="code-row"><span class="code-ln">' + escHtml(String(number)) + "</span>" +
+        '<span class="code-src">' + highlightCode(line.text, lang) + "</span></div>";
+    });
+    return '<div class="code-viewer">' + rows.join("") + "</div>";
+  }
+
+  function lineRangeMeta(start, end, total, count) {
+    const parts = [];
+    if (start != null && end != null) parts.push("lines " + start + "–" + end);
+    else if (start != null) parts.push("from line " + start);
+    if (total != null) parts.push(total + " total lines");
+    if (!parts.length) parts.push(count + " lines");
+    return parts.join(" · ");
+  }
+
+  function renderReadDetails(data, argsVal) {
+    const content = unescapeLiteralNewlines(String(data.content == null ? "" : data.content));
+    const parsed = parseLineNumberedText(content);
+    let start = toIntOrNull(data.start_line);
+    let end = toIntOrNull(data.end_line);
+    let total = toIntOrNull(data.total_lines);
+    let codeLines = [];
+    if (parsed && parsed.length) {
+      codeLines = parsed.map(function (line) { return { n: line.n, text: line.text }; });
+      const numbers = parsed.filter(function (line) { return line.n != null; }).map(function (line) { return line.n; });
+      if (start == null && numbers.length) start = numbers[0];
+      if (end == null && numbers.length) end = numbers[numbers.length - 1];
+      if (total == null && numbers.length) total = numbers[numbers.length - 1];
+    } else {
+      const lines = splitTextLines(content);
+      const base = start == null ? 1 : start;
+      codeLines = lines.map(function (text, idx) { return { n: base + idx, text: text }; });
+      if (start == null) start = base;
+      if (end == null && codeLines.length) end = codeLines[codeLines.length - 1].n;
+      if (total == null) total = codeLines.length;
+    }
+    const path = data.path ||
+      pickString(argsVal, ["path", "file_path", "Path", "FilePath", "AbsolutePath", "TargetFile", "target_file"]) ||
+      extractTaggedPath(content);
+    const lang = detectLanguageForContent(path, content);
+    const html = detailCardHtml(
+      path || "file read",
+      lineRangeMeta(start, end, total, codeLines.length),
+      codeViewerHtml(codeLines, lang, start)
+    );
+    return { text: (path ? path + "\n" : "") + content, html: html };
+  }
+
+  function buildDiffRows(oldText, newText) {
+    const oldLines = splitTextLines(oldText);
+    const newLines = splitTextLines(newText);
+    let prefix = 0;
+    while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix++;
+    let suffix = 0;
+    while (suffix < oldLines.length - prefix && suffix < newLines.length - prefix &&
+           oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]) {
+      suffix++;
+    }
+    const rows = [];
+    for (let i = 0; i < prefix; i++) rows.push({ type: "ctx", text: oldLines[i] });
+    for (let i = prefix; i < oldLines.length - suffix; i++) rows.push({ type: "del", text: oldLines[i] });
+    for (let i = prefix; i < newLines.length - suffix; i++) rows.push({ type: "add", text: newLines[i] });
+    for (let i = oldLines.length - suffix; i < oldLines.length; i++) rows.push({ type: "ctx", text: oldLines[i] });
+    return rows;
+  }
+
+  function diffText(rows) {
+    return rows.map(function (row) {
+      const sign = row.type === "del" ? "-" : (row.type === "add" ? "+" : " ");
+      return sign + row.text;
+    }).join("\n");
+  }
+
+  function diffViewerHtml(rows, lang) {
+    if (!rows.length) return '<div class="detail-empty">(no textual changes)</div>';
+    const html = rows.map(function (row) {
+      const cls = row.type === "del" ? " diff-del" : (row.type === "add" ? " diff-add" : " diff-ctx");
+      const sign = row.type === "del" ? "-" : (row.type === "add" ? "+" : " ");
+      return '<div class="code-row diff-row' + cls + '"><span class="code-sign">' + sign + "</span>" +
+        '<span class="code-src">' + highlightCode(row.text, lang) + "</span></div>";
+    });
+    return '<div class="code-viewer diff-viewer">' + html.join("") + "</div>";
+  }
+
+  function renderEditDetails(path, oldText, newText, label) {
+    const oldStr = String(oldText == null ? "" : oldText);
+    const newStr = String(newText == null ? "" : newText);
+    const lang = detectLanguageForContent(path, newStr || oldStr);
+    const rows = buildDiffRows(oldStr, newStr);
+    const removed = rows.filter(function (row) { return row.type === "del"; }).length;
+    const added = rows.filter(function (row) { return row.type === "add"; }).length;
+    const meta = [label || "edit", "-" + removed, "+" + added].join(" · ");
+    return {
+      text: (path ? path + "\n" : "") + diffText(rows),
+      html: detailCardHtml(path || "edit", meta, diffViewerHtml(rows, lang))
+    };
+  }
+
+  function renderWriteDetails(path, content, label) {
+    const body = unescapeLiteralNewlines(String(content == null ? "" : content));
+    const lines = splitTextLines(body);
+    const codeLines = lines.map(function (text, idx) { return { n: idx + 1, text: text }; });
+    const lang = detectLanguageForContent(path, body);
+    const meta = [label || "write", lines.length + " lines"].join(" · ");
+    return {
+      text: (path ? path + "\n" : "") + body,
+      html: detailCardHtml(path || "file write", meta, codeViewerHtml(codeLines, lang, 1))
+    };
+  }
+
+  function renderBatchEditDetails(ops, resultVal) {
+    const htmlParts = [];
+    const textParts = [];
+    for (let idx = 0; idx < ops.length; idx++) {
+      const op = ops[idx];
+      if (!op || typeof op !== "object" || Array.isArray(op)) {
+        const plain = typeof op === "string" ? op : prettyJsonText(op);
+        htmlParts.push('<pre class="detail-plain">' + escHtml(plain) + "</pre>");
+        textParts.push(plain);
+        continue;
+      }
+      const path = pickString(op, ["path", "file_path", "Path", "FilePath", "AbsolutePath", "TargetFile", "target_file"]);
+      const opType = String(op.op || (op.old_string !== undefined ? "edit" : "write")).toLowerCase();
+      let block;
+      if (opType === "write" || (op.content !== undefined && op.old_string === undefined)) {
+        block = renderWriteDetails(path, op.content, "write #" + (idx + 1));
+      } else {
+        block = renderEditDetails(path, op.old_string, op.new_string, "edit #" + (idx + 1));
+      }
+      htmlParts.push(block.html);
+      textParts.push(block.text);
+    }
+    const resultObj = resultVal && typeof resultVal === "object" && !Array.isArray(resultVal) ? resultVal : {};
+    if (resultObj.completed != null || resultObj.failed != null) {
+      const summary = "completed: " + (resultObj.completed || 0) + " · failed: " + (resultObj.failed || 0);
+      htmlParts.push('<div class="detail-meta" style="padding:6px 2px;">' + escHtml(summary) + "</div>");
+      textParts.push(summary);
+    }
+    return { text: textParts.join("\n\n"), html: htmlParts.join("") };
+  }
+
+  function stripAnsi(text) {
+    return String(text == null ? "" : text)
+      .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+      .replace(/\x1b\][^\x07]*\x07/g, "");
+  }
+
+  function renderShellDetails(argsVal, resultVal, argsInfo, resultInfo, opts) {
+    const argsObj = argsVal && typeof argsVal === "object" && !Array.isArray(argsVal) ? argsVal : {};
+    const commandValue = pickValue(argsObj, ["command", "cmd", "CommandLine", "command_line", "script", "commands"]);
+    let command = Array.isArray(commandValue) ? commandValue.join("\n") : String(commandValue == null ? "" : commandValue);
+    if (!command && typeof argsVal === "string") command = argsVal;
+    const cwd = pickString(argsObj, ["cwd", "Cwd", "working_dir", "workdir"]);
+    const resultObj = resultVal && typeof resultVal === "object" && !Array.isArray(resultVal) ? resultVal : {};
+    let stdout = "";
+    let stderr = "";
+    let exitCode = null;
+    if (typeof resultVal === "string") {
+      stdout = resultVal;
+    } else if (resultVal && typeof resultVal === "object") {
+      stdout = pickString(resultObj, ["stdout", "output", "out"]);
+      stderr = pickString(resultObj, ["stderr", "err"]);
+      exitCode = resultObj.exit_code != null ? resultObj.exit_code : (resultObj.exitCode != null ? resultObj.exitCode : null);
+      if (!stdout && !stderr && typeof resultObj.result === "string") stdout = resultObj.result;
+      if (!stdout && !stderr && typeof resultObj.message === "string") stdout = resultObj.message;
+    }
+    stdout = stripAnsi(unescapeLiteralNewlines(stdout));
+    stderr = stripAnsi(unescapeLiteralNewlines(stderr));
+    if (opts && opts.status === "ERR" && !stderr && stdout) {
+      stderr = stdout;
+      stdout = "";
+    }
+    const metaParts = [];
+    if (cwd) metaParts.push(cwd);
+    if (exitCode != null) metaParts.push("exit " + exitCode);
+    else if (opts && opts.status) metaParts.push(String(opts.status).toLowerCase());
+    if (!metaParts.length) metaParts.push("shell");
+    let inner = '<div class="shell-command"><span class="shell-prompt">$</span>' +
+      '<span class="shell-command-text">' + highlightCode(command || "(no command)", "shell") + "</span></div>";
+    if (stdout) inner += '<div class="stream-label">stdout</div><pre class="stream-block">' + escHtml(stdout) + "</pre>";
+    if (stderr) inner += '<div class="stream-label is-err">stderr</div><pre class="stream-block is-err">' + escHtml(stderr) + "</pre>";
+    if (!stdout && !stderr && hasJsonFields(resultVal)) {
+      const extra = stripInternalFields(resultVal);
+      if (hasJsonFields(extra)) inner += prettyJsonHtml(extra);
+    }
+    let text = "$ " + (command || "(no command)");
+    if (stdout) text += "\n\n[stdout]\n" + stdout;
+    if (stderr) text += "\n\n[stderr]\n" + stderr;
+    if (!stdout && !stderr && hasJsonFields(resultVal)) text += "\n\n" + prettyJsonText(stripInternalFields(resultVal));
+    return { text: text, html: detailCardHtml(cwd || "shell", metaParts.join(" · "), inner) };
+  }
+
+  function plainSectionHtml(label, text, isError) {
+    return '<div class="detail-section"><div class="detail-section-title">' + escHtml(label) + "</div>" +
+      '<pre class="detail-plain' + (isError ? " is-err" : "") + '">' + escHtml(unescapeLiteralNewlines(text)) + "</pre></div>";
+  }
+
+  function appendPlainResult(detail, text, label, isError) {
+    const clean = unescapeLiteralNewlines(String(text == null ? "" : text));
+    if (!clean.trim()) return detail;
+    detail.text += "\n\n" + label + ":\n" + clean;
+    detail.html += plainSectionHtml(label, clean, isError);
+    return detail;
+  }
+
+  function isErrorText(text) {
+    const value = String(text || "").trim();
+    if (!value) return false;
+    return /^error\b|^\[tool error\]|failed:|not found|denied|timed out|mismatch|not unique|required/i.test(value);
+  }
+
+  function renderGenericDetails(argsInfo, resultInfo, argsVal, resultVal, opts) {
+    const parts = [];
+    const textParts = [];
+    const argsLabel = t("argsLabel") || "Arguments";
+    const resultLabel = t("resultLabel") || "Result";
+    const cleanArgs = stripInternalFields(argsVal);
+    const cleanResult = stripInternalFields(resultVal);
+    if (argsInfo.isJson && hasJsonFields(cleanArgs)) {
+      parts.push('<div class="detail-section"><div class="detail-section-title">' + escHtml(argsLabel) + "</div>" + prettyJsonHtml(cleanArgs) + "</div>");
+      textParts.push(argsLabel + ":\n" + prettyJsonText(cleanArgs));
+    } else if (argsInfo.text) {
+      const plain = unescapeLiteralNewlines(argsInfo.text);
+      parts.push(plainSectionHtml(argsLabel, plain, false));
+      textParts.push(argsLabel + ":\n" + plain);
+    }
+    if (resultInfo.isJson && hasJsonFields(cleanResult)) {
+      parts.push('<div class="detail-section"><div class="detail-section-title">' + escHtml(resultLabel) + "</div>" + prettyJsonHtml(cleanResult) + "</div>");
+      textParts.push(resultLabel + ":\n" + prettyJsonText(cleanResult));
+    } else if (resultInfo.text) {
+      const plain = unescapeLiteralNewlines(resultInfo.text);
+      const isErr = (opts && opts.status === "ERR") || isErrorText(plain);
+      parts.push(plainSectionHtml(resultLabel, plain, isErr));
+      textParts.push(resultLabel + ":\n" + plain);
+    }
+    if (opts && opts.error) {
+      const errorText = String(opts.error);
+      if (!resultInfo.text || resultInfo.text.indexOf(errorText) === -1) {
+        parts.push(plainSectionHtml(resultLabel, errorText, true));
+        textParts.push(resultLabel + ":\n" + errorText);
+      }
+    }
+    return { text: textParts.join("\n\n"), html: parts.join("") };
+  }
+
+  function buildToolDetails(toolName, argsRaw, resultRaw, opts) {
+    const options = opts || {};
+    const argsInfo = parseStructuredValue(argsRaw);
+    const resultInfo = parseStructuredValue(resultRaw);
+    const argsVal = stripInternalFields(argsInfo.value);
+    const resultVal = stripInternalFields(resultInfo.value);
+    const argsObj = argsVal && typeof argsVal === "object" && !Array.isArray(argsVal) ? argsVal : {};
+    const toolKey = String(toolName || "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "_");
+    const isReadTool = /(read_file|view_file|batch_read)/.test(toolKey);
+    const isWriteTool = /(write_file|write_to_file|system_write)/.test(toolKey);
+    const isEditTool = /(edit_file|replace_file_content|multi_replace_file_content|edit|multiedit)/.test(toolKey);
+    const isShellTool = /(bash_exec|run_job|system_change|run_command|shell|execute|command_status|send_command_input)/.test(toolKey);
+    const readData = findReadData(resultVal, argsVal, resultInfo.text, argsInfo.text, isReadTool);
+    if (readData) return renderReadDetails(readData, argsVal);
+
+    const opsValue = pickValue(argsObj, ["ops", "edits"]);
+    if (Array.isArray(opsValue) && opsValue.length) {
+      return renderBatchEditDetails(opsValue, resultVal);
+    }
+    if (opsValue && typeof opsValue === "object" && !Array.isArray(opsValue)) {
+      return renderBatchEditDetails([opsValue], resultVal);
+    }
+
+    const contentValue = argsObj ? pickValue(argsObj, ["content", "new_content", "code"]) : undefined;
+    const writeBodyValue = contentValue !== undefined ? contentValue : ((isWriteTool || isEditTool) ? pickValue(argsObj, ["text"]) : undefined);
+    if (writeBodyValue !== undefined && typeof writeBodyValue !== "object") {
+      const path = pickString(argsObj, ["path", "file_path", "Path", "FilePath", "AbsolutePath", "TargetFile", "target_file"]) ||
+        pickString(resultVal, ["path", "file_path"]);
+      const body = writeBodyValue;
+      const detail = renderWriteDetails(path, body, "write");
+      if (resultInfo.text && !resultInfo.isJson) {
+        appendPlainResult(detail, resultInfo.text, t("resultLabel"), isErrorText(resultInfo.text) || options.status === "ERR");
+      }
+      return detail;
+    }
+
+    const oldValue = argsObj ? pickValue(argsObj, ["old_string", "oldText", "old"]) : undefined;
+    const newValue = argsObj ? pickValue(argsObj, ["new_string", "newText", "new"]) : undefined;
+    if ((oldValue !== undefined || newValue !== undefined) && (isEditTool || isWriteTool || Object.keys(argsObj).length > 0)) {
+      const path = pickString(argsObj, ["path", "file_path", "Path", "FilePath", "AbsolutePath", "TargetFile", "target_file"]) ||
+        pickString(resultVal, ["path", "file_path"]);
+      const detail = renderEditDetails(path, oldValue, newValue, "edit");
+      if (resultInfo.text && !resultInfo.isJson) {
+        appendPlainResult(detail, resultInfo.text, t("resultLabel"), isErrorText(resultInfo.text) || options.status === "ERR");
+      }
+      return detail;
+    }
+
+    const commandValue = pickValue(argsObj, ["command", "cmd", "CommandLine", "command_line", "script", "commands"]);
+    if (isShellTool || commandValue !== undefined) {
+      return renderShellDetails(argsVal, resultVal, argsInfo, resultInfo, options);
+    }
+
+    return renderGenericDetails(argsInfo, resultInfo, argsVal, resultVal, options);
+  }
+
+  function buildLogDetailsForEntry(entry, toolName, argsFull, resFull) {
+    if (entry && entry.details) {
+      const clean = String(entry.details);
+      return { text: clean, html: '<pre class="detail-plain">' + escHtml(clean) + "</pre>" };
+    }
+    const isError = Boolean(entry && (entry.ok === false || entry.error));
+    const detail = buildToolDetails(toolName, argsFull, resFull, {
+      status: isError ? "ERR" : "OK",
+      error: entry && entry.error ? String(entry.error) : ""
+    });
+    if (!detail.text && !detail.html) return { text: "", html: "" };
+    const status = isError ? "ERROR" : "OK";
+    const toolbar = '<div class="detail-toolbar"><span class="detail-tool-name">' + escHtml(toolName || "tool") +
+      '</span><span class="detail-status ' + (isError ? "is-error" : "is-ok") + '">' + escHtml(status) + "</span></div>";
+    return {
+      text: (toolName ? "Tool: " + toolName + " · Status: " + status + "\n\n" : "") + detail.text,
+      html: toolbar + detail.html
+    };
+  }
+
   function buildRunActionMsg(item) {
     let msg = item.toolLabel || item.toolName || "tool";
     if (item.argsSummary) msg += " · " + item.argsSummary;
@@ -2870,19 +3944,29 @@ __CUSTOM_CLI_MODAL_HTML__
   }
 
   function buildRunActionDetails(item) {
-    const lines = [];
-    if (item.toolName) lines.push("Tool: " + item.toolName);
+    const toolName = item.toolName || item.toolLabel || "tool";
+    const isError = item.level === "ERR";
     const statusText = item.level === "RUN"
       ? "RUNNING"
-      : (item.level === "ERR"
-          ? ("ERROR" + (item.durationMs != null ? " (" + item.durationMs + "ms)" : ""))
-          : ("OK" + (item.durationMs != null ? " (" + item.durationMs + "ms)" : "")));
-    lines.push("Status: " + statusText);
+      : (isError ? "ERROR" : "OK");
     const argsBlock = item.argsFull || item.argsSummary || "";
     const resBlock = item.resultFull || item.resultSummary || "";
-    if (argsBlock) lines.push("", (t("argsLabel") || "Arguments") + ":\n" + argsBlock);
-    if (resBlock) lines.push("", (t("resultLabel") || "Result") + ":\n" + resBlock);
-    return lines.join("\n");
+    const detail = buildToolDetails(toolName, argsBlock, resBlock, {
+      status: item.level,
+      durationMs: item.durationMs
+    });
+    const statusCls = item.level === "RUN" ? "is-running" : (isError ? "is-error" : "is-ok");
+    const toolbar = '<div class="detail-toolbar">' +
+      '<span class="detail-tool-name">' + escHtml(toolName) + "</span>" +
+      '<span class="detail-status ' + statusCls + '">' + escHtml(statusText) +
+        (item.durationMs != null ? " · " + escHtml(String(item.durationMs)) + "ms" : "") +
+      "</span></div>";
+    const header = "Tool: " + toolName + " · Status: " + statusText +
+      (item.durationMs != null ? " (" + item.durationMs + "ms)" : "");
+    return {
+      text: header + (detail.text ? "\n\n" + detail.text : ""),
+      html: toolbar + detail.html
+    };
   }
 
   function findRunActionRowEl(domKey) {
@@ -3238,14 +4322,16 @@ __CUSTOM_CLI_MODAL_HTML__
       const domKey = rid + "::" + curIdx;
       const domKeyJson = escHtml(JSON.stringify(domKey));
       const msg = buildRunActionMsg(it);
-      const details = buildRunActionDetails(it);
+      const detailInfo = buildRunActionDetails(it);
+      const details = detailInfo.text;
+      const detailsHtml = detailInfo.html;
       const head = (it.ts ? ("[" + it.ts + "] ") : "") + "[" + it.level + "] " + msg;
       const fullText = details ? (head + "\n" + details) : head;
       renderedRunActionEntries.set(domKey, { key: stableKey, fullText: fullText });
 
       const isExpanded = expandedRunActionKeys.has(stableKey);
       const isCopied = copiedRunActionTimers.has(stableKey);
-      const hasDetails = Boolean(details && details.length > 0);
+      const hasDetails = Boolean(detailsHtml);
       const isExpandable = hasDetails || msg.length > 85;
       const lvlHtml = it.level === "RUN"
         ? '<span class="log-lvl RUN"><span class="log-run-dot"></span>RUN</span>'
@@ -3265,7 +4351,7 @@ __CUSTOM_CLI_MODAL_HTML__
             'title="' + copyTitle + '" aria-label="' + copyTitle + '" ' +
             'onclick="copyRunActionRow(event, ' + domKeyJson + ')">' + (isCopied ? "✓" : LOG_COPY_ICON_SVG) + "</button>" +
           "</div>" +
-          (hasDetails ? '<pre class="log-details" onclick="event.stopPropagation()">' + escHtml(details) + "</pre>" : "") +
+          (hasDetails ? '<div class="log-details log-details-rich" onclick="event.stopPropagation()">' + detailsHtml + "</div>" : "") +
         "</div>"
       );
     }).join("");
@@ -3345,12 +4431,19 @@ __CUSTOM_CLI_MODAL_HTML__
   }
 
   function renderRuns() {
+    ensureRunFilterButtons();
     const runs = Array.isArray(appState.recentRuns) ? appState.recentRuns : [];
-    const activeCount = runs.filter(function (r) {
-      const st = String(r.status || "").toLowerCase();
-      return st === "running" || st === "queued";
-    }).length;
+    const activeCount = runs.filter(isActiveRun).length;
     const completedCount = runs.length - activeCount;
+    const visibleRuns = [];
+    for (let idx = 0; idx < runs.length; idx++) {
+      const run = runs[idx];
+      const isActive = isActiveRun(run);
+      const filterOn = isActive ? runFilters.active !== false : runFilters.completed !== false;
+      if (filterOn) {
+        visibleRuns.push({ run: run, rid: String(run.run_id || ("run-" + idx)), idx: idx });
+      }
+    }
 
     const countBadge = document.getElementById("orchRunsCountBadge");
     if (countBadge) countBadge.textContent = String(runs.length);
@@ -3359,9 +4452,12 @@ __CUSTOM_CLI_MODAL_HTML__
     const activeVal = document.getElementById("orchActiveCountVal");
     if (activeVal) activeVal.textContent = String(activeCount);
     if (activePill) activePill.classList.toggle("has-active", activeCount > 0);
+    applyRunFilterButton(activePill, "active", runFilters.active !== false);
 
+    const completedPill = document.getElementById("orchCompletedCountPill");
     const completedVal = document.getElementById("orchCompletedCountVal");
     if (completedVal) completedVal.textContent = String(completedCount);
+    applyRunFilterButton(completedPill, "completed", runFilters.completed !== false);
 
     const streamPill = document.getElementById("orchLiveStreamPill");
     if (streamPill) {
@@ -3388,8 +4484,9 @@ __CUSTOM_CLI_MODAL_HTML__
     for (const prevId of Array.from(runScrollPrefs.keys())) {
       if (!activeIds.has(prevId)) runScrollPrefs.delete(prevId);
     }
+    const visibleIds = new Set(visibleRuns.map(function (item) { return item.rid; }));
 
-    listEl.classList.toggle("has-runs", runs.length > 0);
+    listEl.classList.toggle("has-runs", visibleRuns.length > 0);
 
     if (!runs.length) {
       renderedRunActionEntries.clear();
@@ -3406,11 +4503,28 @@ __CUSTOM_CLI_MODAL_HTML__
     }
     delete listEl.dataset.emptyLang;
 
+    if (!visibleRuns.length) {
+      renderedRunActionEntries.clear();
+      const noticeKey = "filtered-" + currentLang;
+      if (
+        listEl.children.length !== 1 ||
+        !listEl.firstElementChild ||
+        !listEl.firstElementChild.classList.contains("run-filter-empty") ||
+        listEl.dataset.emptyLang !== noticeKey
+      ) {
+        listEl.innerHTML = '<div class="run-filter-empty"><span>' + escHtml(t("orchFilterAllHidden")) + "</span>" +
+          '<button type="button" class="btn btn-outlined btn-sm" onclick="showAllRunFilters()">' +
+          escHtml(t("orchFilterShowAll")) + "</button></div>";
+        listEl.dataset.emptyLang = noticeKey;
+      }
+      return;
+    }
+
     const existingById = new Map();
     for (const child of Array.from(listEl.children)) {
       if (child.classList.contains("run-card")) {
         const existingId = child.getAttribute("data-run-id");
-        if (existingId && activeIds.has(existingId) && !existingById.has(existingId)) {
+        if (existingId && visibleIds.has(existingId) && !existingById.has(existingId)) {
           existingById.set(existingId, child);
         } else {
           if (existingId) clearRunActionEntries(existingId);
@@ -3421,12 +4535,13 @@ __CUSTOM_CLI_MODAL_HTML__
       }
     }
 
-    for (let idx = 0; idx < runs.length; idx++) {
-      const r = runs[idx];
-      const rid = String(r.run_id || ("run-" + idx));
+    for (let visIdx = 0; visIdx < visibleRuns.length; visIdx++) {
+      const visible = visibleRuns[visIdx];
+      const r = visible.run;
+      const rid = visible.rid;
       const idJson = escHtml(JSON.stringify(rid));
       const status = String(r.status || "running").toLowerCase();
-      const isActive = status === "running" || status === "queued";
+      const isActive = isActiveRun(r);
       const expanded = expandedRuns.has(rid);
       const targetModel = r.model ? (r.target_id + " / " + r.model) : (r.target_id || "subagent");
       const agentState = String(r.agent_state || (
@@ -3483,7 +4598,7 @@ __CUSTOM_CLI_MODAL_HTML__
       }
 
       let cardMoved = false;
-      const refNode = listEl.children[idx] || null;
+      const refNode = listEl.children[visIdx] || null;
       if (refNode !== card) {
         listEl.insertBefore(card, refNode);
         if (!isNewCard) cardMoved = true;
@@ -3718,13 +4833,21 @@ __SHARED_UI_JS__
         : (entry.result !== undefined
           ? (typeof entry.result === "string" ? entry.result : JSON.stringify(entry.result, null, 2))
           : (entry.result_preview || entry.error || ""));
-      const details = entry.details || [
-        argsFull ? (t("argsLabel") + ":\n" + argsFull) : "",
-        resFull ? (t("resultLabel") + ":\n" + resFull) : ""
-      ].filter(Boolean).join("\n\n");
+      const detailInfo = buildLogDetailsForEntry(entry, toolName, argsFull, resFull);
+      const details = detailInfo.text;
+      const detailsHtml = detailInfo.html;
       const head = (ts ? ("[" + ts + "] ") : "") + "[" + lvl + "] " + msg;
       const fullText = details ? (head + "\n" + details) : head;
-      return { key: key, ts: ts, lvl: lvl, msg: msg, details: details, running: Boolean(entry.running), fullText: fullText };
+      return {
+        key: key,
+        ts: ts,
+        lvl: lvl,
+        msg: msg,
+        details: details,
+        detailsHtml: detailsHtml,
+        running: Boolean(entry.running),
+        fullText: fullText
+      };
     });
 
     const nextSig = nextEntries.map(function (e) {
@@ -3747,7 +4870,7 @@ __SHARED_UI_JS__
     listEl.innerHTML = nextEntries.map(function (item, idx) {
       const isExpanded = expandedLogs.has(item.key);
       const isCopied = copiedLogTimers.has(item.key);
-      const hasDetails = Boolean(item.details && item.details.length > 0);
+      const hasDetails = Boolean(item.detailsHtml);
       const isExpandable = hasDetails || (item.msg && item.msg.length > 85);
       const lvlHtml = item.lvl === "RUN"
         ? '<span class="log-lvl RUN"><span class="log-run-dot"></span>RUN</span>'
@@ -3766,7 +4889,7 @@ __SHARED_UI_JS__
             'title="' + copyTitle + '" aria-label="' + copyTitle + '" ' +
             'onclick="copyLogRow(event, ' + idx + ')">' + (isCopied ? "✓" : LOG_COPY_ICON_SVG) + "</button>" +
           "</div>" +
-          (hasDetails ? '<pre class="log-details" onclick="event.stopPropagation()">' + escHtml(item.details) + "</pre>" : "") +
+          (hasDetails ? '<div class="log-details log-details-rich" onclick="event.stopPropagation()">' + item.detailsHtml + "</div>" : "") +
         "</div>"
       );
     }).join("");
@@ -3885,6 +5008,7 @@ __SHARED_UI_JS__
   });
 
   // Boot
+  ensureRunFilterButtons();
   setLang(currentLang);
   if (appState.authenticated) {
     showView(true);
@@ -4153,6 +5277,97 @@ mod tests {
             assert!(html.contains(handler), "missing shared handler {handler}");
         }
         assert!(html.contains("set = new Set(visible);"));
+    }
+
+    #[test]
+    fn landing_upgrades_run_summary_pills_to_toggle_filter_buttons() {
+        let upgraded = upgrade_run_filter_markup(format!(
+            "{ACTIVE_FILTER_PILL_HTML}{COMPLETED_FILTER_PILL_HTML}"
+        ));
+        assert!(upgraded.contains(ACTIVE_FILTER_BUTTON_HTML));
+        assert!(upgraded.contains(COMPLETED_FILTER_BUTTON_HTML));
+        assert!(!upgraded.contains(ACTIVE_FILTER_PILL_HTML));
+        assert!(!upgraded.contains(COMPLETED_FILTER_PILL_HTML));
+
+        let html = render_web_app(&WebAppPageContext {
+            server_name: "Workstation",
+            version: "0.9.0",
+            base_url: "https://work.ts.net/",
+            lang: "en",
+            authenticated: true,
+            token_verified: true,
+            two_factor_enabled: false,
+            no_auth: false,
+            auto_open_connect: false,
+        });
+        assert!(html.contains("id=\"orchActiveCountPill\""));
+        assert!(html.contains("id=\"orchCompletedCountPill\""));
+        assert!(html.contains("type=\"button\""));
+        assert!(html.contains("aria-pressed=\"true\""));
+        assert!(html.contains("onclick=\"toggleRunFilter('active')\""));
+        assert!(html.contains("onclick=\"toggleRunFilter('completed')\""));
+        assert!(html.contains("class=\"monitor-stat-pill run-filter-toggle is-on\""));
+        assert!(!html.contains("<span id=\"orchActiveCountPill\""));
+        assert!(!html.contains("<span id=\"orchCompletedCountPill\""));
+
+        // The runtime fallback and the persisted filter state are embedded.
+        assert!(html.contains("function ensureRunFilterButtons()"));
+        assert!(html.contains("function toggleRunFilter(kind)"));
+        assert!(html.contains("function showAllRunFilters()"));
+        assert!(html.contains("RUN_FILTERS_STORAGE_KEY"));
+        assert!(html.contains("localStorage.setItem(RUN_FILTERS_STORAGE_KEY"));
+        assert!(html.contains("aria-pressed"));
+        assert!(html.contains("run-filter-empty"));
+    }
+
+    #[test]
+    fn landing_embeds_human_readable_highlighted_action_formatters() {
+        let html = render_web_app(&WebAppPageContext {
+            server_name: "Workstation",
+            version: "0.9.0",
+            base_url: "https://work.ts.net/",
+            lang: "en",
+            authenticated: true,
+            token_verified: true,
+            two_factor_enabled: false,
+            no_auth: false,
+            auto_open_connect: false,
+        });
+        // Structured payload parsing + internal field hiding + safe fallback.
+        assert!(html.contains("function parseStructuredValue("));
+        assert!(html.contains("function stripInternalFields("));
+        assert!(html.contains("key.charAt(0) === \"_\""));
+        // Read viewer, write/line-numbered viewer, diff and shell renderers.
+        assert!(html.contains("function renderReadDetails("));
+        assert!(html.contains("function renderWriteDetails("));
+        assert!(html.contains("function renderEditDetails("));
+        assert!(html.contains("function renderBatchEditDetails("));
+        assert!(html.contains("function renderShellDetails("));
+        assert!(html.contains("function buildToolDetails("));
+        assert!(html.contains("function parseLineNumberedText("));
+        assert!(html.contains("function buildDiffRows("));
+        assert!(html.contains("diff-del"));
+        assert!(html.contains("diff-add"));
+        assert!(html.contains("code-ln"));
+        // Self-contained highlighter and language detection.
+        assert!(html.contains("function highlightCode("));
+        assert!(html.contains("function detectLanguage("));
+        assert!(html.contains("HL_EXTENSIONS"));
+        assert!(html.contains("\".rs\": \"rust\""));
+        assert!(html.contains("\".json\": \"json\""));
+        assert!(html.contains("\".ps1\": \"shell\""));
+        assert!(html.contains("tok-kw"));
+        assert!(html.contains("tok-str"));
+        assert!(html.contains("tok-com"));
+        assert!(html.contains("tok-num"));
+        assert!(html.contains("tok-key"));
+        assert!(html.contains("function prettyJsonHtml("));
+        // Html is always escaped before token markup is inserted.
+        assert!(html.contains("escHtml(src.slice(last, m.index))"));
+        assert!(html.contains("escHtml(m[0])"));
+        // Rich details are used by both run action rows and MCP log rows.
+        assert!(html.contains("buildLogDetailsForEntry"));
+        assert!(html.contains("detailsHtml"));
     }
 
     #[test]
