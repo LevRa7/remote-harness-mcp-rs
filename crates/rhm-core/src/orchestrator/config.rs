@@ -18,7 +18,7 @@ pub const MAX_PARALLEL_RUNS_CAP: usize = 8;
 /// Default subagent wall-clock timeout in seconds (`0` = unlimited; cancel manually if needed).
 pub const DEFAULT_TIMEOUT_SEC: u64 = 0;
 /// Default subagent inactivity timeout in seconds (`0` = disabled).
-pub const DEFAULT_IDLE_TIMEOUT_SEC: u64 = 180;
+pub const DEFAULT_IDLE_TIMEOUT_SEC: u64 = 0;
 pub const MIN_TIMEOUT_SEC: u64 = 0;
 /// Maximum explicit finite timeout (24 hours). `0` means unlimited.
 pub const MAX_TIMEOUT_SEC_CAP: u64 = 86_400;
@@ -1139,13 +1139,13 @@ mod tests {
     fn timeout_defaults_and_legacy_idle_timeout_deserialization() {
         let def = OrchestratorConfig::default();
         assert_eq!(def.default_timeout_sec, 0);
-        assert_eq!(def.idle_timeout_sec, 180);
+        assert_eq!(def.idle_timeout_sec, 0);
 
         let snap = def.to_sanitized_snapshot(1);
         assert_eq!(snap.default_timeout_sec, 0);
-        assert_eq!(snap.idle_timeout_sec, 180);
+        assert_eq!(snap.idle_timeout_sec, 0);
 
-        // Legacy JSON missing both timeout fields falls back to 0 wall-clock and 180s idle.
+        // Legacy JSON missing both timeout fields falls back to 0 (disabled) for both.
         let legacy_json = r#"{
             "schema_version": 1,
             "enabled": true,
@@ -1154,7 +1154,7 @@ mod tests {
         let mut parsed: OrchestratorConfig = serde_json::from_str(legacy_json).unwrap();
         parsed.normalize();
         assert_eq!(parsed.default_timeout_sec, 0);
-        assert_eq!(parsed.idle_timeout_sec, 180);
+        assert_eq!(parsed.idle_timeout_sec, 0);
 
         // Explicit idle_timeout_sec=0 disables idle timeout; huge values clamp to 86400.
         let zero_json = r#"{"idle_timeout_sec": 0}"#;
