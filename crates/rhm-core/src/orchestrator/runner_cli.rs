@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::orchestrator::config::{CliHarnessConfig, CliHarnessKind, HarnessSource};
 use crate::orchestrator::runs::{ActionCallback, OutputCallback, RunAction, RunStatus};
-use crate::shell_tools::{kill_process_tree, sanitize_output};
+use crate::shell_tools::{sanitize_output, ProcessTreeJob};
 
 const STREAM_CAPTURE_CAP: usize = 2 * 1024 * 1024;
 const READER_GRACE: Duration = Duration::from_millis(500);
@@ -891,6 +891,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
         }
     };
     let pid = child.id();
+    let tree_job = ProcessTreeJob::attach(&child);
 
     if let (Some(payload), Some(mut stdin)) = (inv.stdin_payload, child.stdin.take()) {
         thread::spawn(move || {
@@ -900,7 +901,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
     }
 
     let Some(stdout) = child.stdout.take() else {
-        kill_process_tree(pid, &mut child);
+        tree_job.terminate(pid, &mut child);
         let _ = child.wait();
         return CliRunOutcome {
             status: RunStatus::Failed,
@@ -913,7 +914,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
         };
     };
     let Some(stderr) = child.stderr.take() else {
-        kill_process_tree(pid, &mut child);
+        tree_job.terminate(pid, &mut child);
         let _ = child.wait();
         return CliRunOutcome {
             status: RunStatus::Failed,
@@ -961,7 +962,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
 
     let (mut status, exit_code, mut error) = loop {
         if req.cancel.load(Ordering::Acquire) {
-            kill_process_tree(pid, &mut child);
+            tree_job.terminate(pid, &mut child);
             let _ = child.wait();
             break (
                 RunStatus::Cancelled,
@@ -986,7 +987,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
                 let now_ms = monotonic_millis();
                 let last_ms = last_activity_ms.load(Ordering::Acquire);
                 if is_idle_timed_out(now_ms, last_ms, req.idle_timeout_sec) {
-                    kill_process_tree(pid, &mut child);
+                    tree_job.terminate(pid, &mut child);
                     let _ = child.wait();
                     break (
                         RunStatus::TimedOut,
@@ -998,7 +999,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
                     );
                 }
                 if timeout.is_some_and(|t| started.elapsed() >= t) {
-                    kill_process_tree(pid, &mut child);
+                    tree_job.terminate(pid, &mut child);
                     let _ = child.wait();
                     break (
                         RunStatus::TimedOut,
@@ -1010,7 +1011,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
                 poll_us = (poll_us * 2).min(MAX_POLL_US);
             }
             Err(err) => {
-                kill_process_tree(pid, &mut child);
+                tree_job.terminate(pid, &mut child);
                 let _ = child.wait();
                 break (
                     RunStatus::Failed,
@@ -3214,5 +3215,119 @@ refs:
         );
         non_empty_handle.join().unwrap();
         assert!(last_activity_ms.load(Ordering::Acquire) < u64::MAX);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_cli_cancel_terminates_grandchild_via_job_object() {
+        use std::ffi::c_void;
+
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut c_void;
+            fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        struct OwnedProcessHandle(*mut c_void);
+
+        unsafe impl Send for OwnedProcessHandle {}
+        unsafe impl Sync for OwnedProcessHandle {}
+
+        impl Drop for OwnedProcessHandle {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        let harness = test_harness(
+            CliHarnessKind::Custom,
+            "powershell",
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "{{prompt}}".to_string(),
+            ],
+        );
+        let prompt = concat!(
+            "$p = Start-Process -FilePath 'powershell' ",
+            "-ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30' ",
+            "-PassThru -WindowStyle Hidden; ",
+            "Write-Output ('GRANDCHILD_PID:' + $p.Id); ",
+            "[Console]::Out.Flush(); ",
+            "Start-Sleep -Seconds 30"
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = Arc::clone(&cancel);
+        let captured = Arc::new(Mutex::new(String::new()));
+        let grandchild = Arc::new(Mutex::new(None::<(u32, OwnedProcessHandle)>));
+        let grandchild_cb = Arc::clone(&grandchild);
+
+        let on_output: OutputCallback = Arc::new(move |chunk: &str| {
+            let mut text = captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            text.push_str(chunk);
+            if let Some(pos) = text.find("GRANDCHILD_PID:") {
+                let tail = &text[pos + "GRANDCHILD_PID:".len()..];
+                if let Some(nl) = tail.find('\n') {
+                    let pid: u32 = tail[..nl].trim().parse().expect("parse grandchild pid");
+                    let mut slot = grandchild_cb
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if slot.is_none() {
+                        let handle = unsafe {
+                            OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+                        };
+                        assert!(!handle.is_null(), "OpenProcess failed for pid {pid}");
+                        let alive = unsafe { WaitForSingleObject(handle, 0) == WAIT_TIMEOUT };
+                        assert!(alive, "grandchild {pid} should be alive before cancel");
+                        *slot = Some((pid, OwnedProcessHandle(handle)));
+                        cancel_cb.store(true, Ordering::Release);
+                    }
+                }
+            }
+        });
+
+        let outcome = run_cli(CliRunRequest {
+            harness,
+            prompt: prompt.to_string(),
+            model: None,
+            cwd: std::env::temp_dir(),
+            read_only: true,
+            timeout_sec: 15,
+            idle_timeout_sec: 0,
+            cancel,
+            on_output: Some(on_output),
+            on_action: None,
+        });
+
+        assert_eq!(outcome.status, RunStatus::Cancelled);
+        let slot = grandchild
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (pid, handle) = slot
+            .as_ref()
+            .expect("should have captured grandchild PID before cancellation");
+        let exited = unsafe { WaitForSingleObject(handle.0, 5_000) == WAIT_OBJECT_0 };
+        assert!(
+            exited,
+            "grandchild {pid} should be terminated when run_cli is cancelled"
+        );
     }
 }
