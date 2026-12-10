@@ -1863,7 +1863,7 @@ fn next_at_due_with_offset(at: &str, now: f64, offset_secs: i64) -> Option<f64> 
     if local_target <= local_now {
         local_target = local_target.saturating_add(SECS_PER_DAY);
     }
-    Some((local_target - offset_secs).max(0) as f64)
+    Some(local_target.saturating_sub(offset_secs).max(0) as f64)
 }
 
 fn split_time_of_day_offset(text: &str) -> Option<(&str, i64)> {
@@ -1874,7 +1874,7 @@ fn split_time_of_day_offset(text: &str) -> Option<(&str, i64)> {
     if let Some(body) = text.strip_suffix('Z').or_else(|| text.strip_suffix('z')) {
         return Some((body, 0));
     }
-    if let Some(index) = text.rfind(|character: char| character == '+' || character == '-') {
+    if let Some(index) = text.rfind(['+', '-']) {
         if index > 0 {
             let (body, offset) = text.split_at(index);
             return Some((body, parse_utc_offset_strict(offset).ok()?));
@@ -1964,7 +1964,7 @@ fn split_rfc3339_offset(text: &str) -> Result<(&str, i64), String> {
         }
         return Ok((body, 0));
     }
-    if let Some(index) = text.rfind(|character: char| character == '+' || character == '-') {
+    if let Some(index) = text.rfind(['+', '-']) {
         // A '-' in the date is before index 10; anything later is the offset.
         if index > 10 {
             let (body, offset) = text.split_at(index);
