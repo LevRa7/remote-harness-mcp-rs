@@ -3499,7 +3499,7 @@ mod tests {
         assert_eq!(initial["enabled"], false);
         assert_eq!(initial["enforcement_mode"], "lease");
         assert_eq!(initial["default_timeout_sec"], 0);
-        assert_eq!(initial["idle_timeout_sec"], 180);
+        assert_eq!(initial["idle_timeout_sec"], 0);
         assert_eq!(initial["state_revision"], 1);
         assert!(rt
             .handle_config(&ro_policy, &json!({ "action": "get", "_origin": "local" }))
@@ -3552,6 +3552,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(clamped_idle["idle_timeout_sec"], 86_400);
+
+        let disabled_idle = rt
+            .handle_config(
+                &rw_policy,
+                &json!({
+                    "action": "update_settings",
+                    "idle_timeout_sec": 0,
+                    "_origin": "local"
+                }),
+            )
+            .unwrap();
+        assert_eq!(disabled_idle["idle_timeout_sec"], 0);
 
         let cleared = rt
             .handle_config(
