@@ -202,10 +202,11 @@ impl NodePolicy {
 ///
 /// * the `.git` entry itself — a regular gitdir pointer file used by
 ///   worktrees and submodules, or the root of the repository metadata,
-/// * `.git/hooks/*` and `.git/config`,
-/// * `.git/modules/*/hooks`, including hook directories nested deeper under
-///   `modules` (submodule hooks),
-/// * `.git/worktrees/*/config` (per-worktree configuration).
+/// * `.git/hooks/*`, `.git/config`, and `.git/config.worktree`,
+/// * `.git/modules/**` metadata: `hooks`, `config`, and `config.worktree`,
+///   including entries nested deeper under `modules` (submodule hooks/config),
+/// * `.git/worktrees/**` metadata: `config`, `config.worktree`, and `hooks`
+///   (per-worktree configuration and hooks).
 ///
 /// The comparison is case-insensitive everywhere and additionally strips NTFS
 /// alternate data streams plus trailing dots/spaces on Windows, matching the
@@ -276,10 +277,10 @@ fn has_protected_git_segments(path: &Path) -> bool {
         if part != ".git" {
             return false;
         }
-        // `.git/hooks/*` and `.git/config`.
+        // `.git/hooks/*`, `.git/config`, and `.git/config.worktree`.
         if parts
             .get(index + 1)
-            .is_some_and(|next| next == "hooks" || next == "config")
+            .is_some_and(|next| next == "hooks" || next == "config" || next == "config.worktree")
         {
             return true;
         }
@@ -289,20 +290,21 @@ fn has_protected_git_segments(path: &Path) -> bool {
         if index + 1 == parts.len() {
             return true;
         }
-        // `.git/modules/**/hooks`: submodule hook directories, nested included
-        // (SEC-12).
+        // `.git/modules/**`: submodule metadata, nested included (SEC-12).
         if parts.get(index + 1).is_some_and(|next| next == "modules")
-            && parts
-                .get(index + 2..)
-                .is_some_and(|rest| rest.iter().any(|part| part == "hooks"))
+            && parts.get(index + 2..).is_some_and(|rest| {
+                rest.iter()
+                    .any(|part| part == "hooks" || part == "config" || part == "config.worktree")
+            })
         {
             return true;
         }
-        // `.git/worktrees/*/config`: per-worktree configuration (SEC-12).
+        // `.git/worktrees/**`: per-worktree configuration and hooks (SEC-12).
         if parts.get(index + 1).is_some_and(|next| next == "worktrees")
-            && parts
-                .get(index + 2..)
-                .is_some_and(|rest| rest.iter().any(|part| part == "config"))
+            && parts.get(index + 2..).is_some_and(|rest| {
+                rest.iter()
+                    .any(|part| part == "hooks" || part == "config" || part == "config.worktree")
+            })
         {
             return true;
         }
@@ -500,6 +502,12 @@ pub(crate) fn path_contains(root: &Path, candidate: &Path) -> bool {
 /// verbatim prefix, mapping verbatim UNC paths back to their normal form and
 /// lowercasing every component makes both sides comparable without treating
 /// `C:\foo` and `C:\foobar` as the same parent.
+///
+/// Normal components go through [`sensitive_name_key`] so Windows resolution
+/// quirks cannot hide a protected directory from containment checks: NTFS
+/// alternate data streams (`$INDEX_ALLOCATION`, `$DATA`, ...) and trailing
+/// dots/spaces are silently ignored by Win32, so `.ssh::$INDEX_ALLOCATION` and
+/// `.ssh.` must compare equal to `.ssh`.
 #[cfg(windows)]
 fn windows_component_key(component: Component<'_>) -> String {
     match component {
@@ -517,7 +525,7 @@ fn windows_component_key(component: Component<'_>) -> String {
         Component::RootDir => "\\".to_string(),
         Component::CurDir => ".".to_string(),
         Component::ParentDir => "..".to_string(),
-        Component::Normal(part) => part.to_string_lossy().to_lowercase(),
+        Component::Normal(part) => sensitive_name_key(&part.to_string_lossy()),
     }
 }
 
@@ -562,6 +570,9 @@ mod tests {
             "/repo/.git/hooks/pre-commit"
         )));
         assert!(is_protected_git_path(Path::new("/repo/.git/config")));
+        assert!(is_protected_git_path(Path::new(
+            "/repo/.git/config.worktree"
+        )));
         assert!(is_protected_git_path(Path::new(
             "/repo/.GIT/Hooks/pre-commit"
         )));
@@ -817,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn git_submodule_hooks_and_worktree_config_are_protected() {
+    fn git_submodule_and_worktree_metadata_are_protected() {
         // `.git/modules/*/hooks`, including hook dirs nested deeper.
         assert!(is_protected_git_path(Path::new(
             "/repo/.git/modules/sub/hooks/pre-commit"
@@ -828,12 +839,29 @@ mod tests {
         assert!(is_protected_git_path(Path::new(
             "/repo/.GIT/Modules/sub/Hooks/pre-commit"
         )));
-        // `.git/worktrees/*/config`, case-insensitive.
+        // `.git/modules/*/config` and `config.worktree` (SEC-12); submodule
+        // configs reach the same git config parser as the main repository.
+        assert!(is_protected_git_path(Path::new(
+            "/repo/.git/modules/sub/config"
+        )));
+        assert!(is_protected_git_path(Path::new(
+            "/repo/.git/modules/sub/config.worktree"
+        )));
+        assert!(is_protected_git_path(Path::new(
+            "/repo/.git/modules/a/b/CONFIG.WORKTREE"
+        )));
+        // `.git/worktrees/**/config`, `config.worktree`, and `hooks`.
         assert!(is_protected_git_path(Path::new(
             "/repo/.git/worktrees/wt-1/config"
         )));
         assert!(is_protected_git_path(Path::new(
             "/repo/.git/worktrees/WT-2/CONFIG"
+        )));
+        assert!(is_protected_git_path(Path::new(
+            "/repo/.git/worktrees/wt-1/config.worktree"
+        )));
+        assert!(is_protected_git_path(Path::new(
+            "/repo/.git/worktrees/wt-1/hooks/pre-commit"
         )));
         assert!(is_protected_git_path(Path::new(
             "/repo/.git/worktrees/w/config"
@@ -843,13 +871,16 @@ mod tests {
             "/repo/.git/modules/sub/objects/abc"
         )));
         assert!(!is_protected_git_path(Path::new(
-            "/repo/.git/modules/sub/config"
+            "/repo/.git/modules/sub/config.bak"
         )));
         assert!(!is_protected_git_path(Path::new(
             "/repo/.git/worktrees/wt-1/HEAD"
         )));
         assert!(!is_protected_git_path(Path::new(
             "/repo/.git/worktrees/wt-1/index.lock"
+        )));
+        assert!(!is_protected_git_path(Path::new(
+            "/repo/.git/worktrees/wt-1/config.worktree.bak"
         )));
     }
 
@@ -861,8 +892,13 @@ mod tests {
         };
         for target in [
             "workspace/.git",
+            "workspace/.git/config.worktree",
             "workspace/.git/modules/sub/hooks/pre-commit",
+            "workspace/.git/modules/sub/config",
+            "workspace/.git/modules/sub/config.worktree",
             "workspace/.git/worktrees/wt/config",
+            "workspace/.git/worktrees/wt/config.worktree",
+            "workspace/.git/worktrees/wt/hooks/pre-commit",
         ] {
             let error = policy.check_write(Path::new(target), None).unwrap_err();
             assert!(
@@ -983,6 +1019,53 @@ mod tests {
             assert!(
                 error.contains("sensitive path"),
                 "expected {} to be blocked case-insensitively: {error}",
+                path.display()
+            );
+        }
+
+        restore_env("HOME", previous_home);
+        restore_env("USERPROFILE", previous_profile);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sensitive_reads_strip_ads_and_trailing_dots() {
+        let _guard = TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let base = std::env::temp_dir().join(format!(
+            "rhm-policy-sens-ads-{}-{unique}",
+            std::process::id()
+        ));
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join(".ssh")).expect("create ssh dir");
+        std::fs::write(home.join(".ssh/id_rsa"), b"key").expect("write key");
+
+        let previous_home = std::env::var_os("HOME");
+        let previous_profile = std::env::var_os("USERPROFILE");
+        std::env::set_var("HOME", home.as_os_str());
+        std::env::set_var("USERPROFILE", home.as_os_str());
+
+        let policy = NodePolicy {
+            workspace: base.clone(),
+            ..NodePolicy::default()
+        };
+        // Win32 silently drops trailing dots/spaces and NTFS alternate data
+        // streams, so these paths reach the real `.ssh` directory even though
+        // their raw components differ from it (SEC-05).
+        for path in [
+            home.join(".ssh./id_rsa"),
+            home.join(".ssh::$INDEX_ALLOCATION/id_rsa"),
+        ] {
+            let error = policy.check_read(&path).unwrap_err();
+            assert!(
+                error.contains("sensitive path"),
+                "expected {} to be blocked despite NTFS normalization: {error}",
                 path.display()
             );
         }
