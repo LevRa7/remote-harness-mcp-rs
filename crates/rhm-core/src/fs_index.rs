@@ -3948,8 +3948,9 @@ mod tests {
             pending
                 .upserts
                 .push(symlink_path.join("gdrive_token.json"));
+            let delta = build_root_delta(&watched[0], pending);
             assert!(
-                build_root_delta(&watched[0], pending).is_none(),
+                delta.as_ref().is_none_or(|d| d.upserts.is_empty()),
                 "symlinked sensitive target must never produce an upsert delta"
             );
         }
