@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -151,12 +152,14 @@ pub fn run() -> anyhow::Result<()> {
     let webview_builder = WebViewBuilder::with_web_context(&mut web_context);
     #[cfg(not(windows))]
     let webview_builder = WebViewBuilder::new();
+    let allow_internal_html_load = Arc::new(AtomicBool::new(true));
+    let nav_allow_html = Arc::clone(&allow_internal_html_load);
     let webview_builder = webview_builder
         .with_background_color((0x0E, 0x14, 0x14, 0xFF))
         .with_devtools(cfg!(debug_assertions))
         .with_html(initial_html)
-        .with_navigation_handler(|url| {
-            let allowed = is_allowed_webview_navigation(&url);
+        .with_navigation_handler(move |url| {
+            let allowed = is_allowed_webview_navigation_with_internal_html(&url, &nav_allow_html);
             if !allowed {
                 tracing::warn!(%url, "Blocked unexpected WebView navigation");
             }
@@ -419,6 +422,7 @@ pub fn run() -> anyhow::Result<()> {
             Event::UserEvent(UserEvent::ReloadUi) => {
                 let (html, is_overridden) = load_ui_html(&app_data_dir);
                 tracing::info!(overridden = is_overridden, "Hot-reloading desktop UI");
+                allow_internal_html_load.store(true, Ordering::Release);
                 let _ = webview.load_html(&html);
                 let proxy = proxy.clone();
                 std::thread::spawn(move || {
@@ -682,6 +686,23 @@ fn webview2_data_dir_from(
                 .join("RemoteHarnessMCP")
                 .join("WebView2")
         })
+}
+
+/// Allow `is_allowed_webview_navigation` plus a single app-initiated
+/// `data:text/html` navigation used by Windows WebView2's `NavigateToString`
+/// (`with_html` / `load_html`). Subsequent `data:` navigations remain blocked.
+fn is_allowed_webview_navigation_with_internal_html(
+    url: &str,
+    allow_internal_html_load: &AtomicBool,
+) -> bool {
+    if is_allowed_webview_navigation(url) {
+        return true;
+    }
+    let trimmed = url.trim();
+    trimmed
+        .get(..14)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:text/html"))
+        && allow_internal_html_load.swap(false, Ordering::AcqRel)
 }
 
 /// Allow only the WebView's initial document (`about:blank`) and loopback/app
@@ -1476,6 +1497,26 @@ mod tests {
         assert!(!is_allowed_webview_navigation("javascript:alert(1)"));
         assert!(!is_allowed_webview_navigation(
             "data:text/html,<script>alert(1)</script>"
+        ));
+
+        let allow_once = AtomicBool::new(true);
+        assert!(is_allowed_webview_navigation_with_internal_html(
+            "about:blank",
+            &allow_once
+        ));
+        assert!(allow_once.load(Ordering::Acquire));
+        assert!(is_allowed_webview_navigation_with_internal_html(
+            "data:text/html;charset=utf-8;base64,PGh0bWw+PC9odG1sPg==",
+            &allow_once
+        ));
+        assert!(!allow_once.load(Ordering::Acquire));
+        assert!(!is_allowed_webview_navigation_with_internal_html(
+            "data:text/html,<script>alert(1)</script>",
+            &allow_once
+        ));
+        assert!(!is_allowed_webview_navigation_with_internal_html(
+            "https://example.com",
+            &AtomicBool::new(true)
         ));
     }
 
