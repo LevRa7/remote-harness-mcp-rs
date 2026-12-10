@@ -45,6 +45,11 @@ pub const SKIP_DIRS_DEFAULT: &[&str] = &[
     ".svn",
     "node_modules",
     "target",
+    "dist",
+    "build",
+    ".next",
+    "out",
+    "coverage",
     "__pycache__",
     ".venv",
     "venv",
@@ -217,6 +222,11 @@ fn parse_use_index(args: &Value) -> Result<&'static str, String> {
 }
 
 fn should_skip_dir(name: &str) -> bool {
+    // Chromium/WebView2 user-data directories are named after the host
+    // executable (`<App>.exe.WebView2`) and contain thousands of cache files.
+    if name.to_ascii_lowercase().ends_with(".webview2") {
+        return true;
+    }
     if cfg!(windows) {
         SKIP_DIRS_DEFAULT
             .iter()
@@ -260,7 +270,15 @@ fn build_walker(
         // Prune sensitive entries (directories and files) before they can be
         // returned by glob_find or opened by grep_search. This is independent
         // of `include_ignored` and silently skips instead of failing the walk.
-        if crate::policy::is_sensitive_read_path(path) {
+        // The walk root was fully canonicalized by `resolve_base`; because
+        // `follow_links(false)` never descends through a symlinked directory,
+        // non-symlink entries only need the lexical/component check. Symlink
+        // entries are still canonicalized so a link named innocuously cannot
+        // point glob/grep at a credential directory.
+        let is_symlink = entry
+            .file_type()
+            .is_some_and(|file_type| file_type.is_symlink());
+        if crate::policy::is_sensitive_read_path_fast(path, is_symlink) {
             return false;
         }
         if include_ignored {
@@ -1023,6 +1041,61 @@ mod tests {
                 "node_hit.rs",
                 "root_hit.rs",
                 "target_hit.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn glob_find_prunes_new_noise_dirs_and_webview2_unless_include_ignored() {
+        let dir = TestDir::new("glob-noise-prune");
+        write_test_file(dir.path(), "root_hit.rs", b"");
+        for skipped in ["dist", "build", ".next", "out", "coverage"] {
+            write_test_file(dir.path(), &format!("{skipped}/noise_hit.rs"), b"");
+        }
+        write_test_file(dir.path(), "App.exe.WebView2/cache_hit.rs", b"");
+        let policy = dir.policy();
+
+        // Direct helper assertions cover the Windows case-insensitive path
+        // without needing to create those spellings on Linux.
+        for name in [
+            "dist",
+            "build",
+            ".next",
+            "out",
+            "coverage",
+            "App.exe.WebView2",
+            "app.EXE.webview2",
+        ] {
+            assert!(should_skip_dir(name), "expected {name} to be skipped");
+        }
+        for name in ["src", "builds", "outbox", "coverage-report"] {
+            assert!(!should_skip_dir(name), "expected {name} to stay searchable");
+        }
+
+        let result = glob_find(&policy, &json!({ "pattern": "*.rs", "use_index": "off" })).unwrap();
+        assert_eq!(file_names(&result), vec!["root_hit.rs"]);
+
+        let result = glob_find(
+            &policy,
+            &json!({
+                "pattern": "*.rs",
+                "use_index": "off",
+                "include_ignored": true
+            }),
+        )
+        .unwrap();
+        let mut names = file_names(&result);
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "cache_hit.rs",
+                "noise_hit.rs",
+                "noise_hit.rs",
+                "noise_hit.rs",
+                "noise_hit.rs",
+                "noise_hit.rs",
+                "root_hit.rs",
             ]
         );
     }

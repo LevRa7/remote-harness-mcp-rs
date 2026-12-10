@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone)]
 pub struct NodePolicy {
@@ -121,10 +122,11 @@ impl NodePolicy {
     ///
     /// Covered targets:
     /// * RemoteHarnessMCP configuration/state directories
-    ///   (`%APPDATA%\RemoteHarnessMCP`, `~/.config/remote-harness-mcp`, ...)
-    ///   and Tailscale state directories (`.tsnet-state`),
+    ///   (`%APPDATA%\RemoteHarnessMCP`, `~/.config/remote-harness-mcp`,
+    ///   `~/.remote-harness-mcp`, `~/.rhm-node`, ...) and Tailscale state
+    ///   directories (`.tsnet-state`),
     /// * node credential/config files (`.mcp_token`, `.mcp_password_hash`,
-    ///   `orchestrator.json`),
+    ///   `orchestrator.json`, `gdrive_token.json`, `gdrive_client.json`),
     /// * user credential directories under the home/profile dir (`~/.ssh`,
     ///   `~/.aws`, `~/.dsh`, `~/.gnupg`, `~/.kube`).
     ///
@@ -132,6 +134,7 @@ impl NodePolicy {
     /// `..` traversal and symlinks that point at a protected location are
     /// rejected too; comparison is component-wise and case-insensitive on
     /// Windows. Ordinary workspace and temp directories stay readable.
+    /// Mutating tools enforce the same rule through [`NodePolicy::check_write`].
     pub fn check_read(&self, target: &Path) -> Result<(), String> {
         check_read_path(target)
     }
@@ -157,13 +160,24 @@ impl NodePolicy {
             return Err("server is in read-only mode".to_string());
         }
 
+        // SEC-05 applies to writes as well: credentials and node state must
+        // never be mutated through a tool, even if a caller reaches
+        // `check_write` without a preceding `resolve_path_checked`.
+        if let Some(reason) = sensitive_read_reason(target) {
+            return Err(format!(
+                "sensitive path: {reason} is protected from tool access: {}",
+                target.display()
+            ));
+        }
+
         let protected =
             is_protected_git_path(target) || raw_path.is_some_and(is_protected_git_path);
         if protected {
             return Err(format!(
                 "protected git path: writing to .git control files is forbidden \
-                 (.git, .git/config, .git/hooks, .git/modules/*/hooks, \
-                 .git/worktrees/*/config): {}",
+                 (.git, .git/config, .git/hooks, .git/commondir, .git/gitdir, \
+                 .git/modules/**/{{config,hooks,commondir,gitdir}}, \
+                 .git/worktrees/**/{{config,hooks,commondir,gitdir}}): {}",
                 target.display()
             ));
         }
@@ -202,11 +216,14 @@ impl NodePolicy {
 ///
 /// * the `.git` entry itself — a regular gitdir pointer file used by
 ///   worktrees and submodules, or the root of the repository metadata,
-/// * `.git/hooks/*`, `.git/config`, and `.git/config.worktree`,
-/// * `.git/modules/**` metadata: `hooks`, `config`, and `config.worktree`,
-///   including entries nested deeper under `modules` (submodule hooks/config),
-/// * `.git/worktrees/**` metadata: `config`, `config.worktree`, and `hooks`
-///   (per-worktree configuration and hooks).
+/// * `.git/hooks/*`, `.git/config`, `.git/config.worktree`, `.git/commondir`,
+///   and `.git/gitdir`,
+/// * `.git/modules/**` metadata: `hooks`, `config`, `config.worktree`,
+///   `commondir`, and `gitdir`, including entries nested deeper under `modules`
+///   (submodule hooks/config/gitdir links),
+/// * `.git/worktrees/**` metadata: `config`, `config.worktree`, `hooks`,
+///   `commondir`, and `gitdir` (per-worktree configuration, hooks, and the
+///   links that let one worktree redirect another's metadata).
 ///
 /// The comparison is case-insensitive everywhere and additionally strips NTFS
 /// alternate data streams plus trailing dots/spaces on Windows, matching the
@@ -261,6 +278,13 @@ pub fn normalize_lexically(path: &Path) -> PathBuf {
     result
 }
 
+fn is_protected_git_metadata_name(part: &str) -> bool {
+    matches!(
+        part,
+        "hooks" | "config" | "config.worktree" | "commondir" | "gitdir"
+    )
+}
+
 fn has_protected_git_segments(path: &Path) -> bool {
     let parts: Vec<String> = path
         .components()
@@ -277,10 +301,11 @@ fn has_protected_git_segments(path: &Path) -> bool {
         if part != ".git" {
             return false;
         }
-        // `.git/hooks/*`, `.git/config`, and `.git/config.worktree`.
+        // `.git/hooks/*`, `.git/config`, `.git/config.worktree`,
+        // `.git/commondir`, and `.git/gitdir`.
         if parts
             .get(index + 1)
-            .is_some_and(|next| next == "hooks" || next == "config" || next == "config.worktree")
+            .is_some_and(|next| is_protected_git_metadata_name(next))
         {
             return true;
         }
@@ -292,19 +317,18 @@ fn has_protected_git_segments(path: &Path) -> bool {
         }
         // `.git/modules/**`: submodule metadata, nested included (SEC-12).
         if parts.get(index + 1).is_some_and(|next| next == "modules")
-            && parts.get(index + 2..).is_some_and(|rest| {
-                rest.iter()
-                    .any(|part| part == "hooks" || part == "config" || part == "config.worktree")
-            })
+            && parts
+                .get(index + 2..)
+                .is_some_and(|rest| rest.iter().any(|part| is_protected_git_metadata_name(part)))
         {
             return true;
         }
-        // `.git/worktrees/**`: per-worktree configuration and hooks (SEC-12).
+        // `.git/worktrees/**`: per-worktree configuration, hooks, and the
+        // `commondir`/`gitdir` links into the shared metadata (SEC-12).
         if parts.get(index + 1).is_some_and(|next| next == "worktrees")
-            && parts.get(index + 2..).is_some_and(|rest| {
-                rest.iter()
-                    .any(|part| part == "hooks" || part == "config" || part == "config.worktree")
-            })
+            && parts
+                .get(index + 2..)
+                .is_some_and(|rest| rest.iter().any(|part| is_protected_git_metadata_name(part)))
         {
             return true;
         }
@@ -338,14 +362,25 @@ fn normalize_git_part(part: &str) -> String {
 /// RemoteHarnessMCP configuration/state directory names, matched against any
 /// path component so the directory itself and everything inside it is
 /// protected wherever it lives (`%APPDATA%\RemoteHarnessMCP`,
-/// `~/.config/remote-harness-mcp`, a portable `.tsnet-state` directory, ...).
-const SENSITIVE_RHM_DIR_NAMES: &[&str] =
-    &["remoteharnessmcp", "remote-harness-mcp", ".tsnet-state"];
+/// `~/.config/remote-harness-mcp`, `~/.remote-harness-mcp`, `~/.rhm-node`, a
+/// portable `.tsnet-state` directory, ...).
+const SENSITIVE_RHM_DIR_NAMES: &[&str] = &[
+    "remoteharnessmcp",
+    "remote-harness-mcp",
+    ".remote-harness-mcp",
+    ".rhm-node",
+    ".tsnet-state",
+];
 
 /// Sensitive node credential/config file names, matched against the final path
 /// component only.
-const SENSITIVE_NODE_FILE_NAMES: &[&str] =
-    &[".mcp_token", ".mcp_password_hash", "orchestrator.json"];
+const SENSITIVE_NODE_FILE_NAMES: &[&str] = &[
+    ".mcp_token",
+    ".mcp_password_hash",
+    "orchestrator.json",
+    "gdrive_token.json",
+    "gdrive_client.json",
+];
 
 /// Sensitive user credential directories, resolved against the home/profile
 /// dir.
@@ -373,25 +408,55 @@ pub fn is_sensitive_read_path(target: &Path) -> bool {
     sensitive_read_reason(target).is_some()
 }
 
+/// Fast, symlink-aware sensitive-path check for a single directory-walk entry.
+///
+/// Parallel walkers (`follow_links(false)`) already vetted their explicit root
+/// with [`is_sensitive_read_path`], and the walker never descends through a
+/// symlinked directory. For ordinary entries the lexical/component check is
+/// therefore sufficient and avoids the per-entry canonicalization syscalls that
+/// dominated large walks. The one case that still needs a filesystem lookup is
+/// the entry itself being a symlink: its target may be a protected credential
+/// directory even though its visible name is innocuous.
+pub fn is_sensitive_read_path_fast(target: &Path, is_symlink: bool) -> bool {
+    if target.as_os_str().is_empty() {
+        return false;
+    }
+
+    let lexical = normalize_lexically(target);
+    if sensitive_read_reason_for_variant(&lexical).is_some() {
+        return true;
+    }
+    if !is_symlink {
+        return false;
+    }
+
+    let canonical = canonicalize_lossy(target);
+    canonical != lexical && sensitive_read_reason_for_variant(&canonical).is_some()
+}
+
 /// Classify `target` as a sensitive read target, returning a short reason on
 /// match. Both the lexical and the canonicalized form are inspected, so
 /// `..` traversal and symlinks that resolve into a protected location are
 /// caught as well.
+///
+/// This is the explicit root/target form: it canonicalizes once (the home
+/// profile directories themselves are cached) and is not used per walk entry;
+/// use [`is_sensitive_read_path_fast`] for that.
 fn sensitive_read_reason(target: &Path) -> Option<&'static str> {
     if target.as_os_str().is_empty() {
         return None;
     }
 
     let lexical = normalize_lexically(target);
-    let canonical = canonicalize_lossy(target);
-    let mut variants = vec![lexical];
-    if !variants.contains(&canonical) {
-        variants.push(canonical);
+    if let Some(reason) = sensitive_read_reason_for_variant(&lexical) {
+        return Some(reason);
     }
 
-    variants
-        .iter()
-        .find_map(|variant| sensitive_read_reason_for_variant(variant))
+    let canonical = canonicalize_lossy(target);
+    if canonical != lexical {
+        return sensitive_read_reason_for_variant(&canonical);
+    }
+    None
 }
 
 fn sensitive_read_reason_for_variant(path: &Path) -> Option<&'static str> {
@@ -419,16 +484,21 @@ fn sensitive_read_reason_for_variant(path: &Path) -> Option<&'static str> {
         }
     }
 
-    for home in home_profile_dirs() {
-        for name in SENSITIVE_HOME_DIR_NAMES {
-            let dir = normalize_lexically(&home.join(name));
-            if path_contains(&dir, path) {
-                return Some("the user credential directory");
-            }
-            let canonical_dir = canonicalize_lossy(&dir);
-            if canonical_dir != dir && path_contains(&canonical_dir, path) {
-                return Some("the user credential directory");
-            }
+    // Only paths that actually contain a credential-directory component can be
+    // inside one of the cached home profile directories. Skipping the cache
+    // lookup for ordinary entries keeps parallel walks allocation- and
+    // lock-free in the common case.
+    if !parts
+        .iter()
+        .any(|part| SENSITIVE_HOME_DIR_NAMES.contains(&part.as_str()))
+    {
+        return None;
+    }
+
+    let sensitive_dirs = sensitive_home_dirs();
+    for dir in &sensitive_dirs.dirs {
+        if path_contains(dir, path) {
+            return Some("the user credential directory");
         }
     }
 
@@ -454,19 +524,93 @@ fn sensitive_name_key(part: &str) -> String {
     cleaned
 }
 
-/// Candidate home/profile directories for resolving `~/.ssh`-style credential
-/// directories: `$HOME`, `%USERPROFILE%`, and `%HOMEDRIVE%%HOMEPATH%`.
-fn home_profile_dirs() -> Vec<PathBuf> {
+/// The home/profile environment values that determine which credential
+/// directories are protected. Keeping the raw values in the cache key means a
+/// test (or a long-running node) that changes `HOME`/`USERPROFILE` immediately
+/// gets freshly resolved directories instead of stale cached ones.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HomeEnvKey {
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+    homedrive: Option<OsString>,
+    homepath: Option<OsString>,
+}
+
+impl HomeEnvKey {
+    fn current() -> Self {
+        Self {
+            home: std::env::var_os("HOME"),
+            userprofile: std::env::var_os("USERPROFILE"),
+            homedrive: std::env::var_os("HOMEDRIVE"),
+            homepath: std::env::var_os("HOMEPATH"),
+        }
+    }
+}
+
+/// Resolved credential directories for one environment snapshot.
+struct SensitiveHomeDirs {
+    key: HomeEnvKey,
+    dirs: Vec<PathBuf>,
+}
+
+static SENSITIVE_HOME_DIRS_CACHE: OnceLock<Mutex<Option<Arc<SensitiveHomeDirs>>>> = OnceLock::new();
+
+/// Return the cached, fully resolved `~/.ssh`-style credential directories for
+/// the current home/profile environment.
+///
+/// Before this cache existed every sensitive-path check canonicalized all 15
+/// home × credential-directory combinations (plus each target variant), which
+/// turned each walk entry into 11-21 `canonicalize()` syscalls. Resolution now
+/// happens once per environment snapshot; the check itself is pure path
+/// comparison.
+fn sensitive_home_dirs() -> Arc<SensitiveHomeDirs> {
+    let key = HomeEnvKey::current();
+    let cache = SENSITIVE_HOME_DIRS_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if let Some(cached) = guard.as_ref() {
+        if cached.key == key {
+            return Arc::clone(cached);
+        }
+    }
+
+    let dirs = resolve_sensitive_home_dirs(&key);
+    let entry = Arc::new(SensitiveHomeDirs { key, dirs });
+    *guard = Some(Arc::clone(&entry));
+    entry
+}
+
+fn resolve_sensitive_home_dirs(key: &HomeEnvKey) -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Some(home) = key.home.as_ref() {
+        push_unique(&mut homes, PathBuf::from(home));
+    }
+    if let Some(profile) = key.userprofile.as_ref() {
+        push_unique(&mut homes, PathBuf::from(profile));
+    }
+    if let (Some(drive), Some(path)) = (key.homedrive.as_ref(), key.homepath.as_ref()) {
+        push_unique(&mut homes, PathBuf::from(drive).join(path));
+    }
+
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        push_unique(&mut dirs, PathBuf::from(home));
-    }
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        push_unique(&mut dirs, PathBuf::from(profile));
-    }
-    if let (Some(drive), Some(path)) = (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
-    {
-        push_unique(&mut dirs, PathBuf::from(drive).join(path));
+    for home in &homes {
+        for name in SENSITIVE_HOME_DIR_NAMES {
+            let dir = normalize_lexically(&home.join(name));
+            if dir.as_os_str().is_empty() || dirs.contains(&dir) {
+                continue;
+            }
+            dirs.push(dir.clone());
+            // Also keep the canonical form so targets that went through
+            // symlinked profile paths still compare correctly. This is the
+            // only canonicalization the home profile pays per environment
+            // snapshot.
+            let canonical = canonicalize_lossy(&dir);
+            if canonical != dir && !dirs.contains(&canonical) {
+                dirs.push(canonical);
+            }
+        }
     }
     dirs
 }
@@ -684,11 +828,15 @@ mod tests {
         for path in [
             "workspace/RemoteHarnessMCP/config.json",
             "workspace/sub/remote-harness-mcp/gdrive_token.json",
+            "workspace/.remote-harness-mcp/gdrive_client.json",
+            "workspace/.rhm-node/update-state.json",
             "workspace/.tsnet-state",
             "workspace/logs/.tsnet-state/tailscaled.state",
             "workspace/orchestrator.json",
             "workspace/.mcp_token",
             "workspace/.mcp_password_hash",
+            "workspace/gdrive_token.json",
+            "workspace/nested/gdrive_client.json",
         ] {
             let error = policy.check_read(Path::new(path)).unwrap_err();
             assert!(
@@ -726,6 +874,159 @@ mod tests {
         assert!(policy
             .check_read(&temp.join("remote-harness-mcp-web"))
             .is_ok());
+    }
+
+    #[test]
+    fn check_write_blocks_sensitive_credential_and_state_targets() {
+        let policy = NodePolicy {
+            workspace: PathBuf::from("workspace"),
+            ..NodePolicy::default()
+        };
+        for target in [
+            "workspace/.mcp_token",
+            "workspace/.mcp_password_hash",
+            "workspace/orchestrator.json",
+            "workspace/gdrive_token.json",
+            "workspace/nested/gdrive_client.json",
+            "workspace/.remote-harness-mcp/client.json",
+            "workspace/.rhm-node/update-state.json",
+            "workspace/RemoteHarnessMCP/config.json",
+            "workspace/.tsnet-state/tailscaled.state",
+        ] {
+            let error = policy.check_write(Path::new(target), None).unwrap_err();
+            assert!(
+                error.contains("sensitive path"),
+                "expected {target} to be protected from writes: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_sensitive_read_check_uses_lexical_components_without_canonicalizing() {
+        let _guard = TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let base = std::env::temp_dir().join(format!(
+            "rhm-policy-fast-read-{}-{unique}",
+            std::process::id()
+        ));
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join(".ssh")).expect("create ssh dir");
+
+        let previous_home = std::env::var_os("HOME");
+        let previous_profile = std::env::var_os("USERPROFILE");
+        std::env::set_var("HOME", home.as_os_str());
+        std::env::set_var("USERPROFILE", home.as_os_str());
+
+        // Lexical component checks catch home credential directories, RHM
+        // state directories, and credential file names without any syscall.
+        for path in [
+            home.join(".ssh/id_rsa"),
+            home.join(".aws/credentials"),
+            base.join(".remote-harness-mcp/config.json"),
+            base.join(".rhm-node/state.json"),
+            base.join("nested/gdrive_token.json"),
+            base.join("orchestrator.json"),
+        ] {
+            assert!(
+                is_sensitive_read_path_fast(&path, false),
+                "expected {} to be pruned by the fast walk check",
+                path.display()
+            );
+        }
+        for path in [
+            base.join("src/main.rs"),
+            base.join("remote-harness-mcp-rs/Cargo.toml"),
+            base.join("docs/orchestrator.md"),
+        ] {
+            assert!(
+                !is_sensitive_read_path_fast(&path, false),
+                "expected {} to stay visible",
+                path.display()
+            );
+        }
+
+        restore_env("HOME", previous_home);
+        restore_env("USERPROFILE", previous_profile);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_sensitive_read_check_canonicalizes_symlink_entries() {
+        let _guard = TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let base = std::env::temp_dir().join(format!(
+            "rhm-policy-fast-link-{}-{unique}",
+            std::process::id()
+        ));
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join(".ssh")).expect("create ssh dir");
+        std::fs::write(home.join(".ssh/id_rsa"), b"key").expect("write key");
+        let alias = base.join("innocuous");
+        std::os::unix::fs::symlink(home.join(".ssh"), &alias).expect("create symlink");
+
+        let previous_home = std::env::var_os("HOME");
+        let previous_profile = std::env::var_os("USERPROFILE");
+        std::env::set_var("HOME", home.as_os_str());
+        std::env::set_var("USERPROFILE", home.as_os_str());
+
+        // A non-symlink lexical check cannot know where `innocuous` points, so
+        // the walker-specific fast form must canonicalize symlink entries.
+        assert!(!is_sensitive_read_path_fast(&alias, false));
+        assert!(is_sensitive_read_path_fast(&alias, true));
+        assert!(is_sensitive_read_path(&alias));
+
+        restore_env("HOME", previous_home);
+        restore_env("USERPROFILE", previous_profile);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sensitive_home_dir_cache_is_keyed_by_the_current_environment() {
+        let _guard = TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let base = std::env::temp_dir().join(format!(
+            "rhm-policy-home-cache-{}-{unique}",
+            std::process::id()
+        ));
+        let first = base.join("first-home");
+        let second = base.join("second-home");
+        for home in [&first, &second] {
+            std::fs::create_dir_all(home.join(".ssh")).expect("create ssh dir");
+        }
+
+        let previous_home = std::env::var_os("HOME");
+        let previous_profile = std::env::var_os("USERPROFILE");
+        std::env::set_var("HOME", first.as_os_str());
+        std::env::set_var("USERPROFILE", first.as_os_str());
+        assert!(is_sensitive_read_path(&first.join(".ssh/id_rsa")));
+        assert!(!is_sensitive_read_path(&second.join(".ssh/id_rsa")));
+
+        // Mutating the environment must invalidate the cached profile set even
+        // though a previous check already populated it.
+        std::env::set_var("HOME", second.as_os_str());
+        std::env::set_var("USERPROFILE", second.as_os_str());
+        assert!(is_sensitive_read_path(&second.join(".ssh/id_rsa")));
+        assert!(!is_sensitive_read_path(&first.join(".ssh/id_rsa")));
+
+        restore_env("HOME", previous_home);
+        restore_env("USERPROFILE", previous_profile);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -850,7 +1151,8 @@ mod tests {
         assert!(is_protected_git_path(Path::new(
             "/repo/.git/modules/a/b/CONFIG.WORKTREE"
         )));
-        // `.git/worktrees/**/config`, `config.worktree`, and `hooks`.
+        // `.git/worktrees/**/config`, `config.worktree`, `hooks`, and the
+        // `commondir`/`gitdir` links into the shared repository metadata.
         assert!(is_protected_git_path(Path::new(
             "/repo/.git/worktrees/wt-1/config"
         )));
@@ -865,6 +1167,25 @@ mod tests {
         )));
         assert!(is_protected_git_path(Path::new(
             "/repo/.git/worktrees/w/config"
+        )));
+        assert!(is_protected_git_path(Path::new(
+            "/repo/.git/worktrees/wt-1/commondir"
+        )));
+        assert!(is_protected_git_path(Path::new(
+            "/repo/.git/worktrees/wt-1/gitdir"
+        )));
+        assert!(is_protected_git_path(Path::new(
+            "/repo/.GIT/Worktrees/WT-2/CommonDir"
+        )));
+        // `.git/commondir`/`.git/gitdir` and the same links in submodule
+        // metadata are protected as well.
+        assert!(is_protected_git_path(Path::new("/repo/.git/commondir")));
+        assert!(is_protected_git_path(Path::new("/repo/.git/gitdir")));
+        assert!(is_protected_git_path(Path::new(
+            "/repo/.git/modules/sub/commondir"
+        )));
+        assert!(is_protected_git_path(Path::new(
+            "/repo/.git/modules/sub/gitdir"
         )));
         // Other `.git` internals stay writable.
         assert!(!is_protected_git_path(Path::new(
@@ -882,6 +1203,12 @@ mod tests {
         assert!(!is_protected_git_path(Path::new(
             "/repo/.git/worktrees/wt-1/config.worktree.bak"
         )));
+        assert!(!is_protected_git_path(Path::new(
+            "/repo/.git/worktrees/wt-1/gitdir.bak"
+        )));
+        assert!(!is_protected_git_path(Path::new(
+            "/repo/.git/commondir.bak"
+        )));
     }
 
     #[test]
@@ -893,12 +1220,18 @@ mod tests {
         for target in [
             "workspace/.git",
             "workspace/.git/config.worktree",
+            "workspace/.git/commondir",
+            "workspace/.git/gitdir",
             "workspace/.git/modules/sub/hooks/pre-commit",
             "workspace/.git/modules/sub/config",
             "workspace/.git/modules/sub/config.worktree",
+            "workspace/.git/modules/sub/commondir",
+            "workspace/.git/modules/sub/gitdir",
             "workspace/.git/worktrees/wt/config",
             "workspace/.git/worktrees/wt/config.worktree",
             "workspace/.git/worktrees/wt/hooks/pre-commit",
+            "workspace/.git/worktrees/wt/commondir",
+            "workspace/.git/worktrees/wt/gitdir",
         ] {
             let error = policy.check_write(Path::new(target), None).unwrap_err();
             assert!(
