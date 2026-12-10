@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -29,7 +29,6 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 use crate::auth_2fa::{AuthRateLimiter, PasswordStore, WebSessionStore};
@@ -876,7 +875,7 @@ fn web_app_response(
     )
         .into_response();
     if let Some(sid) = minted_session {
-        if let Ok(cookie) = set_session_cookie_header(&sid) {
+        if let Ok(cookie) = set_session_cookie_header(&sid, https_session_active(state, headers)) {
             response.headers_mut().insert(header::SET_COOKIE, cookie);
         }
     }
@@ -898,8 +897,48 @@ async fn root_handler(
     Json(health_payload(&state)).into_response()
 }
 
-async fn health(State(state): State<AppState>) -> Json<Value> {
-    Json(health_payload(&state))
+async fn health(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    extensions: Extensions,
+) -> Response {
+    // `/health` is intentionally public, but the full payload discloses the
+    // workspace path, public tunnel URL, server identity and orchestrator
+    // configuration. Serve it only to direct loopback callers (local CLI/TUI)
+    // or requests carrying valid node credentials; everyone else gets the
+    // minimal liveness payload.
+    let direct_loopback = headers.get(header::ORIGIN).is_none()
+        && peer_addr_from_extensions(&extensions).is_some_and(|addr| addr.ip().is_loopback())
+        && is_direct_loopback_request(&headers);
+    if direct_loopback || health_request_is_authenticated(&state, &headers, uri.query()) {
+        return Json(health_payload(&state)).into_response();
+    }
+    Json(health_public_payload()).into_response()
+}
+
+/// Minimal liveness payload for unauthenticated non-loopback callers.
+fn health_public_payload() -> Value {
+    json!({
+        "status": "ok",
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// `/health` accepts either a valid web session cookie or the node bearer
+/// token (2FA stays a web-login concern; health checks never need it).
+fn health_request_is_authenticated(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> bool {
+    if extract_cookie(headers, WEB_SESSION_COOKIE_NAME)
+        .is_some_and(|sid| state.web_sessions.validate(&sid))
+    {
+        return true;
+    }
+    request_is_authorized(state.token.as_deref(), state.no_auth, headers, query)
 }
 
 fn health_payload(state: &AppState) -> Value {
@@ -1146,14 +1185,60 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn set_session_cookie_header(session_id: &str) -> Result<HeaderValue, header::InvalidHeaderValue> {
-    HeaderValue::from_str(&format!(
-        "{WEB_SESSION_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={WEB_SESSION_MAX_AGE_SECS}"
-    ))
+/// Decide whether the web session cookie must carry the `Secure` attribute.
+///
+/// The node terminates plain HTTP on loopback by default, but public tunnels
+/// (Tailscale Funnel, Cloudflare Quick Tunnels) and HTTPS reverse proxies
+/// front it with TLS. Trust the proxy's `x-forwarded-proto` hint or an
+/// explicitly advertised `public_url` and only then mark the cookie `Secure`;
+/// plain-HTTP localhost keeps working without it.
+fn https_session_active(state: &AppState, headers: &HeaderMap) -> bool {
+    let forwarded_proto_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("https")
+        })
+        .unwrap_or(false);
+    if forwarded_proto_https {
+        return true;
+    }
+    // An advertised https public URL only upgrades the cookie for proxied /
+    // tunneled sessions. A browser talking to `http://127.0.0.1:<port>`
+    // directly would drop a `Secure` cookie, so keep local plain-HTTP
+    // sessions usable even when a tunnel URL is configured.
+    let public_url_is_https = lock_public_url(&state.public_url)
+        .as_deref()
+        .is_some_and(|url| url.starts_with("https://"));
+    public_url_is_https && !is_direct_loopback_request(headers)
 }
 
-fn clear_session_cookie_header() -> HeaderValue {
-    HeaderValue::from_static("rhm_web_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+fn set_session_cookie_header(
+    session_id: &str,
+    secure: bool,
+) -> Result<HeaderValue, header::InvalidHeaderValue> {
+    let mut cookie = format!(
+        "{WEB_SESSION_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Strict; Path=/; Max-Age={WEB_SESSION_MAX_AGE_SECS}"
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    HeaderValue::from_str(&cookie)
+}
+
+fn clear_session_cookie_header(secure: bool) -> HeaderValue {
+    if secure {
+        HeaderValue::from_static(
+            "rhm_web_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure",
+        )
+    } else {
+        HeaderValue::from_static("rhm_web_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+    }
 }
 
 fn peer_addr_from_extensions(extensions: &Extensions) -> Option<SocketAddr> {
@@ -3272,9 +3357,20 @@ async fn dispatch_control_action(state: &AppState, mut args: Value) -> Response 
 async fn local_control(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: Extensions,
     Json(args): Json<Value>,
 ) -> Response {
-    if !is_direct_loopback_request(&headers) {
+    // `/local/control` is the CLI/TUI control plane: it must arrive over a
+    // direct loopback connection (peer socket AND loopback Host, no proxy
+    // headers) and must never originate from a browser page (any `Origin`
+    // header disqualifies the request). 2FA is deliberately not enforced
+    // here; local callers authenticate with the node bearer token only.
+    let peer_is_loopback =
+        peer_addr_from_extensions(&extensions).is_some_and(|addr| addr.ip().is_loopback());
+    if !peer_is_loopback
+        || headers.get(header::ORIGIN).is_some()
+        || !is_direct_loopback_request(&headers)
+    {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -3391,7 +3487,9 @@ async fn web_login(
     state.auth_rate_limiter.record_success(&rl_key);
     let session_id = state.web_sessions.create();
     let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
-    if let Ok(cookie) = set_session_cookie_header(&session_id) {
+    if let Ok(cookie) =
+        set_session_cookie_header(&session_id, https_session_active(&state, &headers))
+    {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     response
@@ -3402,9 +3500,10 @@ async fn web_logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
         state.web_sessions.remove(&sid);
     }
     let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
-    response
-        .headers_mut()
-        .insert(header::SET_COOKIE, clear_session_cookie_header());
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        clear_session_cookie_header(https_session_active(&state, &headers)),
+    );
     response
 }
 
@@ -3570,18 +3669,56 @@ async fn share_subpath_handler(
     serve_public_share(&slug, uri.path()).await
 }
 
+/// Content types a browser could treat as active content when rendered from
+/// the node's own origin. Shared files of these types are forced to download
+/// so untrusted bytes can never execute in (or XSS) the node's origin.
+fn share_content_type_is_active(content_type: &str) -> bool {
+    let lower = content_type.to_ascii_lowercase();
+    lower.starts_with("text/html")
+        || lower.starts_with("image/svg+xml")
+        || lower.starts_with("application/xhtml+xml")
+        || lower.starts_with("application/javascript")
+        || lower.starts_with("text/javascript")
+}
+
+/// Every `/share/*` response serves unauthenticated public bytes, so pin it
+/// down (SEC-03): `nosniff` stops content-type guessing and
+/// `Content-Security-Policy: sandbox` hands the response a unique opaque
+/// origin with no script or same-origin privileges, even if active content
+/// sneaks past the download guard. Active file content additionally gets
+/// `Content-Disposition: attachment`.
+fn apply_share_isolation_headers(response: &mut Response, content_type: Option<&str>) {
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("sandbox"),
+    );
+    if content_type.is_some_and(share_content_type_is_active) {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
+}
+
 async fn serve_public_share(slug: &str, raw_request_path: &str) -> Response {
     let prefix = format!("/share/{slug}");
     let sub_path = match raw_request_path.strip_prefix(&prefix) {
         Some("") | Some("/") | None => "/",
         Some(rest) if rest.starts_with('/') => rest,
         Some(_) => {
-            return (
+            let mut response = (
                 StatusCode::NOT_FOUND,
                 [(header::CACHE_CONTROL, "no-store")],
                 "not found\n",
             )
                 .into_response();
+            apply_share_isolation_headers(&mut response, None);
+            return response;
         }
     };
 
@@ -3625,45 +3762,299 @@ async fn serve_public_share(slug: &str, raw_request_path: &str) -> Response {
                             response.headers_mut().insert(header::CONTENT_LENGTH, val);
                         }
                     }
+                    apply_share_isolation_headers(&mut response, Some(content_type));
                     response
                 }
-                Err(_) => (
-                    StatusCode::NOT_FOUND,
-                    [(header::CACHE_CONTROL, "no-store")],
-                    "not found\n",
-                )
-                    .into_response(),
+                Err(_) => {
+                    let mut response = (
+                        StatusCode::NOT_FOUND,
+                        [(header::CACHE_CONTROL, "no-store")],
+                        "not found\n",
+                    )
+                        .into_response();
+                    apply_share_isolation_headers(&mut response, None);
+                    response
+                }
             }
         }
-        rhm_core::shares::ShareHttpResponse::Html(html) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            html,
-        )
-            .into_response(),
+        rhm_core::shares::ShareHttpResponse::Html(html) => {
+            // Server-rendered directory listing: isolate it, but keep the
+            // index viewable in browsers (no forced download of the listing
+            // itself; entry names are HTML-escaped by rhm-core).
+            let mut response = (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                html,
+            )
+                .into_response();
+            apply_share_isolation_headers(&mut response, None);
+            response
+        }
         rhm_core::shares::ShareHttpResponse::Redirect(location) => {
             let mut response = StatusCode::MOVED_PERMANENTLY.into_response();
             if let Ok(value) = HeaderValue::from_str(&location) {
                 response.headers_mut().insert(header::LOCATION, value);
             }
+            apply_share_isolation_headers(&mut response, None);
             response
         }
-        rhm_core::shares::ShareHttpResponse::PayloadTooLarge => (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            [(header::CACHE_CONTROL, "no-store")],
-            "file exceeds the share response limit\n",
-        )
-            .into_response(),
-        rhm_core::shares::ShareHttpResponse::NotFound => (
-            StatusCode::NOT_FOUND,
-            [(header::CACHE_CONTROL, "no-store")],
-            "not found\n",
-        )
-            .into_response(),
+        rhm_core::shares::ShareHttpResponse::PayloadTooLarge => {
+            let mut response = (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                [(header::CACHE_CONTROL, "no-store")],
+                "file exceeds the share response limit\n",
+            )
+                .into_response();
+            apply_share_isolation_headers(&mut response, None);
+            response
+        }
+        rhm_core::shares::ShareHttpResponse::NotFound => {
+            let mut response = (
+                StatusCode::NOT_FOUND,
+                [(header::CACHE_CONTROL, "no-store")],
+                "not found\n",
+            )
+                .into_response();
+            apply_share_isolation_headers(&mut response, None);
+            response
+        }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Strict origin enforcement (SEC-02)
+// ---------------------------------------------------------------------------
+
+/// Parse an `Origin` header value into its lowercase `(scheme, host,
+/// effective_port)`. The effective port is normalized to the scheme default
+/// (`80` for `http`, `443` for `https`) when the origin omits one, so
+/// `https://example.com` and `https://example.com:443` compare equal.
+/// Returns `None` for `null` origins, non-HTTP(S) schemes, or malformed input.
+fn parse_web_origin(origin: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = origin.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, explicit_port) = if let Some(bracketed) = rest.strip_prefix('[') {
+        let (host, tail) = bracketed.split_once(']')?;
+        let explicit_port = if tail.is_empty() {
+            None
+        } else {
+            // Anything after `]` must be a valid `:port`; reject malformed
+            // authorities instead of silently treating them as default-port.
+            let digits = tail.strip_prefix(':')?;
+            Some(digits.parse::<u16>().ok()?)
+        };
+        (host.to_ascii_lowercase(), explicit_port)
+    } else {
+        match rest.rsplit_once(':') {
+            Some((host, digits))
+                if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                (
+                    host.to_ascii_lowercase(),
+                    Some(digits.parse::<u16>().ok()?),
+                )
+            }
+            Some(_) => return None,
+            None => (rest.to_ascii_lowercase(), None),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, explicit_port.unwrap_or(default_port)))
+}
+
+/// Parse a `Host` header value into its lowercase host and optional port.
+fn parse_host_header_value(host: &str) -> (String, Option<u16>) {
+    let host = host.trim();
+    if let Some(bracketed) = host.strip_prefix('[') {
+        if let Some((v6, tail)) = bracketed.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|digits| digits.parse().ok());
+            return (v6.to_ascii_lowercase(), port);
+        }
+    }
+    match host.rsplit_once(':') {
+        Some((name, digits))
+            if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            (name.to_ascii_lowercase(), digits.parse().ok())
+        }
+        _ => (host.to_ascii_lowercase(), None),
+    }
+}
+
+fn host_is_loopback(host: &str) -> bool {
+    if host == "localhost" {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Strict origin gate replacing the previous blanket `CorsLayer::permissive()`.
+///
+/// CLI, TUI, curl and desktop MCP clients never send `Origin` and pass
+/// through untouched. Browser-initiated requests carry `Origin` and are
+/// allowed only in two cases:
+///
+/// 1. the origin exactly matches the advertised `public_url` (scheme, host
+///    and effective port), or
+/// 2. both the `Origin` host and the request `Host` are loopback aliases and
+///    the effective port matches the port the browser actually targeted.
+///
+/// A plain `Origin == Host` match is deliberately not enough: DNS rebinding
+/// (`evil.com` resolving to `127.0.0.1`) sends the same non-loopback host in
+/// both headers and must be rejected. Cross-port loopback origins are also
+/// rejected so a page served from `localhost:3000` cannot drive the node on
+/// `127.0.0.1:18096`.
+fn origin_is_allowed(
+    state: &AppState,
+    origin: &str,
+    host_header: Option<&str>,
+    headers: &HeaderMap,
+) -> bool {
+    let Some((origin_scheme, origin_host, origin_port)) = parse_web_origin(origin) else {
+        return false;
+    };
+
+    // (a) Advertised public URL (Tailscale Funnel / Cloudflare Quick Tunnel):
+    // scheme, host and effective port must all match exactly.
+    if let Some(public_url) = lock_public_url(&state.public_url).clone() {
+        if let Some((public_scheme, public_host, public_port)) =
+            parse_web_origin(public_url.trim_end_matches('/'))
+        {
+            if origin_scheme == public_scheme
+                && origin_host == public_host
+                && origin_port == public_port
+            {
+                return true;
+            }
+        }
+    }
+
+    // (b) Loopback aliases are interchangeable, but only on the same port and
+    // only over the scheme the current session actually uses.
+    let Some(host_raw) = host_header else {
+        return false;
+    };
+    let (host, host_port) = parse_host_header_value(host_raw);
+    if !host_is_loopback(&host) || !host_is_loopback(&origin_host) {
+        return false;
+    }
+
+    let expected_scheme = if https_session_active(state, headers) {
+        "https"
+    } else {
+        "http"
+    };
+    if origin_scheme != expected_scheme {
+        return false;
+    }
+
+    let bound_port = state.bound_port.load(Ordering::Relaxed);
+    let expected_port = host_port.unwrap_or_else(|| {
+        if bound_port == 0 {
+            if expected_scheme == "https" {
+                443
+            } else {
+                80
+            }
+        } else {
+            bound_port
+        }
+    });
+    origin_port == expected_port
+}
+
+fn origin_forbidden_response() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CACHE_CONTROL, "no-store")],
+        "forbidden: cross-origin requests are not allowed\n",
+    )
+        .into_response()
+}
+
+/// Answer an allowed CORS preflight without invoking any handler.
+fn origin_preflight_response(origin: &str, requested_headers: Option<&str>) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+    );
+    let allow_headers = requested_headers
+        .and_then(|raw| HeaderValue::from_str(raw.trim()).ok())
+        .unwrap_or_else(|| {
+            HeaderValue::from_static(
+                "Authorization, Content-Type, Mcp-Session-Id, X-Rhm-Password, X-Requested-With",
+            )
+        });
+    headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, allow_headers);
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+    );
+    response
+}
+
+/// Outermost router middleware: reject cross-origin browser requests before
+/// they reach auth or any handler, echo a scoped CORS allow for same-origin
+/// ones, and pass origin-less (non-browser) requests straight through.
+async fn origin_gate_middleware(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let Some(origin) = origin else {
+        // No `Origin` header: CLI, TUI, curl, desktop MCP clients, tests.
+        return next.run(request).await;
+    };
+
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_string());
+    if !origin_is_allowed(&state, &origin, host.as_deref(), request.headers()) {
+        return origin_forbidden_response();
+    }
+
+    if request.method() == Method::OPTIONS {
+        let requested = request
+            .headers()
+            .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+            .and_then(|value| value.to_str().ok());
+        return origin_preflight_response(&origin, requested);
+    }
+
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    if let Ok(value) = HeaderValue::from_str(&origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    response
 }
 
 fn build_router(state: AppState) -> Router {
@@ -3685,7 +4076,10 @@ fn build_router(state: AppState) -> Router {
             state.clone(),
             auth_middleware,
         ))
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            origin_gate_middleware,
+        ))
         .with_state(state)
 }
 
@@ -5437,5 +5831,948 @@ mod tests {
             json!({ "path": "sub/unblocked.txt", "content": "ok" }),
         );
         assert_eq!(unblocked["isError"], false, "{unblocked}");
+    }
+
+    // -----------------------------------------------------------------------
+    // SEC-02 / SEC-03: strict origin gate, loopback-only local control,
+    // health redaction, Secure cookies and share XSS isolation.
+    // -----------------------------------------------------------------------
+
+    fn loopback_connect_info() -> ConnectInfo<SocketAddr> {
+        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345)))
+    }
+
+    fn remote_connect_info() -> ConnectInfo<SocketAddr> {
+        ConnectInfo(SocketAddr::from(([203, 0, 113, 50], 44444)))
+    }
+
+    fn extensions_with(info: ConnectInfo<SocketAddr>) -> Extensions {
+        let mut extensions = Extensions::new();
+        extensions.insert(info);
+        extensions
+    }
+
+    async fn spawn_test_server(state: AppState) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener addr");
+        let app = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    /// Send a raw HTTP/1.1 request so tests control every header byte, and
+    /// return `(status, headers, body)`. Every request carries
+    /// `Connection: close`, so the server ends the exchange and the read
+    /// side sees EOF once the response is complete.
+    async fn raw_http(addr: SocketAddr, request: &str) -> (StatusCode, HeaderMap, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect for raw http");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("write raw request");
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .await
+            .expect("read raw response");
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or_default();
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                if let (Ok(name), Ok(value)) = (
+                    HeaderName::from_bytes(name.trim().as_bytes()),
+                    HeaderValue::from_str(value.trim()),
+                ) {
+                    headers.insert(name, value);
+                }
+            }
+        }
+        (
+            StatusCode::from_u16(status)
+                .unwrap_or_else(|error| panic!("invalid status line ({error:?}): {text:?}")),
+            headers,
+            body.to_string(),
+        )
+    }
+
+    fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        headers.get(name).and_then(|value| value.to_str().ok())
+    }
+
+    #[test]
+    fn origin_is_allowed_matches_only_host_loopback_and_public_url() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let headers = HeaderMap::new();
+
+        // Same-port loopback aliases are interchangeable (localhost vs
+        // 127.0.0.1 vs [::1]); host case is normalized.
+        assert!(origin_is_allowed(
+            &state,
+            "http://127.0.0.1:18096",
+            Some("localhost:18096"),
+            &headers
+        ));
+        assert!(origin_is_allowed(
+            &state,
+            "http://localhost:18096",
+            Some("127.0.0.1:18096"),
+            &headers
+        ));
+        assert!(origin_is_allowed(
+            &state,
+            "http://LOCALHOST:18096",
+            Some("localhost:18096"),
+            &headers
+        ));
+        assert!(origin_is_allowed(
+            &state,
+            "http://[::1]:18096",
+            Some("localhost:18096"),
+            &headers
+        ));
+
+        // Cross-port loopback is rejected: a page on localhost:3000 must not
+        // drive the node listening on 127.0.0.1:18096.
+        assert!(!origin_is_allowed(
+            &state,
+            "http://127.0.0.1:3000",
+            Some("localhost:18096"),
+            &headers
+        ));
+        assert!(!origin_is_allowed(
+            &state,
+            "http://[::1]:3000",
+            Some("127.0.0.1:18096"),
+            &headers
+        ));
+
+        // Loopback scheme must match the active session scheme.
+        assert!(!origin_is_allowed(
+            &state,
+            "https://127.0.0.1:18096",
+            Some("localhost:18096"),
+            &headers
+        ));
+
+        // Default-port normalization: no explicit port means 80 for http.
+        assert!(origin_is_allowed(
+            &state,
+            "http://127.0.0.1",
+            Some("localhost"),
+            &headers
+        ));
+        assert!(origin_is_allowed(
+            &state,
+            "http://127.0.0.1:80",
+            Some("localhost"),
+            &headers
+        ));
+
+        // DNS rebinding: Origin and Host can agree on an attacker-controlled
+        // non-loopback name that resolves to 127.0.0.1. With no public_url
+        // there is nothing that authorizes this pair, so reject it.
+        assert!(!origin_is_allowed(
+            &state,
+            "http://evil.example:18096",
+            Some("evil.example:18096"),
+            &headers
+        ));
+        assert!(!origin_is_allowed(
+            &state,
+            "https://evil.example",
+            Some("evil.example"),
+            &headers
+        ));
+
+        // Cross-origin names and ports are rejected for non-loopback hosts.
+        assert!(!origin_is_allowed(
+            &state,
+            "https://evil.example",
+            Some("127.0.0.1:18096"),
+            &headers
+        ));
+        assert!(!origin_is_allowed(
+            &state,
+            "http://127.0.0.1:18096",
+            Some("evil.example"),
+            &headers
+        ));
+        assert!(!origin_is_allowed(
+            &state,
+            "http://example.com:8080",
+            Some("example.com:18096"),
+            &headers
+        ));
+
+        // Bogus origin values never match anything.
+        assert!(!origin_is_allowed(
+            &state,
+            "null",
+            Some("127.0.0.1:18096"),
+            &headers
+        ));
+        assert!(!origin_is_allowed(
+            &state,
+            "chrome-extension://abcdef",
+            Some("127.0.0.1:18096"),
+            &headers
+        ));
+        assert!(!origin_is_allowed(
+            &state,
+            "https://evil.example",
+            None,
+            &headers
+        ));
+
+        // The advertised public tunnel URL is trusted only on an exact scheme,
+        // host and effective-port match.
+        *lock_public_url(&state.public_url) = Some("https://demo.trycloudflare.com".to_string());
+        assert!(origin_is_allowed(
+            &state,
+            "https://demo.trycloudflare.com",
+            Some("127.0.0.1:18096"),
+            &headers
+        ));
+        assert!(origin_is_allowed(
+            &state,
+            "https://demo.trycloudflare.com:443",
+            None,
+            &headers
+        ));
+        assert!(origin_is_allowed(
+            &state,
+            "https://demo.trycloudflare.com",
+            None,
+            &headers
+        ));
+        // Scheme mismatch against public_url (http resolves to port 80, the
+        // public URL is https/443).
+        assert!(!origin_is_allowed(
+            &state,
+            "http://demo.trycloudflare.com",
+            Some("127.0.0.1:18096"),
+            &headers
+        ));
+        assert!(!origin_is_allowed(
+            &state,
+            "https://demo.trycloudflare.com:444",
+            None,
+            &headers
+        ));
+        assert!(!origin_is_allowed(
+            &state,
+            "https://other.example",
+            Some("127.0.0.1:18096"),
+            &headers
+        ));
+        // Even when Origin == Host, a non-loopback pair that is not the
+        // advertised public URL stays rejected.
+        assert!(!origin_is_allowed(
+            &state,
+            "https://evil.example",
+            Some("evil.example"),
+            &headers
+        ));
+    }
+
+    #[tokio::test]
+    async fn strict_origin_gate_rejects_cross_origin_and_allows_originless_requests() {
+        let state = AppState::new(
+            NodePolicy::default(),
+            Some("tok-origin-1".to_string()),
+            false,
+        );
+        let addr = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+
+        // Cross-origin browser requests are refused before auth or handlers.
+        let mcp = client
+            .get(format!("http://{addr}/mcp"))
+            .header(header::ACCEPT, "text/html,*/*")
+            .header("origin", "https://evil.example")
+            .bearer_auth("tok-origin-1")
+            .send()
+            .await
+            .expect("evil GET /mcp");
+        assert_eq!(mcp.status(), StatusCode::FORBIDDEN);
+        assert!(mcp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+
+        let web = client
+            .get(format!("http://{addr}/api/web/state"))
+            .header("origin", "https://evil.example")
+            .bearer_auth("tok-origin-1")
+            .send()
+            .await
+            .expect("evil GET /api/web/state");
+        assert_eq!(web.status(), StatusCode::FORBIDDEN);
+        assert!(web
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+
+        let control = client
+            .post(format!("http://{addr}/local/control"))
+            .header("origin", "https://evil.example")
+            .bearer_auth("tok-origin-1")
+            .json(&json!({ "action": "status" }))
+            .send()
+            .await
+            .expect("evil POST /local/control");
+        assert_eq!(control.status(), StatusCode::FORBIDDEN);
+        assert!(control
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+
+        // Same-origin browser requests pass with a scoped CORS echo.
+        let same_origin = format!("http://{addr}");
+        let same = client
+            .get(format!("http://{addr}/mcp"))
+            .header(header::ACCEPT, "text/html,*/*")
+            .header("origin", &same_origin)
+            .bearer_auth("tok-origin-1")
+            .send()
+            .await
+            .expect("same-origin GET /mcp");
+        assert_eq!(same.status(), StatusCode::OK);
+        assert_eq!(
+            same.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some(same_origin.as_str())
+        );
+        assert_eq!(
+            same.headers()
+                .get(header::VARY)
+                .and_then(|value| value.to_str().ok()),
+            Some("Origin")
+        );
+
+        // Origin-less CLI/curl/desktop-client requests pass straight through.
+        let plain = client
+            .get(format!("http://{addr}/mcp"))
+            .header(header::ACCEPT, "text/html,*/*")
+            .bearer_auth("tok-origin-1")
+            .send()
+            .await
+            .expect("origin-less GET /mcp");
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert!(plain
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+
+        let local = client
+            .post(format!("http://{addr}/local/control"))
+            .bearer_auth("tok-origin-1")
+            .json(&json!({ "action": "status" }))
+            .send()
+            .await
+            .expect("origin-less POST /local/control");
+        assert_eq!(local.status(), StatusCode::OK);
+        let body: Value = local.json().await.expect("local control body");
+        assert_eq!(body["ok"], json!(true), "{body}");
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_answers_allowed_origins_and_rejects_others() {
+        let state = AppState::new(
+            NodePolicy::default(),
+            Some("tok-preflight-1".to_string()),
+            false,
+        );
+        let addr = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+
+        let same_origin = format!("http://{addr}");
+        let preflight = client
+            .request(Method::OPTIONS, format!("http://{addr}/mcp"))
+            .header("origin", &same_origin)
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization, content-type",
+            )
+            .send()
+            .await
+            .expect("same-origin preflight OPTIONS /mcp");
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some(same_origin.as_str())
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::VARY)
+                .and_then(|value| value.to_str().ok()),
+            Some("Origin")
+        );
+        assert!(preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|methods| methods.contains("POST")));
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .and_then(|value| value.to_str().ok()),
+            Some("authorization, content-type")
+        );
+
+        let evil = client
+            .request(Method::OPTIONS, format!("http://{addr}/mcp"))
+            .header("origin", "https://evil.example")
+            .header("access-control-request-method", "POST")
+            .send()
+            .await
+            .expect("cross-origin preflight OPTIONS /mcp");
+        assert_eq!(evil.status(), StatusCode::FORBIDDEN);
+        assert!(evil
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn local_control_requires_loopback_peer_and_origin_free_headers() {
+        let state = AppState::new(
+            NodePolicy::default(),
+            Some("tok-local-1".to_string()),
+            false,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18096"));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-local-1"),
+        );
+
+        // Loopback peer + no Origin + loopback Host -> allowed.
+        let resp = local_control(
+            State(state.clone()),
+            headers.clone(),
+            extensions_with(loopback_connect_info()),
+            Json(json!({ "action": "clear_logs" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Non-loopback peer -> forbidden.
+        let resp = local_control(
+            State(state.clone()),
+            headers.clone(),
+            extensions_with(remote_connect_info()),
+            Json(json!({ "action": "clear_logs" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .expect("read body");
+        let body: Value = serde_json::from_slice(&bytes).expect("json body");
+        assert_eq!(
+            body["error"],
+            "local control requires direct loopback access"
+        );
+
+        // Any Origin header (even a same-origin one) disqualifies browsers.
+        let mut with_origin = headers.clone();
+        with_origin.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:18096"),
+        );
+        let resp = local_control(
+            State(state.clone()),
+            with_origin,
+            extensions_with(loopback_connect_info()),
+            Json(json!({ "action": "clear_logs" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Non-loopback Host (proxy/tunnel front) -> forbidden.
+        let mut forwarded_host = headers;
+        forwarded_host.insert(header::HOST, HeaderValue::from_static("demo.example.com"));
+        let resp = local_control(
+            State(state),
+            forwarded_host,
+            extensions_with(loopback_connect_info()),
+            Json(json!({ "action": "clear_logs" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn local_control_skips_two_factor_but_mcp_routes_require_it() {
+        let state = AppState::new(
+            NodePolicy::default(),
+            Some("tok-2fa-local".to_string()),
+            false,
+        );
+        state
+            .password_store
+            .set_password("pw-2fa")
+            .expect("enable 2FA");
+        assert!(state.password_store.is_enabled());
+        let addr = spawn_test_server(state).await;
+        let client = reqwest::Client::new();
+
+        // Local CLI/TUI flow: bearer token alone is enough on /local/control.
+        let resp = client
+            .post(format!("http://{addr}/local/control"))
+            .bearer_auth("tok-2fa-local")
+            .json(&json!({ "action": "clear_logs" }))
+            .send()
+            .await
+            .expect("POST /local/control with token only");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = resp.json().await.expect("local control body");
+        assert_eq!(body["ok"], json!(true), "{body}");
+
+        // MCP routes with the same token still demand the 2FA password.
+        let resp = client
+            .post(format!("http://{addr}/messages"))
+            .bearer_auth("tok-2fa-local")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .send()
+            .await
+            .expect("POST /messages with token only");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body: Value = resp.json().await.expect("messages body");
+        assert_eq!(body["two_factor_required"], json!(true), "{body}");
+    }
+
+    async fn health_body(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 256 * 1024)
+            .await
+            .expect("read health body");
+        serde_json::from_slice(&bytes).expect("health json body")
+    }
+
+    fn assert_minimal_health(payload: &Value) {
+        let object = payload.as_object().expect("health object");
+        assert_eq!(payload["status"], json!("ok"));
+        assert_eq!(payload["ok"], json!(true));
+        assert!(payload["version"].as_str().is_some());
+        for leaked in [
+            "workspace",
+            "public_url",
+            "server",
+            "server_name",
+            "name",
+            "orchestrator",
+        ] {
+            assert!(
+                !object.contains_key(leaked),
+                "minimal health must omit '{leaked}': {payload}"
+            );
+        }
+    }
+
+    fn assert_full_health(payload: &Value) {
+        assert!(payload.get("workspace").is_some_and(Value::is_string));
+        assert!(payload.get("server_name").is_some());
+        assert!(payload.get("orchestrator").is_some());
+        assert!(payload.get("public_url").is_some());
+    }
+
+    #[tokio::test]
+    async fn health_redacts_sensitive_fields_for_unauthenticated_external_requests() {
+        let state = AppState::new(
+            NodePolicy::default(),
+            Some("tok-health-1".to_string()),
+            false,
+        );
+
+        let mut external_headers = HeaderMap::new();
+        external_headers.insert(header::HOST, HeaderValue::from_static("demo.example.com"));
+
+        // Non-loopback peer without credentials -> minimal payload.
+        let payload = health_body(
+            health(
+                State(state.clone()),
+                external_headers.clone(),
+                Uri::from_static("/health"),
+                extensions_with(remote_connect_info()),
+            )
+            .await,
+        )
+        .await;
+        assert_minimal_health(&payload);
+
+        // Direct loopback peer without Origin -> full payload.
+        let mut loopback_headers = HeaderMap::new();
+        loopback_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18096"));
+        let payload = health_body(
+            health(
+                State(state.clone()),
+                loopback_headers.clone(),
+                Uri::from_static("/health"),
+                extensions_with(loopback_connect_info()),
+            )
+            .await,
+        )
+        .await;
+        assert_full_health(&payload);
+
+        // Loopback peer with a browser Origin header -> minimal payload; a
+        // web page must not be able to read the full health payload just by
+        // reaching the node over the loopback interface.
+        let mut browser_loopback = loopback_headers.clone();
+        browser_loopback.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:18096"),
+        );
+        let payload = health_body(
+            health(
+                State(state.clone()),
+                browser_loopback.clone(),
+                Uri::from_static("/health"),
+                extensions_with(loopback_connect_info()),
+            )
+            .await,
+        )
+        .await;
+        assert_minimal_health(&payload);
+
+        // An authenticated browser-originated loopback request still gets the
+        // full payload.
+        let mut authenticated_browser = browser_loopback;
+        authenticated_browser.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-health-1"),
+        );
+        let payload = health_body(
+            health(
+                State(state.clone()),
+                authenticated_browser,
+                Uri::from_static("/health"),
+                extensions_with(loopback_connect_info()),
+            )
+            .await,
+        )
+        .await;
+        assert_full_health(&payload);
+
+        // Non-loopback peer with a valid bearer token -> full payload.
+        let mut authorized = external_headers.clone();
+        authorized.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-health-1"),
+        );
+        let payload = health_body(
+            health(
+                State(state.clone()),
+                authorized,
+                Uri::from_static("/health"),
+                extensions_with(remote_connect_info()),
+            )
+            .await,
+        )
+        .await;
+        assert_full_health(&payload);
+
+        // Non-loopback peer with a valid web session cookie -> full payload.
+        let sid = state.web_sessions.create();
+        let mut cookied = external_headers.clone();
+        cookied.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{WEB_SESSION_COOKIE_NAME}={sid}"))
+                .expect("cookie header"),
+        );
+        let payload = health_body(
+            health(
+                State(state.clone()),
+                cookied,
+                Uri::from_static("/health"),
+                extensions_with(remote_connect_info()),
+            )
+            .await,
+        )
+        .await;
+        assert_full_health(&payload);
+
+        // Proxied loopback peer (forwarding headers present) -> minimal payload.
+        let mut forwarded = HeaderMap::new();
+        forwarded.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18096"));
+        forwarded.insert(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("198.51.100.7"),
+        );
+        let payload = health_body(
+            health(
+                State(state),
+                forwarded,
+                Uri::from_static("/health"),
+                extensions_with(loopback_connect_info()),
+            )
+            .await,
+        )
+        .await;
+        assert_minimal_health(&payload);
+    }
+
+    #[tokio::test]
+    async fn health_redaction_is_wired_into_the_served_router() {
+        let state = AppState::new(
+            NodePolicy::default(),
+            Some("tok-health-2".to_string()),
+            false,
+        );
+        let addr = spawn_test_server(state).await;
+
+        // Loopback TCP peer but a non-loopback Host: external from /health's
+        // point of view, so only the minimal payload is served.
+        let (status, headers, body) = raw_http(
+            addr,
+            "GET /health HTTP/1.1\r\nHost: demo.example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            header_str(&headers, header::CONTENT_TYPE.as_str()),
+            Some("application/json")
+        );
+        let payload: Value = serde_json::from_str(&body).expect("health json");
+        assert_minimal_health(&payload);
+
+        // Direct loopback Host gets the full payload.
+        let (status, _headers, body) = raw_http(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload: Value = serde_json::from_str(&body).expect("health json");
+        assert_full_health(&payload);
+
+        // A loopback TCP peer that also sends a browser Origin is treated as a
+        // browser request and receives only the minimal payload.
+        let (status, _headers, body) = raw_http(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
+                port = addr.port()
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload: Value = serde_json::from_str(&body).expect("health json");
+        assert_minimal_health(&payload);
+    }
+
+    fn set_cookie_str(resp: &Response) -> &str {
+        resp.headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .expect("Set-Cookie header")
+    }
+
+    #[tokio::test]
+    async fn web_login_mints_secure_cookies_only_over_https() {
+        let state = AppState::new(
+            NodePolicy::default(),
+            Some("tok-secure-1".to_string()),
+            false,
+        );
+        let mut proxied = HeaderMap::new();
+        proxied.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+
+        // Plain HTTP loopback: session cookie without the Secure attribute.
+        let resp = web_login(
+            State(state.clone()),
+            HeaderMap::new(),
+            Extensions::new(),
+            Json(json!({ "token": "tok-secure-1" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cookie = set_cookie_str(&resp);
+        assert!(cookie.starts_with("rhm_web_session="), "{cookie}");
+        assert!(cookie.contains("HttpOnly"), "{cookie}");
+        assert!(cookie.contains("SameSite=Strict"), "{cookie}");
+        assert!(!cookie.contains("Secure"), "{cookie}");
+
+        // x-forwarded-proto: https -> Secure.
+        let resp = web_login(
+            State(state.clone()),
+            proxied.clone(),
+            Extensions::new(),
+            Json(json!({ "token": "tok-secure-1" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(set_cookie_str(&resp).contains("; Secure"));
+
+        // An https:// public_url also upgrades the cookie for proxied/non-direct
+        // sessions.
+        *lock_public_url(&state.public_url) = Some("https://demo.trycloudflare.com".to_string());
+        let resp = web_login(
+            State(state.clone()),
+            HeaderMap::new(),
+            Extensions::new(),
+            Json(json!({ "token": "tok-secure-1" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(set_cookie_str(&resp).contains("; Secure"));
+
+        // A direct plain-HTTP loopback session must not receive `Secure` just
+        // because an https tunnel URL is advertised; otherwise the browser
+        // would discard the cookie.
+        let mut local_headers = HeaderMap::new();
+        local_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18096"));
+        let resp = web_login(
+            State(state.clone()),
+            local_headers.clone(),
+            Extensions::new(),
+            Json(json!({ "token": "tok-secure-1" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            !set_cookie_str(&resp).contains("Secure"),
+            "direct loopback over plain HTTP must not set Secure"
+        );
+
+        // The same loopback Host behind a TLS-terminating proxy does.
+        local_headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let resp = web_login(
+            State(state.clone()),
+            local_headers,
+            Extensions::new(),
+            Json(json!({ "token": "tok-secure-1" })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(set_cookie_str(&resp).contains("; Secure"));
+
+        // Drop the advertised tunnel URL again: plain HTTP must not send
+        // `Secure` (a plain-HTTP client would drop the cookie entirely).
+        *lock_public_url(&state.public_url) = None;
+
+        // The browser landing (web_app_response) follows the same rule.
+        let mut params = HashMap::new();
+        params.insert("token".to_string(), "tok-secure-1".to_string());
+        let resp = web_app_response(&state, &proxied, &params, false);
+        assert!(
+            set_cookie_str(&resp).contains("; Secure"),
+            "landing cookie must be Secure over https"
+        );
+
+        // Logout clears the cookie with the same scheme decision.
+        let resp = web_logout(State(state.clone()), proxied).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cookie = set_cookie_str(&resp);
+        assert!(cookie.starts_with("rhm_web_session=;"), "{cookie}");
+        assert!(cookie.contains("; Secure"), "{cookie}");
+
+        let resp = web_logout(State(state), HeaderMap::new()).await;
+        let cookie = set_cookie_str(&resp);
+        assert!(!cookie.contains("Secure"), "{cookie}");
+    }
+
+    #[tokio::test]
+    async fn share_responses_isolate_active_content() {
+        let dir = TestDir::new();
+        fs::write(dir.path.join("page.html"), "<html><body>xss</body></html>").expect("write html");
+        fs::write(
+            dir.path.join("icon.svg"),
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+        )
+        .expect("write svg");
+        fs::write(dir.path.join("notes.txt"), "plain text\n").expect("write txt");
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            ..NodePolicy::default()
+        };
+
+        for (file, active) in [
+            ("page.html", true),
+            ("icon.svg", true),
+            ("notes.txt", false),
+        ] {
+            let name = format!(
+                "sec-{}-{}-{}",
+                file.replace('.', "-"),
+                std::process::id(),
+                TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let published = rhm_core::shares::share_file(
+                &policy,
+                &json!({
+                    "path": dir.path.join(file).to_string_lossy(),
+                    "name": name
+                }),
+            )
+            .expect("publish share");
+            let slug = published["slug"].as_str().expect("slug").to_string();
+
+            // Axum route: /share/{slug}/{filename} serves the shared file.
+            let request_path = format!("/share/{slug}/{file}");
+            let resp = serve_public_share(&slug, &request_path).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{file}");
+            let headers = resp.headers().clone();
+            assert_eq!(
+                header_str(&headers, "x-content-type-options"),
+                Some("nosniff"),
+                "{file}"
+            );
+            assert_eq!(
+                header_str(&headers, "content-security-policy"),
+                Some("sandbox"),
+                "{file}"
+            );
+            if active {
+                assert_eq!(
+                    header_str(&headers, header::CONTENT_DISPOSITION.as_str()),
+                    Some("attachment"),
+                    "{file} must be forced to download"
+                );
+            } else {
+                assert!(
+                    headers.get(header::CONTENT_DISPOSITION).is_none(),
+                    "{file} must stay inline"
+                );
+            }
+
+            // The standalone TCP share server is implemented in
+            // `rhm_core::shares` and is covered there; this test only owns the
+            // Axum `/share/*` response emitted by this server.
+            rhm_core::shares::unshare(&policy, name.as_str()).expect("revoke test share");
+        }
     }
 }
