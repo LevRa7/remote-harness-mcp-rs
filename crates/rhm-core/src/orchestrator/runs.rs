@@ -13,8 +13,9 @@ use tokio::sync::Notify;
 use crate::orchestrator::config::{AgentRole, DEFAULT_MAX_PARALLEL_RUNS, MAX_PARALLEL_RUNS_CAP};
 
 pub const MAX_RUNS: usize = 64;
-pub const MAX_OUTPUT_CHARS_STORED: usize = 2 * 1024 * 1024;
+pub const MAX_OUTPUT_BYTES_STORED: usize = 2 * 1024 * 1024;
 pub const MAX_RUN_ACTIONS_STORED: usize = 500;
+pub const MAX_ACTION_DETAIL_BYTES: usize = 16 * 1024;
 pub const DEFAULT_WAIT_MS: u64 = 45_000;
 pub const MAX_WAIT_MS: u64 = 50_000;
 const PREVIEW_MAX_CHARS: usize = 240;
@@ -172,6 +173,75 @@ pub struct RunAction {
     pub running: bool,
 }
 
+/// Lightweight summary of a [`RunAction`] omitting `args_full` and `result_full`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunActionSummary {
+    pub key: String,
+    pub timestamp: String,
+    pub level: String,
+    pub tool_name: String,
+    pub tool_label: String,
+    pub args_summary: String,
+    pub result_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub running: bool,
+}
+
+impl RunActionSummary {
+    pub fn from_action(action: &RunAction) -> Self {
+        Self {
+            key: action.key.clone(),
+            timestamp: action.timestamp.clone(),
+            level: action.level.clone(),
+            tool_name: action.tool_name.clone(),
+            tool_label: action.tool_label.clone(),
+            args_summary: action.args_summary.clone(),
+            result_summary: action.result_summary.clone(),
+            duration_ms: action.duration_ms,
+            running: action.running,
+        }
+    }
+}
+
+/// Lightweight summary of a subagent run omitting the full `prompt` and
+/// `args_full` / `result_full` action payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentRunSummary {
+    pub run_id: String,
+    pub batch_id: Option<String>,
+    pub target_id: String,
+    pub target_kind: String,
+    pub model: Option<String>,
+    pub role: AgentRole,
+    pub prompt_summary: String,
+    pub status: RunStatus,
+    pub agent_state: AgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub seen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+    pub started_at_unix_ms: u64,
+    pub elapsed_ms: u64,
+    pub exit_code: Option<i32>,
+    pub turns_used: usize,
+    pub output_preview: String,
+    pub output_chars: usize,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub actions_total: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions_tail: Vec<RunActionSummary>,
+}
+
 /// Paginated slice of a run's captured output.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunOutputPage {
@@ -246,7 +316,7 @@ impl RunEntry {
         }
     }
 
-    fn snapshot_from_state(&self, st: &RunState) -> SubagentRunSnapshot {
+    fn resolve_elapsed_and_agent_state(&self, st: &RunState) -> (u64, AgentState) {
         let elapsed_ms = st
             .finished_elapsed_ms
             .unwrap_or_else(|| self.started_at.elapsed().as_millis() as u64);
@@ -263,6 +333,11 @@ impl RunEntry {
             RunStatus::Failed if st.blocked_reason.is_some() => AgentState::Blocked,
             RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled => AgentState::Failed,
         };
+        (elapsed_ms, agent_state)
+    }
+
+    fn snapshot_from_state(&self, st: &RunState) -> SubagentRunSnapshot {
+        let (elapsed_ms, agent_state) = self.resolve_elapsed_and_agent_state(st);
         SubagentRunSnapshot {
             run_id: self.run_id.clone(),
             batch_id: self.batch_id.clone(),
@@ -291,9 +366,55 @@ impl RunEntry {
         }
     }
 
+    fn summary_from_state(&self, st: &RunState, max_actions_tail: usize) -> SubagentRunSummary {
+        let (elapsed_ms, agent_state) = self.resolve_elapsed_and_agent_state(st);
+        let actions_total = st.actions.len();
+        let actions_tail = if max_actions_tail == 0 || st.actions.is_empty() {
+            Vec::new()
+        } else {
+            let start = st.actions.len().saturating_sub(max_actions_tail);
+            st.actions[start..]
+                .iter()
+                .map(RunActionSummary::from_action)
+                .collect()
+        };
+        SubagentRunSummary {
+            run_id: self.run_id.clone(),
+            batch_id: self.batch_id.clone(),
+            target_id: self.target_id.clone(),
+            target_kind: self.target_kind.clone(),
+            model: self.model.clone(),
+            role: self.role,
+            prompt_summary: self.prompt_summary.clone(),
+            status: st.status,
+            agent_state,
+            blocked_reason: st.blocked_reason.clone(),
+            seen: st.seen,
+            worktree_path: st.worktree_path.clone(),
+            worktree_branch: st.worktree_branch.clone(),
+            diff_stat: st.diff_stat.clone(),
+            changed_files: st.changed_files.clone(),
+            started_at_unix_ms: self.started_at_unix_ms,
+            elapsed_ms,
+            exit_code: st.exit_code,
+            turns_used: st.turns_used,
+            output_preview: preview_text(&st.output, PREVIEW_MAX_CHARS),
+            output_chars: st.output_chars,
+            truncated: st.truncated,
+            error: st.error.clone(),
+            actions_total,
+            actions_tail,
+        }
+    }
+
     pub fn snapshot(&self) -> SubagentRunSnapshot {
         let st = lock_or_recover(&self.state);
         self.snapshot_from_state(&st)
+    }
+
+    pub fn summary(&self, max_actions_tail: usize) -> SubagentRunSummary {
+        let st = lock_or_recover(&self.state);
+        self.summary_from_state(&st, max_actions_tail)
     }
 
     pub fn wait_for_finish(&self, timeout: Duration) -> SubagentRunSnapshot {
@@ -311,6 +432,18 @@ impl RunEntry {
 
     pub fn read_actions(&self) -> Vec<RunAction> {
         lock_or_recover(&self.state).actions.clone()
+    }
+
+    pub fn read_action_summaries(&self, max_tail: usize) -> Vec<RunActionSummary> {
+        if max_tail == 0 {
+            return Vec::new();
+        }
+        let st = lock_or_recover(&self.state);
+        let start = st.actions.len().saturating_sub(max_tail);
+        st.actions[start..]
+            .iter()
+            .map(RunActionSummary::from_action)
+            .collect()
     }
 
     pub fn read_output_page(&self, cursor: usize, max_chars: usize) -> RunOutputPage {
@@ -515,20 +648,17 @@ impl RunManager {
         }
         {
             let mut st = lock_or_recover(&entry.state);
-            let remaining = MAX_OUTPUT_CHARS_STORED.saturating_sub(st.output_chars);
-            if remaining == 0 {
+            let remaining_bytes = MAX_OUTPUT_BYTES_STORED.saturating_sub(st.output.len());
+            if remaining_bytes == 0 {
                 st.truncated = true;
+            } else if chunk.len() <= remaining_bytes {
+                st.output.push_str(chunk);
+                st.output_chars += chunk.chars().count();
             } else {
-                let mut added = 0usize;
-                for ch in chunk.chars() {
-                    if added >= remaining {
-                        st.truncated = true;
-                        break;
-                    }
-                    st.output.push(ch);
-                    added += 1;
-                }
-                st.output_chars += added;
+                let prefix = truncate_str_to_bytes(chunk, remaining_bytes);
+                st.output.push_str(prefix);
+                st.output_chars += prefix.chars().count();
+                st.truncated = true;
             }
         }
         self.emit(RunEvent::Output {
@@ -538,8 +668,11 @@ impl RunManager {
     }
 
     /// Record or update a structured subagent tool action, collapsing paired
-    /// `RUN` -> `TOOL`/`ERR` events into a single row while preserving full args/results.
-    pub fn record_action(&self, entry: &RunEntry, action: RunAction) {
+    /// `RUN` -> `TOOL`/`ERR` events into a single row while capping stored
+    /// `args_full` / `result_full` payloads to [`MAX_ACTION_DETAIL_BYTES`].
+    pub fn record_action(&self, entry: &RunEntry, mut action: RunAction) {
+        action.args_full = cap_string_bytes(action.args_full, MAX_ACTION_DETAIL_BYTES);
+        action.result_full = cap_string_bytes(action.result_full, MAX_ACTION_DETAIL_BYTES);
         let mut st = lock_or_recover(&entry.state);
         let existing_idx = if !action.key.is_empty() {
             st.actions.iter().rposition(|a| a.key == action.key)
@@ -611,14 +744,14 @@ impl RunManager {
             st.turns_used = turns_used;
             if let Some(out) = final_output {
                 if !out.is_empty() {
-                    let count = out.chars().count();
-                    if count > MAX_OUTPUT_CHARS_STORED {
-                        st.output = out.chars().take(MAX_OUTPUT_CHARS_STORED).collect();
-                        st.output_chars = MAX_OUTPUT_CHARS_STORED;
+                    if out.len() > MAX_OUTPUT_BYTES_STORED {
+                        let prefix = truncate_str_to_bytes(&out, MAX_OUTPUT_BYTES_STORED);
+                        st.output_chars = prefix.chars().count();
+                        st.output = prefix.to_string();
                         st.truncated = true;
                     } else {
+                        st.output_chars = out.chars().count();
                         st.output = out;
-                        st.output_chars = count;
                     }
                 }
             }
@@ -662,6 +795,22 @@ impl RunManager {
             })
             .take(limit.max(1))
             .map(|r| r.snapshot())
+            .collect()
+    }
+
+    /// Return lightweight summaries for the newest `limit` runs, including up
+    /// to `max_actions_tail` recent action summaries per run without cloning
+    /// full prompts or `args_full` / `result_full` payloads.
+    pub fn list_run_summaries(
+        &self,
+        limit: usize,
+        max_actions_tail: usize,
+    ) -> Vec<SubagentRunSummary> {
+        let runs = lock_or_recover(&self.runs);
+        runs.iter()
+            .rev()
+            .take(limit.max(1))
+            .map(|r| r.summary(max_actions_tail))
             .collect()
     }
 
@@ -1006,6 +1155,33 @@ impl Drop for SlotGuard<'_> {
         slots.active = slots.active.saturating_sub(1);
         self.manager.slot_cv.notify_one();
     }
+}
+
+fn truncate_str_to_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn cap_string_bytes(s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    const SUFFIX: &str = "\n... [truncated]";
+    if max_bytes <= SUFFIX.len() {
+        return truncate_str_to_bytes(&s, max_bytes).to_string();
+    }
+    let prefix = truncate_str_to_bytes(&s, max_bytes - SUFFIX.len());
+    // Allocate a tightly sized buffer so large dropped payloads release heap memory.
+    let mut out = String::with_capacity(prefix.len() + SUFFIX.len());
+    out.push_str(prefix);
+    out.push_str(SUFFIX);
+    out
 }
 
 fn now_unix_ms() -> u64 {
@@ -1804,5 +1980,194 @@ mod tests {
             mgr.active_worktree_paths(),
             vec![PathBuf::from("/tmp/wt/run-1")]
         );
+    }
+
+    #[test]
+    fn append_output_and_finish_run_enforce_byte_cap_on_multibyte_utf8() {
+        let mgr = RunManager::new(2);
+        let entry = mgr
+            .register_run(
+                None,
+                "target-bytes".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "byte cap test",
+            )
+            .expect("register entry");
+
+        // 4-byte emoji repeated so char count < MAX_OUTPUT_BYTES_STORED while byte len > cap.
+        let chunk = "🦀".repeat((MAX_OUTPUT_BYTES_STORED / 4) + 128);
+        assert!(chunk.chars().count() < MAX_OUTPUT_BYTES_STORED);
+        assert!(chunk.len() > MAX_OUTPUT_BYTES_STORED);
+
+        mgr.append_output(&entry, &chunk);
+        let snap = entry.snapshot();
+        assert!(snap.truncated);
+        {
+            let st = lock_or_recover(&entry.state);
+            assert!(st.output.len() <= MAX_OUTPUT_BYTES_STORED);
+            assert_eq!(st.output.len(), MAX_OUTPUT_BYTES_STORED);
+            assert_eq!(snap.output_chars, st.output.chars().count());
+        }
+
+        // Subsequent append after cap is a no-op and keeps truncated=true.
+        mgr.append_output(&entry, "extra");
+        {
+            let st = lock_or_recover(&entry.state);
+            assert_eq!(st.output.len(), MAX_OUTPUT_BYTES_STORED);
+            assert!(st.truncated);
+        }
+
+        // finish_run with oversized multi-byte final_output also caps by bytes.
+        let entry2 = mgr
+            .register_run(
+                None,
+                "target-bytes-finish".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "finish byte cap test",
+            )
+            .expect("register entry2");
+        let oversized = format!("a{}", "🦀".repeat(MAX_OUTPUT_BYTES_STORED / 4 + 10));
+        mgr.finish_run(
+            &entry2,
+            RunStatus::Succeeded,
+            Some(0),
+            1,
+            Some(oversized),
+            false,
+            None,
+        );
+        let snap2 = entry2.snapshot();
+        assert!(snap2.truncated);
+        let st2 = lock_or_recover(&entry2.state);
+        assert!(st2.output.len() <= MAX_OUTPUT_BYTES_STORED);
+        assert_eq!(snap2.output_chars, st2.output.chars().count());
+    }
+
+    #[test]
+    fn record_action_caps_args_full_and_result_full_at_16_kib() {
+        let mgr = RunManager::new(1);
+        let entry = mgr
+            .register_run(
+                None,
+                "target-cap".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "action cap test",
+            )
+            .expect("register run");
+
+        let huge_args = "🦀".repeat(6_000); // 24,000 bytes > 16 KiB
+        let huge_result = "x".repeat(MAX_ACTION_DETAIL_BYTES + 4096);
+
+        mgr.record_action(
+            &entry,
+            RunAction {
+                key: "call-1".to_string(),
+                timestamp: "00:00:01".to_string(),
+                level: "RUN".to_string(),
+                tool_name: "read_file".to_string(),
+                tool_label: "Read file".to_string(),
+                args_summary: "path".to_string(),
+                args_full: huge_args,
+                result_summary: String::new(),
+                result_full: String::new(),
+                duration_ms: None,
+                running: true,
+            },
+        );
+        mgr.record_action(
+            &entry,
+            RunAction {
+                key: "call-1".to_string(),
+                timestamp: "00:00:02".to_string(),
+                level: "TOOL".to_string(),
+                tool_name: "read_file".to_string(),
+                tool_label: "Read file".to_string(),
+                args_summary: String::new(),
+                args_full: String::new(),
+                result_summary: "ok".to_string(),
+                result_full: huge_result,
+                duration_ms: Some(5),
+                running: false,
+            },
+        );
+
+        let actions = entry.read_actions();
+        assert_eq!(actions.len(), 1);
+        assert!(actions[0].args_full.len() <= MAX_ACTION_DETAIL_BYTES);
+        assert!(actions[0].args_full.ends_with("[truncated]"));
+        assert!(actions[0].result_full.len() <= MAX_ACTION_DETAIL_BYTES);
+        assert!(actions[0].result_full.ends_with("[truncated]"));
+    }
+
+    #[test]
+    fn list_run_summaries_omits_full_prompt_and_action_payloads() {
+        let mgr = RunManager::new(2);
+        let full_prompt_1 = format!("FIRST_PROMPT_START {} FIRST_PROMPT_END", "p".repeat(500));
+        let full_prompt_2 = format!("SECOND_PROMPT_START {} SECOND_PROMPT_END", "q".repeat(500));
+
+        let r1 = mgr
+            .register_run(
+                None,
+                "t1".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                &full_prompt_1,
+            )
+            .expect("register r1");
+        let r2 = mgr
+            .register_run(
+                None,
+                "t2".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Review,
+                &full_prompt_2,
+            )
+            .expect("register r2");
+
+        for i in 0..4 {
+            mgr.record_action(
+                &r2,
+                RunAction {
+                    key: format!("k-{i}"),
+                    timestamp: format!("00:00:0{i}"),
+                    level: "TOOL".to_string(),
+                    tool_name: format!("tool_{i}"),
+                    tool_label: format!("Tool {i}"),
+                    args_summary: format!("arg_{i}"),
+                    args_full: format!("FULL_ARGS_SECRET_{i}"),
+                    result_summary: format!("res_{i}"),
+                    result_full: format!("FULL_RESULT_SECRET_{i}"),
+                    duration_ms: Some(i as u64),
+                    running: false,
+                },
+            );
+        }
+
+        let summaries = mgr.list_run_summaries(1, 2);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].run_id, r2.run_id);
+        assert_ne!(summaries[0].run_id, r1.run_id);
+        assert_eq!(summaries[0].actions_total, 4);
+        assert_eq!(summaries[0].actions_tail.len(), 2);
+        assert_eq!(summaries[0].actions_tail[0].tool_name, "tool_2");
+        assert_eq!(summaries[0].actions_tail[1].tool_name, "tool_3");
+
+        let json_str = serde_json::to_string(&summaries).expect("serialize summaries");
+        assert!(!json_str.contains("SECOND_PROMPT_END"));
+        assert!(!json_str.contains("FULL_ARGS_SECRET_"));
+        assert!(!json_str.contains("FULL_RESULT_SECRET_"));
+
+        let no_tail = mgr.list_run_summaries(10, 0);
+        assert_eq!(no_tail.len(), 2);
+        assert_eq!(no_tail[0].actions_total, 4);
+        assert!(no_tail[0].actions_tail.is_empty());
     }
 }

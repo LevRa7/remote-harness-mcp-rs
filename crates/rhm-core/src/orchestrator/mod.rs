@@ -45,7 +45,7 @@ use crate::orchestrator::runner_http::{
 };
 use crate::orchestrator::runs::{
     clamp_wait_ms, ActionCallback, OutputCallback, RunAction, RunEntry, RunEventHook, RunManager,
-    SubagentRunSnapshot, WaitJobsResult, WaitMode, DEFAULT_WAIT_MS, MAX_WAIT_MS,
+    SubagentRunSnapshot, SubagentRunSummary, WaitJobsResult, WaitMode, DEFAULT_WAIT_MS, MAX_WAIT_MS,
 };
 use crate::policy::{canonicalize_lossy, path_contains, NodePolicy};
 use crate::protocol::ToolDefinition;
@@ -506,6 +506,15 @@ impl OrchestratorRuntime {
 
     pub fn list_runs(&self, limit: usize, batch_id: Option<&str>) -> Vec<SubagentRunSnapshot> {
         self.run_manager.list_runs(limit, batch_id)
+    }
+
+    pub fn list_run_summaries(
+        &self,
+        limit: usize,
+        max_actions_tail: usize,
+    ) -> Vec<SubagentRunSummary> {
+        self.run_manager
+            .list_run_summaries(limit, max_actions_tail)
     }
 
     pub fn read_run_actions(&self, run_id: &str) -> Vec<RunAction> {
@@ -1335,6 +1344,7 @@ orchestrator_config '{action}' is blocked for remote callers"
                         | "remove_custom_harness"
                         | "upsert_api_endpoint"
                         | "remove_api_endpoint"
+                        | "test_api_endpoint"
                         | "reload_manifests"
                 ) {
                     return Err(format!(
@@ -1610,6 +1620,12 @@ cannot be invoked over MCP; use a local operator surface"
                 }))
             }
             "list" => {
+                if origin != "local" {
+                    return Err(
+                        "orchestrator_lease_protected: 'list' requires a local operator origin"
+                            .to_string(),
+                    );
+                }
                 let leases = self.leases.list();
                 Ok(json!({
                     "count": leases.len(),
@@ -1617,6 +1633,18 @@ cannot be invoked over MCP; use a local operator surface"
                 }))
             }
             "revoke" => {
+                if origin != "local" {
+                    return Err(
+                        "orchestrator_lease_protected: 'revoke' requires a local operator origin"
+                            .to_string(),
+                    );
+                }
+                if policy.read_only {
+                    return Err(
+                        "server is in read-only mode; orchestrator_lease revocation is blocked"
+                            .to_string(),
+                    );
+                }
                 if current_subagent_depth() >= 1 {
                     return Err(
                         "nested orchestrator_lease mutation is blocked (RHM_SUBAGENT_DEPTH >= 1)"
@@ -1635,6 +1663,18 @@ cannot be invoked over MCP; use a local operator surface"
                 }))
             }
             "revoke_all" => {
+                if origin != "local" {
+                    return Err(
+                        "orchestrator_lease_protected: 'revoke_all' requires a local operator origin"
+                            .to_string(),
+                    );
+                }
+                if policy.read_only {
+                    return Err(
+                        "server is in read-only mode; orchestrator_lease revocation is blocked"
+                            .to_string(),
+                    );
+                }
                 if current_subagent_depth() >= 1 {
                     return Err(
                         "nested orchestrator_lease mutation is blocked (RHM_SUBAGENT_DEPTH >= 1)"
@@ -2222,6 +2262,10 @@ pub fn set_event_hook(hook: Option<RunEventHook>) {
 
 pub fn list_runs(limit: usize, batch_id: Option<&str>) -> Vec<SubagentRunSnapshot> {
     global_runtime().list_runs(limit, batch_id)
+}
+
+pub fn list_run_summaries(limit: usize, max_actions_tail: usize) -> Vec<SubagentRunSummary> {
+    global_runtime().list_run_summaries(limit, max_actions_tail)
 }
 
 pub fn read_run_actions(run_id: &str) -> Vec<RunAction> {
@@ -3455,7 +3499,7 @@ mod tests {
         assert_eq!(initial["enabled"], false);
         assert_eq!(initial["enforcement_mode"], "lease");
         assert_eq!(initial["default_timeout_sec"], 0);
-        assert_eq!(initial["idle_timeout_sec"], 180);
+        assert_eq!(initial["idle_timeout_sec"], 0);
         assert_eq!(initial["state_revision"], 1);
         assert!(rt
             .handle_config(&ro_policy, &json!({ "action": "get", "_origin": "local" }))
@@ -3508,6 +3552,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(clamped_idle["idle_timeout_sec"], 86_400);
+
+        let disabled_idle = rt
+            .handle_config(
+                &rw_policy,
+                &json!({
+                    "action": "update_settings",
+                    "idle_timeout_sec": 0,
+                    "_origin": "local"
+                }),
+            )
+            .unwrap();
+        assert_eq!(disabled_idle["idle_timeout_sec"], 0);
 
         let cleared = rt
             .handle_config(
@@ -3657,6 +3713,7 @@ mod tests {
             json!({ "action": "update_settings", "enforcement_mode": "advisory", "_origin": "mcp" }),
             json!({ "action": "set_enabled", "enabled": true, "_origin": "mcp" }),
             json!({ "action": "add_custom_harness", "id": "remote-cli", "command": "remote-cli", "_origin": "mcp" }),
+            json!({ "action": "test_api_endpoint", "id": "local-llm", "_origin": "mcp" }),
         ] {
             let err = rt.handle_config(&policy, &payload).unwrap_err();
             assert!(
@@ -3671,6 +3728,7 @@ mod tests {
             json!({ "action": "update_settings", "enforcement_mode": "advisory" }),
             json!({ "action": "set_enabled", "enabled": true }),
             json!({ "action": "add_custom_harness", "id": "untrusted-cli", "command": "untrusted-cli" }),
+            json!({ "action": "test_api_endpoint", "id": "local-llm" }),
         ] {
             let err = rt.handle_config(&policy, &payload).unwrap_err();
             assert!(
@@ -4237,5 +4295,78 @@ command = "second-bin"
 
         rt.set_enabled(false).unwrap();
         assert_eq!(rt.leases().active_count(), 0);
+    }
+
+    #[test]
+    fn handle_lease_blocks_remote_enumeration_revocation_and_read_only_mutations() {
+        let dir = TempDir::new("lease-acl");
+        let rt = OrchestratorRuntime::with_config_path(dir.path.join("orchestrator.json"));
+        rt.set_enabled(true).unwrap();
+        let rw_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+        let ro_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: true,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+
+        let created = rt
+            .handle_lease(
+                &rw_policy,
+                &json!({ "action": "create", "label": "op-lease", "_origin": "local" }),
+            )
+            .unwrap();
+        let lease_id = created["lease"]["lease_id"].as_str().unwrap().to_string();
+
+        // Any origin other than `local` (including omitted, mcp, web, unknown)
+        // must be rejected for list, revoke, and revoke_all.
+        for payload in [
+            json!({ "action": "list" }),
+            json!({ "action": "list", "_origin": "mcp" }),
+            json!({ "action": "list", "_origin": "web" }),
+            json!({ "action": "list", "_origin": "other" }),
+            json!({ "action": "revoke", "lease_id": lease_id }),
+            json!({ "action": "revoke", "lease_id": lease_id, "_origin": "mcp" }),
+            json!({ "action": "revoke", "lease_id": lease_id, "_origin": "web" }),
+            json!({ "action": "revoke_all" }),
+            json!({ "action": "revoke_all", "_origin": "mcp" }),
+            json!({ "action": "revoke_all", "_origin": "web" }),
+        ] {
+            let err = rt.handle_lease(&rw_policy, &payload).unwrap_err();
+            assert!(
+                err.starts_with("orchestrator_lease_protected:"),
+                "expected orchestrator_lease_protected for {payload}, got: {err}"
+            );
+        }
+        assert_eq!(rt.leases().active_count(), 1);
+
+        // Mutating lease actions (revoke / revoke_all) are also blocked in read_only mode.
+        for payload in [
+            json!({ "action": "revoke", "lease_id": lease_id, "_origin": "local" }),
+            json!({ "action": "revoke_all", "_origin": "local" }),
+        ] {
+            let err = rt.handle_lease(&ro_policy, &payload).unwrap_err();
+            assert!(
+                err.contains("read-only mode"),
+                "expected read-only error for {payload}, got: {err}"
+            );
+        }
+        assert_eq!(rt.leases().active_count(), 1);
+
+        // Local operator in rw mode can revoke_all cleanly.
+        let revoked_all = rt
+            .handle_lease(
+                &rw_policy,
+                &json!({ "action": "revoke_all", "_origin": "local" }),
+            )
+            .unwrap();
+        assert_eq!(revoked_all["ok"], true);
+        assert_eq!(revoked_all["revoked_count"], 1);
+        assert_eq!(revoked_all["active_leases"], 0);
     }
 }

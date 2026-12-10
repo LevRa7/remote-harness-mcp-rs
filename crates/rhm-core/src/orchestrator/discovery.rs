@@ -2,8 +2,10 @@
 //! endpoint model probing.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -15,7 +17,8 @@ use reqwest::redirect::Policy;
 use serde_json::Value;
 
 use crate::orchestrator::config::{
-    now_unix_ms, validate_endpoint_url, AgentRole, CliHarnessConfig, CliHarnessKind, HarnessSource,
+    now_unix_ms, resolve_and_validate_endpoint, validate_endpoint_url, validate_resolved_ips,
+    AgentRole, CliHarnessConfig, CliHarnessKind, HarnessSource,
 };
 use crate::shell_tools::{kill_process_tree, sanitize_output};
 
@@ -28,7 +31,7 @@ const PROBE_CAPTURE_CAP: usize = 256 * 1024;
 
 #[cfg(windows)]
 fn dsh_electron_roots() -> Vec<PathBuf> {
-    let mut roots = vec![PathBuf::from(r"D:\Programs\DeepSeek Harness")];
+    let mut roots = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         roots.push(
             PathBuf::from(local)
@@ -38,6 +41,10 @@ fn dsh_electron_roots() -> Vec<PathBuf> {
     }
     if let Some(pf) = std::env::var_os("ProgramFiles").filter(|v| !v.is_empty()) {
         roots.push(PathBuf::from(pf).join("DeepSeek Harness"));
+    }
+    for dir in extra_bin_dirs() {
+        roots.push(dir.clone());
+        roots.push(dir.join("DeepSeek Harness"));
     }
     roots
 }
@@ -255,7 +262,6 @@ fn probe_opencode() -> DiscoveredHarness {
     let mut extra = Vec::new();
     #[cfg(windows)]
     {
-        extra.push(PathBuf::from(r"D:\Programs\Opencode\opencode.exe"));
         if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
             extra.push(
                 PathBuf::from(local)
@@ -1935,16 +1941,42 @@ fn extract_url_host(url: &str) -> Option<String> {
 // HTTP Endpoint Model Discovery & Health Test
 // ---------------------------------------------------------------------------
 
-/// Fetch available model IDs from an OpenAI-compatible (`/models`) or Ollama
-/// (`/api/tags`) endpoint. Redirects are disabled to prevent SSRF pivots.
-pub fn fetch_endpoint_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<String>, String> {
-    let base = validate_endpoint_url(base_url)?;
-    let client = Client::builder()
+/// Reqwest DNS resolver that re-validates every resolved IP at connect time
+/// to close DNS-rebinding TOCTOU windows.
+struct SsrfSafeDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            // Port 0 lets reqwest substitute the scheme/URL port afterwards.
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0_u16))
+                .await
+                .map_err(|err| format!("failed to resolve endpoint host '{host}': {err}"))?
+                .collect();
+            validate_resolved_ips(&host, addrs.iter().map(SocketAddr::ip))?;
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn ssrf_safe_http_client() -> Result<Client, String> {
+    Client::builder()
         .redirect(Policy::none())
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver))
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(HTTP_REQUEST_TIMEOUT)
         .build()
-        .map_err(|err| format!("failed to build HTTP client: {err}"))?;
+        .map_err(|err| format!("failed to build HTTP client: {err}"))
+}
+
+/// Fetch available model IDs from an OpenAI-compatible (`/models`) or Ollama
+/// (`/api/tags`) endpoint. Redirects are disabled and resolved IPs are validated
+/// both up front and at connect time to prevent SSRF / DNS-rebinding pivots.
+pub fn fetch_endpoint_models(base_url: &str, api_key: Option<&str>) -> Result<Vec<String>, String> {
+    let base = validate_endpoint_url(base_url)?;
+    resolve_and_validate_endpoint(&base)?;
+    let client = ssrf_safe_http_client()?;
 
     let primary_url = format!("{base}/models");
     let primary_result = fetch_models_url(&client, &primary_url, api_key);
@@ -2088,7 +2120,21 @@ fn find_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn parse_extra_bin_dirs(raw: Option<&OsStr>) -> Vec<PathBuf> {
+    let Some(val) = raw.filter(|v| !v.is_empty()) else {
+        return Vec::new();
+    };
+    std::env::split_paths(val)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
+fn extra_bin_dirs() -> Vec<PathBuf> {
+    parse_extra_bin_dirs(std::env::var_os("RHM_EXTRA_BIN_DIRS").as_deref())
+}
+
 pub(crate) fn find_executable(name: &str, extra_paths: &[PathBuf]) -> Option<PathBuf> {
+    let extra_dirs = extra_bin_dirs();
     #[cfg(windows)]
     {
         // Prefer explicit native .exe paths over npm shims in PATH.
@@ -2096,6 +2142,9 @@ pub(crate) fn find_executable(name: &str, extra_paths: &[PathBuf]) -> Option<Pat
             if is_valid_executable_candidate(candidate) {
                 return Some(candidate.clone());
             }
+        }
+        if let Some(found) = find_executable_in_dir_iter(name, extra_dirs, false) {
+            return Some(found);
         }
         find_in_path(name)
     }
@@ -2108,6 +2157,9 @@ pub(crate) fn find_executable(name: &str, extra_paths: &[PathBuf]) -> Option<Pat
             if is_valid_executable_candidate(candidate) {
                 return Some(candidate.clone());
             }
+        }
+        if let Some(found) = find_executable_in_dir_iter(name, extra_dirs, false) {
+            return Some(found);
         }
         #[cfg(target_os = "macos")]
         {
@@ -2230,6 +2282,15 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     #[cfg(target_os = "linux")]
     let skip_wsl_mounts = is_running_in_wsl();
+    #[cfg(not(target_os = "linux"))]
+    let skip_wsl_mounts = false;
+    find_executable_in_dir_iter(name, std::env::split_paths(&path_var), skip_wsl_mounts)
+}
+
+fn find_executable_in_dir_iter<I>(name: &str, dirs: I, skip_wsl_mounts: bool) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
     #[cfg(windows)]
     let exts: Vec<String> = {
         let pathext =
@@ -2249,8 +2310,10 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         });
         list
     };
+    #[cfg(not(target_os = "linux"))]
+    let _ = skip_wsl_mounts;
 
-    for dir in std::env::split_paths(&path_var) {
+    for dir in dirs {
         if dir.as_os_str().is_empty() {
             continue;
         }
@@ -2867,5 +2930,102 @@ plugins:
         assert!(found.1.contains("pi-ai"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_extra_bin_dirs_and_find_executable_in_dir_iter_support_custom_dirs() {
+        assert!(parse_extra_bin_dirs(None).is_empty());
+        assert!(parse_extra_bin_dirs(Some(OsStr::new(""))).is_empty());
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let root = std::env::temp_dir().join(format!(
+            "rhm-discovery-extra-bins-{}-{unique}",
+            std::process::id()
+        ));
+        let bin_dir = root.join("custom-bin");
+        fs::create_dir_all(&bin_dir).expect("create custom bin dir");
+
+        #[cfg(windows)]
+        let bin_path = bin_dir.join("opencode.exe");
+        #[cfg(not(windows))]
+        let bin_path = bin_dir.join("opencode");
+        fs::write(&bin_path, b"stub").expect("write stub bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&bin_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bin_path, perms).expect("chmod");
+        }
+
+        let joined = std::env::join_paths([root.join("missing"), bin_dir.clone()]).unwrap();
+        let parsed = parse_extra_bin_dirs(Some(joined.as_os_str()));
+        assert_eq!(parsed, vec![root.join("missing"), bin_dir.clone()]);
+        assert_eq!(
+            find_executable_in_dir_iter("opencode", parsed, false),
+            Some(bin_path)
+        );
+
+        #[cfg(windows)]
+        {
+            let roots = dsh_electron_roots();
+            assert!(
+                !roots
+                    .iter()
+                    .any(|p| p == Path::new(r"D:\Programs\DeepSeek Harness")),
+                "hardcoded personal path must not appear in default roots: {roots:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fetch_endpoint_models_and_test_api_endpoint_block_ssrf_and_allow_loopback() {
+        for bad_url in [
+            "https://169.254.169.254/v1",
+            "https://10.0.0.1/v1",
+            "https://[::ffff:169.254.169.254]/v1",
+            "http://example.com/v1",
+        ] {
+            assert!(
+                fetch_endpoint_models(bad_url, None).is_err(),
+                "expected SSRF rejection for {bad_url}"
+            );
+            assert!(
+                test_api_endpoint(bad_url, None).is_err(),
+                "expected SSRF rejection in test_api_endpoint for {bad_url}"
+            );
+        }
+
+        // Loopback HTTP endpoint works end-to-end through SsrfSafeDnsResolver.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    use std::io::Write;
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let body = r#"{"data":[{"id":"gpt-test"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let base = format!("http://127.0.0.1:{}/v1", addr.port());
+        let models = fetch_endpoint_models(&base, None).expect("loopback models");
+        assert_eq!(models, vec!["gpt-test".to_string()]);
+        let (_latency, count) = test_api_endpoint(&base, None).expect("loopback test");
+        assert_eq!(count, 1);
+        server.join().expect("server thread");
     }
 }
