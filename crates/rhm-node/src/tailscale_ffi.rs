@@ -1777,21 +1777,15 @@ mod watchdog_tests {
         install_health_hook(tracker.clone());
 
         ts_event_trampoline(
-            b"funnel_ready\0".as_ptr().cast::<c_char>(),
-            b"https://node.tail.ts.net\0".as_ptr().cast::<c_char>(),
+            c"funnel_ready".as_ptr(),
+            c"https://node.tail.ts.net".as_ptr(),
         );
         clock.advance(Duration::from_secs(125));
-        ts_event_trampoline(
-            b"state\0".as_ptr().cast::<c_char>(),
-            b"Reconnecting\0".as_ptr().cast::<c_char>(),
-        );
+        ts_event_trampoline(c"state".as_ptr(), c"Reconnecting".as_ptr());
         clock.advance(Duration::from_secs(30));
         assert_eq!(tracker.healthy_uptime(), Duration::from_secs(125));
 
-        ts_event_trampoline(
-            b"state\0".as_ptr().cast::<c_char>(),
-            b"Verified\0".as_ptr().cast::<c_char>(),
-        );
+        ts_event_trampoline(c"state".as_ptr(), c"Verified".as_ptr());
         clock.advance(Duration::from_secs(5));
         assert_eq!(tracker.healthy_uptime(), Duration::from_secs(130));
     }
