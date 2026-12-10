@@ -27,6 +27,7 @@ use rhm_core::policy::NodePolicy;
 use rhm_core::protocol::{JsonRpcRequest, JsonRpcResponse};
 use rhm_core::tools;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -43,7 +44,7 @@ const MAX_ACTIVE_SSE_STREAMS: usize = 64;
 /// connection can reconnect without receiving `404 Not Found`. This cap is a
 /// hard bound independent of the total session cap.
 const MAX_DETACHED_SESSIONS: usize = 64;
-const SESSION_DETACH_GRACE: Duration = Duration::from_secs(45);
+const SESSION_DETACH_GRACE: Duration = Duration::from_secs(300);
 const SESSION_REAPER_INTERVAL: Duration = Duration::from_secs(15);
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_RECENT_LOGS: usize = 60;
@@ -435,6 +436,16 @@ pub async fn start_node(
         None
     };
 
+    // SEC-A6: never fall back to an unauthenticated "open" mode. Authentication
+    // is enabled by default, so starting without any effective bearer token is
+    // a configuration error rather than a silent downgrade.
+    if !no_auth && effective_token.is_none() {
+        anyhow::bail!(
+            "refusing to start with authentication enabled but no bearer token: \
+             provide --token, configure a token file, or explicitly opt into --no-auth"
+        );
+    }
+
     let password_store = Arc::new(PasswordStore::load(&token_file));
     let mut state =
         AppState::with_password_store(policy, effective_token.clone(), no_auth, password_store);
@@ -442,14 +453,9 @@ pub async fn start_node(
     state.strict_header_auth = strict_header_auth_env_enabled();
     state.trust_cf_headers = cloudflare;
     state.trust_tailscale_headers = funnel;
-    let auth_mode = if state.no_auth {
-        "no-auth"
-    } else if state.token.is_some() {
-        "bearer"
-    } else {
-        "open"
-    }
-    .to_string();
+    // `state.token` is guaranteed to be `Some` here: the fail-closed check
+    // above rejects every non-`no_auth` configuration without a token.
+    let auth_mode = if state.no_auth { "no-auth" } else { "bearer" }.to_string();
     let shared_policy = Arc::clone(&state.policy);
     let sessions = Arc::clone(&state.sessions);
     let tool_calls = Arc::clone(&state.tool_calls);
@@ -714,6 +720,80 @@ impl Drop for SseStreamGuard {
     }
 }
 
+/// Successful 2FA verifications are cached for a short window so the 100k-round
+/// password hash is not recomputed for every MCP tool call. The cache is keyed
+/// by SHA-256 over the candidate credential plus the password generation
+/// counter and is invalidated whenever the password is set or cleared.
+const TWO_FACTOR_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_TWO_FACTOR_CACHE_ENTRIES: usize = 256;
+
+struct TwoFactorVerificationCache {
+    verified_at: HashMap<[u8; 32], Instant>,
+}
+
+impl Default for TwoFactorVerificationCache {
+    fn default() -> Self {
+        Self {
+            verified_at: HashMap::new(),
+        }
+    }
+}
+
+impl TwoFactorVerificationCache {
+    fn contains(&mut self, key: &[u8; 32]) -> bool {
+        let Some(verified_at) = self.verified_at.get(key).copied() else {
+            return false;
+        };
+        if Instant::now().saturating_duration_since(verified_at) < TWO_FACTOR_CACHE_TTL {
+            return true;
+        }
+        self.verified_at.remove(key);
+        false
+    }
+
+    fn insert(&mut self, key: [u8; 32]) {
+        let now = Instant::now();
+        self.verified_at.retain(|_, verified_at| {
+            now.saturating_duration_since(*verified_at) < TWO_FACTOR_CACHE_TTL
+        });
+        while self.verified_at.len() >= MAX_TWO_FACTOR_CACHE_ENTRIES {
+            let oldest = self
+                .verified_at
+                .iter()
+                .min_by_key(|(_, verified_at)| **verified_at)
+                .map(|(key, _)| *key);
+            match oldest {
+                Some(key) => {
+                    self.verified_at.remove(&key);
+                }
+                None => break,
+            }
+        }
+        self.verified_at.insert(key, now);
+    }
+
+    fn clear(&mut self) {
+        self.verified_at.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.verified_at.len()
+    }
+}
+
+/// Cache key for one verified 2FA credential. Including the password
+/// generation means a password change immediately partitions the cache even
+/// before the old entries are dropped.
+fn two_factor_cache_key(generation: u64, credential: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"rhm-2fa-verified-v1\0");
+    hasher.update(generation.to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(credential.as_bytes());
+    hasher.finalize().into()
+}
+
 #[derive(Clone)]
 struct AppState {
     /// Shared with every request so `node_control` changes survive the request.
@@ -728,6 +808,10 @@ struct AppState {
     public_url: Arc<Mutex<Option<String>>>,
     on_event: Option<EventCallback>,
     password_store: Arc<PasswordStore>,
+    /// Bumped whenever the 2FA password changes so cached verifications from
+    /// the previous credential cannot be reused.
+    password_generation: Arc<AtomicU64>,
+    two_factor_cache: Arc<Mutex<TwoFactorVerificationCache>>,
     web_sessions: Arc<WebSessionStore>,
     auth_rate_limiter: Arc<AuthRateLimiter>,
     /// When enabled, bearer tokens are only accepted from the `Authorization`
@@ -790,6 +874,8 @@ impl AppState {
             public_url: Arc::new(Mutex::new(None)),
             on_event: None,
             password_store,
+            password_generation: Arc::new(AtomicU64::new(0)),
+            two_factor_cache: Arc::new(Mutex::new(TwoFactorVerificationCache::default())),
             web_sessions: Arc::new(WebSessionStore::new()),
             auth_rate_limiter: Arc::new(AuthRateLimiter::new()),
             strict_header_auth: false,
@@ -798,6 +884,48 @@ impl AppState {
             recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOGS))),
             qr_svg_cache: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Verify a 2FA credential, reusing a recent successful verification so
+    /// the expensive stretched SHA-256 hash only runs once per credential per
+    /// [`TWO_FACTOR_CACHE_TTL`] window.
+    async fn verify_two_factor_password(&self, password: &str) -> bool {
+        let generation = self.password_generation.load(Ordering::Acquire);
+        let cache_key = two_factor_cache_key(generation, password);
+        {
+            let mut cache = self
+                .two_factor_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache.contains(&cache_key) {
+                return true;
+            }
+        }
+
+        let password_store = Arc::clone(&self.password_store);
+        let candidate = password.to_string();
+        let verified = tokio::task::spawn_blocking(move || password_store.verify(&candidate))
+            .await
+            .unwrap_or(false);
+        // Only cache when the password generation did not change while the hash
+        // was being computed; otherwise the result belongs to a stale credential.
+        if verified && self.password_generation.load(Ordering::Acquire) == generation {
+            let mut cache = self
+                .two_factor_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.insert(cache_key);
+        }
+        verified
+    }
+
+    /// Invalidate every cached 2FA verification after a password change.
+    fn invalidate_two_factor_cache(&self) {
+        self.password_generation.fetch_add(1, Ordering::AcqRel);
+        self.two_factor_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     fn notify_tools_list_changed(&self) {
@@ -884,6 +1012,32 @@ fn public_base_from_headers(headers: &HeaderMap, fallback_port: u16) -> String {
     format!("{proto}://{host}")
 }
 
+/// Content-Security-Policy for the built-in Web UI. The page renders inline
+/// `<script>`/`<style>` blocks and inline event handlers, so `'unsafe-inline'`
+/// is required, but every directive is otherwise pinned to the node origin:
+/// no third-party scripts, styles, frames, or XHR targets are allowed.
+const WEB_UI_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+     style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; \
+     font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; \
+     frame-ancestors 'none'";
+
+fn apply_web_ui_security_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(WEB_UI_CSP),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
 fn web_app_response(
     state: &AppState,
     headers: &HeaderMap,
@@ -954,6 +1108,7 @@ fn web_app_response(
             response.headers_mut().insert(header::SET_COOKIE, cookie);
         }
     }
+    apply_web_ui_security_headers(&mut response);
     response
 }
 
@@ -964,12 +1119,24 @@ fn web_app_response(
 async fn root_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    uri: Uri,
     Query(params): Query<HashMap<String, String>>,
+    extensions: Extensions,
 ) -> Response {
     if crate::landing::is_browser(&headers) {
         return web_app_response(&state, &headers, &params, false);
     }
-    Json(health_payload(&state)).into_response()
+    // P1: non-browser `GET /` is a status probe, not an authenticated API. It
+    // must expose exactly the same redacted payload as `/health` so the
+    // workspace path, tunnel URL and server identity never leak to
+    // unauthenticated external callers.
+    Json(health_payload_for_request(
+        &state,
+        &headers,
+        uri.query(),
+        &extensions,
+    ))
+    .into_response()
 }
 
 async fn health(
@@ -978,18 +1145,32 @@ async fn health(
     uri: Uri,
     extensions: Extensions,
 ) -> Response {
-    // `/health` is intentionally public, but the full payload discloses the
-    // workspace path, public tunnel URL, server identity and orchestrator
-    // configuration. Serve it only to direct loopback callers (local CLI/TUI)
-    // or requests carrying valid node credentials; everyone else gets the
-    // minimal liveness payload.
+    Json(health_payload_for_request(
+        &state,
+        &headers,
+        uri.query(),
+        &extensions,
+    ))
+    .into_response()
+}
+
+/// Return the full health payload only to direct loopback callers (local
+/// CLI/TUI) or requests carrying valid node credentials; everyone else gets
+/// the minimal liveness payload. `/` and `/health` share this decision.
+fn health_payload_for_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    extensions: &Extensions,
+) -> Value {
     let direct_loopback = headers.get(header::ORIGIN).is_none()
-        && peer_addr_from_extensions(&extensions).is_some_and(|addr| addr.ip().is_loopback())
-        && is_direct_loopback_request(&headers);
-    if direct_loopback || health_request_is_authenticated(&state, &headers, uri.query()) {
-        return Json(health_payload(&state)).into_response();
+        && peer_addr_from_extensions(extensions).is_some_and(|addr| addr.ip().is_loopback())
+        && is_direct_loopback_request(headers);
+    if direct_loopback || health_request_is_authenticated(state, headers, query) {
+        health_payload(state)
+    } else {
+        health_public_payload()
     }
-    Json(health_public_payload()).into_response()
 }
 
 /// Minimal liveness payload for unauthenticated non-loopback callers.
@@ -1349,14 +1530,31 @@ fn client_rate_limit_key(
     headers: &HeaderMap,
     peer_addr: Option<SocketAddr>,
 ) -> String {
-    if state.trust_cf_headers {
-        if let Some(ip) = first_header_token(headers, "cf-connecting-ip") {
-            return ip;
+    // SEC-A3: proxy headers are only trustworthy when the request actually
+    // arrived over the loopback interface from a local tunnel/reverse-proxy.
+    // A direct remote peer must never be able to pick its own rate-limit
+    // bucket (and bypass lockout) by spoofing these headers.
+    let peer_is_loopback = peer_addr
+        .map(|addr| addr.ip().is_loopback())
+        .unwrap_or(false);
+    if peer_is_loopback {
+        // Tailscale Funnel connects from loopback and sets its own client-IP
+        // header; prefer it so every external caller does not collapse into
+        // the single `127.0.0.1` bucket.
+        if state.trust_tailscale_headers {
+            if let Some(ip) = first_header_token(headers, "x-rhm-client-ip") {
+                return ip;
+            }
         }
-    }
-    if state.trust_tailscale_headers {
-        if let Some(user) = first_header_token(headers, "tailscale-user-login") {
-            return user;
+        if state.trust_cf_headers {
+            if let Some(ip) = first_header_token(headers, "cf-connecting-ip") {
+                return ip;
+            }
+        }
+        if state.trust_tailscale_headers {
+            if let Some(user) = first_header_token(headers, "tailscale-user-login") {
+                return user;
+            }
         }
     }
     if let Some(addr) = peer_addr {
@@ -1421,6 +1619,17 @@ async fn verify_token_and_optional_2fa(
     enforce_2fa: bool,
 ) -> Result<(), Response> {
     if !enforce_2fa {
+        if state.no_auth {
+            return Ok(());
+        }
+        // SEC-A3: bearer guessing must be throttled even when there is no 2FA
+        // password to verify. Without this branch an attacker could brute-force
+        // the node token at full speed because only the 2FA path touched the
+        // limiter.
+        let rl_key = client_rate_limit_key(state, headers, peer_addr);
+        if let Err(retry_after) = state.auth_rate_limiter.check(&rl_key) {
+            return Err(rate_limited_response(retry_after, false));
+        }
         return if request_is_authorized(
             state.token.as_deref(),
             state.no_auth,
@@ -1428,9 +1637,13 @@ async fn verify_token_and_optional_2fa(
             query,
             state.strict_header_auth,
         ) {
+            state.auth_rate_limiter.record_success(&rl_key);
             Ok(())
         } else {
-            Err(unauthorized_bearer_response())
+            match state.auth_rate_limiter.record_failure(&rl_key) {
+                Err(retry_after) => Err(rate_limited_response(retry_after, false)),
+                Ok(()) => Err(unauthorized_bearer_response()),
+            }
         };
     }
 
@@ -1490,7 +1703,12 @@ async fn verify_token_and_optional_2fa(
     };
 
     if !token_ok {
-        return Err(unauthorized_bearer_response());
+        // A bad bearer credential still consumes a rate-limit slot even when
+        // 2FA is enabled, so token guessing cannot bypass the lockout.
+        return match state.auth_rate_limiter.record_failure(&rl_key) {
+            Err(retry_after) => Err(rate_limited_response(retry_after, true)),
+            Ok(()) => Err(unauthorized_bearer_response()),
+        };
     }
 
     // `?pass=` is intentionally unsupported: the 2FA password must travel in
@@ -1501,10 +1719,7 @@ async fn verify_token_and_optional_2fa(
         return Err(two_factor_required_response(None));
     };
 
-    let password_store = Arc::clone(&state.password_store);
-    let verified = tokio::task::spawn_blocking(move || password_store.verify(&password))
-        .await
-        .unwrap_or(false);
+    let verified = state.verify_two_factor_password(&password).await;
     if verified {
         state.auth_rate_limiter.record_success(&rl_key);
         Ok(())
@@ -3049,6 +3264,7 @@ fn is_direct_loopback_request(headers: &HeaderMap) -> bool {
         "x-forwarded-host",
         "cf-connecting-ip",
         "tailscale-user-login",
+        "x-rhm-client-ip",
         "forwarded",
     ] {
         if headers.contains_key(forbidden) {
@@ -3785,6 +4001,7 @@ async fn handle_two_factor_control(state: &AppState, args: &Value) -> Result<Val
             tokio::task::spawn_blocking(move || store.set_password(&password))
                 .await
                 .map_err(|err| format!("password update task failed: {err}"))??;
+            state.invalidate_two_factor_cache();
             state.web_sessions.clear_all();
             Ok(json!({
                 "enabled": true,
@@ -3796,6 +4013,7 @@ async fn handle_two_factor_control(state: &AppState, args: &Value) -> Result<Val
             tokio::task::spawn_blocking(move || store.clear_password())
                 .await
                 .map_err(|err| format!("password clear task failed: {err}"))??;
+            state.invalidate_two_factor_cache();
             state.web_sessions.clear_all();
             Ok(json!({
                 "enabled": false,
@@ -4019,12 +4237,7 @@ async fn web_login(
         if effective_password.is_empty() {
             return two_factor_required_response(None);
         }
-        let password_store = Arc::clone(&state.password_store);
-        let candidate = effective_password.to_string();
-        let verified = tokio::task::spawn_blocking(move || password_store.verify(&candidate))
-            .await
-            .unwrap_or(false);
-        if !verified {
+        if !state.verify_two_factor_password(effective_password).await {
             return match state.auth_rate_limiter.record_failure(&rl_key) {
                 Err(retry_after) => rate_limited_response(retry_after, true),
                 Ok(()) => two_factor_required_response(Some("invalid 2FA password")),
@@ -4093,49 +4306,99 @@ const WEB_STATE_RUN_ACTIONS_PREVIEW: usize = 12;
 /// entry for the slim polling payload. The full entry stays in
 /// `state.recent_logs` so `/api/web/logs/{call_id}` can serve it on demand.
 fn slim_web_log_entry(entry: &Value) -> Value {
-    let has_details = entry.as_object().is_some_and(|map| {
-        ["args_full", "result_full"].iter().any(|key| {
-            map.get(*key)
-                .and_then(Value::as_str)
-                .is_some_and(|payload| !payload.is_empty())
-        })
+    let Some(map) = entry.as_object() else {
+        return entry.clone();
+    };
+    let has_details = ["args_full", "result_full"].iter().any(|key| {
+        map.get(*key)
+            .and_then(Value::as_str)
+            .is_some_and(|payload| !payload.is_empty())
     });
-    let mut slim = entry.clone();
-    if let Value::Object(ref mut map) = slim {
-        map.remove("args_full");
-        map.remove("result_full");
-        map.insert("has_details".to_string(), Value::Bool(has_details));
+    // Build the slim object field by field instead of cloning the whole entry
+    // and deleting the heavy keys afterwards: cloning first would copy
+    // `args_full` / `result_full` on every 2s dashboard poll.
+    let mut slim = serde_json::Map::with_capacity(map.len().saturating_sub(1));
+    for (key, value) in map {
+        if key == "args_full" || key == "result_full" {
+            continue;
+        }
+        slim.insert(key.clone(), value.clone());
     }
-    slim
+    slim.insert("has_details".to_string(), Value::Bool(has_details));
+    Value::Object(slim)
 }
 
 /// Compact a run action for the polling payload: keep the summary fields the
-/// Subagent Monitor renders inline and drop the heavy full bodies.
+/// Subagent Monitor renders inline and drop the heavy full bodies without
+/// serializing them into a throw-away `Value` first.
 fn slim_web_run_action(action: &rhm_core::orchestrator::runs::RunAction) -> Value {
-    let mut value = serde_json::to_value(action).unwrap_or_else(|_| json!({}));
-    if let Value::Object(ref mut map) = value {
-        map.remove("args_full");
-        map.remove("result_full");
+    let mut map = serde_json::Map::new();
+    map.insert("key".to_string(), json!(&action.key));
+    map.insert("timestamp".to_string(), json!(&action.timestamp));
+    map.insert("level".to_string(), json!(&action.level));
+    map.insert("tool_name".to_string(), json!(&action.tool_name));
+    map.insert("tool_label".to_string(), json!(&action.tool_label));
+    map.insert("args_summary".to_string(), json!(&action.args_summary));
+    map.insert("result_summary".to_string(), json!(&action.result_summary));
+    if let Some(duration_ms) = action.duration_ms {
+        map.insert("duration_ms".to_string(), json!(duration_ms));
     }
-    value
+    map.insert("running".to_string(), json!(action.running));
+    Value::Object(map)
 }
 
 /// Slim a run snapshot for `/api/web/state`: drop the full prompt (the card
 /// only renders `prompt_summary`) and replace the full action bodies with a
-/// bounded tail of compact summaries plus the total action count. The heavy
-/// `full_output` payload is never embedded in the polling response.
+/// bounded tail of compact summaries plus the total action count. Fields are
+/// copied straight from the snapshot, so the possibly huge prompt and
+/// `args_full` / `result_full` strings are never cloned or serialized into a
+/// throw-away `Value` during the 2s poll.
 fn slim_web_run_entry(run: &rhm_core::orchestrator::runs::SubagentRunSnapshot) -> Value {
     let actions = rhm_core::orchestrator::read_run_actions(&run.run_id);
     let action_count = actions.len();
-    let mut value = serde_json::to_value(run).unwrap_or_else(|_| json!({}));
-    if let Value::Object(ref mut map) = value {
-        map.remove("prompt");
-        map.insert("action_count".to_string(), json!(action_count));
-        let skip = action_count.saturating_sub(WEB_STATE_RUN_ACTIONS_PREVIEW);
-        let compact: Vec<Value> = actions.iter().skip(skip).map(slim_web_run_action).collect();
-        map.insert("actions".to_string(), json!(compact));
+    let skip = action_count.saturating_sub(WEB_STATE_RUN_ACTIONS_PREVIEW);
+    let compact: Vec<Value> = actions.iter().skip(skip).map(slim_web_run_action).collect();
+
+    let mut map = serde_json::Map::new();
+    map.insert("run_id".to_string(), json!(&run.run_id));
+    map.insert("batch_id".to_string(), json!(&run.batch_id));
+    map.insert("target_id".to_string(), json!(&run.target_id));
+    map.insert("target_kind".to_string(), json!(&run.target_kind));
+    map.insert("model".to_string(), json!(&run.model));
+    map.insert("role".to_string(), json!(&run.role));
+    map.insert("prompt_summary".to_string(), json!(&run.prompt_summary));
+    map.insert("status".to_string(), json!(&run.status));
+    map.insert("agent_state".to_string(), json!(&run.agent_state));
+    if let Some(reason) = &run.blocked_reason {
+        map.insert("blocked_reason".to_string(), json!(reason));
     }
-    value
+    map.insert("seen".to_string(), json!(run.seen));
+    if let Some(path) = &run.worktree_path {
+        map.insert("worktree_path".to_string(), json!(path));
+    }
+    if let Some(branch) = &run.worktree_branch {
+        map.insert("worktree_branch".to_string(), json!(branch));
+    }
+    if let Some(diff_stat) = &run.diff_stat {
+        map.insert("diff_stat".to_string(), json!(diff_stat));
+    }
+    if !run.changed_files.is_empty() {
+        map.insert("changed_files".to_string(), json!(&run.changed_files));
+    }
+    map.insert(
+        "started_at_unix_ms".to_string(),
+        json!(run.started_at_unix_ms),
+    );
+    map.insert("elapsed_ms".to_string(), json!(run.elapsed_ms));
+    map.insert("exit_code".to_string(), json!(run.exit_code));
+    map.insert("turns_used".to_string(), json!(run.turns_used));
+    map.insert("output_preview".to_string(), json!(&run.output_preview));
+    map.insert("output_chars".to_string(), json!(run.output_chars));
+    map.insert("truncated".to_string(), json!(run.truncated));
+    map.insert("error".to_string(), json!(&run.error));
+    map.insert("action_count".to_string(), json!(action_count));
+    map.insert("actions".to_string(), json!(compact));
+    Value::Object(map)
 }
 
 /// Build the full on-demand run detail payload for `/api/web/runs/{id}`:
@@ -4812,6 +5075,13 @@ fn load_or_create_token(path: &Path) -> anyhow::Result<String> {
     if let Ok(existing) = std::fs::read_to_string(path) {
         let trimmed = existing.trim();
         if !trimmed.is_empty() {
+            // Tighten a token file created by an older build (or by hand)
+            // before handing the credential to the server.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            }
             return Ok(trimmed.to_string());
         }
     }
@@ -4819,8 +5089,34 @@ fn load_or_create_token(path: &Path) -> anyhow::Result<String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, format!("{token}\n"))?;
+    write_private_token_file(path, &token)?;
     Ok(token)
+}
+
+/// SEC-A9: persist the bearer token with owner-only permissions on Unix. The
+/// file is opened with mode `0600` at creation time and then re-chmodded so a
+/// pre-existing wider mode is tightened as well.
+fn write_private_token_file(path: &Path, token: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(format!("{token}\n").as_bytes())?;
+        file.sync_all()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, format!("{token}\n"))
+    }
 }
 
 #[cfg(test)]
@@ -5510,6 +5806,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bearer_failures_are_rate_limited_even_without_2fa() {
+        let state = AppState::new(
+            NodePolicy::default(),
+            Some("tok-bearer-rl".to_string()),
+            false,
+        );
+        let wrong = bearer_headers("wrong-token");
+
+        for attempt in 1..=4 {
+            let response = verify_token_and_optional_2fa(&state, &wrong, None, None, false)
+                .await
+                .expect_err("bad bearer token must fail");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt}"
+            );
+        }
+
+        // The 5th failure trips the limiter and reports 429 immediately.
+        let response = verify_token_and_optional_2fa(&state, &wrong, None, None, false)
+            .await
+            .expect_err("5th bad bearer token must lock the client out");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Even a correct token is rejected while the bucket is locked.
+        let response = verify_token_and_optional_2fa(
+            &state,
+            &bearer_headers("tok-bearer-rl"),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect_err("locked-out bearer client must stay rate limited");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn bad_bearer_tokens_count_towards_the_2fa_rate_limit() {
+        let state = two_factor_state("correct-password");
+        let wrong = bearer_headers("wrong-token");
+
+        for attempt in 1..=4 {
+            let response = verify_token_and_optional_2fa(&state, &wrong, None, None, true)
+                .await
+                .expect_err("bad bearer token must fail while 2FA is active");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "attempt {attempt}"
+            );
+        }
+        let response = verify_token_and_optional_2fa(&state, &wrong, None, None, true)
+            .await
+            .expect_err("5th bad bearer token must trip the limiter");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let mut correct = bearer_headers("tok-2fa-test");
+        correct.insert(
+            "x-rhm-password",
+            HeaderValue::from_static("correct-password"),
+        );
+        let response = verify_token_and_optional_2fa(&state, &correct, None, None, true)
+            .await
+            .expect_err("locked-out client cannot use valid credentials yet");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
     async fn pass_query_parameter_no_longer_authenticates() {
         let state = two_factor_state("correct-password");
         // Query token auth is still allowed in relaxed mode, but `?pass=` must
@@ -5576,6 +5942,72 @@ mod tests {
     }
 
     #[test]
+    fn two_factor_cache_keys_are_generation_scoped_and_bounded() {
+        let mut cache = TwoFactorVerificationCache::default();
+        let key = two_factor_cache_key(1, "correct-password");
+        assert!(!cache.contains(&key), "empty cache must miss");
+        cache.insert(key);
+        assert!(cache.contains(&key), "inserted credential must hit");
+
+        // A password change bumps the generation, so the old verification key
+        // can never satisfy the new credential.
+        let next_generation = two_factor_cache_key(2, "correct-password");
+        assert!(!cache.contains(&next_generation));
+        assert_ne!(key, next_generation);
+
+        // Entries are bounded even under a unique-credential flood.
+        for index in 0..(MAX_TWO_FACTOR_CACHE_ENTRIES + 32) {
+            cache.insert(two_factor_cache_key(3, &format!("credential-{index}")));
+        }
+        assert!(
+            cache.len() <= MAX_TWO_FACTOR_CACHE_ENTRIES,
+            "2FA cache grew beyond its cap: {}",
+            cache.len()
+        );
+
+        // Expired entries are treated as misses.
+        let expired = two_factor_cache_key(4, "expired");
+        cache.verified_at.insert(
+            expired,
+            Instant::now() - TWO_FACTOR_CACHE_TTL - Duration::from_secs(1),
+        );
+        assert!(!cache.contains(&expired));
+    }
+
+    #[tokio::test]
+    async fn verified_two_factor_credentials_are_reused_from_the_cache() {
+        let mut state = two_factor_state("correct-password");
+        assert!(
+            state.verify_two_factor_password("correct-password").await,
+            "first verification must consult the password store"
+        );
+        assert_eq!(
+            state
+                .two_factor_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1,
+            "successful verification must populate the cache"
+        );
+
+        // Swap in a store that cannot verify anything: the cached result must
+        // still authenticate without another 100k-round hash.
+        state.password_store = Arc::new(PasswordStore::in_memory());
+        assert!(
+            state.verify_two_factor_password("correct-password").await,
+            "second verification must be served from the TTL cache"
+        );
+
+        // Invalidating on a password change drops the cached verification.
+        state.invalidate_two_factor_cache();
+        assert!(
+            !state.verify_two_factor_password("correct-password").await,
+            "invalidated cache must fall back to the (now empty) password store"
+        );
+    }
+
+    #[test]
     fn health_and_root_are_public_get_routes() {
         assert!(is_public_request(&Method::GET, "/"));
         assert!(is_public_request(&Method::GET, "/health"));
@@ -5637,8 +6069,35 @@ mod tests {
         let token_path = dir.path().join("nested").join(".mcp_token");
         let first = load_or_create_token(&token_path).expect("create token");
         assert!(!first.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&token_path)
+                .expect("token file metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "token file must be owner-only");
+
+            // Reloading also tightens a pre-existing wider mode.
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o644))
+                .expect("widen token mode for regression test");
+        }
+
         let second = load_or_create_token(&token_path).expect("reload token");
         assert_eq!(first, second);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&token_path)
+                .expect("token file metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "reloaded token file must be owner-only");
+        }
     }
 
     #[test]
@@ -6553,6 +7012,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_node_fails_closed_instead_of_starting_without_a_token() {
+        // Authentication is enabled, but neither an explicit token nor a
+        // token-file path is available. Previously this silently started in
+        // `auth_mode = "open"`; it must now be a hard configuration error.
+        let config = NodeConfig {
+            port: 0,
+            no_auth: false,
+            token: None,
+            token_file: PathBuf::new(),
+            ..NodeConfig::default()
+        };
+        let error = match start_node(config, None).await {
+            Ok(_) => panic!("open auth mode must be rejected"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("no bearer token") && message.contains("--no-auth"),
+            "unexpected fail-closed error: {message}"
+        );
+    }
+
+    #[tokio::test]
     async fn clear_logs_control_action_empties_recent_logs() {
         let state = AppState::new(NodePolicy::default(), None, true);
         lock_recent_logs(&state.recent_logs).push_back(json!({
@@ -6793,6 +7275,37 @@ mod tests {
         assert_eq!(
             client_rate_limit_key(&ts_state, &spoofed, Some(peer)),
             "evil@example.com"
+        );
+
+        // Behind Tailscale Funnel the proxy injects the real external client
+        // IP; it must be preferred over the shared Tailscale login so distinct
+        // clients do not collide in one `127.0.0.1` bucket.
+        let mut funnel_headers = spoofed.clone();
+        funnel_headers.insert("x-rhm-client-ip", HeaderValue::from_static("198.51.100.7"));
+        assert_eq!(
+            client_rate_limit_key(&ts_state, &funnel_headers, Some(peer)),
+            "198.51.100.7"
+        );
+        assert_eq!(
+            client_rate_limit_key(&cf_state, &funnel_headers, Some(peer)),
+            "1.2.3.4",
+            "X-Rhm-Client-Ip is only trusted for the Tailscale Funnel integration"
+        );
+
+        // A non-loopback peer can never select a proxy-derived bucket, even
+        // when the corresponding tunnel integration is enabled.
+        let remote_peer: SocketAddr = "203.0.113.9:45678".parse().expect("remote socket addr");
+        for configured in [&cf_state, &ts_state] {
+            assert_eq!(
+                client_rate_limit_key(configured, &funnel_headers, Some(remote_peer)),
+                "203.0.113.9",
+                "proxy headers from a direct remote peer must be ignored"
+            );
+        }
+        assert_eq!(
+            client_rate_limit_key(&state, &funnel_headers, None),
+            "direct",
+            "missing peer info falls back to a single local bucket"
         );
     }
 
@@ -7091,6 +7604,63 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn slim_web_run_payload_omits_prompt_and_heavy_action_bodies() {
+        let run = rhm_core::orchestrator::runs::SubagentRunSnapshot {
+            run_id: "run-slim-unit".to_string(),
+            batch_id: None,
+            target_id: "target".to_string(),
+            target_kind: "api".to_string(),
+            model: Some("m1".to_string()),
+            role: rhm_core::orchestrator::config::AgentRole::Fast,
+            prompt: "SECRET-FULL-PROMPT ".repeat(256),
+            prompt_summary: "short summary".to_string(),
+            status: rhm_core::orchestrator::runs::RunStatus::Succeeded,
+            agent_state: rhm_core::orchestrator::runs::AgentState::Done,
+            blocked_reason: None,
+            seen: true,
+            worktree_path: None,
+            worktree_branch: None,
+            diff_stat: None,
+            changed_files: Vec::new(),
+            started_at_unix_ms: 1_700_000_000_000,
+            elapsed_ms: 42,
+            exit_code: Some(0),
+            turns_used: 1,
+            output_preview: "preview".to_string(),
+            output_chars: 7,
+            truncated: false,
+            error: None,
+        };
+        let slim = slim_web_run_entry(&run);
+        assert_eq!(slim["prompt_summary"], json!("short summary"));
+        assert!(
+            slim.get("prompt").is_none(),
+            "polling payload must not contain the full prompt"
+        );
+        assert_eq!(slim["action_count"], json!(0));
+        assert_eq!(slim["target_id"], json!("target"));
+
+        let action = rhm_core::orchestrator::runs::RunAction {
+            key: "a1".to_string(),
+            timestamp: "now".to_string(),
+            level: "info".to_string(),
+            tool_name: "read_file".to_string(),
+            tool_label: "Read file".to_string(),
+            args_summary: "Cargo.toml".to_string(),
+            args_full: "{\"path\":\"Cargo.toml\"}".repeat(64),
+            result_summary: "ok".to_string(),
+            result_full: "result body".repeat(128),
+            duration_ms: Some(3),
+            running: false,
+        };
+        let slim_action = slim_web_run_action(&action);
+        assert!(slim_action.get("args_full").is_none());
+        assert!(slim_action.get("result_full").is_none());
+        assert_eq!(slim_action["args_summary"], json!("Cargo.toml"));
+        assert_eq!(slim_action["duration_ms"], json!(3));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7959,6 +8529,91 @@ mod tests {
         assert!(payload.get("server_name").is_some());
         assert!(payload.get("orchestrator").is_some());
         assert!(payload.get("public_url").is_some());
+    }
+
+    #[tokio::test]
+    async fn non_browser_root_uses_the_same_health_redaction_as_health() {
+        let state = AppState::new(
+            NodePolicy::default(),
+            Some("tok-root-health".to_string()),
+            false,
+        );
+
+        // External unauthenticated `GET /` gets the same minimal payload as
+        // `/health`; it must not expose the full server/workspace payload just
+        // because the caller is not a browser.
+        let mut external = HeaderMap::new();
+        external.insert(header::HOST, HeaderValue::from_static("demo.example.com"));
+        let resp = root_handler(
+            State(state.clone()),
+            external.clone(),
+            Uri::from_static("/"),
+            Query(HashMap::new()),
+            extensions_with(remote_connect_info()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_minimal_health(&health_body(resp).await);
+
+        // A direct loopback probe still receives the full payload.
+        let mut loopback = HeaderMap::new();
+        loopback.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18096"));
+        let resp = root_handler(
+            State(state.clone()),
+            loopback.clone(),
+            Uri::from_static("/"),
+            Query(HashMap::new()),
+            extensions_with(loopback_connect_info()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_full_health(&health_body(resp).await);
+
+        // Authenticated external `GET /` (bearer or web cookie) also gets the
+        // full payload, matching `/health`.
+        let mut authorized = external;
+        authorized.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok-root-health"),
+        );
+        let resp = root_handler(
+            State(state),
+            authorized,
+            Uri::from_static("/"),
+            Query(HashMap::new()),
+            extensions_with(remote_connect_info()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_full_health(&health_body(resp).await);
+    }
+
+    #[test]
+    fn web_app_responses_set_hardening_headers() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let response = web_app_response(&state, &HeaderMap::new(), &HashMap::new(), false);
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let csp = header_str(response.headers(), "content-security-policy")
+            .expect("CSP header on Web UI responses");
+        assert!(csp.contains("default-src 'self'"), "{csp}");
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        assert!(
+            csp.contains("'unsafe-inline'"),
+            "existing inline scripts/styles must keep working: {csp}"
+        );
+        assert_eq!(
+            header_str(response.headers(), "x-frame-options"),
+            Some("DENY")
+        );
+        assert_eq!(
+            header_str(response.headers(), "x-content-type-options"),
+            Some("nosniff")
+        );
+        assert_eq!(
+            header_str(response.headers(), header::CACHE_CONTROL.as_str()),
+            Some("no-store")
+        );
     }
 
     #[tokio::test]
