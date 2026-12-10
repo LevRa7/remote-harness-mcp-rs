@@ -286,7 +286,7 @@ fn build_walker(
         // named innocuously cannot point glob/grep at a credential directory.
         let is_symlink = entry
             .file_type()
-            .map_or(true, |file_type| file_type.is_symlink());
+            .is_none_or(|file_type| file_type.is_symlink());
         if crate::policy::is_sensitive_read_path_fast(path, is_symlink) {
             return false;
         }

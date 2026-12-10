@@ -727,16 +727,9 @@ impl Drop for SseStreamGuard {
 const TWO_FACTOR_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_TWO_FACTOR_CACHE_ENTRIES: usize = 256;
 
+#[derive(Default)]
 struct TwoFactorVerificationCache {
     verified_at: HashMap<[u8; 32], Instant>,
-}
-
-impl Default for TwoFactorVerificationCache {
-    fn default() -> Self {
-        Self {
-            verified_at: HashMap::new(),
-        }
-    }
 }
 
 impl TwoFactorVerificationCache {

@@ -867,6 +867,7 @@ fn recent_directory() -> Option<PathBuf> {
         .map(|appdata| appdata.join("Microsoft").join("Windows").join("Recent"))
 }
 
+#[cfg(test)]
 fn recent_files_from_dir(directory: &Path, limit: usize, only_existing: bool) -> Vec<Value> {
     let sandbox_root = crate::node_tools::active_sandbox_root();
     recent_files_from_dir_with_sandbox(directory, limit, only_existing, sandbox_root.as_deref())

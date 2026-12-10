@@ -1831,7 +1831,12 @@ mod tests {
         }
 
         // In-scope commands and relative paths under `cwd` succeed.
-        for good_cmd in ["echo ok", "echo sub/inside.txt", "echo ok 2>/dev/null"] {
+        let null_redirect_cmd = if cfg!(windows) {
+            "echo ok 2>$null"
+        } else {
+            "echo ok 2>/dev/null"
+        };
+        for good_cmd in ["echo ok", "echo sub/inside.txt", null_redirect_cmd] {
             let res = call_tool(
                 &policy,
                 "bash_exec",
@@ -1840,6 +1845,13 @@ mod tests {
             .unwrap();
             assert_eq!(res["exit_code"], 0, "command `{good_cmd}` failed: {res}");
         }
+        // `/dev/null` is explicitly exempted from lease path checks on all platforms.
+        assert!(call_tool(
+            &policy,
+            "bash_exec",
+            &json!({ "command": "echo ok 2>/dev/null", "cwd": "allowed", "lease_id": lease_id }),
+        )
+        .is_ok());
 
         let job_res = call_tool(
             &policy,

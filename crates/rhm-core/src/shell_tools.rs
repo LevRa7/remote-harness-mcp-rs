@@ -954,7 +954,7 @@ pub(crate) fn sanitize_output(text: &str) -> String {
             '\u{1b}' => match chars.peek().copied() {
                 Some('[') => {
                     chars.next();
-                    while let Some(code) = chars.next() {
+                    for code in chars.by_ref() {
                         if ('@'..='~').contains(&code) {
                             break;
                         }
