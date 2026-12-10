@@ -2801,6 +2801,9 @@ mod tests {
                 "gemini-2.5",
                 "--mode",
                 "auto",
+                "--dangerously-skip-permissions",
+                "--add-dir",
+                "/repo",
                 "--output-format",
                 "stream-json"
             ]
