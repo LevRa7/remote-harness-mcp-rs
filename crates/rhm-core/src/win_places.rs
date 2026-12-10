@@ -619,17 +619,44 @@ fn top_level_dirs(root: &Path, limit: usize) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 fn recent_files(limit: usize, only_existing: bool) -> Vec<Value> {
+    let sandbox_root = crate::node_tools::active_sandbox_root();
+    recent_files_with_sandbox(limit, only_existing, sandbox_root.as_deref())
+}
+
+fn recent_files_with_sandbox(
+    limit: usize,
+    only_existing: bool,
+    sandbox_root: Option<&Path>,
+) -> Vec<Value> {
     if cfg!(target_os = "macos") {
-        return macos_recent_files(limit, only_existing);
+        return macos_recent_files_with_sandbox(limit, only_existing, sandbox_root);
     }
     let Some(directory) = recent_directory() else {
         return Vec::new();
     };
-    recent_files_from_dir(&directory, limit, only_existing)
+    recent_files_from_dir_with_sandbox(&directory, limit, only_existing, sandbox_root)
+}
+
+/// Recent entries are read-only metadata, but they must not become a sandbox
+/// escape or expose credential/config paths (SEC-05).
+fn recent_path_allowed(path: &Path, sandbox_root: Option<&Path>) -> bool {
+    if crate::policy::is_sensitive_read_path(path) {
+        return false;
+    }
+    let Some(root) = sandbox_root else {
+        return true;
+    };
+    let root = crate::policy::canonicalize_lossy(root);
+    let path = crate::policy::canonicalize_lossy(path);
+    crate::policy::path_contains(&root, &path)
 }
 
 #[cfg(target_os = "macos")]
-fn macos_recent_files(limit: usize, only_existing: bool) -> Vec<Value> {
+fn macos_recent_files_with_sandbox(
+    limit: usize,
+    only_existing: bool,
+    sandbox_root: Option<&Path>,
+) -> Vec<Value> {
     if limit == 0 {
         return Vec::new();
     }
@@ -639,11 +666,21 @@ fn macos_recent_files(limit: usize, only_existing: bool) -> Vec<Value> {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    parse_macos_recent_files(&stdout, limit, only_existing, home.as_deref())
+    parse_macos_recent_files_with_sandbox(
+        &stdout,
+        limit,
+        only_existing,
+        home.as_deref(),
+        sandbox_root,
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
-fn macos_recent_files(_limit: usize, _only_existing: bool) -> Vec<Value> {
+fn macos_recent_files_with_sandbox(
+    _limit: usize,
+    _only_existing: bool,
+    _sandbox_root: Option<&Path>,
+) -> Vec<Value> {
     Vec::new()
 }
 
@@ -740,6 +777,24 @@ fn parse_macos_recent_files(
     only_existing: bool,
     home: Option<&Path>,
 ) -> Vec<Value> {
+    let sandbox_root = crate::node_tools::active_sandbox_root();
+    parse_macos_recent_files_with_sandbox(
+        output,
+        limit,
+        only_existing,
+        home,
+        sandbox_root.as_deref(),
+    )
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_recent_files_with_sandbox(
+    output: &str,
+    limit: usize,
+    only_existing: bool,
+    home: Option<&Path>,
+    sandbox_root: Option<&Path>,
+) -> Vec<Value> {
     if limit == 0 {
         return Vec::new();
     }
@@ -755,6 +810,9 @@ fn parse_macos_recent_files(
         }
         let path = PathBuf::from(trimmed);
         if is_macos_internal_recent_path(&path, home) {
+            continue;
+        }
+        if !recent_path_allowed(&path, sandbox_root) {
             continue;
         }
         if !seen.insert(trimmed.to_string()) {
@@ -810,6 +868,16 @@ fn recent_directory() -> Option<PathBuf> {
 }
 
 fn recent_files_from_dir(directory: &Path, limit: usize, only_existing: bool) -> Vec<Value> {
+    let sandbox_root = crate::node_tools::active_sandbox_root();
+    recent_files_from_dir_with_sandbox(directory, limit, only_existing, sandbox_root.as_deref())
+}
+
+fn recent_files_from_dir_with_sandbox(
+    directory: &Path,
+    limit: usize,
+    only_existing: bool,
+    sandbox_root: Option<&Path>,
+) -> Vec<Value> {
     if limit == 0 || !directory.is_dir() {
         return Vec::new();
     }
@@ -844,6 +912,10 @@ fn recent_files_from_dir(directory: &Path, limit: usize, only_existing: bool) ->
         let Some(target) = parse_lnk(&link_path) else {
             continue;
         };
+        let target_path = Path::new(&target);
+        if !recent_path_allowed(target_path, sandbox_root) {
+            continue;
+        }
         let dedupe_key = if cfg!(windows) {
             target.to_ascii_lowercase()
         } else {
@@ -853,7 +925,6 @@ fn recent_files_from_dir(directory: &Path, limit: usize, only_existing: bool) ->
             continue;
         }
 
-        let target_path = Path::new(&target);
         let exists = target_path.exists();
         if only_existing && !exists {
             continue;
@@ -1039,6 +1110,36 @@ mod tests {
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct ScopedHomeEnv {
+        previous_home: Option<std::ffi::OsString>,
+        previous_profile: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedHomeEnv {
+        fn install(home: &Path) -> Self {
+            let env = Self {
+                previous_home: std::env::var_os("HOME"),
+                previous_profile: std::env::var_os("USERPROFILE"),
+            };
+            std::env::set_var("HOME", home.as_os_str());
+            std::env::set_var("USERPROFILE", home.as_os_str());
+            env
+        }
+    }
+
+    impl Drop for ScopedHomeEnv {
+        fn drop(&mut self) {
+            match self.previous_home.take() {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match self.previous_profile.take() {
+                Some(value) => std::env::set_var("USERPROFILE", value),
+                None => std::env::remove_var("USERPROFILE"),
+            }
         }
     }
 
@@ -1437,6 +1538,50 @@ mod tests {
         assert_eq!(recent_files_from_dir(&recent, 1, false).len(), 1);
         assert!(recent_files_from_dir(&recent, 0, false).is_empty());
         assert!(recent_files_from_dir(&dir.path.join("absent"), 20, false).is_empty());
+    }
+
+    #[test]
+    fn recent_files_respect_sandbox_and_sensitive_path_guards() {
+        let dir = TestDir::new("recent-guards");
+        let sandbox = dir.path.join("sandbox");
+        let outside = dir.path.join("outside");
+        fs::create_dir_all(&sandbox).expect("create sandbox");
+        fs::create_dir_all(&outside).expect("create outside");
+        let inside_file = sandbox.join("inside.txt");
+        let outside_file = outside.join("outside.txt");
+        fs::write(&inside_file, b"inside").expect("write inside");
+        fs::write(&outside_file, b"outside").expect("write outside");
+
+        assert!(recent_path_allowed(&inside_file, Some(&sandbox)));
+        assert!(!recent_path_allowed(&outside_file, Some(&sandbox)));
+        assert!(recent_path_allowed(&outside_file, None));
+
+        let recent = dir.path.join("Recent");
+        fs::create_dir_all(&recent).expect("create recent");
+        fs::write(
+            recent.join("inside.lnk"),
+            make_ansi_lnk(&env_value(&inside_file)),
+        )
+        .expect("write inside link");
+        fs::write(
+            recent.join("outside.lnk"),
+            make_ansi_lnk(&env_value(&outside_file)),
+        )
+        .expect("write outside link");
+
+        let entries = recent_files_from_dir_with_sandbox(&recent, 20, true, Some(&sandbox));
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0]["name"], json!("inside.txt"));
+
+        let _guard = crate::policy::TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let home = dir.path.join("home");
+        fs::create_dir_all(home.join(".ssh")).expect("create ssh dir");
+        let key = home.join(".ssh/id_rsa");
+        fs::write(&key, b"PRIVATE KEY").expect("write key");
+        let _env = ScopedHomeEnv::install(&home);
+        assert!(!recent_path_allowed(&key, None));
     }
 
     #[test]
