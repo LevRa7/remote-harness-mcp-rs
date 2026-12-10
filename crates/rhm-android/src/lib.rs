@@ -217,10 +217,19 @@ fn lock_handle(handle: &Mutex<Option<NodeHandle>>) -> MutexGuard<'_, Option<Node
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn lock_lifecycle(lifecycle: &Mutex<()>) -> MutexGuard<'_, ()> {
+    lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Owns the tokio runtime and the running node handle for one Android app.
 #[derive(uniffi::Object)]
 pub struct RhmAndroidRuntime {
     rt: Runtime,
+    /// Serializes `start()` and `stop()` so concurrent calls cannot race
+    /// between checking `handle` and publishing or shutting down a `NodeHandle`.
+    lifecycle: Mutex<()>,
     handle: Mutex<Option<NodeHandle>>,
 }
 
@@ -232,6 +241,7 @@ impl RhmAndroidRuntime {
             .map_err(|error| AndroidNodeError::new(format!("failed to create runtime: {error}")))?;
         Ok(Arc::new(Self {
             rt,
+            lifecycle: Mutex::new(()),
             handle: Mutex::new(None),
         }))
     }
@@ -242,6 +252,7 @@ impl RhmAndroidRuntime {
         listener: Option<Box<dyn AndroidEventListener>>,
         device_bridge: Option<Box<dyn AndroidDeviceBridge>>,
     ) -> Result<String, AndroidNodeError> {
+        let _lifecycle = lock_lifecycle(&self.lifecycle);
         if lock_handle(&self.handle).is_some() {
             return Err(AndroidNodeError::new("rhm-node is already running"));
         }
@@ -296,6 +307,7 @@ impl RhmAndroidRuntime {
     }
 
     pub fn stop(&self) -> Result<(), AndroidNodeError> {
+        let _lifecycle = lock_lifecycle(&self.lifecycle);
         let handle = lock_handle(&self.handle).take();
         let mut result: Result<(), AndroidNodeError> = Ok(());
         if let Some(handle) = handle {
@@ -331,5 +343,73 @@ impl RhmAndroidRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.paused = paused;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn test_config(token_file: PathBuf) -> AndroidNodeConfig {
+        AndroidNodeConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            workspace: None,
+            read_only: true,
+            no_shell: true,
+            token: None,
+            no_auth: true,
+            server_name: Some("rhm-android-test".to_string()),
+            funnel: false,
+            cloudflare: false,
+            token_file: token_file.to_string_lossy().into_owned(),
+            state_dir: None,
+            allow_device_actions: false,
+            allow_pim: false,
+        }
+    }
+
+    #[test]
+    fn concurrent_start_calls_serialize_without_toctou_race() {
+        let runtime = RhmAndroidRuntime::new().expect("create runtime");
+        let temp_dir =
+            std::env::temp_dir().join(format!("rhm-android-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let token_file = temp_dir.join("token");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let rt1 = Arc::clone(&runtime);
+        let rt2 = Arc::clone(&runtime);
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let cfg1 = test_config(token_file.clone());
+        let cfg2 = test_config(token_file);
+
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            rt1.start(cfg1, None, None)
+        });
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            rt2.start(cfg2, None, None)
+        });
+
+        let r1 = t1.join().expect("thread 1 join");
+        let r2 = t2.join().expect("thread 2 join");
+
+        let (oks, errs): (Vec<_>, Vec<_>) = [r1, r2].into_iter().partition(Result::is_ok);
+        assert_eq!(oks.len(), 1, "exactly one concurrent start must succeed");
+        assert_eq!(errs.len(), 1, "second concurrent start must fail");
+        let err = errs.into_iter().next().unwrap().unwrap_err().to_string();
+        assert!(
+            err.contains("already running"),
+            "unexpected error for second start: {err}"
+        );
+        assert!(runtime.is_running());
+
+        runtime.stop().expect("stop running node");
+        assert!(!runtime.is_running());
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

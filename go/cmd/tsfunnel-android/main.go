@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,8 +9,6 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -21,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"rhm-funnel/internal/funnelproxy"
 	_ "tailscale.com/feature/androidbin"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/localapi"
@@ -213,8 +211,12 @@ func main() {
 	flag.Parse()
 
 	goHostname := sanitizeHostname(*hostnameFlag)
-	goAuthKey := strings.TrimSpace(*authKeyFlag)
+	goAuthKey := strings.TrimSpace(os.Getenv("TSFUNNEL_AUTH_KEY"))
+	if goAuthKey == "" {
+		goAuthKey = strings.TrimSpace(*authKeyFlag)
+	}
 	goExpectedToken := strings.TrimSpace(os.Getenv("RHM_TS_TOKEN"))
+	strictHeaderAuth := funnelproxy.EnvTruthy("RHM_STRICT_HEADER_AUTH")
 	port := *portFlag
 
 	absStateDir, err := filepath.Abs(strings.TrimSpace(*stateDirFlag))
@@ -259,17 +261,32 @@ func main() {
 		},
 	}
 
+	runCtx, runCancel := context.WithCancel(context.Background())
+	defer runCancel()
+
+	var srvMu sync.Mutex
+	var activeHTTPSrv *http.Server
+
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
 		<-sigCh
+		runCancel()
+		srvMu.Lock()
+		srv := activeHTTPSrv
+		srvMu.Unlock()
+		if srv != nil {
+			_ = srv.Close()
+		}
 		_ = s.Close()
-		os.Exit(0)
 	}()
 	defer s.Close()
 
 	emit("state", "Starting")
 	if err := s.Start(); err != nil {
+		if runCtx.Err() != nil {
+			return
+		}
 		emit("error", err.Error())
 		os.Exit(1)
 	}
@@ -328,10 +345,18 @@ func main() {
 	var ln net.Listener
 	lastActionURL := ""
 	for {
+		if runCtx.Err() != nil {
+			close(stopPoll)
+			return
+		}
 		var err error
 		ln, err = s.ListenFunnel("tcp", ":443")
 		if err == nil {
 			break
+		}
+		if runCtx.Err() != nil {
+			close(stopPoll)
+			return
 		}
 		errMsg := err.Error()
 		lower := strings.ToLower(errMsg)
@@ -409,7 +434,7 @@ func main() {
 		emit("state", "Provisioning TLS cert...")
 		var certErr error
 		for attempt := 1; attempt <= 3; attempt++ {
-			certCtx, certCancel := context.WithTimeout(context.Background(), 45*time.Second)
+			certCtx, certCancel := context.WithTimeout(runCtx, 45*time.Second)
 			_, _, certErr = lc.CertPair(certCtx, dns)
 			certCancel()
 			if certErr == nil {
@@ -430,30 +455,19 @@ func main() {
 
 	emit("funnel_ready", "https://"+dns)
 
-	target := &url.URL{
-		Scheme: "http",
-		Host:   fmt.Sprintf("127.0.0.1:%d", port),
+	authMiddleware := funnelproxy.NewHandler(port, goExpectedToken, strictHeaderAuth)
+	httpSrv := funnelproxy.NewServer(authMiddleware)
+	srvMu.Lock()
+	activeHTTPSrv = httpSrv
+	srvMu.Unlock()
+	if runCtx.Err() != nil {
+		return
 	}
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.FlushInterval = -1
 
-	authMiddleware := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if goExpectedToken != "" && r.URL.Path != "/health" && r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/share/") {
-			authHeader := r.Header.Get("Authorization")
-			expectedHeader := "Bearer " + goExpectedToken
-			queryToken := r.URL.Query().Get("token")
-
-			headerMatch := subtle.ConstantTimeCompare([]byte(authHeader), []byte(expectedHeader)) == 1
-			queryMatch := subtle.ConstantTimeCompare([]byte(queryToken), []byte(goExpectedToken)) == 1
-			if !headerMatch && !queryMatch {
-				http.Error(w, "Unauthorized", http.StatusUnauthorized)
-				return
-			}
+	if err := httpSrv.Serve(ln); err != nil {
+		if runCtx.Err() != nil || errors.Is(err, http.ErrServerClosed) {
+			return
 		}
-		proxy.ServeHTTP(w, r)
-	})
-
-	if err := http.Serve(ln, authMiddleware); err != nil {
 		emit("error", err.Error())
 		os.Exit(1)
 	}
