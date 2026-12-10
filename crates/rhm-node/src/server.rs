@@ -22,6 +22,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
 use rhm_core::node_tools;
+use rhm_core::orchestrator::AgentState;
 use rhm_core::policy::NodePolicy;
 use rhm_core::protocol::{JsonRpcRequest, JsonRpcResponse};
 use rhm_core::tools;
@@ -48,6 +49,13 @@ const SESSION_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_RECENT_LOGS: usize = 60;
 const WEB_SESSION_COOKIE_NAME: &str = "rhm_web_session";
 const WEB_SESSION_MAX_AGE_SECS: u64 = 12 * 3600;
+/// Cadence of the MCP `notifications/progress` heartbeats emitted while an
+/// `orchestrator_jobs` wait blocks its `tools/call` response. The frames keep
+/// MCP clients' idle-timeout watchdogs fed on long waits.
+const WAIT_PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+/// Run-snapshot width used to build heartbeat status lines: the orchestrator's
+/// full run-ring capacity, so a heartbeat always sees every tracked run.
+const WAIT_PROGRESS_RUN_LIMIT: usize = rhm_core::orchestrator::runs::MAX_RUNS;
 
 /// Configuration for one embedded MCP server instance.
 #[derive(Debug, Clone)]
@@ -1915,6 +1923,13 @@ fn forward_to_session(state: &AppState, session_id: &str, body: &str) {
     }
 }
 
+/// Whether `session_id` names a registry entry with a live SSE stream attached.
+fn session_is_streaming(sessions: &Mutex<HashMap<String, SessionEntry>>, session_id: &str) -> bool {
+    lock_sessions(sessions)
+        .get(session_id)
+        .map_or(false, |entry| entry.streaming)
+}
+
 // ---------------------------------------------------------------------------
 // JSON-RPC / MCP
 // ---------------------------------------------------------------------------
@@ -2106,6 +2121,299 @@ fn dispatch_rpc(
     }
 }
 
+// ---------------------------------------------------------------------------
+// MCP progress notifications for blocking `orchestrator_jobs` waits
+// ---------------------------------------------------------------------------
+
+/// The runs an `orchestrator_jobs` wait action blocks on: either explicit
+/// run/job ids, or every run in a batch.
+#[derive(Debug, Clone)]
+struct OrchestratorWaitTarget {
+    /// Explicit `run_id` / `job_ids` entries. Empty when the wait targets a
+    /// whole batch (or the arguments are malformed, in which case the tool
+    /// call itself fails immediately and no heartbeat is ever emitted).
+    run_ids: Vec<String>,
+    /// Batch filter used when the caller passed `batch_id`.
+    batch_id: Option<String>,
+}
+
+/// Everything the heartbeat task needs to emit progress for one `tools/call`.
+#[derive(Debug, Clone)]
+struct WaitProgressPlan {
+    progress_token: Value,
+    session_id: String,
+    action: String,
+    target: OrchestratorWaitTarget,
+}
+
+/// Extract `_meta.progressToken` from a `tools/call` request.
+///
+/// Per the MCP spec the token is either a string or a number; anything else is
+/// treated as absent so a malformed request can never opt itself into
+/// progress reporting.
+fn extract_progress_token(params: &Value) -> Option<Value> {
+    let token = params.get("_meta")?.get("progressToken")?;
+    match token {
+        Value::String(_) | Value::Number(_) => Some(token.clone()),
+        _ => None,
+    }
+}
+
+/// `orchestrator_jobs` actions that block on remote runs. These (and only
+/// these) earn a `notifications/progress` heartbeat.
+fn is_orchestrator_wait_action(action: &str) -> bool {
+    matches!(
+        action.trim().to_ascii_lowercase().as_str(),
+        "wait" | "wait_all" | "wait_any"
+    )
+}
+
+/// Mirror how `orchestrator_jobs` resolves its wait target, so heartbeat
+/// status lines describe exactly the runs the tool is blocking on.
+fn orchestrator_wait_target(arguments: &Value) -> OrchestratorWaitTarget {
+    let batch_id = arguments
+        .get("batch_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+
+    let mut run_ids: Vec<String> = arguments
+        .get("job_ids")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if run_ids.is_empty() {
+        if let Some(run_id) = arguments
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            run_ids.push(run_id.to_string());
+        }
+    }
+
+    OrchestratorWaitTarget { run_ids, batch_id }
+}
+
+/// Decide whether a `tools/call` should emit periodic `notifications/progress`
+/// frames while it blocks.
+///
+/// A plan is produced only when ALL of the following hold, keeping every
+/// other request on the exact pre-progress code path:
+/// * the tool is `orchestrator_jobs` with a `wait` / `wait_all` / `wait_any`
+///   action,
+/// * the request carries `_meta.progressToken` (string or number), and
+/// * the caller attached a session id backed by a live SSE stream.
+fn plan_wait_progress(
+    state: &AppState,
+    tool: &str,
+    params: &Value,
+    requested_session: Option<&str>,
+) -> Option<WaitProgressPlan> {
+    if tool != "orchestrator_jobs" {
+        return None;
+    }
+    let empty = Value::Null;
+    let arguments = params.get("arguments").unwrap_or(&empty);
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !is_orchestrator_wait_action(&action) {
+        return None;
+    }
+    let progress_token = extract_progress_token(params)?;
+    let session_id = requested_session?.to_string();
+    // Without a live SSE stream there is nowhere to deliver progress frames;
+    // fall back to the exact pre-progress behavior.
+    if !session_is_streaming(&state.sessions, &session_id) {
+        return None;
+    }
+    Some(WaitProgressPlan {
+        progress_token,
+        session_id,
+        action,
+        target: orchestrator_wait_target(arguments),
+    })
+}
+
+/// Build one MCP `notifications/progress` frame (a JSON-RPC 2.0 notification).
+fn build_progress_notification(progress_token: &Value, progress: u64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {
+            "progressToken": progress_token,
+            "progress": progress,
+            "message": message,
+        }
+    })
+}
+
+/// Best-effort delivery of one heartbeat frame to the caller's SSE session.
+///
+/// Missing sessions, detached (non-streaming) entries and closed channels are
+/// silent no-ops: a progress heartbeat must never fail the tool call it
+/// decorates.
+fn send_progress_notification(
+    state: &AppState,
+    session_id: &str,
+    progress_token: &Value,
+    progress: u64,
+    message: &str,
+) {
+    let notification = build_progress_notification(progress_token, progress, message);
+    let Ok(body) = serde_json::to_string(&notification) else {
+        return;
+    };
+    forward_to_session(state, session_id, &body);
+}
+
+/// Live one-line status of the runs a wait is blocking on, for the heartbeat
+/// `message` field.
+///
+/// Reads the orchestrator through the read-only `list_runs` snapshot, which
+/// never mutates state and holds no lock across the wait, so a heartbeat can
+/// neither perturb nor deadlock with the wait it reports on. Returns `None`
+/// when nothing about the target is currently known.
+fn wait_progress_status_summary(target: &OrchestratorWaitTarget) -> Option<String> {
+    let snapshots =
+        rhm_core::orchestrator::list_runs(WAIT_PROGRESS_RUN_LIMIT, target.batch_id.as_deref());
+    let relevant: Vec<_> = snapshots
+        .into_iter()
+        .filter(|snap| {
+            target.run_ids.is_empty()
+                || target
+                    .run_ids
+                    .iter()
+                    .any(|id| id.as_str() == snap.run_id.as_str())
+        })
+        .collect();
+    if relevant.is_empty() {
+        return None;
+    }
+    if relevant.len() == 1 {
+        let single = &relevant[0];
+        return Some(format!(
+            "run {}: {}",
+            single.run_id,
+            single.agent_state.as_str()
+        ));
+    }
+    let active = relevant
+        .iter()
+        .filter(|snap| matches!(snap.agent_state, AgentState::Queued | AgentState::Working))
+        .count();
+    let done = relevant
+        .iter()
+        .filter(|snap| matches!(snap.agent_state, AgentState::Done | AgentState::Idle))
+        .count();
+    let failed = relevant
+        .iter()
+        .filter(|snap| snap.agent_state == AgentState::Failed)
+        .count();
+    let mut summary = format!("{active} active, {done} done, {failed} failed");
+    let blocked = relevant
+        .iter()
+        .filter(|snap| snap.agent_state == AgentState::Blocked)
+        .count();
+    if blocked > 0 {
+        summary.push_str(&format!(", {blocked} blocked"));
+    }
+    Some(summary)
+}
+
+/// Assemble the heartbeat `message` line: what we are waiting on, for how
+/// long, and where the runs stand right now.
+fn wait_progress_message(
+    action: &str,
+    elapsed_secs: u64,
+    target: &OrchestratorWaitTarget,
+) -> String {
+    let mut message = format!("orchestrator_jobs waiting ({action}, {elapsed_secs}s elapsed");
+    if let Some(status) = wait_progress_status_summary(target) {
+        message.push_str(", ");
+        message.push_str(&status);
+    }
+    message.push(')');
+    message
+}
+
+/// Spawn the heartbeat task for one blocking wait.
+///
+/// The task wakes every `interval`, builds a `notifications/progress` frame
+/// carrying the elapsed seconds and a live status line, and pushes it to the
+/// caller's session through the same forwarder as the eventual tool result. It
+/// loops until [`WaitProgressGuard`] aborts it when the decorated `tools/call`
+/// finishes. Sending is best-effort: a missing session or a closed channel
+/// simply drops that frame.
+fn spawn_wait_progress_heartbeat(
+    state: &AppState,
+    plan: WaitProgressPlan,
+    started: Instant,
+    interval: Duration,
+) -> JoinHandle<()> {
+    // Cheap: every `AppState` field is an Arc (or a small scalar), so the
+    // heartbeat shares the exact session registry and delivery path of the
+    // request it decorates instead of holding a borrowed reference to it.
+    let state = state.clone();
+    tokio::spawn(async move {
+        let WaitProgressPlan {
+            progress_token,
+            session_id,
+            action,
+            target,
+        } = plan;
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // A fresh tokio interval fires immediately; consume that opening tick
+        // so the first heartbeat lands a full interval into the wait instead
+        // of announcing "0s elapsed" before anything has happened.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let elapsed_secs = started.elapsed().as_secs();
+            let message = wait_progress_message(&action, elapsed_secs, &target);
+            send_progress_notification(
+                &state,
+                &session_id,
+                &progress_token,
+                elapsed_secs,
+                &message,
+            );
+        }
+    })
+}
+
+/// Aborts a wait heartbeat the moment the `tools/call` it decorates returns,
+/// so no progress frame can ever reach the session after the tool result.
+struct WaitProgressGuard(Option<JoinHandle<()>>);
+
+impl WaitProgressGuard {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+}
+
+impl Drop for WaitProgressGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 async fn dispatch_rpc_async(
     state: &AppState,
     request: JsonRpcRequest,
@@ -2148,6 +2456,20 @@ async fn dispatch_rpc_async(
     let rev_before = rhm_core::orchestrator::state_revision();
     let policy = Arc::clone(&state.policy);
     let name_for_task = name.clone();
+    // MCP progress reporting: only an `orchestrator_jobs` wait that carries a
+    // `_meta.progressToken` and is attached to a live SSE session earns a
+    // heartbeat; every other request takes the exact pre-progress path.
+    let wait_progress =
+        plan_wait_progress(state, &name_for_task, &params, requested_session.as_deref()).map(
+            |plan| {
+                WaitProgressGuard::new(spawn_wait_progress_heartbeat(
+                    state,
+                    plan,
+                    started,
+                    WAIT_PROGRESS_INTERVAL,
+                ))
+            },
+        );
     let result = if name_for_task == "orchestrator_jobs" {
         tools::call_orchestrator_jobs_async(policy.as_ref(), &arguments).await
     } else if name_for_task == "orchestrator_dispatch" {
@@ -2159,6 +2481,9 @@ async fn dispatch_rpc_async(
         .await
         .unwrap_or_else(|err| Err(format!("tool task failed: {err}")))
     };
+    // The blocking wait (if any) is over: stop the heartbeat before building
+    // the response so no progress frame lands on the session after the result.
+    drop(wait_progress);
     if rhm_core::orchestrator::state_revision() != rev_before {
         state.notify_tools_list_changed();
     }
@@ -5696,6 +6021,204 @@ mod tests {
                 "method": "notifications/tools/list_changed"
             })
         );
+    }
+
+    #[test]
+    fn extract_progress_token_accepts_strings_and_numbers_only() {
+        let string = json!({ "_meta": { "progressToken": "token-1" } });
+        assert_eq!(extract_progress_token(&string), Some(json!("token-1")));
+
+        let number = json!({ "_meta": { "progressToken": 42 } });
+        assert_eq!(extract_progress_token(&number), Some(json!(42)));
+
+        // Missing `_meta`, a missing token, and non string/number tokens all
+        // mean "no progress reporting", per the MCP spec.
+        assert_eq!(extract_progress_token(&json!({ "arguments": {} })), None);
+        assert_eq!(extract_progress_token(&json!({ "_meta": {} })), None);
+        assert_eq!(
+            extract_progress_token(&json!({ "_meta": { "progressToken": [1] } })),
+            None
+        );
+    }
+
+    #[test]
+    fn build_progress_notification_emits_a_valid_mcp_frame() {
+        let message = "orchestrator_jobs waiting (wait_all, 20s elapsed, 2 active, 1 done)";
+        let frame = build_progress_notification(&json!("tok-7"), 20, message);
+
+        assert_eq!(frame["jsonrpc"], "2.0");
+        assert_eq!(frame["method"], "notifications/progress");
+        assert_eq!(frame["params"]["progressToken"], "tok-7");
+        assert_eq!(frame["params"]["progress"], 20);
+        assert_eq!(frame["params"]["message"], message);
+        // A pure JSON-RPC 2.0 notification never carries an id.
+        assert!(frame.get("id").is_none());
+        // The frame must survive a serialize/parse round trip.
+        let body = serde_json::to_string(&frame).expect("serializable frame");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).expect("valid JSON"),
+            frame
+        );
+    }
+
+    #[test]
+    fn progress_notification_is_delivered_to_attached_sessions_and_no_ops_elsewhere() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let (session_id, _tx, mut rx, _guard) = attach_sse(&state, None).expect("open session");
+
+        send_progress_notification(
+            &state,
+            &session_id,
+            &json!(7),
+            10,
+            "orchestrator_jobs waiting (wait, 10s elapsed)",
+        );
+
+        let payload = rx
+            .try_recv()
+            .expect("progress frame on the session channel");
+        let frame: Value = serde_json::from_str(&payload.data).expect("valid JSON-RPC frame");
+        assert_eq!(frame["jsonrpc"], "2.0");
+        assert_eq!(frame["method"], "notifications/progress");
+        assert_eq!(frame["params"]["progressToken"], 7);
+        assert_eq!(frame["params"]["progress"], 10);
+        assert_eq!(
+            frame["params"]["message"],
+            "orchestrator_jobs waiting (wait, 10s elapsed)"
+        );
+
+        // Unknown session: silent no-op, nothing is delivered anywhere.
+        send_progress_notification(&state, "no-such-session", &json!(7), 20, "still waiting");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        // Closed channel (receiver dropped): silent no-op, never panics.
+        drop(rx);
+        send_progress_notification(&state, &session_id, &json!(7), 30, "last heartbeat");
+    }
+
+    #[test]
+    fn wait_progress_plan_requires_a_wait_action_a_token_and_a_live_session() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let (session_id, _tx, _rx, _guard) = attach_sse(&state, None).expect("open session");
+
+        let wait_all = json!({
+            "name": "orchestrator_jobs",
+            "arguments": { "action": "wait_all", "job_ids": ["run-1", "run-2"] },
+            "_meta": { "progressToken": 5 },
+        });
+        let plan = plan_wait_progress(&state, "orchestrator_jobs", &wait_all, Some(&session_id))
+            .expect("wait_all with a token and a live session plans a heartbeat");
+        assert_eq!(plan.progress_token, json!(5));
+        assert_eq!(plan.session_id, session_id);
+        assert_eq!(plan.action, "wait_all");
+        assert_eq!(
+            plan.target.run_ids,
+            vec!["run-1".to_string(), "run-2".to_string()]
+        );
+        assert_eq!(plan.target.batch_id, None);
+
+        // The action is normalized exactly like the tool handler normalizes it.
+        let wait_batch = json!({
+            "name": "orchestrator_jobs",
+            "arguments": { "action": "Wait", "batch_id": "batch-9" },
+            "_meta": { "progressToken": "tok" },
+        });
+        let batch_plan =
+            plan_wait_progress(&state, "orchestrator_jobs", &wait_batch, Some(&session_id))
+                .expect("case-insensitive wait with a batch plans a heartbeat");
+        assert_eq!(batch_plan.action, "wait");
+        assert_eq!(batch_plan.target.batch_id.as_deref(), Some("batch-9"));
+        assert!(batch_plan.target.run_ids.is_empty());
+
+        // No token: identical pre-progress behavior.
+        let no_token = json!({
+            "name": "orchestrator_jobs",
+            "arguments": { "action": "wait_all", "job_ids": ["run-1"] },
+        });
+        assert!(
+            plan_wait_progress(&state, "orchestrator_jobs", &no_token, Some(&session_id)).is_none()
+        );
+
+        // No session id: identical pre-progress behavior.
+        assert!(plan_wait_progress(&state, "orchestrator_jobs", &wait_all, None).is_none());
+
+        // No live SSE stream behind the id: identical pre-progress behavior.
+        assert!(plan_wait_progress(
+            &state,
+            "orchestrator_jobs",
+            &wait_all,
+            Some("ghost-session")
+        )
+        .is_none());
+
+        // Non-wait actions: identical pre-progress behavior.
+        let list = json!({
+            "name": "orchestrator_jobs",
+            "arguments": { "action": "list" },
+            "_meta": { "progressToken": 5 },
+        });
+        assert!(
+            plan_wait_progress(&state, "orchestrator_jobs", &list, Some(&session_id)).is_none()
+        );
+
+        // Other tools never get heartbeats, token or not.
+        let other = json!({
+            "name": "fs_read",
+            "arguments": { "path": "Cargo.toml" },
+            "_meta": { "progressToken": 5 },
+        });
+        assert!(plan_wait_progress(&state, "fs_read", &other, Some(&session_id)).is_none());
+    }
+
+    #[tokio::test]
+    async fn wait_progress_heartbeat_streams_frames_until_the_guard_aborts_it() {
+        let state = AppState::new(NodePolicy::default(), None, true);
+        let (session_id, _tx, mut rx, _guard) = attach_sse(&state, None).expect("open session");
+
+        let fast = Duration::from_millis(20);
+        let heartbeat = WaitProgressGuard::new(spawn_wait_progress_heartbeat(
+            &state,
+            WaitProgressPlan {
+                progress_token: json!("tok-42"),
+                session_id: session_id.clone(),
+                action: "wait".to_string(),
+                target: OrchestratorWaitTarget {
+                    run_ids: vec!["run-404".to_string()],
+                    batch_id: None,
+                },
+            },
+            Instant::now(),
+            fast,
+        ));
+
+        for _ in 0..3 {
+            let payload = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("heartbeat frame within the timeout")
+                .expect("session channel stays open");
+            let frame: Value = serde_json::from_str(&payload.data).expect("valid JSON-RPC frame");
+            assert_eq!(frame["jsonrpc"], "2.0");
+            assert_eq!(frame["method"], "notifications/progress");
+            assert_eq!(frame["params"]["progressToken"], "tok-42");
+            assert!(frame["params"]["progress"].is_u64());
+            assert!(frame["params"]["message"]
+                .as_str()
+                .expect("message text")
+                .starts_with("orchestrator_jobs waiting (wait,"));
+        }
+
+        // Dropping the guard aborts the heartbeat for good.
+        drop(heartbeat);
+        // Discard anything that raced the abort, then prove the stream is silent.
+        while rx.try_recv().is_ok() {}
+        tokio::time::sleep(fast * 20).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]
