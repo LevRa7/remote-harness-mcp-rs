@@ -45,7 +45,8 @@ use crate::orchestrator::runner_http::{
 };
 use crate::orchestrator::runs::{
     clamp_wait_ms, ActionCallback, OutputCallback, RunAction, RunEntry, RunEventHook, RunManager,
-    SubagentRunSnapshot, SubagentRunSummary, WaitJobsResult, WaitMode, DEFAULT_WAIT_MS, MAX_WAIT_MS,
+    SubagentRunSnapshot, SubagentRunSummary, WaitJobsResult, WaitMode, DEFAULT_WAIT_MS,
+    MAX_WAIT_MS,
 };
 use crate::policy::{canonicalize_lossy, path_contains, NodePolicy};
 use crate::protocol::ToolDefinition;
@@ -513,8 +514,7 @@ impl OrchestratorRuntime {
         limit: usize,
         max_actions_tail: usize,
     ) -> Vec<SubagentRunSummary> {
-        self.run_manager
-            .list_run_summaries(limit, max_actions_tail)
+        self.run_manager.list_run_summaries(limit, max_actions_tail)
     }
 
     pub fn read_run_actions(&self, run_id: &str) -> Vec<RunAction> {

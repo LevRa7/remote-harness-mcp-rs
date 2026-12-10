@@ -564,7 +564,9 @@ fn enforce_write_lease_gate(policy: &NodePolicy, name: &str, args: &Value) -> Re
     let (target_paths, is_shell) = extract_lease_targets(policy, name, args)?;
     let lease = orchestrator::leases()
         .validate(lease_id, &target_paths, is_shell, &policy.workspace)
-        .map_err(|err| format!("ORCHESTRATOR_LEASE_REQUIRED: {err}. {ORCHESTRATOR_LEASE_GUIDANCE}"))?;
+        .map_err(|err| {
+            format!("ORCHESTRATOR_LEASE_REQUIRED: {err}. {ORCHESTRATOR_LEASE_GUIDANCE}")
+        })?;
     if is_shell && !lease.scope_paths.is_empty() {
         if let Some(command) = args.get("command").and_then(Value::as_str) {
             let cwd = target_paths
@@ -668,8 +670,7 @@ fn collect_shell_candidate_paths(cwd: &Path, raw: &str, out: &mut Vec<PathBuf>) 
     }
 
     let bytes = candidate.as_bytes();
-    let has_drive_prefix =
-        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if candidate.starts_with('/') || candidate.starts_with('\\') || has_drive_prefix {
         out.push(crate::policy::normalize_lexically(Path::new(candidate)));
         return;
@@ -1799,7 +1800,10 @@ mod tests {
                 &json!({ "command": "echo hi", "cwd": "outside", "lease_id": lease_id }),
             )
             .unwrap_err();
-            assert!(err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"), "{tool}: {err}");
+            assert!(
+                err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"),
+                "{tool}: {err}"
+            );
         }
 
         // Out-of-scope paths inside `command` are rejected even when `cwd` is in-scope.

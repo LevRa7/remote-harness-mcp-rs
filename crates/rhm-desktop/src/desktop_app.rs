@@ -677,7 +677,11 @@ fn webview2_data_dir_from(
     local_app_data
         .filter(|v| !v.is_empty())
         .or_else(|| app_data.filter(|v| !v.is_empty()))
-        .map(|base| PathBuf::from(base).join("RemoteHarnessMCP").join("WebView2"))
+        .map(|base| {
+            PathBuf::from(base)
+                .join("RemoteHarnessMCP")
+                .join("WebView2")
+        })
 }
 
 /// Allow only the WebView's initial document (`about:blank`) and loopback/app
@@ -1422,8 +1426,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let dev_file = dir.join("dev-ui.html");
-        std::fs::write(&dev_file, "<html><head></head><body>DEV_UI_SENTINEL</body></html>")
-            .expect("write dev file");
+        std::fs::write(
+            &dev_file,
+            "<html><head></head><body>DEV_UI_SENTINEL</body></html>",
+        )
+        .expect("write dev file");
         std::fs::write(
             dir.join(UI_OVERRIDE_FILENAME),
             "<html><head></head><body>OVERRIDE_SENTINEL</body></html>",
@@ -1455,7 +1462,9 @@ mod tests {
         assert!(is_allowed_webview_navigation("http://127.0.0.1:18096/mcp"));
         assert!(is_allowed_webview_navigation("http://localhost:18096/"));
         assert!(is_allowed_webview_navigation("http://[::1]:18096/health"));
-        assert!(is_allowed_webview_navigation("https://wry.localhost/index.html"));
+        assert!(is_allowed_webview_navigation(
+            "https://wry.localhost/index.html"
+        ));
 
         assert!(!is_allowed_webview_navigation("https://example.com"));
         assert!(!is_allowed_webview_navigation("http://localhost.evil.com/"));
@@ -1465,7 +1474,9 @@ mod tests {
         assert!(!is_allowed_webview_navigation("http://[::1]:bad/"));
         assert!(!is_allowed_webview_navigation("file:///C:/Windows/win.ini"));
         assert!(!is_allowed_webview_navigation("javascript:alert(1)"));
-        assert!(!is_allowed_webview_navigation("data:text/html,<script>alert(1)</script>"));
+        assert!(!is_allowed_webview_navigation(
+            "data:text/html,<script>alert(1)</script>"
+        ));
     }
 
     #[test]
@@ -1494,10 +1505,7 @@ mod tests {
                 .join("System32")
                 .join("rundll32.exe")
         );
-        assert_eq!(
-            windows_rundll32_path(None),
-            PathBuf::from("rundll32.exe")
-        );
+        assert_eq!(windows_rundll32_path(None), PathBuf::from("rundll32.exe"));
         assert_eq!(
             windows_rundll32_path(Some(OsStr::new(""))),
             PathBuf::from("rundll32.exe")

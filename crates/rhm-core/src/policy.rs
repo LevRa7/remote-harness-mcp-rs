@@ -1470,8 +1470,7 @@ mod tests {
         std::fs::create_dir_all(&home).expect("create fake home");
         std::fs::create_dir_all(&renamed_target).expect("create renamed target dir");
         std::fs::write(&renamed_key, b"key").expect("write key");
-        std::fs::create_dir_all(unrelated.parent().expect("work parent"))
-            .expect("create work dir");
+        std::fs::create_dir_all(unrelated.parent().expect("work parent")).expect("create work dir");
         std::fs::write(&unrelated, b"ok").expect("write unrelated file");
 
         assert!(

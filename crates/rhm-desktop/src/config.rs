@@ -261,8 +261,9 @@ impl DesktopConfig {
             if let Err(err) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
             {
                 let _ = std::fs::remove_file(&tmp);
-                return Err(err)
-                    .with_context(|| format!("failed to set 0600 permissions on {}", tmp.display()));
+                return Err(err).with_context(|| {
+                    format!("failed to set 0600 permissions on {}", tmp.display())
+                });
             }
         }
 

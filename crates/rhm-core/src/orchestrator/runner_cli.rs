@@ -708,8 +708,7 @@ fn yaml_quote_scalar(field: &str, value: &str) -> Result<String, String> {
             "invalid dsh patch {field}: control characters and newlines are not allowed"
         ));
     }
-    serde_json::to_string(value)
-        .map_err(|err| format!("failed to quote dsh patch {field}: {err}"))
+    serde_json::to_string(value).map_err(|err| format!("failed to quote dsh patch {field}: {err}"))
 }
 
 fn build_dsh_patch_yaml(

@@ -2750,7 +2750,10 @@ mod tests {
             )
             .expect_err("cd into sensitive directory must be rejected");
             assert!(err.contains("sensitive path"), "unexpected error: {err}");
-            assert_eq!(canonical_directory(&policy.lock().unwrap().workspace), initial_ws);
+            assert_eq!(
+                canonical_directory(&policy.lock().unwrap().workspace),
+                initial_ws
+            );
             assert_eq!(
                 canonical_directory(&lock_node_state().policy.workspace),
                 initial_ws
@@ -2812,8 +2815,8 @@ mod tests {
         .unwrap();
         assert_eq!(cd_local["ok"], true);
 
-        let resumed = node_control(&policy, &json!({ "action": "resume", "_origin": "local" }))
-            .unwrap();
+        let resumed =
+            node_control(&policy, &json!({ "action": "resume", "_origin": "local" })).unwrap();
         assert_eq!(resumed["paused"], false);
     }
 

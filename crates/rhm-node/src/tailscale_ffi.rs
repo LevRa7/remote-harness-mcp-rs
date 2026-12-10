@@ -523,9 +523,7 @@ mod imp {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{
-        build_android_funnel_command, emit_event, TailscaleEvent, TailscaleEventCallback,
-    };
+    use super::{build_android_funnel_command, emit_event, TailscaleEvent, TailscaleEventCallback};
 
     const SIGTERM: c_int = 15;
     const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
