@@ -10,10 +10,12 @@
 //! (tenths-of-a-degree battery temperature, millidegree thermal zones, locale
 //! tags, cell signal bars) are unit-testable without a phone.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
@@ -65,6 +67,17 @@ const THERMAL_ROOT: &str = "/sys/class/thermal";
 const MICROPHONE_FIX: &str = "Android does not expose capture-device enumeration to apps; \
 grant the microphone permission to Termux:API and use `termux-microphone-record` to record";
 
+/// How long one `device_info` snapshot stays reusable. Polling tools call the
+/// same section repeatedly and every collector either shells out (`getprop`,
+/// Termux:API) or re-queries hardware/network interfaces, so a few seconds of
+/// reuse removes most of that cost while keeping battery/network readings
+/// current for interactive use.
+const DEVICE_INFO_CACHE_TTL: Duration = Duration::from_secs(15);
+/// Upper bound on cached snapshots. Sections are a small closed set, but the
+/// optional sensor name makes the key space unbounded, so evict expired and
+/// then oldest entries instead of growing without limit.
+const DEVICE_INFO_CACHE_MAX_ENTRIES: usize = 32;
+
 // ---------------------------------------------------------------------------
 // Tool definition and entry point
 // ---------------------------------------------------------------------------
@@ -88,6 +101,12 @@ compact report and section=\"all\" for every collector.",
                     "type": "boolean",
                     "default": false,
                     "description": "Bypass any cached section result."
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Force a fresh read, bypassing the short-lived snapshot cache. \
+        `fresh` is an alias; `no_cache` bypasses the cache without updating it."
                 },
                 "quick": {
                     "type": "boolean",
@@ -113,7 +132,12 @@ pub fn device_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let _ = policy;
 
     let section = parse_section(args)?;
-    let _fresh = bool_arg(args, "fresh");
+    // `fresh` predates the cache and remains the compatibility spelling; the
+    // request-facing aliases are accepted as well so callers can always force
+    // a new OS read. `refresh` updates the cache with the new snapshot while
+    // `no_cache` neither reads nor stores one.
+    let refresh = bool_arg(args, "fresh") || bool_arg(args, "refresh");
+    let no_cache = bool_arg(args, "no_cache");
     let quick = bool_arg(args, "quick");
     // Reject an unsafe sensor name before any Termux:API command can run. The
     // validator also rejects an empty value, so a present `sensor` must be a
@@ -125,6 +149,13 @@ pub fn device_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         .transpose()?;
 
     let termux = termux_api::is_termux_env();
+    let cache_key = device_info_cache_key(&section, quick, sensor.as_deref(), termux);
+
+    if !refresh && !no_cache {
+        if let Some(cached) = device_info_cache_guard().get(&cache_key, Instant::now()) {
+            return Ok(cached);
+        }
+    }
 
     let value = match section.as_str() {
         "summary" => collect_summary(termux, quick),
@@ -132,7 +163,111 @@ pub fn device_info(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         other => collect_section(other, termux, sensor.as_deref()),
     };
 
+    if !no_cache {
+        device_info_cache_guard().insert(cache_key, value.clone(), Instant::now());
+    }
+
     Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// Short-TTL snapshot cache
+// ---------------------------------------------------------------------------
+
+/// Request options that determine the content of a `device_info` snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DeviceInfoCacheKey {
+    section: String,
+    quick: bool,
+    sensor: Option<String>,
+    termux: bool,
+}
+
+fn device_info_cache_key(
+    section: &str,
+    quick: bool,
+    sensor: Option<&str>,
+    termux: bool,
+) -> DeviceInfoCacheKey {
+    DeviceInfoCacheKey {
+        section: section.to_string(),
+        quick,
+        sensor: sensor.map(str::to_string),
+        termux,
+    }
+}
+
+struct CachedDeviceInfo {
+    value: Value,
+    stored_at: Instant,
+}
+
+impl CachedDeviceInfo {
+    fn is_fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.stored_at) < DEVICE_INFO_CACHE_TTL
+    }
+}
+
+#[derive(Default)]
+struct DeviceInfoCache {
+    entries: HashMap<DeviceInfoCacheKey, CachedDeviceInfo>,
+}
+
+impl DeviceInfoCache {
+    fn get(&mut self, key: &DeviceInfoCacheKey, now: Instant) -> Option<Value> {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|entry| !entry.is_fresh(now))
+        {
+            self.entries.remove(key);
+        }
+        self.entries.get(key).map(|entry| entry.value.clone())
+    }
+
+    fn insert(&mut self, key: DeviceInfoCacheKey, value: Value, now: Instant) {
+        self.entries.retain(|_, entry| entry.is_fresh(now));
+        if !self.entries.contains_key(&key) && self.entries.len() >= DEVICE_INFO_CACHE_MAX_ENTRIES {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.stored_at)
+                .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            key,
+            CachedDeviceInfo {
+                value,
+                stored_at: now,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+static DEVICE_INFO_CACHE: OnceLock<Mutex<DeviceInfoCache>> = OnceLock::new();
+
+fn device_info_cache() -> &'static Mutex<DeviceInfoCache> {
+    DEVICE_INFO_CACHE.get_or_init(|| Mutex::new(DeviceInfoCache::default()))
+}
+
+fn device_info_cache_guard() -> MutexGuard<'static, DeviceInfoCache> {
+    device_info_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Drop every cached snapshot. Tests use this so a value cached by one test can
+/// never be served to another (or hide a change made between calls).
+#[cfg(test)]
+fn clear_device_info_cache() {
+    device_info_cache_guard().clear();
 }
 
 fn parse_section(args: &Value) -> Result<String, String> {
@@ -2938,5 +3073,108 @@ mod tests {
         )
         .is_none());
         assert!(parse_pmset_therm("").is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Snapshot cache
+    // -----------------------------------------------------------------------
+
+    static DEVICE_INFO_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serializes cache tests and clears the process-wide cache on entry and
+    /// exit so no test can observe another test's snapshot.
+    struct DeviceInfoCacheTestGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl DeviceInfoCacheTestGuard {
+        fn new() -> Self {
+            let _lock = DEVICE_INFO_CACHE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            clear_device_info_cache();
+            Self { _lock }
+        }
+    }
+
+    impl Drop for DeviceInfoCacheTestGuard {
+        fn drop(&mut self) {
+            clear_device_info_cache();
+        }
+    }
+
+    fn cache_test_key() -> DeviceInfoCacheKey {
+        device_info_cache_key("battery", false, None, termux_api::is_termux_env())
+    }
+
+    #[test]
+    fn cache_hit_within_ttl_and_refresh_aliases_bypass_it() {
+        let _guard = DeviceInfoCacheTestGuard::new();
+        let policy = NodePolicy::default();
+        let key = cache_test_key();
+        device_info_cache_guard().insert(key, json!({ "cache_test_marker": true }), Instant::now());
+
+        let hit = device_info(&policy, &json!({ "section": "battery" })).expect("cached battery");
+        assert_eq!(hit["cache_test_marker"], json!(true));
+
+        for args in [
+            json!({ "section": "battery", "refresh": true }),
+            json!({ "section": "battery", "fresh": true }),
+            json!({ "section": "battery", "no_cache": true }),
+        ] {
+            let fresh = device_info(&policy, &args).expect("fresh battery");
+            assert!(
+                fresh.get("cache_test_marker").is_none(),
+                "cache bypass failed for {args}"
+            );
+            assert!(fresh.is_object());
+        }
+    }
+
+    #[test]
+    fn expired_cache_entries_are_ignored() {
+        let _guard = DeviceInfoCacheTestGuard::new();
+        let policy = NodePolicy::default();
+        let key = cache_test_key();
+        let expired = Instant::now() - DEVICE_INFO_CACHE_TTL - Duration::from_secs(1);
+        device_info_cache_guard().insert(key, json!({ "cache_test_marker": true }), expired);
+
+        let value = device_info(&policy, &json!({ "section": "battery" })).expect("battery");
+        assert!(
+            value.get("cache_test_marker").is_none(),
+            "expired snapshot must not be served"
+        );
+    }
+
+    #[test]
+    fn cache_is_keyed_by_request_options_and_clears_cleanly() {
+        let _guard = DeviceInfoCacheTestGuard::new();
+        let policy = NodePolicy::default();
+        let battery_key = cache_test_key();
+        device_info_cache_guard().insert(
+            battery_key.clone(),
+            json!({ "cache_test_marker": true }),
+            Instant::now(),
+        );
+
+        // A different section and a different `quick` flag must both miss.
+        for args in [
+            json!({ "section": "summary", "quick": true }),
+            json!({ "section": "battery", "quick": true }),
+        ] {
+            let value = device_info(&policy, &args).expect("uncached section");
+            assert!(
+                value.get("cache_test_marker").is_none(),
+                "unexpected cache hit for {args}"
+            );
+        }
+
+        assert!(device_info_cache_guard()
+            .get(&battery_key, Instant::now())
+            .is_some());
+        clear_device_info_cache();
+        assert!(device_info_cache_guard()
+            .get(&battery_key, Instant::now())
+            .is_none());
     }
 }
