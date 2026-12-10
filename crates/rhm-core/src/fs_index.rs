@@ -15,13 +15,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, OnceLock};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use arc_swap::ArcSwapOption;
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
+use notify::event::{CreateKind, ModifyKind, RenameMode};
+use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
@@ -44,6 +49,10 @@ pub const MAX_TIME_BUDGET_MS: i64 = 20_000;
 pub const DEFAULT_TIME_BUDGET_MS: i64 = 12_000;
 /// Default interval recorded by the metadata-only `schedule` action.
 pub const DEFAULT_SCHEDULE_EVERY_SEC: i64 = 1_800;
+/// Quiet-window debounce applied to live filesystem watcher batches.
+pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 250;
+/// Maximum coalescing delay before flushing continuous filesystem bursts.
+const MAX_WATCH_DEBOUNCE_WAIT_MS: u64 = 1_000;
 
 /// Directories that are not descended into unless they are the requested root.
 /// Kept local so this module can be compiled independently of `fs_search`.
@@ -228,13 +237,323 @@ fn user_config_dir() -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
+// In-memory snapshot & persistent index state
+// ---------------------------------------------------------------------------
+
+/// One indexed file entry held inside an immutable [`IndexSnapshot`].
+#[derive(Debug, Clone)]
+pub struct SnapshotEntry {
+    pub path: String,
+    pub path_key: String,
+    pub root: String,
+    pub name: String,
+    pub mtime: Option<i64>,
+    pub size: Option<i64>,
+}
+
+/// Metadata for one indexed root inside an [`IndexSnapshot`].
+#[derive(Debug, Clone)]
+pub struct SnapshotRootMeta {
+    pub root: String,
+    pub root_key: String,
+    pub indexed_at: i64,
+    pub file_count: i64,
+    pub elapsed_ms: i64,
+    pub partial: bool,
+}
+
+/// Immutable read-only in-memory snapshot of indexed roots and file entries.
+///
+/// Stored behind [`ArcSwapOption`] so readers query without blocking writers
+/// and see an atomic generation transition after every refresh or debounced
+/// watcher batch.
+#[derive(Debug, Clone, Default)]
+pub struct IndexSnapshot {
+    pub generation: u64,
+    pub roots: Vec<SnapshotRootMeta>,
+    pub files_by_root: HashMap<String, Vec<SnapshotEntry>>,
+    pub total_files: usize,
+}
+
+struct DbHandle {
+    connection: Option<Connection>,
+    last_data_version: i64,
+}
+
+impl DbHandle {
+    fn new() -> Self {
+        Self {
+            connection: None,
+            last_data_version: 0,
+        }
+    }
+
+    fn ensure_connection(&mut self, db_path: &Path) -> Result<&mut Connection, String> {
+        // If a database file was removed externally (e.g. unlinked on Unix),
+        // drop the stale handle before opening a fresh connection.
+        if self.connection.is_some() && !db_path.is_file() {
+            self.connection = None;
+            self.last_data_version = 0;
+        }
+        if self.connection.is_none() {
+            let connection = open_configured_connection(db_path)?;
+            self.last_data_version = query_data_version(&connection);
+            self.connection = Some(connection);
+        }
+        Ok(self
+            .connection
+            .as_mut()
+            .expect("connection initialized above"))
+    }
+
+    /// True if a different SQLite connection committed changes since our last
+    /// check (used to keep the `ArcSwap` snapshot coherent with external tools
+    /// or test fixtures that open the database directly).
+    fn external_data_changed(&mut self) -> bool {
+        let Some(ref connection) = self.connection else {
+            return false;
+        };
+        let version = query_data_version(connection);
+        if version != self.last_data_version {
+            self.last_data_version = version;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn open_configured_connection(db_path: &Path) -> Result<Connection, String> {
+    if let Some(parent) = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "failed to create file index directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let connection = Connection::open(db_path).map_err(db_err)?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(db_err)?;
+    connection
+        .execute_batch(
+            r#"PRAGMA journal_mode=WAL;
+               PRAGMA synchronous=NORMAL;
+               PRAGMA temp_store=MEMORY;"#,
+        )
+        .map_err(db_err)?;
+    ensure_schema(&connection)?;
+    Ok(connection)
+}
+
+fn query_data_version(connection: &Connection) -> i64 {
+    connection
+        .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+struct WatchedRootEntry {
+    stored_root: String,
+    root_path: PathBuf,
+    canonical_root: PathBuf,
+    canonical_key: String,
+    check_canonical_root: bool,
+    needs_rescan: bool,
+}
+
+enum DebounceMsg {
+    Event(notify::Result<Event>),
+    Shutdown,
+}
+
+struct WatcherInner {
+    roots: HashMap<String, WatchedRootEntry>,
+    watcher: Option<RecommendedWatcher>,
+    tx: Option<mpsc::Sender<DebounceMsg>>,
+    worker: Option<JoinHandle<()>>,
+    worker_alive: Arc<AtomicBool>,
+    last_error: Option<String>,
+}
+
+impl WatcherInner {
+    fn new() -> Self {
+        Self {
+            roots: HashMap::new(),
+            watcher: None,
+            tx: None,
+            worker: None,
+            worker_alive: Arc::new(AtomicBool::new(false)),
+            last_error: None,
+        }
+    }
+}
+
+struct WatcherStatusSnapshot {
+    active: bool,
+    roots: Vec<WatchedRootEntry>,
+    last_error: Option<String>,
+}
+
+struct WatcherManager {
+    inner: Mutex<WatcherInner>,
+}
+
+impl WatcherManager {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(WatcherInner::new()),
+        }
+    }
+
+    fn is_worker_alive(&self) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.worker_alive.load(AtomicOrdering::Acquire)
+    }
+
+    fn status_snapshot(&self) -> WatcherStatusSnapshot {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut roots: Vec<WatchedRootEntry> = guard.roots.values().cloned().collect();
+        roots.sort_by(|left, right| left.stored_root.cmp(&right.stored_root));
+        WatcherStatusSnapshot {
+            active: !roots.is_empty() && guard.watcher.is_some(),
+            roots,
+            last_error: guard.last_error.clone(),
+        }
+    }
+
+    fn snapshot_roots(&self) -> Vec<WatchedRootEntry> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.roots.values().cloned().collect()
+    }
+
+    fn set_root_needs_rescan(&self, canonical_key: &str, needs_rescan: bool) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.roots.get_mut(canonical_key) {
+            entry.needs_rescan = needs_rescan;
+        }
+    }
+
+    fn record_error(&self, error: Option<String>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.last_error = error;
+    }
+
+    fn shutdown_watcher(&self) {
+        let worker = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.roots.clear();
+            guard.watcher = None;
+            if let Some(tx) = guard.tx.take() {
+                let _ = tx.send(DebounceMsg::Shutdown);
+            }
+            guard.worker.take()
+        };
+        join_worker_if_external(worker);
+    }
+}
+
+impl Drop for WatcherManager {
+    fn drop(&mut self) {
+        self.shutdown_watcher();
+    }
+}
+
+fn join_worker_if_external(worker: Option<JoinHandle<()>>) {
+    if let Some(handle) = worker {
+        if handle.thread().id() != std::thread::current().id() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct IndexState {
+    db_path: PathBuf,
+    db_key: String,
+    db: Mutex<DbHandle>,
+    snapshot: ArcSwapOption<IndexSnapshot>,
+    snapshot_gen: AtomicU64,
+    watcher: WatcherManager,
+    registered: bool,
+}
+
+impl std::fmt::Debug for IndexState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IndexState")
+            .field("db_path", &self.db_path)
+            .field("registered", &self.registered)
+            .finish()
+    }
+}
+
+static INDEX_REGISTRY: OnceLock<Mutex<HashMap<String, Arc<IndexState>>>> = OnceLock::new();
+
+fn index_registry() -> &'static Mutex<HashMap<String, Arc<IndexState>>> {
+    INDEX_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn new_index_state(db_path: PathBuf, db_key: String, registered: bool) -> Arc<IndexState> {
+    Arc::new(IndexState {
+        db_path,
+        db_key,
+        db: Mutex::new(DbHandle::new()),
+        snapshot: ArcSwapOption::empty(),
+        snapshot_gen: AtomicU64::new(0),
+        watcher: WatcherManager::new(),
+        registered,
+    })
+}
+
+fn get_or_create_index_state(db_path: PathBuf) -> Arc<IndexState> {
+    let db_key = path_key(&db_path);
+    let mut guard = index_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.get(&db_key) {
+        return Arc::clone(existing);
+    }
+    let state = new_index_state(db_path, db_key.clone(), true);
+    guard.insert(db_key, Arc::clone(&state));
+    state
+}
+
+// ---------------------------------------------------------------------------
 // SQLite index
 // ---------------------------------------------------------------------------
 
 /// A handle to a file-index database.
+///
+/// Handles sharing the same database path reuse a persistent SQLite
+/// connection (WAL mode, `busy_timeout`, `synchronous = NORMAL`), a lock-free
+/// [`IndexSnapshot`] behind [`ArcSwapOption`], and a debounced
+/// `notify::RecommendedWatcher` manager.
 #[derive(Debug, Clone)]
 pub struct FsIndex {
-    db_path: PathBuf,
+    inner: Arc<IndexState>,
 }
 
 impl FsIndex {
@@ -247,27 +566,24 @@ impl FsIndex {
     ///
     /// Tests should use this to keep their database isolated from the real
     /// per-user index.  A path of `:memory:` is intentionally unsupported: the
-    /// index opens a fresh connection per operation, so an in-memory database
-    /// would not retain rows.
+    /// index relies on a file-backed WAL database on disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
-        let db_path = path.as_ref().to_path_buf();
-        if db_path.as_os_str().is_empty() {
-            return Err("file index database path must not be empty".to_string());
-        }
+        let db_path = validate_and_prepare_db_path(path.as_ref())?;
+        Ok(Self {
+            inner: get_or_create_index_state(db_path),
+        })
+    }
 
-        if let Some(parent) = db_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "failed to create file index directory {}: {error}",
-                    parent.display()
-                )
-            })?;
-        }
-
-        Ok(Self { db_path })
+    /// Open an isolated index handle not shared in the process-wide registry.
+    ///
+    /// Dropping the last clone of an isolated handle immediately tears down its
+    /// background watcher threads and closes the persistent SQLite connection.
+    pub fn open_isolated(path: impl AsRef<Path>) -> Result<Self, String> {
+        let db_path = validate_and_prepare_db_path(path.as_ref())?;
+        let db_key = path_key(&db_path);
+        Ok(Self {
+            inner: new_index_state(db_path, db_key, false),
+        })
     }
 
     /// Open the index at [`default_db_path`].
@@ -277,36 +593,126 @@ impl FsIndex {
 
     /// Path of the SQLite database backing this handle.
     pub fn db_path(&self) -> &Path {
-        &self.db_path
+        &self.inner.db_path
     }
 
-    fn connect(&self) -> Result<Connection, String> {
-        if let Some(parent) = self
-            .db_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent).map_err(|error| {
-                format!(
-                    "failed to create file index directory {}: {error}",
-                    parent.display()
-                )
-            })?;
+    /// Return the current immutable in-memory snapshot without acquiring any lock.
+    pub fn snapshot(&self) -> Option<Arc<IndexSnapshot>> {
+        self.inner.snapshot.load_full()
+    }
+
+    /// Return the currently watched root paths for this index.
+    pub fn watched_roots(&self) -> Vec<String> {
+        self.inner
+            .watcher
+            .status_snapshot()
+            .roots
+            .into_iter()
+            .map(|entry| entry.stored_root)
+            .collect()
+    }
+
+    /// True while the background watcher debounce thread is running.
+    pub fn is_watcher_thread_alive(&self) -> bool {
+        self.inner.watcher.is_worker_alive()
+    }
+
+    /// Start watching `roots` for live updates (indexing any unindexed root first).
+    pub fn watch(&self, roots: &[PathBuf]) -> Result<Value, String> {
+        for root in roots {
+            self.watch_root(root)?;
+        }
+        let status = self.inner.watcher.status_snapshot();
+        let watched: Vec<String> = status
+            .roots
+            .iter()
+            .map(|entry| entry.stored_root.clone())
+            .collect();
+        Ok(json!({
+            "ok": true,
+            "watcher_active": status.active,
+            "watched_root_count": watched.len(),
+            "watched_roots": watched,
+        }))
+    }
+
+    /// Ensure `root` is indexed and actively watched by `notify`.
+    pub fn watch_root(&self, root: &Path) -> Result<(), String> {
+        let root = absolute_path(root);
+        crate::policy::check_read_path(&root)?;
+        if !root.is_dir() {
+            return Err(format!("Root directory not found: {}", root.display()));
         }
 
-        let connection = Connection::open(&self.db_path).map_err(db_err)?;
-        connection
-            .busy_timeout(Duration::from_secs(5))
-            .map_err(db_err)?;
-        connection
-            .execute_batch(
-                r#"PRAGMA journal_mode=WAL;
-                   PRAGMA synchronous=NORMAL;
-                   PRAGMA temp_store=MEMORY;"#,
-            )
-            .map_err(db_err)?;
-        ensure_schema(&connection)?;
-        Ok(connection)
+        let canonical_root = crate::policy::canonicalize_lossy(&root);
+        let root_key = path_key(&root);
+        let already_indexed = if self.inner.db_path.is_file() {
+            let mut db = self
+                .inner
+                .db
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let connection = db.ensure_connection(&self.inner.db_path)?;
+            existing_root(connection, &root_key)?
+        } else {
+            None
+        };
+
+        if let Some(stored_root) = already_indexed {
+            if self.inner.snapshot.load().is_none() {
+                let mut db = self
+                    .inner
+                    .db
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let connection = db.ensure_connection(&self.inner.db_path)?;
+                let loaded = load_snapshot_from_conn(connection)?;
+                store_snapshot(&self.inner, loaded);
+            }
+            watch_root_state(&self.inner, &root, &canonical_root, &stored_root)?;
+        } else {
+            let _ = refresh_root_state(&self.inner, &root, DEFAULT_TIME_BUDGET_MS, true)?;
+        }
+        Ok(())
+    }
+
+    /// Stop watching `root`, tearing down the background watcher thread when no
+    /// watched roots remain.
+    pub fn unwatch(&self, root: &Path) -> Result<bool, String> {
+        let resolved = absolute_path(root);
+        let canonical = crate::policy::canonicalize_lossy(&resolved);
+        let raw_key = path_key(&resolved);
+        let canonical_key = path_key(&canonical);
+        Ok(unwatch_root_by_keys(&self.inner, &canonical_key, Some(&raw_key)))
+    }
+
+    /// Stop watching all roots and join the background watcher thread.
+    pub fn unwatch_all(&self) {
+        self.inner.watcher.shutdown_watcher();
+    }
+
+    /// Stop all watchers, deregister this DB handle, and close the persistent
+    /// SQLite connection.
+    pub fn shutdown(&self) {
+        self.inner.watcher.shutdown_watcher();
+        if self.inner.registered {
+            let mut guard = index_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = guard.get(&self.inner.db_key) {
+                if Arc::ptr_eq(existing, &self.inner) {
+                    guard.remove(&self.inner.db_key);
+                }
+            }
+        }
+        let mut db = self
+            .inner
+            .db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        db.connection = None;
+        db.last_data_version = 0;
+        self.inner.snapshot.store(None);
     }
 
     /// Remove roots that no longer exist on disk.
@@ -316,11 +722,45 @@ impl FsIndex {
     /// [`FsIndex::status`] and by refresh operations, matching the v0.7.6
     /// auto-prune behavior.
     pub fn prune_missing_roots(&self) -> Result<Vec<String>, String> {
-        if !self.db_path.is_file() {
+        if !self.inner.db_path.is_file() {
             return Ok(Vec::new());
         }
-        let mut connection = self.connect()?;
-        prune_conn(&mut connection)
+        let pruned = {
+            let mut db = self
+                .inner
+                .db
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ext_changed = db.external_data_changed();
+            let connection = db.ensure_connection(&self.inner.db_path)?;
+            let pruned = prune_conn(connection)?;
+            if !pruned.is_empty() || ext_changed || self.inner.snapshot.load().is_none() {
+                if !ext_changed {
+                    if let Some(prev) = self.inner.snapshot.load_full() {
+                        let mut next = (*prev).clone();
+                        let pruned_set: HashSet<&str> =
+                            pruned.iter().map(String::as_str).collect();
+                        next.roots
+                            .retain(|meta| !pruned_set.contains(meta.root.as_str()));
+                        for missing in &pruned {
+                            next.files_by_root.remove(missing.as_str());
+                        }
+                        store_snapshot(&self.inner, next);
+                    } else {
+                        let loaded = load_snapshot_from_conn(connection)?;
+                        store_snapshot(&self.inner, loaded);
+                    }
+                } else {
+                    let loaded = load_snapshot_from_conn(connection)?;
+                    store_snapshot(&self.inner, loaded);
+                }
+            }
+            pruned
+        };
+        if !pruned.is_empty() {
+            unwatch_roots_by_stored(&self.inner, &pruned);
+        }
+        Ok(pruned)
     }
 
     /// Refresh `roots` with the default time budget.
@@ -334,7 +774,7 @@ impl FsIndex {
         roots: &[PathBuf],
         time_budget_ms: i64,
     ) -> Result<Value, String> {
-        let pruned = if self.db_path.is_file() {
+        let pruned = if self.inner.db_path.is_file() {
             self.prune_missing_roots()?
         } else {
             Vec::new()
@@ -352,7 +792,7 @@ impl FsIndex {
         let mut results = Vec::new();
         let mut errors = Vec::new();
         for root in roots {
-            match self.refresh_root_inner(root, per_root) {
+            match refresh_root_state(&self.inner, root, per_root, true) {
                 Ok(metadata) => {
                     refreshed.push(metadata.clone());
                     results.push(metadata);
@@ -396,7 +836,7 @@ impl FsIndex {
         Ok(json!({
             "ok": ok,
             "action": "refresh",
-            "db_path": self.db_path.to_string_lossy(),
+            "db_path": self.inner.db_path.to_string_lossy(),
             "roots": refreshed,
             "results": results,
             "refreshed": refreshed_count,
@@ -434,292 +874,85 @@ impl FsIndex {
         let budget = clamp_time_budget(time_budget_ms);
         // A refresh is also an auto-prune opportunity, even when the caller
         // refreshes only one root: drop every indexed root that disappeared.
-        if self.db_path.is_file() {
+        if self.inner.db_path.is_file() {
             let _ = self.prune_missing_roots()?;
         }
-        self.refresh_root_inner(root, budget)
-    }
-
-    fn refresh_root_inner(&self, root: &Path, budget: i64) -> Result<Value, String> {
-        let root = absolute_path(root);
-
-        // Direct roots are vetted at the tool layer; keep the public index API
-        // from recording a sensitive root as well (SEC-05).
-        crate::policy::check_read_path(&root)?;
-
-        if !root.is_dir() {
-            return Err(format!("Root directory not found: {}", root.display()));
-        }
-
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(budget as u64);
-        let root_key = path_key(&root);
-        let root_text = root.to_string_lossy().into_owned();
-
-        let pruned_dirs = Arc::new(AtomicUsize::new(0));
-        let pruned_counter = Arc::clone(&pruned_dirs);
-        // `absolute_path` only normalizes lexically (preserving the caller's
-        // prefix in query results), so resolve the walk root once here.  Entries
-        // below a symlinked/junctioned root can then be checked against their
-        // canonical mapping without a per-entry canonicalization syscall.
-        let canonical_root = crate::policy::canonicalize_lossy(&root);
-        let check_canonical_root = canonical_root != root;
-        let walk_root = root.clone();
-        let walk_canonical_root = canonical_root.clone();
-
-        let mut builder = WalkBuilder::new(&root);
-        builder.standard_filters(false);
-        builder.follow_links(false);
-        builder.max_depth(Some(DEFAULT_INDEX_MAX_DEPTH.saturating_add(1)));
-        builder.filter_entry(move |entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            let path = entry.path();
-            // SEC-05: never descend into sensitive credential/config
-            // directories and never index sensitive files, regardless of any
-            // skip-dir/inclusion rules.  The fast, symlink-aware check keeps
-            // large roots fast; unknown-type entries fail closed and are
-            // canonicalized so an innocuously named link cannot point the walk
-            // at a protected location.
-            let is_symlink = entry
-                .file_type()
-                .is_none_or(|file_type| file_type.is_symlink());
-            if is_sensitive_walk_path(
-                path,
-                is_symlink,
-                &walk_root,
-                &walk_canonical_root,
-                check_canonical_root,
-            ) {
-                if entry
-                    .file_type()
-                    .is_some_and(|file_type| file_type.is_dir())
-                {
-                    pruned_counter.fetch_add(1, AtomicOrdering::Relaxed);
-                }
-                return false;
-            }
-            match entry.file_type() {
-                Some(file_type) if file_type.is_dir() => {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if should_skip_dir(&name) {
-                        pruned_counter.fetch_add(1, AtomicOrdering::Relaxed);
-                        false
-                    } else {
-                        true
-                    }
-                }
-                _ => true,
-            }
-        });
-
-        // Each entry carries its `mtime` (nanoseconds) and size so a refresh
-        // can leave unchanged SQLite rows and their FTS entries untouched.
-        let mut scanned_files: Vec<(String, String, i64, i64)> = Vec::new();
-        let mut scanned_dirs = 0usize;
-        let mut partial = false;
-
-        for entry in builder.build() {
-            if Instant::now() >= deadline {
-                partial = true;
-                break;
-            }
-
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let Some(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_dir() {
-                scanned_dirs += 1;
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-
-            if scanned_files.len() >= MAX_INDEX_FILES_PER_ROOT {
-                // Stop cleanly instead of buffering an unbounded root in memory.
-                partial = true;
-                break;
-            }
-
-            let path = entry.path();
-            // Defense-in-depth for walker configurations that bypass
-            // `filter_entry`: a sensitive path must never reach SQLite.
-            let is_symlink = entry
-                .file_type()
-                .is_none_or(|file_type| file_type.is_symlink());
-            if is_sensitive_walk_path(
-                path,
-                is_symlink,
-                &root,
-                &canonical_root,
-                check_canonical_root,
-            ) {
-                continue;
-            }
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
-            let (mtime, size) = file_stamp(&metadata);
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            scanned_files.push((path.to_string_lossy().into_owned(), name, mtime, size));
-        }
-
-        let file_count = scanned_files.len();
-        let elapsed_ms = started.elapsed().as_millis() as i64;
-        let indexed_at = now_secs();
-
-        let mut connection = self.connect()?;
-        let stored_root = existing_root(&connection, &root_key)?.unwrap_or(root_text);
-        let existing = load_root_signatures(&connection, &stored_root)?;
-        let transaction = connection.transaction().map_err(db_err)?;
-
-        let mut updated_files = 0usize;
-        let mut unchanged_files = 0usize;
-        {
-            let mut statement = transaction
-                .prepare(
-                    r#"INSERT INTO files(path, root, name, mtime, size)
-                       VALUES (?1, ?2, ?3, ?4, ?5)
-                       ON CONFLICT(path) DO UPDATE SET
-                           root = excluded.root,
-                           name = excluded.name,
-                           mtime = excluded.mtime,
-                           size = excluded.size"#,
-                )
-                .map_err(db_err)?;
-            for (path, name, mtime, size) in &scanned_files {
-                // Incremental refresh: an unchanged path with the same
-                // nanosecond mtime and byte size is already correct in SQLite
-                // (and therefore in the FTS index), so skip the write.
-                if existing
-                    .get(path.as_str())
-                    .is_some_and(|(old_mtime, old_size)| {
-                        *old_mtime == Some(*mtime) && *old_size == Some(*size)
-                    })
-                {
-                    unchanged_files += 1;
-                    continue;
-                }
-                statement
-                    .execute(params![
-                        path.as_str(),
-                        stored_root.as_str(),
-                        name.as_str(),
-                        mtime,
-                        size
-                    ])
-                    .map_err(db_err)?;
-                updated_files += 1;
-            }
-        }
-
-        // Prune files deleted since the previous refresh.  Only a complete walk
-        // can distinguish "deleted" from "not reached because the budget was
-        // exhausted", so a partial refresh keeps the old rows instead of losing
-        // index coverage.
-        let mut removed_files = 0usize;
-        if !partial {
-            let scanned: HashSet<&str> = scanned_files
-                .iter()
-                .map(|(path, _, _, _)| path.as_str())
-                .collect();
-            let mut statement = transaction
-                .prepare("DELETE FROM files WHERE path = ?1 AND root = ?2")
-                .map_err(db_err)?;
-            for path in existing.keys() {
-                if !scanned.contains(path.as_str()) {
-                    statement
-                        .execute(params![path.as_str(), stored_root.as_str()])
-                        .map_err(db_err)?;
-                    removed_files += 1;
-                }
-            }
-        }
-
-        transaction
-            .execute(
-                r#"INSERT OR REPLACE INTO roots
-                   (root, indexed_at, file_count, elapsed_ms, partial)
-                   VALUES (?1, ?2, ?3, ?4, ?5)"#,
-                params![
-                    stored_root.as_str(),
-                    indexed_at,
-                    file_count as i64,
-                    elapsed_ms,
-                    partial as i64
-                ],
-            )
-            .map_err(db_err)?;
-        // The files_fts triggers keep the external-content FTS table in sync
-        // with these content rows; a full rebuild here would be redundant.
-        transaction.commit().map_err(db_err)?;
-
-        Ok(json!({
-            "ok": true,
-            "root": stored_root,
-            "file_count": file_count,
-            "updated_files": updated_files,
-            "unchanged_files": unchanged_files,
-            "removed_files": removed_files,
-            "pruned_files": removed_files,
-            "scanned_dirs": scanned_dirs,
-            "pruned_dirs": pruned_dirs.load(AtomicOrdering::Relaxed),
-            "partial": partial,
-            "elapsed_ms": elapsed_ms,
-            "time_budget_ms": budget,
-        }))
+        refresh_root_state(&self.inner, root, budget, true)
     }
 
     /// Report the index state, pruning roots that no longer exist first.
     pub fn status(&self) -> Result<Value, String> {
-        if !self.db_path.is_file() {
-            return Ok(json!({
-                "db_path": self.db_path.to_string_lossy(),
-                "exists": false,
-                "has_fts5": true,
-                "bg_running": BACKGROUND_RUNNING.load(AtomicOrdering::Relaxed),
-                "total_files": 0,
-                "pruned_roots": 0,
-                "pruned": [],
-                "roots": [],
-            }));
+        if !self.inner.db_path.is_file() {
+            return Ok(status_payload(
+                &self.inner,
+                false,
+                0,
+                Vec::new(),
+                Vec::new(),
+            ));
         }
 
-        let mut connection = self.connect()?;
-        let pruned = prune_conn(&mut connection)?;
+        let (pruned, root_rows) = {
+            let mut db = self
+                .inner
+                .db
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let ext_changed = db.external_data_changed();
+            let connection = db.ensure_connection(&self.inner.db_path)?;
+            let pruned = prune_conn(connection)?;
+            if !pruned.is_empty() || ext_changed || self.inner.snapshot.load().is_none() {
+                let loaded = load_snapshot_from_conn(connection)?;
+                store_snapshot(&self.inner, loaded);
+            }
+
+            let mut statement = connection
+                .prepare(
+                    r#"SELECT root, indexed_at, file_count, elapsed_ms, partial
+                       FROM roots ORDER BY indexed_at DESC"#,
+                )
+                .map_err(db_err)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                    ))
+                })
+                .map_err(db_err)?;
+
+            let mut collected = Vec::new();
+            for row in rows {
+                let (root, indexed_at, file_count, elapsed_ms, partial) = row.map_err(db_err)?;
+                collected.push((
+                    root,
+                    indexed_at.unwrap_or(0),
+                    file_count.unwrap_or(0),
+                    elapsed_ms.unwrap_or(0),
+                    partial.unwrap_or(0),
+                ));
+            }
+            (pruned, collected)
+        };
+
+        if !pruned.is_empty() {
+            unwatch_roots_by_stored(&self.inner, &pruned);
+        }
+
+        let watcher_status = self.inner.watcher.status_snapshot();
         let now = now_secs();
-
-        let mut statement = connection
-            .prepare(
-                r#"SELECT root, indexed_at, file_count, elapsed_ms, partial
-                   FROM roots ORDER BY indexed_at DESC"#,
-            )
-            .map_err(db_err)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })
-            .map_err(db_err)?;
-
         let mut roots = Vec::new();
         let mut total_files: i64 = 0;
-        for row in rows {
-            let (root, indexed_at, file_count, elapsed_ms, partial) = row.map_err(db_err)?;
+        for (root, indexed_at, file_count, elapsed_ms, partial) in root_rows {
             total_files += file_count;
+            let root_key = path_key(Path::new(root.as_str()));
+            let watched_entry = watcher_status
+                .roots
+                .iter()
+                .find(|w| path_key(Path::new(&w.stored_root)) == root_key);
             roots.push(json!({
                 "root": root,
                 "indexed_at": indexed_at,
@@ -728,23 +961,22 @@ impl FsIndex {
                 "elapsed_ms": elapsed_ms,
                 "partial": partial != 0,
                 "complete": partial == 0,
+                "watched": watched_entry.is_some(),
+                "needs_rescan": watched_entry.is_some_and(|w| w.needs_rescan),
             }));
         }
 
-        let pruned_count = pruned.len();
-        Ok(json!({
-            "db_path": self.db_path.to_string_lossy(),
-            "exists": self.db_path.is_file(),
-            "has_fts5": true,
-            "bg_running": BACKGROUND_RUNNING.load(AtomicOrdering::Relaxed),
-            "total_files": total_files,
-            "pruned_roots": pruned_count,
-            "pruned": pruned,
-            "roots": roots,
-        }))
+        Ok(status_payload(
+            &self.inner,
+            self.inner.db_path.is_file(),
+            total_files,
+            pruned,
+            roots,
+        ))
     }
 
-    /// Query an indexed root.  Returns `None` when the root is not covered.
+    /// Query an indexed root via the lock-free [`IndexSnapshot`] when
+    /// available.  Returns `None` when the root is not covered.
     ///
     /// When `report_stale` is true and the covering root is older than
     /// [`DEFAULT_MAX_AGE_SEC`], a stale marker object is returned instead.
@@ -761,16 +993,13 @@ impl FsIndex {
         if pattern_text.is_empty() {
             return Err("pattern is required and must be a non-empty string".to_string());
         }
-        if !self.db_path.is_file() {
+        if !self.inner.db_path.is_file() {
             return Ok(None);
         }
 
+        let snapshot = self.ensure_fresh_snapshot_for_read()?;
         let base = absolute_path(root);
-        // One connection serves coverage lookup, candidate loading and every
-        // fallback query below.  Opening SQLite (and re-running the schema
-        // bootstrap) once per query was measurable on large indexes.
-        let connection = self.connect()?;
-        let coverage = coverage_info(&connection, &base, DEFAULT_MAX_AGE_SEC)?;
+        let coverage = coverage_from_snapshot(&snapshot, &base, DEFAULT_MAX_AGE_SEC);
         if !coverage.covered {
             return Ok(None);
         }
@@ -808,54 +1037,18 @@ impl FsIndex {
             format!("{}/", base_key.trim_end_matches('/'))
         };
 
-        // Tokens inside alternation/bracket groups must not narrow the FTS
-        // pre-filter: `*.{rs,toml}` would otherwise require both extensions.
-        let tokens = if pattern_text
-            .chars()
-            .any(|character| matches!(character, '{' | '}' | '[' | ']' | ',' | '|'))
-        {
-            Vec::new()
-        } else {
-            fts_tokens(pattern_text)
-        };
-        let mut candidates = if tokens.is_empty() {
-            load_root_paths(&connection, covering_root)?
-        } else {
-            let expression = tokens
-                .iter()
-                .map(|token| format!("\"{token}\"*"))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            match load_fts_paths(&connection, &expression, covering_root) {
-                Ok(paths) => paths,
-                // Fall back to the content table if the FTS expression trips.
-                Err(_) => load_root_paths(&connection, covering_root)?,
-            }
-        };
-
-        // A conservative FTS prefilter can miss a path when a token boundary
-        // does not line up with SQLite's unicode61 tokenizer.  Falling back when
-        // it produced no candidates keeps query results correct without giving
-        // up FTS for the common case.
-        if !tokens.is_empty() && candidates.is_empty() {
-            candidates = load_root_paths(&connection, covering_root)?;
-        }
+        let entries = snapshot
+            .files_by_root
+            .get(covering_root)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
         let mut matched = Vec::new();
-        for path in candidates {
-            // Defense-in-depth: an index built by an older version may still
-            // contain sensitive rows, so never surface them from a query.
-            if crate::policy::is_sensitive_read_path(Path::new(path.as_str())) {
-                continue;
-            }
-            let candidate_key = path_key(Path::new(path.as_str()));
-            let relative = if candidate_key == base_key {
-                Path::new(path.as_str())
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| candidate_key.clone())
-            } else if let Some(relative) = candidate_key.strip_prefix(base_prefix.as_str()) {
-                relative.to_string()
+        for entry in entries {
+            let relative = if entry.path_key == base_key {
+                entry.name.as_str()
+            } else if let Some(relative) = entry.path_key.strip_prefix(base_prefix.as_str()) {
+                relative
             } else {
                 continue;
             };
@@ -864,14 +1057,15 @@ impl FsIndex {
                 continue;
             }
 
-            let name = Path::new(path.as_str())
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.clone());
-            if !matcher.matches(&relative, &name) {
+            if !matcher.matches(relative, &entry.name) {
                 continue;
             }
-            matched.push(path);
+            // Defense-in-depth: an index built by an older version or modified
+            // externally may still contain sensitive rows, so never surface them.
+            if crate::policy::is_sensitive_read_path(Path::new(entry.path.as_str())) {
+                continue;
+            }
+            matched.push(entry.path.clone());
         }
 
         matched.sort();
@@ -894,70 +1088,501 @@ impl FsIndex {
             "note": "[VERIFIED BY TOOL] paths come from the local SQLite file index",
         })))
     }
+
+    fn ensure_fresh_snapshot_for_read(&self) -> Result<Arc<IndexSnapshot>, String> {
+        let current = self.inner.snapshot.load_full();
+        if let Ok(mut db) = self.inner.db.try_lock() {
+            let need_reload = current.is_none()
+                || db.connection.is_none()
+                || db.external_data_changed();
+            if need_reload {
+                let connection = db.ensure_connection(&self.inner.db_path)?;
+                let loaded = load_snapshot_from_conn(connection)?;
+                store_snapshot(&self.inner, loaded);
+                return Ok(self
+                    .inner
+                    .snapshot
+                    .load_full()
+                    .unwrap_or_else(|| Arc::new(IndexSnapshot::default())));
+            }
+            if let Some(snap) = current {
+                return Ok(snap);
+            }
+        }
+
+        // If a writer currently holds the DB lock, readers remain lock-free
+        // whenever a snapshot is already published.
+        if let Some(snap) = current {
+            return Ok(snap);
+        }
+
+        let mut db = self
+            .inner
+            .db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(snap) = self.inner.snapshot.load_full() {
+            return Ok(snap);
+        }
+        let connection = db.ensure_connection(&self.inner.db_path)?;
+        let loaded = load_snapshot_from_conn(connection)?;
+        store_snapshot(&self.inner, loaded);
+        Ok(self
+            .inner
+            .snapshot
+            .load_full()
+            .unwrap_or_else(|| Arc::new(IndexSnapshot::default())))
+    }
 }
 
-fn coverage_info(
-    connection: &Connection,
-    base: &Path,
-    max_age_sec: i64,
-) -> Result<Coverage, String> {
-    let base_key = path_key(base);
-    let now = now_secs();
-    let mut statement = connection
-        .prepare("SELECT root, indexed_at, partial FROM roots ORDER BY indexed_at DESC")
-        .map_err(db_err)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })
-        .map_err(db_err)?;
+fn validate_and_prepare_db_path(path: &Path) -> Result<PathBuf, String> {
+    let db_path = path.to_path_buf();
+    if db_path.as_os_str().is_empty() {
+        return Err("file index database path must not be empty".to_string());
+    }
+    if let Some(parent) = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "failed to create file index directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+    Ok(db_path)
+}
 
-    let mut stale: Option<(String, i64, bool)> = None;
-    for row in rows {
-        let (root, indexed_at, partial) = row.map_err(db_err)?;
-        let root_key = path_key(Path::new(root.as_str()));
-        if !path_covers(&root_key, &base_key) {
+fn status_payload(
+    state: &IndexState,
+    exists: bool,
+    total_files: i64,
+    pruned: Vec<String>,
+    roots: Vec<Value>,
+) -> Value {
+    let watcher_status = state.watcher.status_snapshot();
+    let snap = state.snapshot.load_full();
+    let snapshot_generation = snap.as_ref().map_or(0, |s| s.generation);
+    let snapshot_file_count = snap.as_ref().map_or(0, |s| s.total_files);
+    let snapshot_root_count = snap.as_ref().map_or(0, |s| s.roots.len());
+    let watched_roots: Vec<String> = watcher_status
+        .roots
+        .iter()
+        .map(|entry| entry.stored_root.clone())
+        .collect();
+    let watchers: Vec<Value> = watcher_status
+        .roots
+        .iter()
+        .map(|entry| {
+            json!({
+                "root": entry.stored_root,
+                "canonical_root": entry.canonical_root.to_string_lossy(),
+                "needs_rescan": entry.needs_rescan,
+            })
+        })
+        .collect();
+    let pruned_count = pruned.len();
+
+    json!({
+        "db_path": state.db_path.to_string_lossy(),
+        "exists": exists,
+        "has_fts5": true,
+        "bg_running": BACKGROUND_RUNNING.load(AtomicOrdering::Relaxed),
+        "total_files": total_files,
+        "pruned_roots": pruned_count,
+        "pruned": pruned,
+        "roots": roots,
+        "watcher_active": watcher_status.active,
+        "watched_root_count": watched_roots.len(),
+        "watched_roots": watched_roots,
+        "watchers": watchers,
+        "watcher_error": watcher_status.last_error,
+        "snapshot_loaded": snap.is_some(),
+        "snapshot_generation": snapshot_generation,
+        "snapshot_file_count": snapshot_file_count,
+        "snapshot": {
+            "loaded": snap.is_some(),
+            "generation": snapshot_generation,
+            "file_count": snapshot_file_count,
+            "root_count": snapshot_root_count,
+        },
+    })
+}
+
+struct WalkOutcome {
+    scanned_files: Vec<(String, String, i64, i64)>,
+    scanned_dirs: usize,
+    pruned_dirs: usize,
+    partial: bool,
+}
+
+fn collect_walk_files(
+    walk_target: &Path,
+    root: &Path,
+    canonical_root: &Path,
+    check_canonical_root: bool,
+    max_depth: usize,
+    max_files: usize,
+    deadline: Option<Instant>,
+) -> WalkOutcome {
+    let pruned_dirs = Arc::new(AtomicUsize::new(0));
+    let pruned_counter = Arc::clone(&pruned_dirs);
+    let walk_root = root.to_path_buf();
+    let walk_canonical_root = canonical_root.to_path_buf();
+
+    let mut builder = WalkBuilder::new(walk_target);
+    builder.standard_filters(false);
+    builder.follow_links(false);
+    builder.max_depth(Some(max_depth));
+    builder.filter_entry(move |entry| {
+        if entry.depth() == 0 && entry.path() == walk_root.as_path() {
+            return true;
+        }
+        let path = entry.path();
+        // SEC-05: never descend into sensitive credential/config
+        // directories and never index sensitive files, regardless of any
+        // skip-dir/inclusion rules.  The fast, symlink-aware check keeps
+        // large roots fast; unknown-type entries fail closed and are
+        // canonicalized so an innocuously named link cannot point the walk
+        // at a protected location.
+        let is_symlink = entry
+            .file_type()
+            .is_none_or(|file_type| file_type.is_symlink());
+        if is_sensitive_walk_path(
+            path,
+            is_symlink,
+            &walk_root,
+            &walk_canonical_root,
+            check_canonical_root,
+        ) {
+            if entry
+                .file_type()
+                .is_some_and(|file_type| file_type.is_dir())
+            {
+                pruned_counter.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            return false;
+        }
+        match entry.file_type() {
+            Some(file_type) if file_type.is_dir() => {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if should_skip_dir(&name) {
+                    pruned_counter.fetch_add(1, AtomicOrdering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        }
+    });
+
+    // Each entry carries its `mtime` (nanoseconds) and size so a refresh
+    // can leave unchanged SQLite rows and their FTS entries untouched.
+    let mut scanned_files: Vec<(String, String, i64, i64)> = Vec::new();
+    let mut scanned_dirs = 0usize;
+    let mut partial = false;
+
+    for entry in builder.build() {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            partial = true;
+            break;
+        }
+
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Some(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            scanned_dirs += 1;
             continue;
         }
-        let age_sec = (now - indexed_at).max(0);
+        if !file_type.is_file() {
+            continue;
+        }
+
+        if scanned_files.len() >= max_files {
+            // Stop cleanly instead of buffering an unbounded root in memory.
+            partial = true;
+            break;
+        }
+
+        let path = entry.path();
+        // Defense-in-depth for walker configurations that bypass
+        // `filter_entry`: a sensitive path must never reach SQLite.
+        let is_symlink = entry
+            .file_type()
+            .is_none_or(|file_type| file_type.is_symlink());
+        if is_sensitive_walk_path(
+            path,
+            is_symlink,
+            root,
+            canonical_root,
+            check_canonical_root,
+        ) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let (mtime, size) = file_stamp(&metadata);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        scanned_files.push((path.to_string_lossy().into_owned(), name, mtime, size));
+    }
+
+    WalkOutcome {
+        scanned_files,
+        scanned_dirs,
+        pruned_dirs: pruned_dirs.load(AtomicOrdering::Relaxed),
+        partial,
+    }
+}
+
+fn refresh_root_state(
+    state: &Arc<IndexState>,
+    root: &Path,
+    budget: i64,
+    ensure_watch: bool,
+) -> Result<Value, String> {
+    let root = absolute_path(root);
+
+    // Direct roots are vetted at the tool layer; keep the public index API
+    // from recording a sensitive root as well (SEC-05).
+    crate::policy::check_read_path(&root)?;
+
+    if !root.is_dir() {
+        return Err(format!("Root directory not found: {}", root.display()));
+    }
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(budget as u64);
+    let root_key = path_key(&root);
+    let root_text = root.to_string_lossy().into_owned();
+
+    // `absolute_path` only normalizes lexically (preserving the caller's
+    // prefix in query results), so resolve the walk root once here.  Entries
+    // below a symlinked/junctioned root can then be checked against their
+    // canonical mapping without a per-entry canonicalization syscall.
+    let canonical_root = crate::policy::canonicalize_lossy(&root);
+    let check_canonical_root = canonical_root != root;
+
+    let outcome = collect_walk_files(
+        &root,
+        &root,
+        &canonical_root,
+        check_canonical_root,
+        DEFAULT_INDEX_MAX_DEPTH.saturating_add(1),
+        MAX_INDEX_FILES_PER_ROOT,
+        Some(deadline),
+    );
+
+    let file_count = outcome.scanned_files.len();
+    let elapsed_ms = started.elapsed().as_millis() as i64;
+    let indexed_at = now_secs();
+
+    let stored_root = {
+        let mut db = state
+            .db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ext_changed = db.external_data_changed();
+        if ext_changed {
+            state.snapshot.store(None);
+        }
+        let connection = db.ensure_connection(&state.db_path)?;
+        let stored_root = existing_root(connection, &root_key)?.unwrap_or(root_text);
+        let existing = load_root_signatures(connection, &stored_root)?;
+        let transaction = connection.transaction().map_err(db_err)?;
+
+        let mut updated_files = 0usize;
+        let mut unchanged_files = 0usize;
+        {
+            let mut statement = transaction
+                .prepare(
+                    r#"INSERT INTO files(path, root, name, mtime, size)
+                       VALUES (?1, ?2, ?3, ?4, ?5)
+                       ON CONFLICT(path) DO UPDATE SET
+                           root = excluded.root,
+                           name = excluded.name,
+                           mtime = excluded.mtime,
+                           size = excluded.size"#,
+                )
+                .map_err(db_err)?;
+            for (path, name, mtime, size) in &outcome.scanned_files {
+                // Incremental refresh: an unchanged path with the same
+                // nanosecond mtime and byte size is already correct in SQLite
+                // (and therefore in the FTS index), so skip the write.
+                if existing
+                    .get(path.as_str())
+                    .is_some_and(|(old_mtime, old_size)| {
+                        *old_mtime == Some(*mtime) && *old_size == Some(*size)
+                    })
+                {
+                    unchanged_files += 1;
+                    continue;
+                }
+                statement
+                    .execute(params![
+                        path.as_str(),
+                        stored_root.as_str(),
+                        name.as_str(),
+                        mtime,
+                        size
+                    ])
+                    .map_err(db_err)?;
+                updated_files += 1;
+            }
+        }
+
+        // Prune files deleted since the previous refresh.  Only a complete walk
+        // can distinguish "deleted" from "not reached because the budget was
+        // exhausted", so a partial refresh keeps the old rows instead of losing
+        // index coverage.
+        let mut removed_files = 0usize;
+        if !outcome.partial {
+            let scanned: HashSet<&str> = outcome
+                .scanned_files
+                .iter()
+                .map(|(path, _, _, _)| path.as_str())
+                .collect();
+            let mut statement = transaction
+                .prepare("DELETE FROM files WHERE path = ?1 AND root = ?2")
+                .map_err(db_err)?;
+            for path in existing.keys() {
+                if !scanned.contains(path.as_str()) {
+                    statement
+                        .execute(params![path.as_str(), stored_root.as_str()])
+                        .map_err(db_err)?;
+                    removed_files += 1;
+                }
+            }
+        }
+
+        transaction
+            .execute(
+                r#"INSERT OR REPLACE INTO roots
+                   (root, indexed_at, file_count, elapsed_ms, partial)
+                   VALUES (?1, ?2, ?3, ?4, ?5)"#,
+                params![
+                    stored_root.as_str(),
+                    indexed_at,
+                    file_count as i64,
+                    elapsed_ms,
+                    outcome.partial as i64
+                ],
+            )
+            .map_err(db_err)?;
+        // The files_fts triggers keep the external-content FTS table in sync
+        // with these content rows; a full rebuild here would be redundant.
+        transaction.commit().map_err(db_err)?;
+
+        let snapshot_entries = if outcome.partial {
+            load_root_entries(connection, &stored_root)?
+        } else {
+            outcome
+                .scanned_files
+                .iter()
+                .map(|(path, name, mtime, size)| SnapshotEntry {
+                    path: path.clone(),
+                    path_key: path_key(Path::new(path.as_str())),
+                    root: stored_root.clone(),
+                    name: name.clone(),
+                    mtime: Some(*mtime),
+                    size: Some(*size),
+                })
+                .collect()
+        };
+        let meta = SnapshotRootMeta {
+            root: stored_root.clone(),
+            root_key: path_key(Path::new(stored_root.as_str())),
+            indexed_at,
+            file_count: file_count as i64,
+            elapsed_ms,
+            partial: outcome.partial,
+        };
+        update_snapshot_root(state, connection, meta, snapshot_entries)?;
+
+        // Start/ensure live watching after committing and dropping DB lock.
+        (stored_root, updated_files, unchanged_files, removed_files)
+    };
+
+    let (stored_root, updated_files, unchanged_files, removed_files) = stored_root;
+    if ensure_watch {
+        if let Err(error) = watch_root_state(state, &root, &canonical_root, &stored_root) {
+            state.watcher.record_error(Some(error));
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "root": stored_root,
+        "file_count": file_count,
+        "updated_files": updated_files,
+        "unchanged_files": unchanged_files,
+        "removed_files": removed_files,
+        "pruned_files": removed_files,
+        "scanned_dirs": outcome.scanned_dirs,
+        "pruned_dirs": outcome.pruned_dirs,
+        "partial": outcome.partial,
+        "elapsed_ms": elapsed_ms,
+        "time_budget_ms": budget,
+    }))
+}
+
+fn coverage_from_snapshot(
+    snapshot: &IndexSnapshot,
+    base: &Path,
+    max_age_sec: i64,
+) -> Coverage {
+    let base_key = path_key(base);
+    let now = now_secs();
+    let mut stale: Option<(String, i64, bool)> = None;
+
+    for meta in &snapshot.roots {
+        if !path_covers(&meta.root_key, &base_key) {
+            continue;
+        }
+        let age_sec = (now - meta.indexed_at).max(0);
         if max_age_sec <= 0 || age_sec <= max_age_sec {
-            return Ok(Coverage {
+            return Coverage {
                 covered: true,
                 fresh: true,
                 stale: false,
-                root: Some(root),
+                root: Some(meta.root.clone()),
                 age_sec,
-                partial: partial != 0,
-            });
+                partial: meta.partial,
+            };
         }
         if stale.is_none() {
-            stale = Some((root, age_sec, partial != 0));
+            stale = Some((meta.root.clone(), age_sec, meta.partial));
         }
     }
 
     if let Some((root, age_sec, partial)) = stale {
-        return Ok(Coverage {
+        return Coverage {
             covered: true,
             fresh: false,
             stale: true,
             root: Some(root),
             age_sec,
             partial,
-        });
+        };
     }
 
-    Ok(Coverage {
+    Coverage {
         covered: false,
         fresh: false,
         stale: false,
         root: None,
         age_sec: 0,
         partial: false,
-    })
+    }
 }
 
 struct Coverage {
@@ -1199,40 +1824,996 @@ fn existing_root(connection: &Connection, key: &str) -> Result<Option<String>, S
     Ok(None)
 }
 
-fn load_root_paths(connection: &Connection, root: &str) -> Result<Vec<String>, String> {
+fn load_root_entries(connection: &Connection, root: &str) -> Result<Vec<SnapshotEntry>, String> {
     let mut statement = connection
-        .prepare("SELECT path FROM files WHERE root = ?1")
+        .prepare("SELECT path, name, mtime, size FROM files WHERE root = ?1")
         .map_err(db_err)?;
     let rows = statement
-        .query_map(params![root], |row| row.get::<_, String>(0))
+        .query_map(params![root], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })
         .map_err(db_err)?;
-    let mut paths = Vec::new();
+    let mut entries = Vec::new();
     for row in rows {
-        paths.push(row.map_err(db_err)?);
+        let (path, name, mtime, size) = row.map_err(db_err)?;
+        let key = path_key(Path::new(path.as_str()));
+        entries.push(SnapshotEntry {
+            path,
+            path_key: key,
+            root: root.to_string(),
+            name,
+            mtime,
+            size,
+        });
     }
-    Ok(paths)
+    Ok(entries)
 }
 
-fn load_fts_paths(
-    connection: &Connection,
-    expression: &str,
-    root: &str,
-) -> Result<Vec<String>, String> {
-    let mut statement = connection
-        .prepare(
-            r#"SELECT f.path FROM files f
-               JOIN files_fts ON files_fts.rowid = f.rowid
-               WHERE files_fts MATCH ?1 AND f.root = ?2"#,
-        )
-        .map_err(db_err)?;
-    let rows = statement
-        .query_map(params![expression, root], |row| row.get::<_, String>(0))
-        .map_err(db_err)?;
-    let mut paths = Vec::new();
-    for row in rows {
-        paths.push(row.map_err(db_err)?);
+fn load_snapshot_from_conn(connection: &Connection) -> Result<IndexSnapshot, String> {
+    let roots = {
+        let mut statement = connection
+            .prepare(
+                "SELECT root, indexed_at, file_count, elapsed_ms, partial FROM roots ORDER BY indexed_at DESC",
+            )
+            .map_err(db_err)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            })
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (root, indexed_at, file_count, elapsed_ms, partial) = row.map_err(db_err)?;
+            let root_key = path_key(Path::new(root.as_str()));
+            out.push(SnapshotRootMeta {
+                root,
+                root_key,
+                indexed_at: indexed_at.unwrap_or(0),
+                file_count: file_count.unwrap_or(0),
+                elapsed_ms: elapsed_ms.unwrap_or(0),
+                partial: partial.unwrap_or(0) != 0,
+            });
+        }
+        out
+    };
+
+    let mut files_by_root: HashMap<String, Vec<SnapshotEntry>> = HashMap::new();
+    for meta in &roots {
+        files_by_root.insert(meta.root.clone(), Vec::new());
     }
-    Ok(paths)
+
+    {
+        let mut statement = connection
+            .prepare("SELECT path, root, name, mtime, size FROM files")
+            .map_err(db_err)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            })
+            .map_err(db_err)?;
+        for row in rows {
+            let (path, root, name, mtime, size) = row.map_err(db_err)?;
+            let key = path_key(Path::new(path.as_str()));
+            files_by_root
+                .entry(root.clone())
+                .or_default()
+                .push(SnapshotEntry {
+                    path,
+                    path_key: key,
+                    root,
+                    name,
+                    mtime,
+                    size,
+                });
+        }
+    }
+
+    let total_files = files_by_root.values().map(Vec::len).sum();
+    Ok(IndexSnapshot {
+        generation: 0,
+        roots,
+        files_by_root,
+        total_files,
+    })
+}
+
+fn store_snapshot(state: &IndexState, mut snapshot: IndexSnapshot) {
+    snapshot.generation = state.snapshot_gen.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+    snapshot.total_files = snapshot.files_by_root.values().map(Vec::len).sum();
+    snapshot
+        .roots
+        .sort_by(|left, right| right.indexed_at.cmp(&left.indexed_at));
+    state.snapshot.store(Some(Arc::new(snapshot)));
+}
+
+fn update_snapshot_root(
+    state: &IndexState,
+    connection: &Connection,
+    meta: SnapshotRootMeta,
+    entries: Vec<SnapshotEntry>,
+) -> Result<(), String> {
+    if let Some(prev) = state.snapshot.load_full() {
+        let mut next = (*prev).clone();
+        next.roots.retain(|existing| existing.root != meta.root);
+        next.files_by_root.insert(meta.root.clone(), entries);
+        next.roots.push(meta);
+        store_snapshot(state, next);
+        return Ok(());
+    }
+    let snapshot = load_snapshot_from_conn(connection)?;
+    store_snapshot(state, snapshot);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Live filesystem watcher (notify)
+// ---------------------------------------------------------------------------
+
+fn watch_root_state(
+    state: &Arc<IndexState>,
+    root_path: &Path,
+    canonical_root: &Path,
+    stored_root: &str,
+) -> Result<(), String> {
+    crate::policy::check_read_path(root_path)?;
+    crate::policy::check_read_path(canonical_root)?;
+    let canonical_key = path_key(canonical_root);
+    let check_canonical_root = canonical_root != root_path;
+
+    let mut worker_to_join: Option<JoinHandle<()>> = None;
+    let outcome = {
+        let mut guard = state
+            .watcher
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        if guard.watcher.is_none() || guard.tx.is_none() || guard.worker.is_none() {
+            let (tx, rx) = mpsc::channel::<DebounceMsg>();
+            let event_tx = tx.clone();
+            let watcher = RecommendedWatcher::new(
+                move |result| {
+                    let _ = event_tx.send(DebounceMsg::Event(result));
+                },
+                Config::default(),
+            )
+            .map_err(|error| format!("failed to initialize filesystem watcher: {error}"))?;
+
+            guard.worker_alive.store(true, AtomicOrdering::Release);
+            let alive_flag = Arc::clone(&guard.worker_alive);
+            let weak_state = Arc::downgrade(state);
+            let worker = match std::thread::Builder::new()
+                .name("rhm-fs-index-watcher".to_string())
+                .spawn(move || watcher_worker_loop(rx, weak_state, alive_flag))
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    guard.worker_alive.store(false, AtomicOrdering::Release);
+                    return Err(format!("failed to spawn filesystem watcher thread: {error}"));
+                }
+            };
+
+            guard.watcher = Some(watcher);
+            guard.tx = Some(tx);
+            guard.worker = Some(worker);
+        }
+
+        if let Some(existing) = guard.roots.get_mut(&canonical_key) {
+            existing.stored_root = stored_root.to_string();
+            existing.root_path = root_path.to_path_buf();
+            existing.canonical_root = canonical_root.to_path_buf();
+            existing.check_canonical_root = check_canonical_root;
+            existing.needs_rescan = false;
+            guard.last_error = None;
+            Ok(())
+        } else {
+            let watch_result = guard
+                .watcher
+                .as_mut()
+                .expect("watcher initialized above")
+                .watch(canonical_root, RecursiveMode::Recursive);
+            match watch_result {
+                Ok(()) => {
+                    guard.roots.insert(
+                        canonical_key.clone(),
+                        WatchedRootEntry {
+                            stored_root: stored_root.to_string(),
+                            root_path: root_path.to_path_buf(),
+                            canonical_root: canonical_root.to_path_buf(),
+                            canonical_key,
+                            check_canonical_root,
+                            needs_rescan: false,
+                        },
+                    );
+                    guard.last_error = None;
+                    Ok(())
+                }
+                Err(error) => {
+                    if guard.roots.is_empty() {
+                        guard.watcher = None;
+                        if let Some(tx) = guard.tx.take() {
+                            let _ = tx.send(DebounceMsg::Shutdown);
+                        }
+                        worker_to_join = guard.worker.take();
+                    }
+                    Err(format!(
+                        "failed to watch root {}: {error}",
+                        canonical_root.display()
+                    ))
+                }
+            }
+        }
+    };
+
+    join_worker_if_external(worker_to_join);
+    outcome
+}
+
+fn unwatch_root_by_keys(
+    state: &IndexState,
+    canonical_key: &str,
+    raw_key: Option<&str>,
+) -> bool {
+    let mut worker_to_join: Option<JoinHandle<()>> = None;
+    let removed = {
+        let mut guard = state
+            .watcher
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matched_key = if guard.roots.contains_key(canonical_key) {
+            Some(canonical_key.to_string())
+        } else if let Some(raw) = raw_key {
+            guard
+                .roots
+                .iter()
+                .find(|(_, entry)| path_key(&entry.root_path) == raw)
+                .map(|(key, _)| key.clone())
+        } else {
+            None
+        };
+
+        let Some(key) = matched_key else {
+            return false;
+        };
+        let Some(entry) = guard.roots.remove(&key) else {
+            return false;
+        };
+        if let Some(ref mut watcher) = guard.watcher {
+            let _ = watcher.unwatch(&entry.canonical_root);
+        }
+        if guard.roots.is_empty() {
+            guard.watcher = None;
+            if let Some(tx) = guard.tx.take() {
+                let _ = tx.send(DebounceMsg::Shutdown);
+            }
+            worker_to_join = guard.worker.take();
+        }
+        true
+    };
+    join_worker_if_external(worker_to_join);
+    removed
+}
+
+fn unwatch_roots_by_stored(state: &IndexState, stored_roots: &[String]) {
+    let keys: HashSet<String> = stored_roots
+        .iter()
+        .map(|root| path_key(Path::new(root.as_str())))
+        .collect();
+    let mut worker_to_join: Option<JoinHandle<()>> = None;
+    {
+        let mut guard = state
+            .watcher
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let to_remove: Vec<String> = guard
+            .roots
+            .iter()
+            .filter(|(_, entry)| {
+                keys.contains(&path_key(Path::new(&entry.stored_root)))
+                    || keys.contains(&path_key(&entry.root_path))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in to_remove {
+            if let Some(entry) = guard.roots.remove(&key) {
+                if let Some(ref mut watcher) = guard.watcher {
+                    let _ = watcher.unwatch(&entry.canonical_root);
+                }
+            }
+        }
+        if guard.roots.is_empty() {
+            guard.watcher = None;
+            if let Some(tx) = guard.tx.take() {
+                let _ = tx.send(DebounceMsg::Shutdown);
+            }
+            worker_to_join = guard.worker.take();
+        }
+    }
+    join_worker_if_external(worker_to_join);
+}
+
+fn watcher_worker_loop(
+    rx: mpsc::Receiver<DebounceMsg>,
+    weak_state: Weak<IndexState>,
+    worker_alive: Arc<AtomicBool>,
+) {
+    struct AliveGuard(Arc<AtomicBool>);
+    impl Drop for AliveGuard {
+        fn drop(&mut self) {
+            self.0.store(false, AtomicOrdering::Release);
+        }
+    }
+    let _alive_guard = AliveGuard(worker_alive);
+
+    let debounce = Duration::from_millis(DEFAULT_WATCH_DEBOUNCE_MS);
+    let max_wait = Duration::from_millis(MAX_WATCH_DEBOUNCE_WAIT_MS);
+    let mut pending: Vec<notify::Result<Event>> = Vec::new();
+    let mut first_event_at: Option<Instant> = None;
+    let mut deadline: Option<Instant> = None;
+
+    loop {
+        if pending.is_empty() {
+            match rx.recv() {
+                Ok(DebounceMsg::Event(event)) => {
+                    let now = Instant::now();
+                    pending.push(event);
+                    first_event_at = Some(now);
+                    deadline = Some(now + debounce);
+                }
+                Ok(DebounceMsg::Shutdown) | Err(_) => break,
+            }
+            continue;
+        }
+
+        let Some(due) = deadline else {
+            continue;
+        };
+        let timeout = due.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            let batch = std::mem::take(&mut pending);
+            first_event_at = None;
+            deadline = None;
+            if let Some(state) = weak_state.upgrade() {
+                flush_watcher_batch(&state, batch);
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        match rx.recv_timeout(timeout) {
+            Ok(DebounceMsg::Event(event)) => {
+                pending.push(event);
+                let now = Instant::now();
+                let start = first_event_at.unwrap_or(now);
+                deadline = Some((now + debounce).min(start + max_wait));
+            }
+            Ok(DebounceMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                let batch = std::mem::take(&mut pending);
+                first_event_at = None;
+                deadline = None;
+                if let Some(state) = weak_state.upgrade() {
+                    flush_watcher_batch(&state, batch);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingRootBatch {
+    needs_rescan: bool,
+    removed: Vec<PathBuf>,
+    upserts: Vec<PathBuf>,
+    dir_scans: HashSet<String>,
+}
+
+struct RootDelta {
+    entry: WatchedRootEntry,
+    remove_keys: HashSet<String>,
+    upserts: HashMap<String, (String, String, i64, i64)>,
+}
+
+fn flush_watcher_batch(state: &Arc<IndexState>, batch: Vec<notify::Result<Event>>) {
+    let watched_roots = state.watcher.snapshot_roots();
+    if watched_roots.is_empty() || batch.is_empty() {
+        return;
+    }
+
+    let mut per_root: Vec<PendingRootBatch> =
+        (0..watched_roots.len()).map(|_| Default::default()).collect();
+
+    for result in batch {
+        match result {
+            Err(error) => {
+                let mut matched_any = false;
+                for path in &error.paths {
+                    for (idx, root_entry) in watched_roots.iter().enumerate() {
+                        if relative_to_watched_root(path, root_entry).is_some() {
+                            per_root[idx].needs_rescan = true;
+                            matched_any = true;
+                        }
+                    }
+                }
+                if !matched_any {
+                    for item in &mut per_root {
+                        item.needs_rescan = true;
+                    }
+                }
+            }
+            Ok(event) => {
+                if event.need_rescan() {
+                    let mut matched_any = false;
+                    for path in &event.paths {
+                        for (idx, root_entry) in watched_roots.iter().enumerate() {
+                            if relative_to_watched_root(path, root_entry).is_some() {
+                                per_root[idx].needs_rescan = true;
+                                matched_any = true;
+                            }
+                        }
+                    }
+                    if !matched_any {
+                        for item in &mut per_root {
+                            item.needs_rescan = true;
+                        }
+                    }
+                }
+
+                match event.kind {
+                    EventKind::Access(_) => continue,
+                    EventKind::Remove(_) => {
+                        for path in &event.paths {
+                            push_root_event_path(
+                                path,
+                                &watched_roots,
+                                &mut per_root,
+                                true,
+                                false,
+                            );
+                        }
+                    }
+                    EventKind::Modify(ModifyKind::Name(rename_mode)) => match rename_mode {
+                        RenameMode::From => {
+                            for path in &event.paths {
+                                push_root_event_path(
+                                    path,
+                                    &watched_roots,
+                                    &mut per_root,
+                                    true,
+                                    false,
+                                );
+                            }
+                        }
+                        RenameMode::To => {
+                            for path in &event.paths {
+                                push_root_event_path(
+                                    path,
+                                    &watched_roots,
+                                    &mut per_root,
+                                    false,
+                                    true,
+                                );
+                            }
+                        }
+                        RenameMode::Both => {
+                            if let Some(from) = event.paths.first() {
+                                push_root_event_path(
+                                    from,
+                                    &watched_roots,
+                                    &mut per_root,
+                                    true,
+                                    false,
+                                );
+                            }
+                            if let Some(to) = event.paths.get(1) {
+                                push_root_event_path(
+                                    to,
+                                    &watched_roots,
+                                    &mut per_root,
+                                    false,
+                                    true,
+                                );
+                            }
+                        }
+                        RenameMode::Any | RenameMode::Other => {
+                            for path in &event.paths {
+                                push_root_event_path(
+                                    path,
+                                    &watched_roots,
+                                    &mut per_root,
+                                    false,
+                                    true,
+                                );
+                            }
+                        }
+                    },
+                    EventKind::Create(create_kind) => {
+                        let scan_if_dir = matches!(
+                            create_kind,
+                            CreateKind::Folder | CreateKind::Any | CreateKind::Other
+                        );
+                        for path in &event.paths {
+                            push_root_event_path(
+                                path,
+                                &watched_roots,
+                                &mut per_root,
+                                false,
+                                scan_if_dir,
+                            );
+                        }
+                    }
+                    EventKind::Modify(_) | EventKind::Any | EventKind::Other => {
+                        for path in &event.paths {
+                            push_root_event_path(
+                                path,
+                                &watched_roots,
+                                &mut per_root,
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut rescan_roots = Vec::new();
+    let mut deltas = Vec::new();
+
+    for (idx, pending_root) in per_root.into_iter().enumerate() {
+        let entry = &watched_roots[idx];
+        if pending_root.needs_rescan {
+            state.watcher.set_root_needs_rescan(&entry.canonical_key, true);
+            rescan_roots.push(entry.clone());
+            continue;
+        }
+        if pending_root.removed.is_empty() && pending_root.upserts.is_empty() {
+            continue;
+        }
+        if !entry.root_path.is_dir() {
+            continue;
+        }
+        if let Some(delta) = build_root_delta(entry, pending_root) {
+            deltas.push(delta);
+        }
+    }
+
+    if !deltas.is_empty() {
+        if let Err(error) = apply_watcher_deltas(state, deltas) {
+            state.watcher.record_error(Some(error));
+        }
+    }
+
+    for entry in rescan_roots {
+        if entry.root_path.is_dir() {
+            match refresh_root_state(state, &entry.root_path, DEFAULT_TIME_BUDGET_MS, false) {
+                Ok(_) => {
+                    state
+                        .watcher
+                        .set_root_needs_rescan(&entry.canonical_key, false);
+                }
+                Err(error) => {
+                    state.watcher.record_error(Some(error));
+                }
+            }
+        }
+    }
+}
+
+fn push_root_event_path(
+    event_path: &Path,
+    watched_roots: &[WatchedRootEntry],
+    per_root: &mut [PendingRootBatch],
+    is_remove: bool,
+    scan_if_dir: bool,
+) {
+    for (idx, root_entry) in watched_roots.iter().enumerate() {
+        let Some(rel) = relative_to_watched_root(event_path, root_entry) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let stored_path = root_entry.root_path.join(&rel);
+        if is_remove {
+            per_root[idx].removed.push(stored_path);
+        } else {
+            if scan_if_dir {
+                per_root[idx].dir_scans.insert(path_key(&stored_path));
+            }
+            per_root[idx].upserts.push(stored_path);
+        }
+    }
+}
+
+fn build_root_delta(entry: &WatchedRootEntry, pending: PendingRootBatch) -> Option<RootDelta> {
+    let mut remove_keys = HashSet::new();
+    let mut upserts: HashMap<String, (String, String, i64, i64)> = HashMap::new();
+
+    for removed_path in pending.removed {
+        if removed_path == entry.root_path {
+            continue;
+        }
+        remove_keys.insert(path_key(&removed_path));
+    }
+
+    let mut seen_upserts = HashSet::new();
+    for stored_path in pending.upserts {
+        let key = path_key(&stored_path);
+        if !seen_upserts.insert(key.clone()) {
+            continue;
+        }
+        let Ok(rel) = stored_path.strip_prefix(&entry.root_path) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let depth = rel.components().count();
+        if depth > DEFAULT_INDEX_MAX_DEPTH.saturating_add(1) {
+            remove_keys.insert(key);
+            continue;
+        }
+
+        let Ok(meta) = fs::symlink_metadata(&stored_path) else {
+            remove_keys.insert(key);
+            continue;
+        };
+
+        // Enforce the exact same directory exclusion rules (`SKIP_DIRS` +
+        // case-insensitive `*.WebView2`) and SEC-05 (`is_sensitive_read_path_fast`
+        // with symlink-aware check) before touching SQLite or `ArcSwap`.
+        if watcher_rel_has_skipped_dir(rel, meta.is_dir()) {
+            remove_keys.insert(key);
+            continue;
+        }
+        let has_symlink =
+            meta.file_type().is_symlink() || watcher_rel_has_symlink(&entry.root_path, rel);
+        if is_sensitive_walk_path(
+            &stored_path,
+            has_symlink,
+            &entry.root_path,
+            &entry.canonical_root,
+            entry.check_canonical_root,
+        ) {
+            remove_keys.insert(key);
+            continue;
+        }
+
+        if has_symlink {
+            remove_keys.insert(key);
+            continue;
+        }
+
+        if meta.file_type().is_dir() {
+            if pending.dir_scans.contains(&key) {
+                let remaining_depth = DEFAULT_INDEX_MAX_DEPTH
+                    .saturating_add(1)
+                    .saturating_sub(depth);
+                let walk = collect_walk_files(
+                    &stored_path,
+                    &entry.root_path,
+                    &entry.canonical_root,
+                    entry.check_canonical_root,
+                    remaining_depth,
+                    MAX_INDEX_FILES_PER_ROOT,
+                    None,
+                );
+                for (file_path, name, mtime, size) in walk.scanned_files {
+                    let file_key = path_key(Path::new(file_path.as_str()));
+                    upserts.insert(file_key, (file_path, name, mtime, size));
+                }
+            }
+            continue;
+        }
+
+        if meta.file_type().is_file() {
+            let (mtime, size) = file_stamp(&meta);
+            let name = stored_path
+                .file_name()
+                .map(|part| part.to_string_lossy().into_owned())
+                .unwrap_or_else(|| stored_path.to_string_lossy().into_owned());
+            let path_str = stored_path.to_string_lossy().into_owned();
+            upserts.insert(key, (path_str, name, mtime, size));
+        }
+    }
+
+    for key in upserts.keys() {
+        remove_keys.remove(key);
+    }
+
+    if remove_keys.is_empty() && upserts.is_empty() {
+        None
+    } else {
+        Some(RootDelta {
+            entry: entry.clone(),
+            remove_keys,
+            upserts,
+        })
+    }
+}
+
+fn apply_watcher_deltas(state: &IndexState, deltas: Vec<RootDelta>) -> Result<(), String> {
+    if !state.db_path.is_file() {
+        return Ok(());
+    }
+
+    let mut db = state
+        .db
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let ext_changed = db.external_data_changed();
+    let connection = db.ensure_connection(&state.db_path)?;
+
+    let mut next_snapshot = if !ext_changed {
+        if let Some(prev) = state.snapshot.load_full() {
+            (*prev).clone()
+        } else {
+            load_snapshot_from_conn(connection)?
+        }
+    } else {
+        load_snapshot_from_conn(connection)?
+    };
+
+    let now = now_secs();
+    let mut any_db_change = false;
+    let transaction = connection.transaction().map_err(db_err)?;
+
+    for delta in deltas {
+        let root_name = delta.entry.stored_root;
+        if !next_snapshot.roots.iter().any(|meta| meta.root == root_name) {
+            continue;
+        }
+
+        let existing_entries = next_snapshot
+            .files_by_root
+            .remove(&root_name)
+            .unwrap_or_default();
+        let mut by_key: HashMap<String, SnapshotEntry> = existing_entries
+            .into_iter()
+            .map(|entry| (entry.path_key.clone(), entry))
+            .collect();
+
+        let mut root_changed = false;
+
+        if !delta.remove_keys.is_empty() {
+            let to_delete: Vec<(String, String)> = by_key
+                .iter()
+                .filter(|(_, entry)| {
+                    delta
+                        .remove_keys
+                        .iter()
+                        .any(|rk| path_covers(rk, &entry.path_key))
+                })
+                .map(|(key, entry)| (key.clone(), entry.path.clone()))
+                .collect();
+
+            if !to_delete.is_empty() {
+                let mut del_stmt = transaction
+                    .prepare("DELETE FROM files WHERE path = ?1 AND root = ?2")
+                    .map_err(db_err)?;
+                for (key, old_path) in to_delete {
+                    del_stmt
+                        .execute(params![old_path.as_str(), root_name.as_str()])
+                        .map_err(db_err)?;
+                    by_key.remove(&key);
+                    root_changed = true;
+                }
+            }
+        }
+
+        if !delta.upserts.is_empty() {
+            let mut del_stmt = transaction
+                .prepare("DELETE FROM files WHERE path = ?1 AND root = ?2")
+                .map_err(db_err)?;
+            let mut upsert_stmt = transaction
+                .prepare(
+                    r#"INSERT INTO files(path, root, name, mtime, size)
+                       VALUES (?1, ?2, ?3, ?4, ?5)
+                       ON CONFLICT(path) DO UPDATE SET
+                           root = excluded.root,
+                           name = excluded.name,
+                           mtime = excluded.mtime,
+                           size = excluded.size"#,
+                )
+                .map_err(db_err)?;
+
+            for (key, (path_str, name, mtime, size)) in delta.upserts {
+                if let Some(existing) = by_key.get(&key) {
+                    if existing.path == path_str
+                        && existing.mtime == Some(mtime)
+                        && existing.size == Some(size)
+                    {
+                        continue;
+                    }
+                    if existing.path != path_str {
+                        del_stmt
+                            .execute(params![existing.path.as_str(), root_name.as_str()])
+                            .map_err(db_err)?;
+                    }
+                }
+                upsert_stmt
+                    .execute(params![
+                        path_str.as_str(),
+                        root_name.as_str(),
+                        name.as_str(),
+                        mtime,
+                        size
+                    ])
+                    .map_err(db_err)?;
+                by_key.insert(
+                    key.clone(),
+                    SnapshotEntry {
+                        path: path_str,
+                        path_key: key,
+                        root: root_name.clone(),
+                        name,
+                        mtime: Some(mtime),
+                        size: Some(size),
+                    },
+                );
+                root_changed = true;
+            }
+        }
+
+        let new_count = by_key.len() as i64;
+        next_snapshot
+            .files_by_root
+            .insert(root_name.clone(), by_key.into_values().collect());
+
+        if root_changed {
+            any_db_change = true;
+            transaction
+                .execute(
+                    "UPDATE roots SET file_count = ?1, indexed_at = ?2 WHERE root = ?3",
+                    params![new_count, now, root_name.as_str()],
+                )
+                .map_err(db_err)?;
+            if let Some(meta) = next_snapshot
+                .roots
+                .iter_mut()
+                .find(|meta| meta.root == root_name)
+            {
+                meta.file_count = new_count;
+                meta.indexed_at = now;
+            }
+        }
+    }
+
+    if any_db_change {
+        transaction.commit().map_err(db_err)?;
+        store_snapshot(state, next_snapshot);
+    } else {
+        drop(transaction);
+        if ext_changed {
+            store_snapshot(state, next_snapshot);
+        }
+    }
+    Ok(())
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            path.to_path_buf()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+fn relative_to_watched_root(event_path: &Path, entry: &WatchedRootEntry) -> Option<PathBuf> {
+    if let Ok(rel) = event_path.strip_prefix(&entry.canonical_root) {
+        return Some(rel.to_path_buf());
+    }
+    if let Ok(rel) = event_path.strip_prefix(&entry.root_path) {
+        return Some(rel.to_path_buf());
+    }
+    let event_plain = strip_verbatim_prefix(event_path);
+    let canon_plain = strip_verbatim_prefix(&entry.canonical_root);
+    if let Ok(rel) = event_plain.strip_prefix(&canon_plain) {
+        return Some(rel.to_path_buf());
+    }
+    let root_plain = strip_verbatim_prefix(&entry.root_path);
+    if let Ok(rel) = event_plain.strip_prefix(&root_plain) {
+        return Some(rel.to_path_buf());
+    }
+
+    #[cfg(windows)]
+    {
+        let event_comps: Vec<std::ffi::OsString> = event_plain
+            .components()
+            .map(|component| component.as_os_str().to_os_string())
+            .collect();
+        for prefix in [&canon_plain, &root_plain] {
+            let prefix_comps: Vec<std::ffi::OsString> = prefix
+                .components()
+                .map(|component| component.as_os_str().to_os_string())
+                .collect();
+            if event_comps.len() >= prefix_comps.len()
+                && event_comps[..prefix_comps.len()]
+                    .iter()
+                    .zip(prefix_comps.iter())
+                    .all(|(left, right)| {
+                        left.to_string_lossy()
+                            .eq_ignore_ascii_case(&right.to_string_lossy())
+                    })
+            {
+                let mut rel = PathBuf::new();
+                for component in &event_comps[prefix_comps.len()..] {
+                    rel.push(component);
+                }
+                return Some(rel);
+            }
+        }
+    }
+
+    None
+}
+
+fn watcher_rel_has_skipped_dir(rel: &Path, is_existing_dir: bool) -> bool {
+    if let Some(parent) = rel.parent() {
+        for component in parent.components() {
+            if let Component::Normal(name) = component {
+                if should_skip_dir(&name.to_string_lossy()) {
+                    return true;
+                }
+            }
+        }
+    }
+    if is_existing_dir {
+        if let Some(name) = rel.file_name() {
+            if should_skip_dir(&name.to_string_lossy()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn watcher_rel_has_symlink(root_path: &Path, rel: &Path) -> bool {
+    let mut current = root_path.to_path_buf();
+    for component in rel.components() {
+        if let Component::Normal(part) = component {
+            current.push(part);
+            match fs::symlink_metadata(&current) {
+                Ok(meta) if !meta.file_type().is_symlink() => {}
+                _ => return true,
+            }
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1572,44 +3153,6 @@ fn compile_glob(pattern: &str) -> Result<GlobMatcher, String> {
     Ok(glob.compile_matcher())
 }
 
-/// Extract at most four literal tokens from a glob for an FTS5 pre-filter.
-///
-/// Only contiguous alphanumeric runs not preceded by a glob wildcard are used:
-/// a token attached to `*`/`?` might be a suffix rather than a token prefix.
-fn fts_tokens(pattern: &str) -> Vec<String> {
-    let characters: Vec<char> = pattern.chars().collect();
-    let mut tokens: Vec<String> = Vec::new();
-    let mut index = 0usize;
-
-    while index < characters.len() {
-        if !characters[index].is_alphanumeric() {
-            index += 1;
-            continue;
-        }
-
-        let start = index;
-        while index < characters.len() && characters[index].is_alphanumeric() {
-            index += 1;
-        }
-
-        let wildcard_before = start > 0 && matches!(characters[start - 1], '*' | '?' | '[' | ']');
-        let token: String = characters[start..index].iter().collect();
-        if !wildcard_before
-            && token.chars().count() >= 2
-            && !tokens
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(token.as_str()))
-        {
-            tokens.push(token.to_ascii_lowercase());
-            if tokens.len() >= 4 {
-                break;
-            }
-        }
-    }
-
-    tokens
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1663,6 +3206,16 @@ mod tests {
 
     impl Drop for TestEnv {
         fn drop(&mut self) {
+            let db_key = path_key(&self.db);
+            let existing = {
+                let guard = index_registry()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.get(&db_key).cloned()
+            };
+            if let Some(state) = existing {
+                FsIndex { inner: state }.shutdown();
+            }
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
@@ -2187,5 +3740,373 @@ mod tests {
             .expect("indexed signature row");
         assert!(mtime.is_some(), "mtime must be stored");
         assert_eq!(size, Some(17));
+    }
+
+    fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if condition() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn snapshot_entry<'a>(snapshot: &'a IndexSnapshot, path: &Path) -> Option<&'a SnapshotEntry> {
+        let key = path_key(path);
+        snapshot
+            .files_by_root
+            .values()
+            .flat_map(|entries| entries.iter())
+            .find(|entry| entry.path_key == key)
+    }
+
+    #[test]
+    fn arc_swap_snapshot_reflects_initial_refresh_and_live_watcher_crud() {
+        let env = TestEnv::new("live-crud");
+        env.write("initial.rs");
+
+        let index = env.index();
+        index
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("initial refresh");
+
+        let snap_initial = index.snapshot().expect("snapshot populated after refresh");
+        let gen0 = snap_initial.generation;
+        assert!(gen0 >= 1);
+        assert_eq!(snap_initial.total_files, 1);
+        assert!(snapshot_entry(&snap_initial, &env.root.join("initial.rs")).is_some());
+
+        // 1. Live file creation.
+        let created = write_file(&env.root, "created.rs");
+        assert!(
+            wait_until(Duration::from_secs(8), || {
+                index.snapshot().is_some_and(|snap| {
+                    snap.generation > gen0
+                        && snap.total_files == 2
+                        && snapshot_entry(&snap, &created).is_some()
+                })
+            }),
+            "watcher did not index created.rs into ArcSwap snapshot in time"
+        );
+        let gen_after_create = index.snapshot().expect("snapshot after create").generation;
+
+        let query_created = index
+            .query(&env.root, "*.rs", None, 100, false)
+            .expect("query after create")
+            .expect("covered root");
+        assert_eq!(
+            result_names(&query_created),
+            vec!["created.rs", "initial.rs"]
+        );
+
+        // 2. Live file modification (size + mtime change).
+        fs::write(&created, b"updated live watcher file contents").expect("modify created.rs");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&created)
+            .expect("open created.rs");
+        file.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .expect("bump created.rs mtime");
+        drop(file);
+
+        assert!(
+            wait_until(Duration::from_secs(8), || {
+                index.snapshot().is_some_and(|snap| {
+                    snap.generation > gen_after_create
+                        && snapshot_entry(&snap, &created)
+                            .is_some_and(|entry| entry.size == Some(34))
+                })
+            }),
+            "watcher did not update modified created.rs metadata in ArcSwap snapshot"
+        );
+        let gen_after_modify = index.snapshot().expect("snapshot after modify").generation;
+
+        // 3. Live file rename.
+        let renamed = env.root.join("renamed.rs");
+        fs::rename(&created, &renamed).expect("rename created.rs to renamed.rs");
+        assert!(
+            wait_until(Duration::from_secs(8), || {
+                index.snapshot().is_some_and(|snap| {
+                    snap.generation > gen_after_modify
+                        && snapshot_entry(&snap, &created).is_none()
+                        && snapshot_entry(&snap, &renamed).is_some()
+                })
+            }),
+            "watcher did not reflect file rename in ArcSwap snapshot"
+        );
+        let gen_after_rename = index.snapshot().expect("snapshot after rename").generation;
+
+        // 4. Live file deletion.
+        fs::remove_file(&renamed).expect("delete renamed.rs");
+        assert!(
+            wait_until(Duration::from_secs(8), || {
+                index.snapshot().is_some_and(|snap| {
+                    snap.generation > gen_after_rename
+                        && snap.total_files == 1
+                        && snapshot_entry(&snap, &renamed).is_none()
+                })
+            }),
+            "watcher did not remove deleted renamed.rs from ArcSwap snapshot"
+        );
+
+        let query_deleted = index
+            .query(&env.root, "*.rs", None, 100, false)
+            .expect("query after delete")
+            .expect("covered root");
+        assert_eq!(result_names(&query_deleted), vec!["initial.rs"]);
+
+        let connection = Connection::open(index.db_path()).expect("open db");
+        let db_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .expect("count sqlite files");
+        assert_eq!(db_count, 1);
+    }
+
+    #[test]
+    fn watcher_enforces_sec05_and_skip_dirs_including_webview2() {
+        let env = TestEnv::new("watcher-security");
+        env.write("keep.rs");
+
+        let index = env.index();
+        index
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("initial refresh");
+
+        // Create sensitive SEC-05 targets and excluded directories while watching.
+        env.write(".mcp_token");
+        env.write(".mcp_password_hash");
+        env.write("orchestrator.json");
+        env.write("remote-harness-mcp/gdrive_token.json");
+        env.write(".rhm-node/state.json");
+        env.write("dist/bundle.js");
+        env.write("build/app.js");
+        env.write(".next/server.js");
+        env.write("out/index.html");
+        env.write("coverage/lcov.info");
+        env.write("MyApp.exe.WebView2/EBWebView/cache.dat");
+        env.write("nested/Host.EXE.webview2/cache.bin");
+        env.write("node_modules/pkg/index.js");
+
+        // Write a benign sentinel file after the excluded/sensitive files so we
+        // can deterministically wait for the debounced watcher to flush.
+        let sentinel = write_file(&env.root, "sentinel.rs");
+        assert!(
+            wait_until(Duration::from_secs(8), || {
+                index.snapshot().is_some_and(|snap| {
+                    snapshot_entry(&snap, &sentinel).is_some()
+                })
+            }),
+            "watcher did not index sentinel.rs in time"
+        );
+        // Allow any trailing debounce batch from the burst to finish too.
+        std::thread::sleep(Duration::from_millis(DEFAULT_WATCH_DEBOUNCE_MS + 150));
+
+        let snap = index.snapshot().expect("snapshot");
+        assert_eq!(snap.total_files, 2, "only keep.rs and sentinel.rs allowed");
+
+        let result = index
+            .query(&env.root, "**/*", None, 100, false)
+            .expect("query")
+            .expect("covered root");
+        let mut names = result_names(&result);
+        names.sort();
+        assert_eq!(names, vec!["keep.rs", "sentinel.rs"]);
+
+        let connection = Connection::open(index.db_path()).expect("open db");
+        let db_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+            .expect("count sqlite files");
+        assert_eq!(db_count, 2);
+
+        // Verify directory exclusion and symlink-aware SEC-05 checks directly.
+        assert!(watcher_rel_has_skipped_dir(Path::new("dist/bundle.js"), false));
+        assert!(watcher_rel_has_skipped_dir(
+            Path::new("App.EXE.WebView2/Cache/data"),
+            false
+        ));
+        assert!(!watcher_rel_has_skipped_dir(Path::new("src/main.rs"), false));
+
+        // If the OS allows creating symlinks without elevation, verify a
+        // symlink pointing to a sensitive directory is blocked by the watcher
+        // delta builder too.
+        let symlink_path = env.root.join("innocent_link");
+        let sensitive_target = env.root.join("remote-harness-mcp");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&sensitive_target, &symlink_path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&sensitive_target, &symlink_path).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if linked {
+            let watched = index.inner.watcher.snapshot_roots();
+            assert_eq!(watched.len(), 1);
+            let mut pending = PendingRootBatch::default();
+            pending
+                .upserts
+                .push(symlink_path.join("gdrive_token.json"));
+            let delta = build_root_delta(&watched[0], pending);
+            assert!(
+                delta.as_ref().is_none_or(|d| d.upserts.is_empty()),
+                "symlinked sensitive target must never produce an upsert delta"
+            );
+        }
+    }
+
+    #[test]
+    fn watcher_rescan_or_error_marks_root_and_triggers_incremental_refresh() {
+        let env = TestEnv::new("rescan");
+        env.write("alpha.rs");
+
+        let index = env.index();
+        index
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("initial refresh");
+
+        let canonical_key = path_key(&crate::policy::canonicalize_lossy(&env.root));
+        index.inner.watcher.set_root_needs_rescan(&canonical_key, true);
+        let status_marked = index.status().expect("status while rescan pending");
+        assert_eq!(status_marked["watchers"][0]["needs_rescan"], true);
+        assert_eq!(status_marked["roots"][0]["needs_rescan"], true);
+
+        // Write a file and simulate a notify Rescan / overflow error batch.
+        let missed = write_file(&env.root, "missed_during_overflow.rs");
+        let rescan_event = Event::new(EventKind::Any).set_flag(notify::event::Flag::Rescan);
+        flush_watcher_batch(
+            &index.inner,
+            vec![
+                Err(notify::Error::generic("simulated buffer overflow")),
+                Ok(rescan_event),
+            ],
+        );
+
+        let snap = index.snapshot().expect("snapshot after rescan");
+        assert!(snapshot_entry(&snap, &missed).is_some());
+        let status_cleared = index.status().expect("status after incremental refresh");
+        assert_eq!(status_cleared["watchers"][0]["needs_rescan"], false);
+        assert_eq!(status_cleared["roots"][0]["needs_rescan"], false);
+        assert_eq!(status_cleared["total_files"], 2);
+    }
+
+    #[test]
+    fn watcher_teardown_on_unwatch_and_drop_leaks_no_threads() {
+        let env = TestEnv::new("teardown");
+        env.write("alpha.rs");
+
+        // 1. Explicit unwatch tears down the watcher and joins the worker thread.
+        let index = env.index();
+        index
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("initial refresh");
+        assert!(index.is_watcher_thread_alive());
+        assert_eq!(index.watched_roots().len(), 1);
+        assert_eq!(index.status().expect("status")["watcher_active"], true);
+
+        assert!(index.unwatch(&env.root).expect("unwatch root"));
+        assert!(!index.is_watcher_thread_alive());
+        assert!(index.watched_roots().is_empty());
+        let status_after = index.status().expect("status after unwatch");
+        assert_eq!(status_after["watcher_active"], false);
+        assert_eq!(status_after["watched_root_count"], 0);
+
+        // 2. Dropping an isolated FsIndex handle tears down the watcher and
+        // joins the worker thread with no thread leaks.
+        let iso_db = env.dir.join("isolated.db");
+        let isolated = FsIndex::open_isolated(&iso_db).expect("open isolated");
+        isolated
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("refresh isolated");
+        let alive_flag = {
+            let guard = isolated
+                .inner
+                .watcher
+                .inner
+                .lock()
+                .expect("lock watcher inner");
+            assert!(guard.worker.is_some());
+            Arc::clone(&guard.worker_alive)
+        };
+        assert!(alive_flag.load(AtomicOrdering::Acquire));
+
+        drop(isolated);
+        assert!(
+            !alive_flag.load(AtomicOrdering::Acquire),
+            "watcher thread must exit cleanly when handle drops"
+        );
+    }
+
+    #[test]
+    fn status_reports_watcher_and_snapshot_state_and_reuses_persistent_sqlite() {
+        let env = TestEnv::new("status-live");
+        env.write("alpha.rs");
+        env.write("beta.rs");
+
+        let index = env.index();
+        let before = index.status().expect("status before refresh");
+        assert_eq!(before["exists"], false);
+        assert_eq!(before["watcher_active"], false);
+        assert_eq!(before["watched_root_count"], 0);
+        assert_eq!(before["snapshot_loaded"], false);
+        assert_eq!(before["snapshot_generation"], 0);
+        assert_eq!(before["snapshot_file_count"], 0);
+
+        index
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("refresh root");
+
+        let policy = env.policy();
+        let _guard = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os(FS_INDEX_DB_ENV);
+        std::env::set_var(FS_INDEX_DB_ENV, &env.db);
+        let tool_status = fs_index(&policy, &json!({ "action": "status" }));
+        match previous {
+            Some(value) => std::env::set_var(FS_INDEX_DB_ENV, value),
+            None => std::env::remove_var(FS_INDEX_DB_ENV),
+        }
+        let tool_status = tool_status.expect("tool status");
+
+        assert_eq!(tool_status["exists"], true);
+        assert_eq!(tool_status["watcher_active"], true);
+        assert_eq!(tool_status["watched_root_count"], 1);
+        assert_eq!(
+            tool_status["watched_roots"],
+            json!([env.root.to_string_lossy().into_owned()])
+        );
+        assert_eq!(tool_status["snapshot_loaded"], true);
+        assert!(tool_status["snapshot_generation"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(tool_status["snapshot_file_count"], 2);
+        assert_eq!(tool_status["snapshot"]["file_count"], 2);
+        assert_eq!(tool_status["snapshot"]["root_count"], 1);
+        assert_eq!(tool_status["roots"][0]["watched"], true);
+        assert_eq!(tool_status["roots"][0]["needs_rescan"], false);
+
+        // Verify persistent SQLite connection uses WAL mode and lock-free reads
+        // do not churn snapshot generation.
+        let gen_before_queries = tool_status["snapshot_generation"].as_u64().unwrap();
+        let reopened = FsIndex::open(&env.db).expect("reopen shared handle");
+        assert!(Arc::ptr_eq(&index.inner, &reopened.inner));
+        let _ = reopened
+            .query(&env.root, "*.rs", None, 50, false)
+            .expect("query 1");
+        let _ = reopened
+            .query(&env.root, "alpha*", None, 50, false)
+            .expect("query 2");
+        assert_eq!(
+            reopened.snapshot().expect("snapshot").generation,
+            gen_before_queries
+        );
+
+        let journal_mode: String = {
+            let mut db = reopened.inner.db.lock().expect("lock db");
+            let conn = db.ensure_connection(reopened.db_path()).expect("conn");
+            conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .expect("journal_mode")
+        };
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
     }
 }
