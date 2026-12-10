@@ -671,7 +671,7 @@ impl FsIndex {
             }
             watch_root_state(&self.inner, &root, &canonical_root, &stored_root)?;
         } else {
-            let _ = refresh_root_state(&self.inner, &root, DEFAULT_TIME_BUDGET_MS)?;
+            let _ = refresh_root_state(&self.inner, &root, DEFAULT_TIME_BUDGET_MS, true)?;
         }
         Ok(())
     }
@@ -792,7 +792,7 @@ impl FsIndex {
         let mut results = Vec::new();
         let mut errors = Vec::new();
         for root in roots {
-            match refresh_root_state(&self.inner, root, per_root) {
+            match refresh_root_state(&self.inner, root, per_root, true) {
                 Ok(metadata) => {
                     refreshed.push(metadata.clone());
                     results.push(metadata);
@@ -877,7 +877,7 @@ impl FsIndex {
         if self.inner.db_path.is_file() {
             let _ = self.prune_missing_roots()?;
         }
-        refresh_root_state(&self.inner, root, budget)
+        refresh_root_state(&self.inner, root, budget, true)
     }
 
     /// Report the index state, pruning roots that no longer exist first.
@@ -1344,7 +1344,12 @@ fn collect_walk_files(
     }
 }
 
-fn refresh_root_state(state: &Arc<IndexState>, root: &Path, budget: i64) -> Result<Value, String> {
+fn refresh_root_state(
+    state: &Arc<IndexState>,
+    root: &Path,
+    budget: i64,
+    ensure_watch: bool,
+) -> Result<Value, String> {
     let root = absolute_path(root);
 
     // Direct roots are vetted at the tool layer; keep the public index API
@@ -1508,8 +1513,10 @@ fn refresh_root_state(state: &Arc<IndexState>, root: &Path, budget: i64) -> Resu
     };
 
     let (stored_root, updated_files, unchanged_files, removed_files) = stored_root;
-    if let Err(error) = watch_root_state(state, &root, &canonical_root, &stored_root) {
-        state.watcher.record_error(Some(error));
+    if ensure_watch {
+        if let Err(error) = watch_root_state(state, &root, &canonical_root, &stored_root) {
+            state.watcher.record_error(Some(error));
+        }
     }
 
     Ok(json!({
@@ -2402,8 +2409,15 @@ fn flush_watcher_batch(state: &Arc<IndexState>, batch: Vec<notify::Result<Event>
 
     for entry in rescan_roots {
         if entry.root_path.is_dir() {
-            if let Err(error) = refresh_root_state(state, &entry.root_path, DEFAULT_TIME_BUDGET_MS) {
-                state.watcher.record_error(Some(error));
+            match refresh_root_state(state, &entry.root_path, DEFAULT_TIME_BUDGET_MS, false) {
+                Ok(_) => {
+                    state
+                        .watcher
+                        .set_root_needs_rescan(&entry.canonical_key, false);
+                }
+                Err(error) => {
+                    state.watcher.record_error(Some(error));
+                }
             }
         }
     }
@@ -2489,7 +2503,8 @@ fn build_root_delta(entry: &WatchedRootEntry, pending: PendingRootBatch) -> Opti
             continue;
         }
 
-        if meta.file_type().is_symlink() {
+        if has_symlink {
+            remove_keys.insert(key);
             continue;
         }
 
