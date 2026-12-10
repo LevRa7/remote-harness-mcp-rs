@@ -262,6 +262,15 @@ fn build_walker(
         builder.max_depth(Some(depth.saturating_add(1)));
     }
 
+    // `resolve_base` returns lexical normalization rather than canonicalizing
+    // the walk root (preserving caller-visible prefixes in results). Resolve
+    // `base` once here so entries visited under a symlinked/junctioned walk
+    // root or ancestor still check their canonical path without per-entry
+    // syscalls.
+    let base_owned = base.to_path_buf();
+    let canonical_base = crate::policy::canonicalize_lossy(base);
+    let check_canonical_base = canonical_base != base_owned;
+
     builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
@@ -270,16 +279,24 @@ fn build_walker(
         // Prune sensitive entries (directories and files) before they can be
         // returned by glob_find or opened by grep_search. This is independent
         // of `include_ignored` and silently skips instead of failing the walk.
-        // The walk root was fully canonicalized by `resolve_base`; because
-        // `follow_links(false)` never descends through a symlinked directory,
-        // non-symlink entries only need the lexical/component check. Symlink
-        // entries are still canonicalized so a link named innocuously cannot
-        // point glob/grep at a credential directory.
+        // Because `follow_links(false)` never descends through a symlinked
+        // directory, ordinary entries only need the lexical/component check on
+        // both the visible path and its canonical-base mapping. Symlink and
+        // unknown-type entries fail closed and are canonicalized so a link
+        // named innocuously cannot point glob/grep at a credential directory.
         let is_symlink = entry
             .file_type()
-            .is_some_and(|file_type| file_type.is_symlink());
+            .map_or(true, |file_type| file_type.is_symlink());
         if crate::policy::is_sensitive_read_path_fast(path, is_symlink) {
             return false;
+        }
+        if check_canonical_base {
+            if let Ok(rel) = path.strip_prefix(&base_owned) {
+                let canonical_path = canonical_base.join(rel);
+                if crate::policy::is_sensitive_read_path_fast(&canonical_path, is_symlink) {
+                    return false;
+                }
+            }
         }
         if include_ignored {
             return true;
@@ -1520,5 +1537,116 @@ mod tests {
         });
         assert_eq!(fresh_scan["backend"], "ignore");
         assert_eq!(fresh_scan["count"], 1);
+    }
+
+    fn create_dir_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return true;
+            }
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }
+    }
+
+    struct ScopedHomeEnv {
+        previous_home: Option<std::ffi::OsString>,
+        previous_profile: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedHomeEnv {
+        fn install(home: &Path) -> Self {
+            let guard = Self {
+                previous_home: std::env::var_os("HOME"),
+                previous_profile: std::env::var_os("USERPROFILE"),
+            };
+            std::env::set_var("HOME", home.as_os_str());
+            std::env::set_var("USERPROFILE", home.as_os_str());
+            guard
+        }
+    }
+
+    impl Drop for ScopedHomeEnv {
+        fn drop(&mut self) {
+            match self.previous_home.take() {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match self.previous_profile.take() {
+                Some(value) => std::env::set_var("USERPROFILE", value),
+                None => std::env::remove_var("USERPROFILE"),
+            }
+        }
+    }
+
+    #[test]
+    fn glob_find_and_grep_search_block_sensitive_dirs_under_symlinked_walk_root() {
+        let _lock = crate::policy::TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = TestDir::new("symlinked-home-root");
+        let real_home = dir.path().join("real-home");
+        write_test_file(&real_home, ".ssh/id_rsa", b"PRIVATE_KEY_SECRET\n");
+        write_test_file(&real_home, "visible.txt", b"hello visible\n");
+
+        let work_dir = dir.path().join("work");
+        fs::create_dir_all(&work_dir).expect("create work directory");
+        let home_link = work_dir.join("home_link");
+        assert!(
+            create_dir_link(&real_home, &home_link),
+            "create symlink/junction from work/home_link to fake home"
+        );
+
+        let _env = ScopedHomeEnv::install(&real_home);
+        let policy = dir.policy();
+        let link_str = home_link.to_string_lossy().into_owned();
+
+        for include_ignored in [false, true] {
+            let glob_result = glob_find(
+                &policy,
+                &json!({
+                    "path": &link_str,
+                    "pattern": "**/*",
+                    "use_index": "off",
+                    "include_ignored": include_ignored
+                }),
+            )
+            .expect("glob_find under symlinked home root");
+            assert_eq!(file_names(&glob_result), vec!["visible.txt"]);
+            let files = glob_result["files"].as_array().expect("files array");
+            assert!(
+                files[0]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with(&link_str)),
+                "caller-visible prefix should be preserved: {files:?}"
+            );
+
+            let grep_result = grep_search(
+                &policy,
+                &json!({
+                    "path": &link_str,
+                    "pattern": "PRIVATE_KEY_SECRET|hello visible",
+                    "include_ignored": include_ignored,
+                    "format": "json"
+                }),
+            )
+            .expect("grep_search under symlinked home root");
+            assert_eq!(grep_result["count"], 1);
+            let matches = grep_result["matches"].as_array().expect("matches array");
+            assert!(matches[0]["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("visible.txt") && path.starts_with(&link_str)));
+        }
     }
 }

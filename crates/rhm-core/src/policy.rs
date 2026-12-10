@@ -484,22 +484,25 @@ fn sensitive_read_reason_for_variant(path: &Path) -> Option<&'static str> {
         }
     }
 
-    // Only paths that actually contain a credential-directory component can be
-    // inside one of the cached home profile directories. Skipping the cache
-    // lookup for ordinary entries keeps parallel walks allocation- and
-    // lock-free in the common case.
-    if !parts
+    // Most entries do not contain a credential-directory component. Skip the
+    // `dirs` check when no component matches unless a home credential
+    // directory itself is symlinked to a renamed target (`renamed_canonical_dirs`
+    // is empty in the common case).
+    let has_sensitive_component = parts
         .iter()
-        .any(|part| SENSITIVE_HOME_DIR_NAMES.contains(&part.as_str()))
-    {
-        return None;
-    }
+        .any(|part| SENSITIVE_HOME_DIR_NAMES.contains(&part.as_str()));
 
     let sensitive_dirs = sensitive_home_dirs();
-    for dir in &sensitive_dirs.dirs {
-        if path_contains(dir, path) {
-            return Some("the user credential directory");
-        }
+    let dirs_to_check = if has_sensitive_component {
+        &sensitive_dirs.dirs
+    } else if !sensitive_dirs.renamed_canonical_dirs.is_empty() {
+        &sensitive_dirs.renamed_canonical_dirs
+    } else {
+        return None;
+    };
+
+    if dirs_to_check.iter().any(|dir| path_contains(dir, path)) {
+        return Some("the user credential directory");
     }
 
     None
@@ -551,6 +554,10 @@ impl HomeEnvKey {
 struct SensitiveHomeDirs {
     key: HomeEnvKey,
     dirs: Vec<PathBuf>,
+    /// Canonical targets of home credential directories whose final component
+    /// is not in [`SENSITIVE_HOME_DIR_NAMES`] (for example `~/.ssh` symlinked
+    /// to `/opt/my-keys`).
+    renamed_canonical_dirs: Vec<PathBuf>,
 }
 
 static SENSITIVE_HOME_DIRS_CACHE: OnceLock<Mutex<Option<Arc<SensitiveHomeDirs>>>> = OnceLock::new();
@@ -576,13 +583,17 @@ fn sensitive_home_dirs() -> Arc<SensitiveHomeDirs> {
         }
     }
 
-    let dirs = resolve_sensitive_home_dirs(&key);
-    let entry = Arc::new(SensitiveHomeDirs { key, dirs });
+    let (dirs, renamed_canonical_dirs) = resolve_sensitive_home_dirs(&key);
+    let entry = Arc::new(SensitiveHomeDirs {
+        key,
+        dirs,
+        renamed_canonical_dirs,
+    });
     *guard = Some(Arc::clone(&entry));
     entry
 }
 
-fn resolve_sensitive_home_dirs(key: &HomeEnvKey) -> Vec<PathBuf> {
+fn resolve_sensitive_home_dirs(key: &HomeEnvKey) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut homes: Vec<PathBuf> = Vec::new();
     if let Some(home) = key.home.as_ref() {
         push_unique(&mut homes, PathBuf::from(home));
@@ -595,6 +606,7 @@ fn resolve_sensitive_home_dirs(key: &HomeEnvKey) -> Vec<PathBuf> {
     }
 
     let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut renamed_canonical_dirs: Vec<PathBuf> = Vec::new();
     for home in &homes {
         for name in SENSITIVE_HOME_DIR_NAMES {
             let dir = normalize_lexically(&home.join(name));
@@ -607,12 +619,21 @@ fn resolve_sensitive_home_dirs(key: &HomeEnvKey) -> Vec<PathBuf> {
             // only canonicalization the home profile pays per environment
             // snapshot.
             let canonical = canonicalize_lossy(&dir);
-            if canonical != dir && !dirs.contains(&canonical) {
-                dirs.push(canonical);
+            if canonical != dir {
+                if !dirs.contains(&canonical) {
+                    dirs.push(canonical.clone());
+                }
+                let is_named_sensitive = canonical
+                    .file_name()
+                    .map(|part| sensitive_name_key(&part.to_string_lossy()))
+                    .is_some_and(|part| SENSITIVE_HOME_DIR_NAMES.contains(&part.as_str()));
+                if !is_named_sensitive && !renamed_canonical_dirs.contains(&canonical) {
+                    renamed_canonical_dirs.push(canonical);
+                }
             }
         }
     }
-    dirs
+    (dirs, renamed_canonical_dirs)
 }
 
 fn push_unique(dirs: &mut Vec<PathBuf>, candidate: PathBuf) {
@@ -1402,6 +1423,85 @@ mod tests {
                 path.display()
             );
         }
+
+        restore_env("HOME", previous_home);
+        restore_env("USERPROFILE", previous_profile);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn create_dir_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return true;
+            }
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }
+    }
+
+    #[test]
+    fn sensitive_home_dirs_protects_symlinked_renamed_target() {
+        let _guard = TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let base = std::env::temp_dir().join(format!(
+            "rhm-policy-renamed-ssh-{}-{unique}",
+            std::process::id()
+        ));
+        let home = base.join("home");
+        let renamed_target = base.join("opt").join("my-keys");
+        let renamed_key = renamed_target.join("id_rsa");
+        let unrelated = base.join("work").join("readme.txt");
+        std::fs::create_dir_all(&home).expect("create fake home");
+        std::fs::create_dir_all(&renamed_target).expect("create renamed target dir");
+        std::fs::write(&renamed_key, b"key").expect("write key");
+        std::fs::create_dir_all(unrelated.parent().expect("work parent"))
+            .expect("create work dir");
+        std::fs::write(&unrelated, b"ok").expect("write unrelated file");
+
+        assert!(
+            create_dir_link(&renamed_target, &home.join(".ssh")),
+            "create symlink/junction from ~/.ssh to renamed target"
+        );
+
+        let previous_home = std::env::var_os("HOME");
+        let previous_profile = std::env::var_os("USERPROFILE");
+        std::env::set_var("HOME", home.as_os_str());
+        std::env::set_var("USERPROFILE", home.as_os_str());
+
+        let policy = NodePolicy {
+            workspace: base.clone(),
+            ..NodePolicy::default()
+        };
+
+        // Direct path into the renamed canonical target lacks a `.ssh`
+        // component, so the fast path must still check `renamed_canonical_dirs`.
+        let canonical_target = canonicalize_lossy(&renamed_target);
+        let canonical_key = canonicalize_lossy(&renamed_key);
+        assert!(is_sensitive_read_path(&renamed_target));
+        assert!(is_sensitive_read_path(&renamed_key));
+        assert!(is_sensitive_read_path_fast(&canonical_target, false));
+        assert!(is_sensitive_read_path_fast(&canonical_key, false));
+        let error = policy.check_read(&renamed_key).unwrap_err();
+        assert!(error.contains("sensitive path"), "{error}");
+
+        assert!(!is_sensitive_read_path(&unrelated));
+        assert!(!is_sensitive_read_path_fast(&unrelated, false));
 
         restore_env("HOME", previous_home);
         restore_env("USERPROFILE", previous_profile);
