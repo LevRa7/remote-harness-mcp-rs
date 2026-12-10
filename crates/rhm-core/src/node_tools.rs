@@ -415,6 +415,13 @@ pub fn node_control(policy_lock: &Mutex<NodePolicy>, args: &Value) -> Result<Val
         }
     }
 
+    if state.paused && actor != "local" && action != "status" {
+        return Err(format!(
+            "node_paused: this node is paused; a remote caller can only query 'status' \
+(attempted '{action}'). Resume it at the machine (rhm)."
+        ));
+    }
+
     let mut result = match action.as_str() {
         "status" => control_ok("status", &actor, "settings reported", &state, json!({})),
         "mode" => {
@@ -482,6 +489,7 @@ Resume it at the machine (rhm) or in the cabinet."
                 .filter(|raw| !raw.is_empty())
                 .ok_or_else(|| "path is required".to_string())?;
             let target = resolve_directory(&policy.workspace, raw);
+            policy.check_read(&target)?;
             if !target.is_dir() {
                 return Err(format!("not a directory: {raw}"));
             }
@@ -501,6 +509,7 @@ isolated project (disable isolation first)",
                 }
             }
             let target = canonical_directory(&target);
+            policy.check_read(&target)?;
             policy.workspace.clone_from(&target);
             state.policy.workspace.clone_from(&target);
             control_ok(
@@ -558,6 +567,26 @@ access in the isolated container. Enable it at the machine (rhm) or in the cabin
                     canonical_directory(&resolve_directory(&policy.workspace, &raw_workspace));
                 if !workspace.is_dir() {
                     return Err(format!("not a directory: {}", workspace.display()));
+                }
+                if actor != "local" {
+                    if let Some(existing) = state.sandbox.as_ref() {
+                        let allowed = existing.workspace.as_deref().is_some_and(|root| {
+                            let root_canon = crate::policy::canonicalize_lossy(root);
+                            let target_canon = crate::policy::canonicalize_lossy(&workspace);
+                            crate::policy::path_contains(&root_canon, &target_canon)
+                        });
+                        if !allowed {
+                            let active_root = existing
+                                .workspace
+                                .as_deref()
+                                .map(display_path)
+                                .unwrap_or_else(|| "<unknown>".to_string());
+                            return Err(format!(
+                                "sandbox_protected: isolation is active at {active_root}: a remote \
+caller cannot overwrite the sandbox workspace or escape the active sandbox root"
+                            ));
+                        }
+                    }
                 }
                 let workspace_text = display_path(&workspace);
                 state.sandbox = Some(SandboxState {
@@ -680,6 +709,14 @@ fn actor_arg(args: &Value) -> String {
 
 fn is_remote(actor: &str) -> bool {
     matches!(actor, "mcp" | "web")
+}
+
+/// True when `node_control` arguments are permitted while the node is paused
+/// (local operator actions or read-only `status` queries).
+pub(crate) fn is_allowed_while_paused(args: &Value) -> bool {
+    let action = action_arg(args, "status");
+    let actor = actor_arg(args);
+    actor == "local" || action == "status"
 }
 
 fn ensure_object_args(args: &Value) -> Result<(), String> {
@@ -1698,21 +1735,43 @@ fn unique_id(prefix: &str) -> String {
     format!("{prefix}{nanos:x}{sequence:04x}")
 }
 
+fn parse_utc_offset_secs(offset: &str) -> i64 {
+    let bytes = offset.as_bytes();
+    if bytes.len() != 5 {
+        return 0;
+    }
+    let sign = match bytes[0] {
+        b'+' => 1_i64,
+        b'-' => -1_i64,
+        _ => return 0,
+    };
+    let (Ok(hours), Ok(minutes)) = (offset[1..3].parse::<i64>(), offset[3..5].parse::<i64>())
+    else {
+        return 0;
+    };
+    sign * (hours * 3600 + minutes * 60)
+}
+
 fn next_at_due(at: &str, now: f64) -> Option<f64> {
+    let offset_secs = parse_utc_offset_secs(&local_utc_offset());
+    next_at_due_with_offset(at, now, offset_secs)
+}
+
+fn next_at_due_with_offset(at: &str, now: f64, offset_secs: i64) -> Option<f64> {
     let (hour, minute) = at.split_once(':')?;
-    let hour: u64 = hour.trim().parse().ok()?;
-    let minute: u64 = minute.trim().parse().ok()?;
-    if hour > 23 || minute > 59 {
+    let hour: i64 = hour.trim().parse().ok()?;
+    let minute: i64 = minute.trim().parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
         return None;
     }
-    let now = now.max(0.0) as u64;
-    let day_start = now - now % 86_400;
-    let target = day_start + hour * 3600 + minute * 60;
-    if target <= now {
-        Some((target + 86_400) as f64)
-    } else {
-        Some(target as f64)
+    let now_secs = now.max(0.0) as i64;
+    let local_now = now_secs.saturating_add(offset_secs);
+    let local_day_start = local_now - local_now.rem_euclid(86_400);
+    let mut local_target = local_day_start + hour * 3600 + minute * 60;
+    if local_target <= local_now {
+        local_target += 86_400;
     }
+    Some((local_target - offset_secs).max(0) as f64)
 }
 
 fn iso_from_unix(seconds: f64) -> String {
@@ -2578,5 +2637,216 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(preferred_shell(), "powershell.exe");
         }
+    }
+
+    #[test]
+    fn sandbox_rejects_remote_overwrite_or_escape_but_allows_narrowing_and_local() {
+        let _scope = SandboxTestScope::new();
+        let (base, workspace, outside) = sandbox_fixture();
+        let sub = workspace.join("sub");
+        fs::create_dir_all(&sub).expect("create sub");
+        let policy = Mutex::new(test_policy(&workspace));
+        enable_sandbox(&policy.lock().unwrap(), &workspace);
+        let expected_root = crate::policy::canonicalize_lossy(&workspace);
+
+        // Remote origins (missing, mcp, web, unknown) cannot overwrite or widen the active sandbox.
+        for origin in [None, Some("mcp"), Some("web"), Some("other")] {
+            for target in [&outside, &base.path] {
+                let mut args = json!({
+                    "action": "sandbox",
+                    "enabled": true,
+                    "workspace": target.to_string_lossy(),
+                });
+                if let Some(o) = origin {
+                    args["_origin"] = json!(o);
+                }
+                let err = node_control(&policy, &args)
+                    .expect_err("remote caller must not escape active sandbox");
+                assert!(err.contains("sandbox_protected"), "unexpected error: {err}");
+                let root = active_sandbox_root().expect("sandbox remains active");
+                assert!(
+                    crate::policy::path_contains(&root, &expected_root)
+                        && crate::policy::path_contains(&expected_root, &root),
+                    "sandbox root changed unexpectedly to {}",
+                    root.display()
+                );
+            }
+        }
+
+        // Symlink inside the sandbox pointing outside must also be rejected.
+        let escape_link = workspace.join("escape-link");
+        if create_dir_symlink(&outside, &escape_link) {
+            let err = node_control(
+                &policy,
+                &json!({
+                    "action": "sandbox",
+                    "enabled": true,
+                    "workspace": escape_link.to_string_lossy(),
+                    "_origin": "mcp"
+                }),
+            )
+            .expect_err("symlink escape via sandbox must be rejected");
+            assert!(err.contains("sandbox_protected"), "unexpected error: {err}");
+        }
+
+        // Remote narrowing strictly inside the active sandbox root is allowed.
+        let narrowed = node_control(
+            &policy,
+            &json!({
+                "action": "sandbox",
+                "enabled": true,
+                "workspace": sub.to_string_lossy(),
+                "_origin": "mcp"
+            }),
+        )
+        .expect("narrowing within active sandbox root should succeed");
+        assert_eq!(narrowed["ok"], true);
+        let narrowed_root = active_sandbox_root().expect("narrowed sandbox active");
+        assert!(crate::policy::path_contains(
+            &crate::policy::canonicalize_lossy(&sub),
+            &narrowed_root
+        ));
+
+        // Local operator can overwrite the sandbox root freely.
+        let moved = node_control(
+            &policy,
+            &json!({
+                "action": "sandbox",
+                "enabled": true,
+                "workspace": outside.to_string_lossy(),
+                "_origin": "local"
+            }),
+        )
+        .expect("local operator can update sandbox root");
+        assert_eq!(moved["ok"], true);
+        let moved_root = active_sandbox_root().expect("moved sandbox active");
+        assert!(crate::policy::path_contains(
+            &crate::policy::canonicalize_lossy(&outside),
+            &moved_root
+        ));
+    }
+
+    #[test]
+    fn node_control_cd_rejects_sensitive_credential_and_config_paths() {
+        let _guard = state_guard();
+        reset_runtime_state();
+        let base = TestDir::new();
+        let rhm_dir = base.path.join("RemoteHarnessMCP");
+        let tsnet_dir = base.path.join(".tsnet-state");
+        fs::create_dir_all(&rhm_dir).expect("create sensitive rhm dir");
+        fs::create_dir_all(&tsnet_dir).expect("create sensitive tsnet dir");
+
+        let policy = Mutex::new(test_policy(&base.path));
+        let initial_ws = canonical_directory(&base.path);
+
+        for sensitive in [&rhm_dir, &tsnet_dir] {
+            let err = node_control(
+                &policy,
+                &json!({
+                    "action": "cd",
+                    "path": sensitive.to_string_lossy(),
+                    "_origin": "local"
+                }),
+            )
+            .expect_err("cd into sensitive directory must be rejected");
+            assert!(err.contains("sensitive path"), "unexpected error: {err}");
+            assert_eq!(canonical_directory(&policy.lock().unwrap().workspace), initial_ws);
+            assert_eq!(
+                canonical_directory(&lock_node_state().policy.workspace),
+                initial_ws
+            );
+        }
+    }
+
+    #[test]
+    fn node_control_while_paused_blocks_remote_mutations_but_allows_status_and_local() {
+        let _guard = state_guard();
+        reset_runtime_state();
+        let base = TestDir::new();
+        let sub = base.path.join("sub");
+        fs::create_dir_all(&sub).expect("create sub");
+        let policy = Mutex::new(test_policy(&base.path));
+
+        node_control(&policy, &json!({ "action": "pause", "_origin": "local" })).unwrap();
+
+        // Status (explicit or default) remains reachable for remote callers.
+        for origin in [None, Some("mcp"), Some("web"), Some("other")] {
+            let mut status_args = json!({ "action": "status" });
+            if let Some(o) = origin {
+                status_args["_origin"] = json!(o);
+            }
+            let status = node_control(&policy, &status_args).unwrap();
+            assert_eq!(status["paused"], true);
+        }
+
+        // All mutating actions from remote callers are blocked while paused.
+        let mutating_calls = [
+            json!({ "action": "cd", "path": sub.to_string_lossy() }),
+            json!({ "action": "mode", "mode": "read_only", "_origin": "mcp" }),
+            json!({ "action": "mode", "mode": "read_only", "_origin": "web" }),
+            json!({ "action": "sandbox", "enabled": true, "workspace": sub.to_string_lossy(), "_origin": "mcp" }),
+            json!({ "action": "remote_control", "enabled": false, "_origin": "web" }),
+            json!({ "action": "pause", "_origin": "mcp" }),
+            json!({ "action": "resume", "_origin": "web" }),
+            json!({ "action": "resume", "_origin": "other" }),
+        ];
+        for args in mutating_calls {
+            let err = node_control(&policy, &args)
+                .expect_err("remote mutating node_control must be rejected while paused");
+            assert!(err.contains("node_paused"), "unexpected error: {err}");
+        }
+        assert_eq!(
+            canonical_directory(&policy.lock().unwrap().workspace),
+            canonical_directory(&base.path)
+        );
+        assert!(!policy.lock().unwrap().read_only);
+        assert!(active_sandbox_state().is_none());
+        assert!(lock_node_state().remote_control);
+        assert!(lock_node_state().paused);
+
+        // Local operator can still mutate and resume while paused.
+        let cd_local = node_control(
+            &policy,
+            &json!({ "action": "cd", "path": sub.to_string_lossy(), "_origin": "local" }),
+        )
+        .unwrap();
+        assert_eq!(cd_local["ok"], true);
+
+        let resumed = node_control(&policy, &json!({ "action": "resume", "_origin": "local" }))
+            .unwrap();
+        assert_eq!(resumed["paused"], false);
+    }
+
+    #[test]
+    fn next_at_due_uses_local_utc_offset_and_handles_day_boundaries() {
+        assert_eq!(parse_utc_offset_secs("+0530"), 5 * 3600 + 30 * 60);
+        assert_eq!(parse_utc_offset_secs("-0500"), -5 * 3600);
+        assert_eq!(parse_utc_offset_secs("+0000"), 0);
+        assert_eq!(parse_utc_offset_secs("bad"), 0);
+
+        // Positive offset (+05:30): at 2026-12-10 00:30 UTC (06:00 local).
+        let day_base = 1_796_860_800_i64; // 2026-12-10 00:00:00 UTC (exact multiple of 86400)
+        assert_eq!(day_base % 86_400, 0);
+        let now_pos = (day_base + 30 * 60) as f64;
+        let due_pos = next_at_due_with_offset("07:00", now_pos, 19_800).unwrap();
+        assert_eq!(due_pos, (day_base + 90 * 60) as f64); // 01:30 UTC = 07:00 +05:30
+
+        // 05:00 local already passed (it's 06:00 local), so next firing is tomorrow 05:00 local (23:30 UTC today).
+        let due_pos_next = next_at_due_with_offset("05:00", now_pos, 19_800).unwrap();
+        assert_eq!(due_pos_next, (day_base + 23 * 3600 + 30 * 60) as f64);
+
+        // Negative offset (-05:00): at 2026-12-11 02:00 UTC (21:00 local on Dec 10).
+        let now_neg = (day_base + 26 * 3600) as f64;
+        let due_neg = next_at_due_with_offset("22:00", now_neg, -18_000).unwrap();
+        assert_eq!(due_neg, (day_base + 27 * 3600) as f64); // 03:00 UTC = 22:00 -05:00
+
+        // 01:00 local already passed, so next firing is 01:00 local tomorrow (06:00 UTC Dec 11).
+        let due_neg_next = next_at_due_with_offset("01:00", now_neg, -18_000).unwrap();
+        assert_eq!(due_neg_next, (day_base + 30 * 3600) as f64);
+
+        // Production next_at_due uses local_utc_offset().
+        let expected =
+            next_at_due_with_offset("09:30", now_pos, parse_utc_offset_secs(&local_utc_offset()));
+        assert_eq!(next_at_due("09:30", now_pos), expected);
     }
 }

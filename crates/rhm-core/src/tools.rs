@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
@@ -314,21 +314,32 @@ fn call_tool_with_policy_lock_inner(
     args: &Value,
     enforce_lease: bool,
 ) -> Result<Value, String> {
-    if name == "node_control" {
-        return tool_response(node_tools::node_control(policy_lock, args));
-    }
-
-    // A paused node stays reachable for control/status only. Read the flag and
-    // drop the state lock before dispatching so node_control cannot deadlock.
+    // A paused node stays reachable for status (and local operator control)
+    // only. Read the flag and drop the state lock before dispatching so
+    // node_control cannot deadlock.
     let paused = node_tools::node_state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .paused;
-    if paused && name != "mesh_status" {
-        return Err(format!(
-            "node_paused: this node is paused; only node_control and mesh_status are \
+    if paused {
+        if name == "node_control" {
+            if !node_tools::is_allowed_while_paused(args) {
+                return Err(
+                    "node_paused: this node is paused; remote callers may only use \
+node_control(action=\"status\") or mesh_status. Resume it at the machine (rhm)."
+                        .to_string(),
+                );
+            }
+        } else if name != "mesh_status" {
+            return Err(format!(
+                "node_paused: this node is paused; only node_control and mesh_status are \
 available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet."
-        ));
+            ));
+        }
+    }
+
+    if name == "node_control" {
+        return tool_response(node_tools::node_control(policy_lock, args));
     }
 
     let policy = policy_lock
@@ -551,10 +562,123 @@ fn enforce_write_lease_gate(policy: &NodePolicy, name: &str, args: &Value) -> Re
         })?;
 
     let (target_paths, is_shell) = extract_lease_targets(policy, name, args)?;
-    orchestrator::leases()
+    let lease = orchestrator::leases()
         .validate(lease_id, &target_paths, is_shell, &policy.workspace)
-        .map(|_| ())
-        .map_err(|err| format!("ORCHESTRATOR_LEASE_REQUIRED: {err}. {ORCHESTRATOR_LEASE_GUIDANCE}"))
+        .map_err(|err| format!("ORCHESTRATOR_LEASE_REQUIRED: {err}. {ORCHESTRATOR_LEASE_GUIDANCE}"))?;
+    if is_shell && !lease.scope_paths.is_empty() {
+        if let Some(command) = args.get("command").and_then(Value::as_str) {
+            let cwd = target_paths
+                .first()
+                .cloned()
+                .unwrap_or_else(|| policy.workspace.clone());
+            let command_paths = extract_shell_command_paths(&cwd, command);
+            if !command_paths.is_empty() {
+                orchestrator::leases()
+                    .validate(lease_id, &command_paths, true, &policy.workspace)
+                    .map_err(|err| {
+                        format!("ORCHESTRATOR_LEASE_REQUIRED: {err}. {ORCHESTRATOR_LEASE_GUIDANCE}")
+                    })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_shell_command_paths(cwd: &Path, command: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for raw_token in command.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>' | '`' | '"' | '\'' | ','
+            )
+    }) {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        collect_shell_candidate_paths(cwd, token, &mut paths);
+        if let Some((_lhs, rhs)) = token.split_once('=') {
+            let rhs = rhs.trim();
+            if !rhs.is_empty() {
+                collect_shell_candidate_paths(cwd, rhs, &mut paths);
+            }
+        }
+    }
+    paths
+}
+
+fn collect_shell_candidate_paths(cwd: &Path, raw: &str, out: &mut Vec<PathBuf>) {
+    let candidate = if let Some(rest) = raw.strip_prefix("file://") {
+        rest
+    } else if raw.contains("://") || raw == "/dev/null" {
+        return;
+    } else {
+        raw
+    };
+    if candidate.is_empty() {
+        return;
+    }
+
+    if candidate == "~" || candidate.starts_with("~/") || candidate.starts_with("~\\") {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/__unexpanded_home__"));
+        let rest = candidate
+            .strip_prefix("~/")
+            .or_else(|| candidate.strip_prefix("~\\"))
+            .unwrap_or("");
+        let joined = if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        };
+        out.push(crate::policy::normalize_lexically(&joined));
+        return;
+    }
+
+    let upper = candidate.to_ascii_uppercase();
+    if [
+        "$HOME",
+        "${HOME}",
+        "$USERPROFILE",
+        "${USERPROFILE}",
+        "%USERPROFILE%",
+        "$APPDATA",
+        "${APPDATA}",
+        "%APPDATA%",
+        "$LOCALAPPDATA",
+        "${LOCALAPPDATA}",
+        "%LOCALAPPDATA%",
+        "$TMPDIR",
+        "${TMPDIR}",
+        "%TEMP%",
+        "%TMP%",
+        "$OLDPWD",
+        "${OLDPWD}",
+        "$ENV:HOME",
+        "$ENV:USERPROFILE",
+    ]
+    .iter()
+    .any(|var| upper.contains(var))
+    {
+        out.push(PathBuf::from("/__shell_env_path_outside_scope__"));
+        return;
+    }
+
+    let bytes = candidate.as_bytes();
+    let has_drive_prefix =
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if candidate.starts_with('/') || candidate.starts_with('\\') || has_drive_prefix {
+        out.push(crate::policy::normalize_lexically(Path::new(candidate)));
+        return;
+    }
+
+    let has_parent_ref = candidate.split(['/', '\\']).any(|seg| seg == "..");
+    if has_parent_ref || candidate.contains('/') || candidate.contains('\\') {
+        out.push(crate::policy::normalize_lexically(&cwd.join(candidate)));
+    }
 }
 
 fn extract_lease_targets(
@@ -1394,7 +1518,7 @@ mod tests {
         call_tool(
             &policy,
             "orchestrator_lease",
-            &json!({ "action": "revoke", "lease_id": lease_id }),
+            &json!({ "action": "revoke", "lease_id": lease_id, "_origin": "local" }),
         )
         .unwrap();
         let revoked_err = call_tool(
@@ -1569,5 +1693,156 @@ mod tests {
             reblocked.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"),
             "{reblocked}"
         );
+    }
+
+    #[test]
+    fn call_tool_while_paused_rejects_remote_node_control_mutations_and_allows_status_and_local() {
+        struct PauseGuard;
+        impl Drop for PauseGuard {
+            fn drop(&mut self) {
+                let mut state = node_tools::node_state()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.paused = false;
+            }
+        }
+
+        let _state_lock = node_tools::test_state_guard();
+        let _pause_guard = PauseGuard;
+        let dir = TestDir::new();
+        let sub = dir.path.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            ..NodePolicy::default()
+        };
+        let policy_lock = Mutex::new(policy.clone());
+
+        call_tool_with_policy_lock(
+            &policy_lock,
+            "node_control",
+            &json!({ "action": "pause", "_origin": "local" }),
+        )
+        .unwrap();
+
+        let status = call_tool_with_policy_lock(
+            &policy_lock,
+            "node_control",
+            &json!({ "action": "status" }),
+        )
+        .unwrap();
+        assert_eq!(status["paused"], true);
+        assert!(call_tool_with_policy_lock(&policy_lock, "mesh_status", &json!({})).is_ok());
+
+        for mutating in [
+            json!({ "action": "cd", "path": sub.to_string_lossy() }),
+            json!({ "action": "mode", "mode": "read_only", "_origin": "web" }),
+            json!({ "action": "sandbox", "enabled": true, "workspace": sub.to_string_lossy(), "_origin": "mcp" }),
+            json!({ "action": "resume", "_origin": "mcp" }),
+        ] {
+            let err = call_tool_with_policy_lock(&policy_lock, "node_control", &mutating)
+                .expect_err("paused node must reject remote node_control mutations");
+            assert!(err.contains("node_paused"), "unexpected error: {err}");
+        }
+
+        let resumed = call_tool_with_policy_lock(
+            &policy_lock,
+            "node_control",
+            &json!({ "action": "resume", "_origin": "local" }),
+        )
+        .unwrap();
+        assert_eq!(resumed["paused"], false);
+    }
+
+    #[test]
+    fn lease_mode_enforces_scope_paths_on_allow_shell_commands_and_cwd() {
+        let _guard = OrchestratorLeaseTestGuard::acquire();
+        let dir = TestDir::new();
+        fs::create_dir_all(dir.path.join("allowed/sub")).unwrap();
+        fs::create_dir_all(dir.path.join("outside")).unwrap();
+        fs::write(dir.path.join("allowed/sub/inside.txt"), "inside").unwrap();
+        fs::write(dir.path.join("outside/secret.txt"), "secret").unwrap();
+        let policy = NodePolicy {
+            workspace: dir.path.clone(),
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+
+        orchestrator::set_enabled(true).unwrap();
+        orchestrator::update_settings(
+            None,
+            None,
+            None,
+            None,
+            Some(orchestrator::EnforcementMode::Lease),
+        )
+        .unwrap();
+
+        let created = call_tool(
+            &policy,
+            "orchestrator_lease",
+            &json!({
+                "action": "create",
+                "label": "remote-shell",
+                "scope_paths": ["allowed"],
+                "allow_shell": true
+            }),
+        )
+        .unwrap();
+        let lease_id = created["lease"]["lease_id"].as_str().unwrap().to_string();
+
+        // Out-of-scope cwd is rejected for both bash_exec and run_job.
+        for tool in ["bash_exec", "run_job"] {
+            let err = call_tool(
+                &policy,
+                tool,
+                &json!({ "command": "echo hi", "cwd": "outside", "lease_id": lease_id }),
+            )
+            .unwrap_err();
+            assert!(err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"), "{tool}: {err}");
+        }
+
+        // Out-of-scope paths inside `command` are rejected even when `cwd` is in-scope.
+        for bad_cmd in [
+            "cat ../outside/secret.txt",
+            "cd .. && ls",
+            "type ..\\outside\\secret.txt",
+            "cat /etc/passwd",
+            "cat ~/.ssh/id_rsa",
+            "cargo test --manifest-path=../outside/Cargo.toml",
+            "cat $HOME/.ssh/id_rsa",
+        ] {
+            for tool in ["bash_exec", "run_job"] {
+                let err = call_tool(
+                    &policy,
+                    tool,
+                    &json!({ "command": bad_cmd, "cwd": "allowed", "lease_id": lease_id }),
+                )
+                .unwrap_err();
+                assert!(
+                    err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"),
+                    "{tool} with `{bad_cmd}`: {err}"
+                );
+            }
+        }
+
+        // In-scope commands and relative paths under `cwd` succeed.
+        for good_cmd in ["echo ok", "echo sub/inside.txt", "echo ok 2>/dev/null"] {
+            let res = call_tool(
+                &policy,
+                "bash_exec",
+                &json!({ "command": good_cmd, "cwd": "allowed", "lease_id": lease_id }),
+            )
+            .unwrap();
+            assert_eq!(res["exit_code"], 0, "command `{good_cmd}` failed: {res}");
+        }
+
+        let job_res = call_tool(
+            &policy,
+            "run_job",
+            &json!({ "command": "echo job-ok", "cwd": "allowed", "lease_id": lease_id }),
+        )
+        .unwrap();
+        assert!(job_res["job_id"].is_string(), "{job_res}");
     }
 }
