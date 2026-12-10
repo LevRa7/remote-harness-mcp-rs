@@ -544,12 +544,22 @@ impl RunManager {
         let existing_idx = if !action.key.is_empty() {
             st.actions.iter().rposition(|a| a.key == action.key)
         } else if !action.running {
-            st.actions.iter().rposition(|a| {
+            let by_name = st.actions.iter().rposition(|a| {
                 a.running
                     && a.tool_name == action.tool_name
                     && (action.args_summary.is_empty()
                         || a.args_summary.is_empty()
                         || a.args_summary == action.args_summary)
+            });
+            // Harnesses such as dsh omit the tool name on `tool_result`; fall
+            // back to the most recent running row so generic completion events
+            // still collapse into their `RUN` row in place.
+            by_name.or_else(|| {
+                if action.tool_name == "tool" {
+                    st.actions.iter().rposition(|a| a.running)
+                } else {
+                    None
+                }
             })
         } else {
             None
@@ -1698,6 +1708,63 @@ mod tests {
             wait.failed,
             vec![blocked_entry.run_id.clone(), failed_entry.run_id.clone()]
         );
+    }
+
+    #[test]
+    fn record_action_collapses_empty_key_generic_tool_into_latest_running() {
+        let mgr = RunManager::new(1);
+        let entry = mgr
+            .register_run(
+                None,
+                "target-tool".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "read file action",
+            )
+            .expect("register run");
+
+        mgr.record_action(
+            &entry,
+            RunAction {
+                key: "call:abc".to_string(),
+                timestamp: "01:02:08".to_string(),
+                level: "RUN".to_string(),
+                tool_name: "read_file".to_string(),
+                tool_label: "Read file".to_string(),
+                args_summary: "path=\"src/lib.rs\"".to_string(),
+                args_full: "{\"path\":\"src/lib.rs\"}".to_string(),
+                result_summary: String::new(),
+                result_full: String::new(),
+                duration_ms: None,
+                running: true,
+            },
+        );
+        mgr.record_action(
+            &entry,
+            RunAction {
+                key: String::new(),
+                timestamp: "01:02:09".to_string(),
+                level: "TOOL".to_string(),
+                tool_name: "tool".to_string(),
+                tool_label: "tool".to_string(),
+                args_summary: String::new(),
+                args_full: String::new(),
+                result_summary: "contents".to_string(),
+                result_full: "file contents".to_string(),
+                duration_ms: Some(12),
+                running: false,
+            },
+        );
+
+        let actions = entry.read_actions();
+        assert_eq!(actions.len(), 1);
+        assert!(!actions[0].running);
+        assert_eq!(actions[0].level, "TOOL");
+        assert_eq!(actions[0].tool_name, "read_file");
+        assert_eq!(actions[0].tool_label, "Read file");
+        assert_eq!(actions[0].result_summary, "contents");
+        assert_eq!(actions[0].duration_ms, Some(12));
     }
 
     #[test]
