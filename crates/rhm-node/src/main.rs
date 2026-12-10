@@ -88,6 +88,20 @@ struct Cli {
     /// Optional 2FA password for protecting remote MCP access.
     #[arg(long, global = true, env = "RHM_PASSWORD", hide_env_values = true)]
     password: Option<String>,
+    /// Require `Authorization: Bearer <token>` headers and reject `?token=`
+    /// URL query credentials (SEC-08). Mirrored to the process environment as
+    /// `RHM_STRICT_HEADER_AUTH` for the server and the Go Funnel helper.
+    #[arg(
+        long,
+        global = true,
+        env = "RHM_STRICT_HEADER_AUTH",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    strict_header_auth: bool,
 }
 
 fn has_server_start_flags(cli: &Cli) -> bool {
@@ -100,20 +114,119 @@ fn has_server_start_flags(cli: &Cli) -> bool {
         || cli.server_name.is_some()
         || cli.state_dir.is_some()
         || cli.password.is_some()
+        || cli.strict_header_auth
 }
 
 const TAILSCALE_HTTPS_ADMIN_URL: &str = "https://login.tailscale.com/admin/dns";
 
+/// Maximum length accepted for a URL handed to the OS browser launcher.
+const MAX_BROWSER_URL_LEN: usize = 2048;
+
+/// Validate a URL before it is handed to an OS browser launcher (SEC-09).
+///
+/// The check enforces an `http(s)://` scheme, a dot-qualified host authority
+/// without userinfo, and a byte-level allowlist of RFC 3986 URL characters
+/// (percent-encodings must be well-formed `%HH`). Anything else — control
+/// bytes, spaces, quotes, angle brackets, backslashes, pipes, non-ASCII —
+/// fails validation and is never passed to a shell or protocol handler.
+fn is_safe_browser_url(url: &str) -> bool {
+    if url.len() > MAX_BROWSER_URL_LEN {
+        return false;
+    }
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    // The authority must be a plain host[:port]; userinfo (`user@host`) can
+    // spoof how a URL is displayed while routing elsewhere.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.rsplit_once(':').unwrap_or((authority, "")).0;
+    if host.is_empty() || !host.contains('.') {
+        return false;
+    }
+    url.as_bytes().iter().all(|&b| {
+        matches!(
+            b,
+            b'a'..=b'z'
+                | b'A'..=b'Z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'~'
+                | b'%'
+                | b':'
+                | b'/'
+                | b'?'
+                | b'#'
+                | b'['
+                | b']'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+        )
+    }) && percent_encoding_is_well_formed(url)
+}
+
+/// Every `%` in a browser-opened URL must introduce a strict `%HH` encoding.
+fn percent_encoding_is_well_formed(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    true
+}
+
 fn open_url_in_browser(url: &str) -> bool {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    if !is_safe_browser_url(trimmed) {
         return false;
     }
 
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
+        // SEC-09: never route the URL through cmd.exe — `cmd /C start <url>`
+        // re-parses the argument, so shell metacharacters (`&`, `|`, `^`,
+        // `%VAR%`) became executable, and the launcher itself resolved via the
+        // CWD-first executable search order. Instead invoke rundll32.exe from
+        // its absolute System32 path; it passes the validated URL verbatim to
+        // the registered `https` protocol handler with no shell in between.
+        let rundll32 = match std::env::var_os("SystemRoot") {
+            Some(root) => {
+                let mut path = PathBuf::from(root);
+                path.push("System32");
+                path.push("rundll32.exe");
+                path
+            }
+            None => PathBuf::from("rundll32.exe"),
+        };
+        Command::new(&rundll32)
+            .arg("url.dll,FileProtocolHandler")
+            .arg(trimmed)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -325,6 +438,15 @@ async fn main() -> anyhow::Result<()> {
 
     if let Some(ref pass) = cli.password {
         std::env::set_var("RHM_PASSWORD", pass);
+    }
+
+    // SEC-08: bridge the strict-header-auth opt-in into the process
+    // environment before constructing NodeConfig, mirroring the RHM_PASSWORD
+    // pattern above. The server and the in-process Go Funnel helper read
+    // `RHM_STRICT_HEADER_AUTH` directly; NodeConfig deliberately carries no
+    // field for it.
+    if cli.strict_header_auth {
+        std::env::set_var("RHM_STRICT_HEADER_AUTH", "1");
     }
 
     let config = NodeConfig {
@@ -817,5 +939,76 @@ mod tests {
             .expect("parse start --password");
         assert_eq!(start_pw.command, Some(Commands::Start));
         assert_eq!(start_pw.password.as_deref(), Some("secret123"));
+    }
+
+    #[test]
+    fn cli_parses_strict_header_auth_flag() {
+        let enabled =
+            Cli::try_parse_from(["rhm-node", "--strict-header-auth"]).expect("parse flag form");
+        assert!(enabled.strict_header_auth);
+        assert!(has_server_start_flags(&enabled));
+
+        let explicit = Cli::try_parse_from(["rhm-node", "--strict-header-auth", "true"])
+            .expect("parse explicit value form");
+        assert!(explicit.strict_header_auth);
+        assert!(has_server_start_flags(&explicit));
+
+        let disabled = Cli::try_parse_from(["rhm-node", "--strict-header-auth=false"])
+            .expect("parse --strict-header-auth=false");
+        assert!(!disabled.strict_header_auth);
+        assert!(!has_server_start_flags(&disabled));
+
+        let bare = Cli::try_parse_from(["rhm-node"]).expect("parse bare rhm-node");
+        assert!(!bare.strict_header_auth);
+        assert!(!has_server_start_flags(&bare));
+
+        // Global flag: usable with the `start` subcommand like --password.
+        let start_strict = Cli::try_parse_from(["rhm", "start", "--strict-header-auth"])
+            .expect("parse start --strict-header-auth");
+        assert_eq!(start_strict.command, Some(Commands::Start));
+        assert!(start_strict.strict_header_auth);
+    }
+
+    #[test]
+    fn safe_browser_url_validation_accepts_plain_http_and_https_urls() {
+        assert!(is_safe_browser_url(TAILSCALE_HTTPS_ADMIN_URL));
+        assert!(is_safe_browser_url(
+            "https://login.tailscale.com/a/abc123?device=machine"
+        ));
+        assert!(is_safe_browser_url("https://example.com/a%20b"));
+        assert!(is_safe_browser_url("http://127.0.0.1:18096/health"));
+        // `&` is a legal RFC 3986 sub-delim: it is only dangerous when a shell
+        // re-parses the URL, which the rundll32 launcher never does.
+        assert!(is_safe_browser_url("https://example.com/a?b=1&c=2"));
+    }
+
+    #[test]
+    fn safe_browser_url_validation_rejects_injection_and_malformed_urls() {
+        // Scheme allowlist.
+        assert!(!is_safe_browser_url(""));
+        assert!(!is_safe_browser_url("javascript:alert(1)"));
+        assert!(!is_safe_browser_url("ftp://example.com/x"));
+        assert!(!is_safe_browser_url("HTTPS://EXAMPLE.COM/x"));
+        // Authority must be a dot-qualified host without userinfo.
+        assert!(!is_safe_browser_url("https:///no-host"));
+        assert!(!is_safe_browser_url("https://localhost/x"));
+        assert!(!is_safe_browser_url("https://user@example.com/"));
+        // Classic cmd.exe / launcher metacharacters never reach the OS.
+        assert!(!is_safe_browser_url("https://example.com/a b"));
+        assert!(!is_safe_browser_url("https://example.com/a\"b"));
+        assert!(!is_safe_browser_url(
+            "https://example.com/<script>alert(1)</script>"
+        ));
+        assert!(!is_safe_browser_url("https://example.com/a\\b"));
+        assert!(!is_safe_browser_url("https://example.com/a|calc"));
+        assert!(!is_safe_browser_url("https://example.com/a`calc`"));
+        assert!(!is_safe_browser_url("https://example.com/^&calc"));
+        assert!(!is_safe_browser_url("https://example.com/%VAR%"));
+        // Control bytes and non-ASCII are rejected.
+        assert!(!is_safe_browser_url("https://example.com/\u{7}/x"));
+        assert!(!is_safe_browser_url("https://example.com/\u{202e}/x"));
+        // Percent-encodings must be well formed %HH.
+        assert!(!is_safe_browser_url("https://example.com/%zz"));
+        assert!(!is_safe_browser_url("https://example.com/a%4"));
     }
 }
