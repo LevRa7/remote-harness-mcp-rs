@@ -15,6 +15,8 @@ use crate::config::{
 
 /// Hard ceiling for a release asset download (150 MB).
 pub const MAX_DOWNLOAD_BYTES: u64 = 150 * 1024 * 1024;
+/// Hard ceiling for a single file extracted from a release payload ZIP (200 MiB).
+pub const MAX_EXTRACTED_ENTRY_BYTES: u64 = 200 * 1024 * 1024;
 /// The checksum manifest is tiny; cap it so a hostile server cannot stream
 /// unbounded data while it is being fetched.
 const MAX_CHECKSUM_BYTES: u64 = 1024 * 1024;
@@ -461,6 +463,12 @@ where
     }
     if let Some(existing) = detect_existing_install(install_dir) {
         for f in existing.installed_files {
+            // The manifest lives inside the (possibly user-writable) install
+            // directory. Never trust it to name a path outside that directory:
+            // reject `..`, absolute paths, nested paths and Windows ADS names.
+            if !is_safe_installed_file_name(&f) {
+                continue;
+            }
             if !candidates.contains(&f) {
                 candidates.push(f);
             }
@@ -469,6 +477,9 @@ where
 
     let mut needs_self_cleanup = false;
     for name in candidates {
+        if !is_safe_installed_file_name(&name) {
+            continue;
+        }
         let path = install_dir.join(&name);
         if !path.is_file() {
             continue;
@@ -541,11 +552,33 @@ fn permission_hint(base: String) -> String {
     {
         if crate::win_sys::is_low_integrity_process() {
             return format!(
-                "{base} (installer is running at Windows Low Integrity Level вЂ” copy it to Downloads or run `icacls <installer.exe> /setintegritylevel Medium`)"
+                "{base} (installer is running at Windows Low Integrity Level — copy it to Downloads or run `icacls <installer.exe> /setintegritylevel Medium`)"
             );
         }
     }
     base
+}
+
+/// Returns true when `name` is a single relative filename whose joined path
+/// stays directly inside the install directory.
+///
+/// This is used for `installed_files` read back from
+/// `.rhm-install-manifest.json`. The manifest is attacker-reachable (the install
+/// directory is user-writable), so an entry like `..\..\Windows\System32\x.dll`,
+/// `C:\Windows\x.dll` or `sub/dir/file` must never be joined to `install_dir`.
+fn is_safe_installed_file_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    let first = components.next();
+    matches!(first, Some(std::path::Component::Normal(component)) if component == std::ffi::OsStr::new(name))
+        && components.next().is_none()
 }
 
 fn paths_equivalent(a: &Path, b: &Path) -> bool {
@@ -601,16 +634,39 @@ fn extract_payload_zip(bytes: &[u8], install_dir: &Path) -> Result<Vec<String>> 
             continue;
         };
         if allowed.iter().any(|a| a.eq_ignore_ascii_case(&file_name)) {
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf)?;
             let dst = install_dir.join(&file_name);
-            let mut out = fs::File::create(&dst)
-                .with_context(|| permission_hint(format!("Failed to write {}", dst.display())))?;
-            io::copy(&mut Cursor::new(buf), &mut out)?;
+            extract_zip_entry_limited(&mut file, &dst, MAX_EXTRACTED_ENTRY_BYTES)?;
             installed.push(file_name);
         }
     }
     Ok(installed)
+}
+
+/// Stream one ZIP entry to `dst`, refusing entries larger than `max_bytes`.
+///
+/// A `Take` limit one byte above the cap keeps a malicious or corrupt archive
+/// from making the installer allocate/read an unbounded amount of data. Any
+/// partial output is removed when writing fails or the cap is exceeded.
+fn extract_zip_entry_limited<R: Read>(reader: R, dst: &Path, max_bytes: u64) -> Result<u64> {
+    let mut out = fs::File::create(dst)
+        .with_context(|| permission_hint(format!("Failed to write {}", dst.display())))?;
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let result = io::copy(&mut limited, &mut out)
+        .with_context(|| format!("Failed to extract {}", dst.display()))
+        .and_then(|copied| {
+            if copied > max_bytes {
+                bail!(
+                    "refusing to extract {}: ZIP entry exceeds the {max_bytes}-byte limit",
+                    dst.display()
+                );
+            }
+            Ok(copied)
+        });
+    drop(out);
+    if result.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    result
 }
 
 fn copy_from_dir(src_dir: &Path, install_dir: &Path) -> Result<Vec<String>> {
@@ -895,11 +951,8 @@ fn download_latest_release_binaries(install_dir: &Path) -> Result<Vec<String>> {
                 continue;
             };
             if allowed.iter().any(|a| a.eq_ignore_ascii_case(&file_name)) {
-                let mut buf = Vec::new();
-                file.read_to_end(&mut buf)?;
                 let dst = install_dir.join(&file_name);
-                let mut out = fs::File::create(&dst)?;
-                io::copy(&mut Cursor::new(buf), &mut out)?;
+                extract_zip_entry_limited(&mut file, &dst, MAX_EXTRACTED_ENTRY_BYTES)?;
                 installed.push(file_name);
             }
         }
@@ -1173,6 +1226,108 @@ mod tests {
         let err = read_limited(&mut endless, 4096).unwrap_err();
         assert!(err.to_string().contains("exceeds the 4096-byte limit"));
         assert!(endless.served <= 4096 + DOWNLOAD_CHUNK_SIZE as u64);
+    }
+
+    #[test]
+    fn uninstall_rejects_manifest_paths_outside_install_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_dir = tmp.path().join("install");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(install_dir.join(PRIMARY_BINARY), b"fake-node").unwrap();
+
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"must survive").unwrap();
+        let nested_outside = tmp.path().join("nested-outside.txt");
+        fs::write(&nested_outside, b"must survive too").unwrap();
+        fs::create_dir_all(install_dir.join("subdir")).unwrap();
+        fs::write(
+            install_dir.join("subdir").join("legit.txt"),
+            b"must survive",
+        )
+        .unwrap();
+
+        let manifest = InstallManifest {
+            app_name: APP_NAME.to_string(),
+            version: APP_VERSION.to_string(),
+            install_dir: install_dir.display().to_string(),
+            installed_files: vec![
+                PRIMARY_BINARY.to_string(),
+                "../outside.txt".to_string(),
+                outside.display().to_string(),
+                "subdir/../nested-outside.txt".to_string(),
+                "subdir/legit.txt".to_string(),
+            ],
+            added_to_path: false,
+            created_shortcuts: false,
+            registered_autostart: false,
+        };
+        fs::write(
+            install_dir.join(MANIFEST_FILENAME),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let hooks = MockHooks::default();
+        let result = run_uninstall(&install_dir, &hooks, |_| {}).unwrap();
+
+        assert!(outside.is_file(), "manifest traversal deleted outside file");
+        assert!(
+            nested_outside.is_file(),
+            "manifest traversal deleted sibling file"
+        );
+        assert!(
+            install_dir.join("subdir").join("legit.txt").is_file(),
+            "nested manifest path outside the directory itself was followed"
+        );
+        assert!(!install_dir.join(PRIMARY_BINARY).exists());
+        assert!(!result
+            .removed_files
+            .iter()
+            .any(|name| name.contains("..") || name.contains('/') || name.contains('\\')));
+    }
+
+    #[test]
+    fn manifest_file_name_validation_rejects_traversal_and_absolute_paths() {
+        for safe in ["rhm-node.exe", "rhm.cmd", ".rhm-install-manifest.json"] {
+            assert!(
+                is_safe_installed_file_name(safe),
+                "rejected safe name {safe:?}"
+            );
+        }
+        for unsafe_name in [
+            "",
+            ".",
+            "..",
+            "../outside.txt",
+            r"..\outside.txt",
+            "subdir/file.txt",
+            r"subdir\file.txt",
+            r"C:\Windows\System32\evil.dll",
+            r"\\server\share\evil.dll",
+            "file.txt:stream",
+            "nul\0byte",
+        ] {
+            assert!(
+                !is_safe_installed_file_name(unsafe_name),
+                "accepted unsafe manifest name {unsafe_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zip_entry_extraction_enforces_cap_and_removes_partial_output() {
+        assert_eq!(MAX_EXTRACTED_ENTRY_BYTES, 200 * 1024 * 1024);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("payload.bin");
+
+        let err = extract_zip_entry_limited(Cursor::new(vec![b'x'; 64]), &dst, 16).unwrap_err();
+        assert!(err.to_string().contains("exceeds the 16-byte limit"));
+        assert!(!dst.exists(), "oversized ZIP entry left a partial file");
+
+        let copied = extract_zip_entry_limited(Cursor::new(vec![b'y'; 16]), &dst, 16).unwrap();
+        assert_eq!(copied, 16);
+        assert_eq!(fs::read(dst).unwrap(), vec![b'y'; 16]);
     }
 
     struct EndlessReader {

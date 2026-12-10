@@ -351,10 +351,12 @@ pub fn setup_cloudflare_no_auth(options: &SetupOptions, dry_run: bool) -> Result
     if let Some(hostname) = hostname {
         let tunnel_name = named_tunnel_name(options.port);
         let config = cloudflared_config_path(options.port);
-        let credentials = cloudflared_home().join(format!("{tunnel_name}.json"));
+        let (credentials, expected_credentials) =
+            resolve_named_tunnel_credentials(binary.as_deref(), &tunnel_name);
+        let credentials_path = credentials.as_deref().unwrap_or(&expected_credentials);
         let rendered = render_named_tunnel_config(
             &tunnel_name,
-            &path_for_yaml(&credentials),
+            &path_for_yaml(credentials_path),
             &hostname,
             options.port,
         );
@@ -378,21 +380,20 @@ pub fn setup_cloudflare_no_auth(options: &SetupOptions, dry_run: bool) -> Result
             let program = binary
                 .as_deref()
                 .ok_or_else(|| anyhow!("cloudflared disappeared from PATH during setup"))?;
+            let credentials = credentials.ok_or_else(|| {
+                anyhow!(
+                    "could not locate Cloudflare Tunnel credentials for {tunnel_name}; expected \
+                     {}. Run `cloudflared tunnel login`, then `cloudflared tunnel create \
+                     {tunnel_name}` and retry.",
+                    expected_credentials.display()
+                )
+            })?;
             if let Some(parent) = config.parent() {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("failed to create {}", parent.display()))?;
             }
             fs::write(&config, rendered.as_bytes())
                 .with_context(|| format!("failed to write {}", config.display()))?;
-
-            if !credentials.exists() {
-                warnings.push(format!(
-                    "Cloudflare credentials were not found at {}; create/authorize the named \
-                     tunnel first (`cloudflared tunnel login`, then `cloudflared tunnel create {}`).",
-                    credentials.display(),
-                    tunnel_name
-                ));
-            }
 
             let log_path = cloudflared_log_path(options.port, "named");
             let args = vec![
@@ -406,6 +407,17 @@ pub fn setup_cloudflare_no_auth(options: &SetupOptions, dry_run: bool) -> Result
             warnings.push(format!(
                 "cloudflared output is logged to {}",
                 log_path.display()
+            ));
+            warnings.push(format!(
+                "using Cloudflare Tunnel credentials from {}",
+                credentials.display()
+            ));
+        } else if credentials.is_none() {
+            warnings.push(format!(
+                "Cloudflare credentials for {tunnel_name} were not found; expected {}. Run \
+                 `cloudflared tunnel login` and `cloudflared tunnel create {tunnel_name}` before a \
+                 real setup.",
+                expected_credentials.display()
             ));
         }
     } else {
@@ -473,6 +485,126 @@ pub fn rhm_node_launch_command(port: u16) -> String {
 /// The stable name used for the generated Named Tunnel and its credentials file.
 pub fn named_tunnel_name(port: u16) -> String {
     format!("rhm-node-{port}")
+}
+
+/// A Cloudflare tunnel UUID is safe to use as a filename component only when it
+/// contains hex digits and separators; reject anything that could escape the
+/// credentials directory.
+fn is_safe_tunnel_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == '-')
+}
+
+/// Parse the UUID of `name` from `cloudflared tunnel list --output json`.
+///
+/// cloudflared emits a top-level array of tunnels; a few wrappers use
+/// `{"tunnels": [...]}` or `{"result": [...]}`. IDs are validated before they
+/// are used as `<UUID>.json` path components.
+pub fn parse_tunnel_id_from_list(output: &str, name: &str) -> Option<String> {
+    let payload: Value = serde_json::from_str(output).ok()?;
+    let tunnels = payload
+        .as_array()
+        .or_else(|| payload.get("tunnels").and_then(Value::as_array))
+        .or_else(|| payload.get("result").and_then(Value::as_array))?;
+
+    tunnels.iter().find_map(|tunnel| {
+        let tunnel_name = tunnel.get("name").and_then(Value::as_str)?;
+        if tunnel_name != name {
+            return None;
+        }
+        let id = tunnel
+            .get("id")
+            .or_else(|| tunnel.get("uuid"))
+            .and_then(Value::as_str)?;
+        is_safe_tunnel_id(id).then(|| id.to_string())
+    })
+}
+
+/// Locate an existing `<TUNNEL-UUID>.json` credentials file in `home`.
+///
+/// Resolution first checks the UUID reported by `cloudflared tunnel list`, then
+/// falls back to inspecting the JSON credentials files themselves (`TunnelID` /
+/// `TunnelName`). It never assumes the file is named after the tunnel name.
+fn find_named_tunnel_credentials(
+    home: &Path,
+    tunnel_name: &str,
+    tunnel_id: Option<&str>,
+) -> Option<PathBuf> {
+    let mut matches = Vec::new();
+    for entry in fs::read_dir(home).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_json = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+        if !is_json {
+            continue;
+        }
+
+        if let Some(id) = tunnel_id {
+            let matches_id_filename = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(id));
+            if matches_id_filename {
+                return Some(path);
+            }
+        }
+
+        let Ok(contents) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(credentials) = serde_json::from_str::<Value>(&contents) else {
+            continue;
+        };
+        let matches_name = credentials
+            .get("TunnelName")
+            .or_else(|| credentials.get("tunnel_name"))
+            .and_then(Value::as_str)
+            == Some(tunnel_name);
+        let matches_id = tunnel_id.is_some_and(|id| {
+            credentials
+                .get("TunnelID")
+                .or_else(|| credentials.get("tunnel_id"))
+                .and_then(Value::as_str)
+                == Some(id)
+        });
+        if matches_name || matches_id {
+            matches.push(path);
+        }
+    }
+    matches.sort();
+    matches.into_iter().next()
+}
+
+/// Resolve the Named Tunnel credentials file and the path to report when none
+/// exists yet.
+///
+/// Returns `(found_credentials, expected_credentials)`. The expected path is
+/// `<cloudflared-home>/<TUNNEL-UUID>.json` when `cloudflared tunnel list` knows
+/// the tunnel, or a clear placeholder otherwise.
+fn resolve_named_tunnel_credentials(
+    binary: Option<&Path>,
+    tunnel_name: &str,
+) -> (Option<PathBuf>, PathBuf) {
+    let home = cloudflared_home();
+    let tunnel_id = binary.and_then(|program| {
+        run_capture(program, &["tunnel", "list", "--output", "json"])
+            .ok()
+            .and_then(|output| parse_tunnel_id_from_list(&output, tunnel_name))
+    });
+    let expected = tunnel_id
+        .as_deref()
+        .map(|id| home.join(format!("{id}.json")))
+        .unwrap_or_else(|| home.join("<TUNNEL-UUID>.json"));
+    let found = find_named_tunnel_credentials(&home, tunnel_name, tunnel_id.as_deref());
+    (found, expected)
 }
 
 /// Render the Cloudflare Named Tunnel config.
@@ -1542,6 +1674,89 @@ mod tests {
         assert_eq!(summary.release.tag, "v0.7.6");
         assert_eq!(summary.release.html_url, "https://example.invalid/stable");
         assert!(summary.update_available);
+    }
+
+    #[test]
+    fn named_tunnel_credentials_are_resolved_by_uuid_not_tunnel_name() {
+        let home = std::env::temp_dir().join(format!(
+            "rhm-setup-creds-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&home).unwrap();
+
+        let tunnel_name = "rhm-node-8096";
+        let tunnel_id = "6ff42ae2-765d-4adf-8112-31c55c1551ef";
+        let uuid_file = home.join(format!("{tunnel_id}.json"));
+
+        // A decoy named after the tunnel (the old wrong assumption) with
+        // different credentials must never be selected.
+        fs::write(
+            home.join(format!("{tunnel_name}.json")),
+            r#"{"TunnelID":"00000000-0000-0000-0000-000000000000","TunnelName":"someone-else"}"#,
+        )
+        .unwrap();
+        fs::write(
+            &uuid_file,
+            format!(r#"{{"TunnelID":"{tunnel_id}","TunnelName":"{tunnel_name}"}}"#),
+        )
+        .unwrap();
+
+        assert_eq!(
+            find_named_tunnel_credentials(&home, tunnel_name, None),
+            Some(uuid_file.clone())
+        );
+        assert_eq!(
+            find_named_tunnel_credentials(&home, tunnel_name, Some(tunnel_id)),
+            Some(uuid_file)
+        );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tunnel_list_parser_matches_names_and_rejects_unsafe_ids() {
+        let output = r#"[
+            {"id": "11111111-1111-1111-1111-111111111111", "name": "other"},
+            {"id": "6ff42ae2-765d-4adf-8112-31c55c1551ef", "name": "rhm-node-8096"}
+        ]"#;
+        assert_eq!(
+            parse_tunnel_id_from_list(output, "rhm-node-8096").as_deref(),
+            Some("6ff42ae2-765d-4adf-8112-31c55c1551ef")
+        );
+        assert_eq!(parse_tunnel_id_from_list(output, "missing"), None);
+
+        let wrapped =
+            r#"{"tunnels":[{"uuid":"abcdef01-2345-6789-abcd-ef0123456789","name":"wrapped"}]}"#;
+        assert_eq!(
+            parse_tunnel_id_from_list(wrapped, "wrapped").as_deref(),
+            Some("abcdef01-2345-6789-abcd-ef0123456789")
+        );
+
+        // A hostile cloudflared output must not be able to escape the
+        // credentials directory through the tunnel id.
+        for unsafe_id in [
+            "../../outside",
+            r"..\\outside",
+            "subdir/id",
+            r"C:\Windows\evil",
+            "",
+            "not-a-uuid!",
+        ] {
+            let output = serde_json::json!([
+                {"id": unsafe_id, "name": "rhm-node-8096"}
+            ])
+            .to_string();
+            assert_eq!(
+                parse_tunnel_id_from_list(&output, "rhm-node-8096"),
+                None,
+                "accepted unsafe tunnel id {unsafe_id:?}"
+            );
+        }
+        assert_eq!(parse_tunnel_id_from_list("not json", "rhm-node-8096"), None);
     }
 
     #[test]

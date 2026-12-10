@@ -725,7 +725,7 @@ async fn run_orchestrator_command(
                     .unwrap_or_default();
                 println!("Orchestrator tasks ({}):", runs.len());
                 for run in &runs {
-                    let id = run.get("id").and_then(Value::as_str).unwrap_or("?");
+                    let id = orchestrator_run_id(run);
                     let status = run.get("status").and_then(Value::as_str).unwrap_or("?");
                     let target_id = run.get("target_id").and_then(Value::as_str).unwrap_or("?");
                     println!("  - {id} [{status}] ({target_id})");
@@ -915,7 +915,7 @@ pub async fn call_node_control(target: &ControlTarget, arguments: Value) -> Resu
             || local_status == reqwest::StatusCode::FORBIDDEN
         {
             bail!(
-                "authentication failed (HTTP {local_status}) at {local_url} вЂ” pass --token <TOKEN> or verify config.json / .mcp_token"
+                "authentication failed (HTTP {local_status}) at {local_url} — pass --token <TOKEN> or verify config.json / .mcp_token"
             );
         }
         let body: Value = local_resp
@@ -1025,6 +1025,17 @@ fn print_control_result(value: &Value) {
     if let Ok(pretty) = serde_json::to_string_pretty(value) {
         println!("{pretty}");
     }
+}
+
+/// Resolve the display identifier for an orchestrator run.
+///
+/// Recent nodes expose `run_id`; older nodes (and task-list responses) use
+/// `id`. Prefer `run_id` without discarding a valid legacy `id`.
+fn orchestrator_run_id(run: &Value) -> &str {
+    run.get("run_id")
+        .and_then(Value::as_str)
+        .or_else(|| run.get("id").and_then(Value::as_str))
+        .unwrap_or("?")
 }
 
 #[cfg(test)]
@@ -1306,6 +1317,24 @@ mod tests {
                 lang: Some(LangArg::En)
             }
         );
+    }
+
+    #[test]
+    fn orchestrator_run_id_prefers_run_id_and_falls_back_to_id() {
+        assert_eq!(
+            orchestrator_run_id(&json!({"run_id": "run-new", "id": "legacy"})),
+            "run-new"
+        );
+        assert_eq!(
+            orchestrator_run_id(&json!({"id": "legacy-id", "status": "running"})),
+            "legacy-id"
+        );
+        assert_eq!(
+            orchestrator_run_id(&json!({"run_id": null, "id": "legacy-id", "status": "running"})),
+            "legacy-id"
+        );
+        assert_eq!(orchestrator_run_id(&json!({"status": "running"})), "?");
+        assert_eq!(orchestrator_run_id(&json!({"run_id": 42})), "?");
     }
 
     #[test]
