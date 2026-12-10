@@ -421,6 +421,10 @@ impl FsIndex {
     fn refresh_root_inner(&self, root: &Path, budget: i64) -> Result<Value, String> {
         let root = absolute_path(root);
 
+        // Direct roots are vetted at the tool layer; keep the public index API
+        // from recording a sensitive root as well (SEC-05).
+        crate::policy::check_read_path(&root)?;
+
         if !root.is_dir() {
             return Err(format!("Root directory not found: {}", root.display()));
         }
@@ -439,6 +443,19 @@ impl FsIndex {
         builder.filter_entry(move |entry| {
             if entry.depth() == 0 {
                 return true;
+            }
+            let path = entry.path();
+            // SEC-05: never descend into sensitive credential/config
+            // directories and never index sensitive files, regardless of any
+            // skip-dir/inclusion rules.
+            if crate::policy::is_sensitive_read_path(path) {
+                if entry
+                    .file_type()
+                    .is_some_and(|file_type| file_type.is_dir())
+                {
+                    pruned_counter.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                return false;
             }
             match entry.file_type() {
                 Some(file_type) if file_type.is_dir() => {
@@ -485,6 +502,11 @@ impl FsIndex {
             }
 
             let path = entry.path();
+            // Defense-in-depth for walker configurations that bypass
+            // `filter_entry`: a sensitive path must never reach SQLite.
+            if crate::policy::is_sensitive_read_path(path) {
+                continue;
+            }
             let name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -710,6 +732,11 @@ impl FsIndex {
 
         let mut matched = Vec::new();
         for path in candidates {
+            // Defense-in-depth: an index built by an older version may still
+            // contain sensitive rows, so never surface them from a query.
+            if crate::policy::is_sensitive_read_path(Path::new(path.as_str())) {
+                continue;
+            }
             let candidate_key = path_key(Path::new(path.as_str()));
             let relative = if candidate_key == base_key {
                 Path::new(path.as_str())
@@ -1502,6 +1529,66 @@ mod tests {
         assert_eq!(roots[0]["complete"], true);
         assert!(roots[0]["indexed_at"].as_i64().unwrap_or_default() > 0);
         assert!(roots[0]["elapsed_ms"].as_i64().unwrap_or(-1) >= 0);
+    }
+
+    #[test]
+    fn refresh_does_not_index_sensitive_credentials_or_rhm_directories() {
+        let env = TestEnv::new("sensitive");
+        env.write("alpha.rs");
+        env.write("nested/beta.txt");
+        env.write(".mcp_token");
+        env.write(".mcp_password_hash");
+        env.write("orchestrator.json");
+        env.write("remote-harness-mcp/gdrive_token.json");
+
+        let index = env.index();
+        let refreshed = index
+            .refresh_roots(std::slice::from_ref(&env.root), 5_000)
+            .expect("refresh root");
+        assert_eq!(refreshed["ok"], true);
+        assert_eq!(refreshed["file_count"], 2);
+        assert_eq!(index.status().expect("status")["total_files"], 2);
+
+        let result = index
+            .query(&env.root, "**/*", None, 100, false)
+            .expect("query")
+            .expect("covered root");
+        let mut names = result_names(&result);
+        names.sort();
+        assert_eq!(names, vec!["alpha.rs", "beta.txt"]);
+
+        // A sensitive directory can never be refreshed as an explicit root.
+        let sensitive_root = env.root.join("remote-harness-mcp");
+        let error = index
+            .refresh_root(&sensitive_root)
+            .expect_err("sensitive root must be refused");
+        assert!(error.contains("sensitive path"), "{error}");
+
+        // Defense-in-depth: rows left behind by an older index version must
+        // still be filtered out of query results.
+        let connection = Connection::open(env.index().db_path()).expect("open db");
+        let stored_root = env.root.to_string_lossy().into_owned();
+        for (relative, name) in [
+            (".mcp_token", ".mcp_token"),
+            ("remote-harness-mcp/gdrive_token.json", "gdrive_token.json"),
+        ] {
+            let path = env.root.join(relative).to_string_lossy().into_owned();
+            connection
+                .execute(
+                    "INSERT OR REPLACE INTO files(path, root, name) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![path, stored_root, name],
+                )
+                .expect("insert stale sensitive row");
+        }
+        drop(connection);
+
+        let filtered = index
+            .query(&env.root, "**/*", None, 100, false)
+            .expect("query after stale rows")
+            .expect("covered root");
+        let mut names = result_names(&filtered);
+        names.sort();
+        assert_eq!(names, vec!["alpha.rs", "beta.txt"]);
     }
 
     #[test]

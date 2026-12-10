@@ -69,7 +69,7 @@ pub fn search_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "glob_find",
-            description: "Find files by glob with directory pruning and a hard time budget.",
+            description: "Find files by glob with directory pruning and a hard time budget; sensitive credential/config paths are skipped.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -104,7 +104,7 @@ pub fn search_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "grep_search",
-            description: "Search file contents; compact (path:line: text) or structured JSON.",
+            description: "Search file contents; compact (path:line: text) or structured JSON; sensitive credential/config paths are skipped.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -230,6 +230,13 @@ fn should_skip_dir(name: &str) -> bool {
 /// the Python reference only prunes [`SKIP_DIRS_DEFAULT`], and doing the same
 /// keeps `include_ignored` meaning "show those directories" rather than
 /// silently changing ignore-file semantics.
+///
+/// SEC-05 filtering is unconditional: sensitive credential/config directories
+/// (`.ssh`, `.aws`, `.dsh`, `.gnupg`, `.kube`, RemoteHarnessMCP/`.tsnet-state`)
+/// are pruned without descending, and sensitive files (`.mcp_token`,
+/// `.mcp_password_hash`, `orchestrator.json`) are never returned or searched,
+/// even when `include_ignored=true`. The search root itself was already vetted
+/// by `resolve_base` -> `resolve_path_checked`.
 fn build_walker(
     base: &Path,
     include_ignored: bool,
@@ -245,27 +252,35 @@ fn build_walker(
         builder.max_depth(Some(depth.saturating_add(1)));
     }
 
-    if !include_ignored {
-        builder.filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            // `file_type()` comes from the directory entry the walker already
-            // read, so pruning does not cost an extra stat per entry.
-            if !entry
-                .file_type()
-                .is_some_and(|file_type| file_type.is_dir())
-            {
-                return true;
-            }
-            let name = entry
-                .path()
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            !should_skip_dir(&name)
-        });
-    }
+    builder.filter_entry(move |entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        let path = entry.path();
+        // Prune sensitive entries (directories and files) before they can be
+        // returned by glob_find or opened by grep_search. This is independent
+        // of `include_ignored` and silently skips instead of failing the walk.
+        if crate::policy::is_sensitive_read_path(path) {
+            return false;
+        }
+        if include_ignored {
+            return true;
+        }
+        // `file_type()` comes from the directory entry the walker already
+        // read, so pruning does not cost an extra stat per entry.
+        if !entry
+            .file_type()
+            .is_some_and(|file_type| file_type.is_dir())
+        {
+            return true;
+        }
+        let name = entry
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        !should_skip_dir(&name)
+    });
 
     builder
 }
@@ -1013,6 +1028,39 @@ mod tests {
     }
 
     #[test]
+    fn glob_find_skips_sensitive_credentials_and_rhm_directories() {
+        let dir = TestDir::new("glob-sensitive");
+        write_test_file(dir.path(), "visible.txt", b"");
+        write_test_file(dir.path(), "nested/also_visible.txt", b"");
+        write_test_file(dir.path(), ".mcp_token", b"secret");
+        write_test_file(dir.path(), ".mcp_password_hash", b"secret");
+        write_test_file(dir.path(), "orchestrator.json", b"{}");
+        write_test_file(
+            dir.path(),
+            "remote-harness-mcp/gdrive_token.json",
+            b"{\"token\":1}",
+        );
+        let policy = dir.policy();
+
+        // Sensitive entries are pruned even when ignored directories are
+        // requested, and skipping them must never fail the whole search.
+        for include_ignored in [false, true] {
+            let result = glob_find(
+                &policy,
+                &json!({
+                    "pattern": "**/*",
+                    "use_index": "off",
+                    "include_ignored": include_ignored
+                }),
+            )
+            .expect("sensitive entries must not fail glob_find");
+            let mut names = file_names(&result);
+            names.sort();
+            assert_eq!(names, vec!["also_visible.txt", "visible.txt"]);
+        }
+    }
+
+    #[test]
     fn glob_find_honors_max_results_and_max_depth() {
         let dir = TestDir::new("glob-limits");
         for index in 0..5 {
@@ -1186,6 +1234,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result["count"], 2);
+    }
+
+    #[test]
+    fn grep_search_skips_sensitive_credentials_and_rhm_directories() {
+        let dir = TestDir::new("grep-sensitive");
+        write_test_file(dir.path(), "visible.txt", b"needle\n");
+        write_test_file(dir.path(), "nested/also_visible.txt", b"needle\n");
+        write_test_file(dir.path(), ".mcp_token", b"needle\n");
+        write_test_file(dir.path(), ".mcp_password_hash", b"needle\n");
+        write_test_file(dir.path(), "orchestrator.json", b"needle\n");
+        write_test_file(
+            dir.path(),
+            "remote-harness-mcp/gdrive_token.json",
+            b"needle\n",
+        );
+        let policy = dir.policy();
+
+        for include_ignored in [false, true] {
+            let result = grep_search(
+                &policy,
+                &json!({
+                    "pattern": "needle",
+                    "format": "json",
+                    "include_ignored": include_ignored
+                }),
+            )
+            .expect("sensitive entries must not fail grep_search");
+            assert_eq!(result["count"], 2);
+            let paths: Vec<&str> = result["matches"]
+                .as_array()
+                .expect("matches array")
+                .iter()
+                .filter_map(|item| item["path"].as_str())
+                .collect();
+            assert!(
+                paths
+                    .iter()
+                    .all(|path| path.ends_with("visible.txt") || path.ends_with("also_visible.txt")),
+                "sensitive files leaked into grep results: {paths:?}"
+            );
+        }
     }
 
     #[test]

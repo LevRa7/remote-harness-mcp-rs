@@ -26,7 +26,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     let mut tools = vec![
         ToolDefinition {
             name: "list_dir",
-            description: "List directory entries (defaults to workspace).",
+            description: "List directory entries (defaults to workspace); sensitive credential/config paths are refused.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -36,7 +36,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "read_file",
-            description: "Read numbered UTF-8 text lines from a file.",
+            description: "Read numbered UTF-8 text lines from a file; sensitive credential/config paths are refused.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -49,7 +49,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "write_file",
-            description: "Atomically write file (blocks .git/hooks & .git/config).",
+            description: "Atomically write file; refuses .git control paths (pointer, hooks, config, config.worktree, modules/worktrees metadata) and sensitive credential paths.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -71,7 +71,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "edit_file",
-            description: "Replace exact substring (optional expected_sha256).",
+            description: "Replace exact substring (optional expected_sha256); refuses .git control paths and sensitive credential paths.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -116,7 +116,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "batch_edit",
-            description: "Apply up to 16 edit/write ops (supports dry_run).",
+            description: "Apply up to 16 edit/write ops (supports dry_run); refuses .git control and sensitive credential paths.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -638,13 +638,19 @@ fn orchestrator_tool_description(
     }
     match name {
         "write_file" => {
-            with_orchestrator_prefix!("Atomically write file (blocks .git/hooks & .git/config).")
+            with_orchestrator_prefix!(
+                "Atomically write file; refuses .git control paths (pointer, hooks, config, config.worktree, modules/worktrees metadata) and sensitive credential paths."
+            )
         }
         "edit_file" => {
-            with_orchestrator_prefix!("Replace exact substring (optional expected_sha256).")
+            with_orchestrator_prefix!(
+                "Replace exact substring (optional expected_sha256); refuses .git control paths and sensitive credential paths."
+            )
         }
         "batch_edit" => {
-            with_orchestrator_prefix!("Apply up to 16 edit/write ops (supports dry_run).")
+            with_orchestrator_prefix!(
+                "Apply up to 16 edit/write ops (supports dry_run); refuses .git control and sensitive credential paths."
+            )
         }
         "bash_exec" => {
             with_orchestrator_prefix!("Run a host shell command with timeout and paginated output.")
@@ -1072,15 +1078,15 @@ mod tests {
         let direct_tools = [
             (
                 "write_file",
-                "Atomically write file (blocks .git/hooks & .git/config).",
+                "Atomically write file; refuses .git control paths (pointer, hooks, config, config.worktree, modules/worktrees metadata) and sensitive credential paths.",
             ),
             (
                 "edit_file",
-                "Replace exact substring (optional expected_sha256).",
+                "Replace exact substring (optional expected_sha256); refuses .git control paths and sensitive credential paths.",
             ),
             (
                 "batch_edit",
-                "Apply up to 16 edit/write ops (supports dry_run).",
+                "Apply up to 16 edit/write ops (supports dry_run); refuses .git control and sensitive credential paths.",
             ),
             (
                 "bash_exec",
@@ -1100,9 +1106,12 @@ mod tests {
         for (name, base) in [
             (
                 "list_dir",
-                "List directory entries (defaults to workspace).",
+                "List directory entries (defaults to workspace); sensitive credential/config paths are refused.",
             ),
-            ("read_file", "Read numbered UTF-8 text lines from a file."),
+            (
+                "read_file",
+                "Read numbered UTF-8 text lines from a file; sensitive credential/config paths are refused.",
+            ),
             (
                 "batch_read",
                 "Run up to 16 read-only tool calls in one call.",
