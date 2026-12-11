@@ -191,19 +191,26 @@ pub(super) fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> 
 /// front it with TLS. Trust the proxy's `x-forwarded-proto` hint or an
 /// explicitly advertised `public_url` and only then mark the cookie `Secure`;
 /// plain-HTTP localhost keeps working without it.
-pub(super) fn https_session_active(state: &AppState, headers: &HeaderMap) -> bool {
-    let forwarded_proto_https = headers
-        .get("x-forwarded-proto")
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .split(',')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("https")
-        })
-        .unwrap_or(false);
+pub(super) fn https_session_active(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> bool {
+    let trust_forwarded = peer_addr.is_some_and(|addr| addr.ip().is_loopback())
+        && (state.trust_tailscale_headers || state.trust_cf_headers);
+    let forwarded_proto_https = trust_forwarded
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| {
+                value
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("https")
+            })
+            .unwrap_or(false);
     if forwarded_proto_https {
         return true;
     }
@@ -658,11 +665,22 @@ fn host_is_loopback(host: &str) -> bool {
 /// both headers and must be rejected. Cross-port loopback origins are also
 /// rejected so a page served from `localhost:3000` cannot drive the node on
 /// `127.0.0.1:18096`.
+#[cfg(test)]
 pub(super) fn origin_is_allowed(
     state: &AppState,
     origin: &str,
     host_header: Option<&str>,
     headers: &HeaderMap,
+) -> bool {
+    origin_is_allowed_with_peer(state, origin, host_header, headers, None)
+}
+
+pub(super) fn origin_is_allowed_with_peer(
+    state: &AppState,
+    origin: &str,
+    host_header: Option<&str>,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
 ) -> bool {
     let Some((origin_scheme, origin_host, origin_port)) = parse_web_origin(origin) else {
         return false;
@@ -693,7 +711,7 @@ pub(super) fn origin_is_allowed(
         return false;
     }
 
-    let expected_scheme = if https_session_active(state, headers) {
+    let expected_scheme = if https_session_active(state, headers, peer_addr) {
         "https"
     } else {
         "http"
@@ -777,7 +795,14 @@ pub(super) async fn origin_gate_middleware(
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.trim().to_string());
-    if !origin_is_allowed(&state, &origin, host.as_deref(), request.headers()) {
+    let peer_addr = peer_addr_from_extensions(request.extensions());
+    if !origin_is_allowed_with_peer(
+        &state,
+        &origin,
+        host.as_deref(),
+        request.headers(),
+        peer_addr,
+    ) {
         return origin_forbidden_response();
     }
 

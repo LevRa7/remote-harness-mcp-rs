@@ -532,18 +532,12 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 			strings.Contains(lowerNoURL, "https must be enabled") ||
 			strings.Contains(lowerNoURL, "https is not enabled") ||
 			strings.Contains(lowerNoURL, "enable https") ||
-			strings.Contains(lowerNoURL, "magicdns") ||
-			strings.Contains(lowerNoURL, "certificate") ||
-			strings.Contains(lowerNoURL, "https") ||
-			strings.Contains(lowerNoURL, "tls")
+			strings.Contains(lowerNoURL, "magicdns must be enabled")
 		isFunnelMissing := strings.Contains(lowerNoURL, "funnel not available") ||
 			strings.Contains(lowerNoURL, "funnel is not enabled") ||
 			strings.Contains(lowerNoURL, "node does not have the funnel") ||
 			strings.Contains(lowerNoURL, "enable funnel") ||
-			strings.Contains(lowerNoURL, "nodeattr") ||
-			strings.Contains(lowerNoURL, "not allowed") ||
-			strings.Contains(lowerNoURL, "not enabled") ||
-			strings.Contains(lowerNoURL, "funnel")
+			strings.Contains(lowerNoURL, "nodeattr")
 
 		if isHTTPSMissing || isFunnelMissing {
 			actionURL := extractTailscaleURL(errMsg)
@@ -680,8 +674,6 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 		closerWg.Wait()
 	}()
 
-	funnelHealthy.Store(true)
-
 	// Spawn a lightweight liveness watchdog tied to the funnel context so
 	// post-sleep / network-switch outages are detected and recovered cleanly.
 	watchdogCtx, watchdogCancel := context.WithCancel(runCtx)
@@ -701,36 +693,54 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	fmt.Printf("[Tailscale] Funnel Ingress active. Proxying to 127.0.0.1:%d\n", port)
 	os.Stdout.Sync()
 
+	// Start serving BEFORE launching the /health probe so incoming probe
+	// requests never hit an unserviced listener, and track funnelHealthy
+	// strictly around the active Serve lifetime.
+	serveErrCh := make(chan error, 1)
+	go func() {
+		funnelHealthy.Store(true)
+		defer funnelHealthy.Store(false)
+		serveErrCh <- httpSrv.Serve(ln)
+	}()
+
 	emitEvent(eventCb, "funnel_ready", funnelURL)
 	emitEvent(eventCb, "state", "Verifying")
 
-	// Probe the public Funnel endpoint (/health) until it responds HTTP 200 OK,
-	// so callers know DNS/TLS/Funnel routing is live. Using /health avoids
-	// false timeouts on 2FA-enabled nodes (where /mcp returns 401 without the
-	// 2FA password). When a token is configured the probe still includes the
-	// credential in the Authorization header — never in the URL (SEC-08).
+	// Probe the public Funnel endpoint (/health) until it responds HTTP 200 OK
+	// or the 90-second verification budget expires. Using /health avoids false
+	// timeouts on 2FA-enabled nodes. On timeout (common behind hairpin-NAT
+	// routers even when external Funnel traffic works), emit "Unverified"
+	// instead of "error".
 	probeDone := make(chan struct{})
 	defer close(probeDone)
 	go func() {
+		probeCtx, probeCancel := context.WithTimeout(runCtx, 90*time.Second)
+		defer probeCancel()
+
 		select {
 		case <-probeDone:
 			return
-		case <-runCtx.Done():
+		case <-probeCtx.Done():
 			return
 		case <-time.After(300 * time.Millisecond):
 		}
 
 		probeURL := funnelURL + "/health"
 		client := &http.Client{Timeout: 10 * time.Second}
-		for attempt := 1; attempt <= 120; attempt++ {
+		for attempt := 1; ; attempt++ {
 			select {
 			case <-probeDone:
 				return
 			case <-runCtx.Done():
 				return
+			case <-probeCtx.Done():
+				msg := "Tailscale Funnel self-verification timed out (90s) — tunnel may still be reachable externally (NAT hairpinning)"
+				fmt.Fprintf(os.Stderr, "[tsnet] %s\n", msg)
+				emitEvent(eventCb, "state", "Unverified")
+				return
 			default:
 			}
-			req, reqErr := http.NewRequestWithContext(runCtx, http.MethodGet, probeURL, nil)
+			req, reqErr := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
 			if reqErr == nil {
 				req.Header.Set("Accept", "application/json")
 				if goExpectedToken != "" {
@@ -745,43 +755,40 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 						os.Stdout.Sync()
 						return
 					}
-					fmt.Fprintf(os.Stderr, "[tsnet] Funnel probe attempt %d/120 got HTTP %d\n", attempt, resp.StatusCode)
+					fmt.Fprintf(os.Stderr, "[tsnet] Funnel probe attempt %d got HTTP %d\n", attempt, resp.StatusCode)
 				} else {
 					if runCtx.Err() != nil {
 						return
 					}
-					fmt.Fprintf(os.Stderr, "[tsnet] Funnel probe attempt %d/120 error: %v\n", attempt, doErr)
+					if probeCtx.Err() != nil {
+						msg := "Tailscale Funnel self-verification timed out (90s) — tunnel may still be reachable externally (NAT hairpinning)"
+						fmt.Fprintf(os.Stderr, "[tsnet] %s\n", msg)
+						emitEvent(eventCb, "state", "Unverified")
+						return
+					}
+					fmt.Fprintf(os.Stderr, "[tsnet] Funnel probe attempt %d error: %v\n", attempt, doErr)
 				}
 			}
-			if attempt < 120 {
-				probeSleep := 2500 * time.Millisecond
-				if attempt <= 10 {
-					probeSleep = 1 * time.Second
-				}
-				select {
-				case <-probeDone:
-					return
-				case <-runCtx.Done():
-					return
-				case <-time.After(probeSleep):
-				}
+			probeSleep := 2500 * time.Millisecond
+			if attempt <= 10 {
+				probeSleep = 1 * time.Second
 			}
-		}
-
-		// All verification attempts failed; emit an explicit error unless cancelled.
-		select {
-		case <-probeDone:
-			return
-		case <-runCtx.Done():
-			return
-		default:
-			msg := "Tailscale Funnel verification timed out — check HTTPS & Funnel settings in Tailscale Admin Console"
-			fmt.Fprintf(os.Stderr, "[tsnet] %s\n", msg)
-			emitEvent(eventCb, "error", msg)
+			select {
+			case <-probeDone:
+				return
+			case <-runCtx.Done():
+				return
+			case <-probeCtx.Done():
+				msg := "Tailscale Funnel self-verification timed out (90s) — tunnel may still be reachable externally (NAT hairpinning)"
+				fmt.Fprintf(os.Stderr, "[tsnet] %s\n", msg)
+				emitEvent(eventCb, "state", "Unverified")
+				return
+			case <-time.After(probeSleep):
+			}
 		}
 	}()
 
-	if err := httpSrv.Serve(ln); err != nil {
+	if err := <-serveErrCh; err != nil {
 		if runCtx.Err() != nil || errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(os.Stderr, "[tsnet] Funnel stopped cleanly\n")
 			return

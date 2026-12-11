@@ -71,7 +71,7 @@ func TestClientIPFromRemoteAddr(t *testing.T) {
 	}
 }
 
-func TestAuthMiddlewareRoutesAndStrictAuth(t *testing.T) {
+func TestAuthMiddlewareDelegatesAuthAndBlocksLocal(t *testing.T) {
 	const token = "secret-token"
 	okNext := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -99,77 +99,12 @@ func TestAuthMiddlewareRoutesAndStrictAuth(t *testing.T) {
 		}
 	}
 
-	// Public & web routes are forwarded without bearer token.
-	for _, path := range []string{"/", "/health", "/share/demo", "/api/web/login", "/api/web/state"} {
-		if code := doReq(strict, http.MethodGet, path, nil); code != http.StatusOK {
-			t.Fatalf("expected 200 for %s without token, got %d", path, code)
-		}
-	}
-
-	// Browser navigation to /mcp or /sse is forwarded, while API/SSE clients require auth.
-	if code := doReq(strict, http.MethodGet, "/mcp", map[string]string{
-		"Sec-Fetch-Dest": "document",
-		"Accept":         "text/html",
-	}); code != http.StatusOK {
-		t.Fatalf("expected 200 for browser nav /mcp, got %d", code)
-	}
-	if code := doReq(strict, http.MethodGet, "/sse", map[string]string{
-		"Sec-Fetch-Mode": "navigate",
-		"Accept":         "text/event-stream",
-	}); code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 when Accept includes text/event-stream, got %d", code)
-	}
-	if code := doReq(strict, http.MethodPost, "/mcp", nil); code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for unauthenticated POST /mcp, got %d", code)
-	}
-
-	// Bearer token and 2FA <token>:<password> succeed in both modes.
-	for _, hdr := range []string{"Bearer " + token, "Bearer " + token + ":2fa-secret"} {
-		if code := doReq(strict, http.MethodPost, "/mcp", map[string]string{"Authorization": hdr}); code != http.StatusOK {
-			t.Fatalf("expected 200 for Authorization %q, got %d", hdr, code)
-		}
-	}
-
-	// Query ?token= works in permissive mode (including 2FA) and fails in strict mode (SEC-08).
-	for _, q := range []string{"/mcp?token=" + token, "/mcp?token=" + token + ":2fa-secret"} {
-		if code := doReq(permissive, http.MethodPost, q, nil); code != http.StatusOK {
-			t.Fatalf("expected 200 in permissive mode for %s, got %d", q, code)
-		}
-		if code := doReq(strict, http.MethodPost, q, nil); code != http.StatusUnauthorized {
-			t.Fatalf("expected 401 in strict mode for %s, got %d", q, code)
-		}
-	}
-}
-
-func TestAuthMiddlewareCaseInsensitiveBearer(t *testing.T) {
-	const token = "secret-token"
-	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-	handler := NewAuthMiddleware(next, token, true)
-
-	for _, hdr := range []string{
-		"bearer " + token,
-		"BEARER " + token,
-		"BeArEr " + token,
-	} {
-		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-		req.Header.Set("Authorization", hdr)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 for Authorization %q, got %d", hdr, rec.Code)
-		}
-	}
-
-	// A different scheme must still be rejected.
-	for _, hdr := range []string{"Token " + token, "Bearer" + token} {
-		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-		req.Header.Set("Authorization", hdr)
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("expected 401 for Authorization %q, got %d", hdr, rec.Code)
+	// All non-/local routes (including /mcp, /sse, /messages, public & web)
+	// are delegated to rhm-node so AuthRateLimiter, 2FA, and tokens containing
+	// ':' are enforced consistently in a single place.
+	for _, path := range []string{"/", "/health", "/share/demo", "/api/web/login", "/api/web/state", "/mcp", "/sse", "/messages"} {
+		if code := doReq(strict, http.MethodPost, path, nil); code != http.StatusOK {
+			t.Fatalf("expected 200 passthrough to rhm-node for %s, got %d", path, code)
 		}
 	}
 }
@@ -198,30 +133,6 @@ func TestAuthMiddlewareBlocksNormalizedLocalPaths(t *testing.T) {
 			if rec.Code != http.StatusForbidden {
 				t.Fatalf("strict=%v: expected 403 for path %q, got %d", strict, requestPath, rec.Code)
 			}
-		}
-	}
-}
-
-func TestAuthMiddlewareRejectsWebPathTraversal(t *testing.T) {
-	const token = "secret-token"
-	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	})
-
-	for _, strict := range []bool{false, true} {
-		handler := NewAuthMiddleware(next, token, strict)
-		req := httptest.NewRequest(http.MethodPost, "/", nil)
-		// httptest normalizes some targets; set the raw path explicitly so the
-		// traversal reaches NewAuthMiddleware unmodified.
-		req.URL.Path = "/api/web/../mcp"
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf(
-				"strict=%v: expected 401 for unauthenticated POST /api/web/../mcp, got %d",
-				strict,
-				rec.Code,
-			)
 		}
 	}
 }
@@ -255,6 +166,9 @@ func TestReverseProxyStripsUntrustedHeadersAndSetsClientIP(t *testing.T) {
 	req.Header.Set("Tailscale-User-Login", "attacker@example.com")
 	req.Header.Set("X-Forwarded-Host", "evil.example.com")
 	req.Header.Set("X-Forwarded-Proto", "http")
+	req.Header.Set("X-Forwarded-For", "10.0.0.1")
+	req.Header.Set("Forwarded", "for=10.0.0.1;proto=http")
+	req.Header.Set("Cf-Connecting-Ip", "10.0.0.2")
 	req.Header.Set("X-Rhm-Client-Ip", "127.0.0.1")
 
 	rec := httptest.NewRecorder()
@@ -263,10 +177,19 @@ func TestReverseProxyStripsUntrustedHeadersAndSetsClientIP(t *testing.T) {
 		t.Fatalf("expected 200 from upstream, got %d", rec.Code)
 	}
 
-	for _, stripped := range []string{"Tailscale-User-Login", "X-Forwarded-Host", "X-Forwarded-Proto"} {
+	for _, stripped := range []string{
+		"Tailscale-User-Login",
+		"X-Forwarded-Host",
+		"X-Forwarded-For",
+		"Forwarded",
+		"Cf-Connecting-Ip",
+	} {
 		if v := gotHeaders.Get(stripped); v != "" {
 			t.Fatalf("expected %s to be stripped, got %q", stripped, v)
 		}
+	}
+	if got := gotHeaders.Get("X-Forwarded-Proto"); got != "https" {
+		t.Fatalf("expected X-Forwarded-Proto to be overwritten with https, got %q", got)
 	}
 	if got := gotHeaders.Get("X-Rhm-Client-Ip"); got != "198.51.100.25" {
 		t.Fatalf("expected trusted X-Rhm-Client-Ip=198.51.100.25, got %q", got)

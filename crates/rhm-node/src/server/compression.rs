@@ -63,9 +63,11 @@ fn content_type_is_compressible(headers: &HeaderMap) -> bool {
         || mime.eq_ignore_ascii_case("image/svg+xml")
 }
 
+const GZIP_BLOCKING_THRESHOLD_BYTES: usize = 64 * 1024;
+
 fn gzip_compress(input: &[u8]) -> io::Result<Vec<u8>> {
     use std::io::Write;
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(input)?;
     encoder.finish()
 }
@@ -125,7 +127,16 @@ pub(super) async fn compression_middleware(request: Request, next: Next) -> Resp
     let Ok(raw) = to_bytes(body, GZIP_MAX_BYTES as usize).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    match gzip_compress(&raw) {
+    let compressed_res = if raw.len() > GZIP_BLOCKING_THRESHOLD_BYTES {
+        let raw_clone = raw.clone();
+        match tokio::task::spawn_blocking(move || gzip_compress(&raw_clone)).await {
+            Ok(res) => res,
+            Err(_) => Err(io::Error::other("gzip task panicked")),
+        }
+    } else {
+        gzip_compress(&raw)
+    };
+    match compressed_res {
         Ok(compressed) if compressed.len() < raw.len() => {
             parts.headers.remove(header::CONTENT_LENGTH);
             if let Ok(len_val) = HeaderValue::from_str(&compressed.len().to_string()) {

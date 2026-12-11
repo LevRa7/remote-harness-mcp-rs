@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Looper
 import android.provider.Settings
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
@@ -14,8 +15,13 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /**
@@ -75,71 +81,105 @@ class RhmAccessibilityService : AccessibilityService() {
         quality: Int,
         maxSide: Int,
     ): JSONObject {
-        val latch = CountDownLatch(1)
-        var capturedBitmap: Bitmap? = null
-        var captureError: String? = null
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return JSONObject()
+                .put("available", false)
+                .put("reason", "takeScreenshot cannot block on the main thread")
+        }
+
+        val bitmapFuture = CompletableFuture<Bitmap?>()
+        val captureError = AtomicReference<String?>(null)
 
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
-            mainExecutor,
+            screenshotExecutor,
             object : TakeScreenshotCallback {
                 override fun onSuccess(result: ScreenshotResult) {
                     val hardwareBuffer = result.hardwareBuffer
                     var hardwareBitmap: Bitmap? = null
+                    var copiedBitmap: Bitmap? = null
                     try {
                         hardwareBitmap = Bitmap.wrapHardwareBuffer(
                             hardwareBuffer,
                             result.colorSpace,
                         )
                         if (hardwareBitmap == null) {
-                            captureError = "Bitmap.wrapHardwareBuffer returned null"
+                            captureError.compareAndSet(null, "Bitmap.wrapHardwareBuffer returned null")
                         } else {
                             val copied = hardwareBitmap.copy(Bitmap.Config.ARGB_8888, false)
                             if (copied == null) {
-                                captureError = "Failed to copy hardware bitmap to ARGB_8888"
+                                captureError.compareAndSet(
+                                    null,
+                                    "Failed to copy hardware bitmap to ARGB_8888",
+                                )
                             } else {
-                                capturedBitmap = copied
+                                copiedBitmap = copied
                             }
                         }
                     } catch (error: Exception) {
-                        captureError = error.message?.takeIf { it.isNotBlank() }
+                        val message = error.message?.takeIf { it.isNotBlank() }
                             ?: error.javaClass.simpleName
+                        captureError.compareAndSet(null, message)
                     } finally {
                         hardwareBitmap?.recycle()
                         try {
                             hardwareBuffer.close()
                         } catch (_: Exception) {
                         }
-                        latch.countDown()
+                        if (copiedBitmap != null) {
+                            if (!bitmapFuture.complete(copiedBitmap)) {
+                                copiedBitmap.recycle()
+                            }
+                        } else {
+                            bitmapFuture.complete(null)
+                        }
                     }
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    captureError = "takeScreenshot failed (${screenshotErrorLabel(errorCode)}, code=$errorCode)"
-                    latch.countDown()
+                    captureError.compareAndSet(
+                        null,
+                        "takeScreenshot failed (${screenshotErrorLabel(errorCode)}, code=$errorCode)",
+                    )
+                    bitmapFuture.complete(null)
                 }
             },
         )
 
-        val completed = try {
-            latch.await(CAPTURE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
-
-        if (!completed) {
-            capturedBitmap?.recycle()
+        val sourceBitmap = try {
+            bitmapFuture.get(CAPTURE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        } catch (_: TimeoutException) {
+            if (!bitmapFuture.complete(null)) {
+                bitmapFuture.getNow(null)?.recycle()
+            }
             return JSONObject()
                 .put("available", false)
                 .put("reason", "takeScreenshot timed out after ${CAPTURE_TIMEOUT_SECONDS}s")
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            if (!bitmapFuture.complete(null)) {
+                bitmapFuture.getNow(null)?.recycle()
+            }
+            return JSONObject()
+                .put("available", false)
+                .put("reason", "takeScreenshot interrupted")
+        } catch (error: ExecutionException) {
+            if (!bitmapFuture.complete(null)) {
+                bitmapFuture.getNow(null)?.recycle()
+            }
+            val cause = error.cause ?: error
+            return JSONObject()
+                .put("available", false)
+                .put(
+                    "reason",
+                    cause.message?.takeIf { it.isNotBlank() } ?: cause.javaClass.simpleName,
+                )
         }
 
-        val sourceBitmap = capturedBitmap
         if (sourceBitmap == null) {
             return JSONObject()
                 .put("available", false)
-                .put("reason", captureError ?: "takeScreenshot returned no bitmap")
+                .put("reason", captureError.get() ?: "takeScreenshot returned no bitmap")
         }
 
         val normalizedFormat = when (format.trim().lowercase(Locale.US)) {
@@ -214,6 +254,11 @@ class RhmAccessibilityService : AccessibilityService() {
     companion object {
         private const val CAPTURE_TIMEOUT_SECONDS = 10L
         private const val SOURCE_ANDROID_ACCESSIBILITY = "android_accessibility"
+
+        private val screenshotExecutor: ExecutorService =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "rhm-screenshot").apply { isDaemon = true }
+            }
 
         @Volatile
         var instance: RhmAccessibilityService? = null

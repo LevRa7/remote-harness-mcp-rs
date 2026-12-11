@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 #[derive(Debug, Clone)]
 pub struct NodePolicy {
@@ -9,6 +9,9 @@ pub struct NodePolicy {
     /// When non-empty, mutating tools may only touch paths under one of these
     /// roots. Relative roots are resolved against [`NodePolicy::workspace`].
     pub write_roots: Vec<PathBuf>,
+    /// Additional roots permitted under the workspace sandbox (for example,
+    /// an isolated sibling `.rhm-worktrees/<repo>-<run>` directory).
+    pub extra_sandbox_roots: Vec<PathBuf>,
     pub allow_shell: bool,
     pub allow_desktop_input: bool,
     pub server_name: String,
@@ -73,6 +76,7 @@ impl Default for NodePolicy {
             workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             read_only: false,
             write_roots: Vec::new(),
+            extra_sandbox_roots: Vec::new(),
             allow_shell: true,
             allow_desktop_input: cfg!(any(windows, target_os = "linux", target_os = "macos")),
             server_name: default_server_name(),
@@ -100,6 +104,11 @@ impl NodePolicy {
     /// and then checks component-wise containment, so `..` traversal and
     /// symlinks that point out of the sandbox are rejected. When no sandbox is
     /// enabled this is a no-op.
+    pub fn with_extra_sandbox_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.extra_sandbox_roots.push(root.into());
+        self
+    }
+
     pub fn check_sandbox_path(&self, target: &Path) -> Result<(), String> {
         let Some(workspace) = crate::node_tools::active_sandbox_root() else {
             return Ok(());
@@ -107,14 +116,19 @@ impl NodePolicy {
         let workspace = canonicalize_lossy(&workspace);
         let target = canonicalize_lossy(target);
         if path_contains(&workspace, &target) {
-            Ok(())
-        } else {
-            Err(format!(
-                "sandbox: path is outside the sandboxed workspace {}: {}",
-                workspace.display(),
-                target.display()
-            ))
+            return Ok(());
         }
+        for extra in &self.extra_sandbox_roots {
+            let extra_root = canonicalize_lossy(extra);
+            if path_contains(&extra_root, &target) {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "sandbox: path is outside the sandboxed workspace {}: {}",
+            workspace.display(),
+            target.display()
+        ))
     }
 
     /// Reject a target that would read or exfiltrate sensitive node or user
@@ -386,6 +400,34 @@ const SENSITIVE_NODE_FILE_NAMES: &[&str] = &[
 /// dir.
 const SENSITIVE_HOME_DIR_NAMES: &[&str] = &[".ssh", ".aws", ".dsh", ".gnupg", ".kube"];
 
+/// Dynamically registered sensitive files or directories (e.g. custom
+/// `--token-file` or `--state-dir` passed on the CLI).
+static EXTRA_SENSITIVE_PATHS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
+
+fn extra_sensitive_paths() -> &'static RwLock<Vec<PathBuf>> {
+    EXTRA_SENSITIVE_PATHS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// Register a custom sensitive file or directory path (such as `--token-file`
+/// or `--state-dir`) so SEC-05 read/share/index guards protect it alongside
+/// the built-in paths.
+pub fn register_sensitive_path(path: impl Into<PathBuf>) {
+    let raw = path.into();
+    if raw.as_os_str().is_empty() {
+        return;
+    }
+    let lexical = normalize_lexically(&raw);
+    let canonical = canonicalize_lossy(&raw);
+    let mut guard = extra_sensitive_paths()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for candidate in [lexical, canonical] {
+        if !candidate.as_os_str().is_empty() && !guard.iter().any(|p| p == &candidate) {
+            guard.push(candidate);
+        }
+    }
+}
+
 /// SEC-05 guard behind [`NodePolicy::check_read`]: reject paths that point at
 /// node credentials/configuration, node state, or user credential directories.
 ///
@@ -481,6 +523,16 @@ fn sensitive_read_reason_for_variant(path: &Path) -> Option<&'static str> {
     if let Some(last) = parts.last() {
         if SENSITIVE_NODE_FILE_NAMES.contains(&last.as_str()) {
             return Some("the node credential or orchestrator configuration file");
+        }
+    }
+
+    if let Some(lock) = EXTRA_SENSITIVE_PATHS.get() {
+        let extras = lock.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if extras
+            .iter()
+            .any(|protected| path_contains(protected, path))
+        {
+            return Some("a configured node credential or state path");
         }
     }
 

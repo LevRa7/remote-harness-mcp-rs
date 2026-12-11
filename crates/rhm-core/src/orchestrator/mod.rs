@@ -731,6 +731,30 @@ impl OrchestratorRuntime {
             .filter(|h| h.enabled && h.detected)
             .count();
         let api_enabled = cfg.api_endpoints.iter().filter(|e| e.enabled).count();
+        let cli_models: usize = cfg
+            .cli_harnesses
+            .iter()
+            .filter(|h| h.enabled && (h.detected || h.is_custom))
+            .map(|h| {
+                if !h.allowed_models.is_empty() {
+                    h.allowed_models.len()
+                } else {
+                    h.discovered_models.len()
+                }
+            })
+            .sum();
+        let api_models: usize = cfg
+            .api_endpoints
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| {
+                if !e.allowed_models.is_empty() {
+                    e.allowed_models.len()
+                } else {
+                    e.discovered_models.len()
+                }
+            })
+            .sum();
         json!({
             "enabled": cfg.enabled,
             "enforcement_mode": cfg.enforcement_mode,
@@ -741,7 +765,9 @@ impl OrchestratorRuntime {
             "idle_timeout_sec": cfg.idle_timeout_sec,
             "cli_harnesses_detected": cli_detected,
             "cli_harnesses_enabled": cli_enabled,
+            "cli_models": cli_models,
             "api_endpoints_enabled": api_enabled,
+            "api_models": api_models,
             "active_runs": active_runs,
             "total_runs": total_runs,
         })
@@ -782,7 +808,9 @@ impl OrchestratorRuntime {
                         "models": models,
                         "providers": h.providers,
                         "mutates_workspace": h.mutates_workspace,
-                        "supports_read_only_sandbox": matches!(h.kind, CliHarnessKind::Codex | CliHarnessKind::Dsh),
+                        "supports_read_only_sandbox": !h.is_custom
+                            && h.source == HarnessSource::Builtin
+                            && matches!(h.kind, CliHarnessKind::Codex | CliHarnessKind::Dsh),
                     })
                 })
                 .collect();
@@ -916,6 +944,7 @@ impl OrchestratorRuntime {
                 workspace: spec.cwd.clone(),
                 read_only: policy.read_only || spec.read_only,
                 write_roots: policy.write_roots.clone(),
+                extra_sandbox_roots: policy.extra_sandbox_roots.clone(),
                 allow_shell: policy.allow_shell,
                 allow_desktop_input: false,
                 server_name: policy.server_name.clone(),
@@ -1007,6 +1036,8 @@ impl OrchestratorRuntime {
                         );
                         effective_cwd = handle.effective_cwd.clone();
                         run_policy.workspace = handle.effective_cwd.clone();
+                        run_policy =
+                            run_policy.with_extra_sandbox_root(handle.worktree_root.clone());
                         if !run_policy
                             .write_roots
                             .iter()
@@ -1367,13 +1398,80 @@ cannot be invoked over MCP; use a local operator surface"
             }
         }
 
+        let include_all = args
+            .get("include_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
         let serialize_snap = |snap: SanitizedOrchestratorSnapshot| -> Result<Value, String> {
             serde_json::to_value(&snap)
                 .map_err(|err| format!("failed to serialize orchestrator snapshot: {err}"))
         };
 
+        let serialize_compact = |snap: SanitizedOrchestratorSnapshot| -> Result<Value, String> {
+            if include_all {
+                return serialize_snap(snap);
+            }
+            if !snap.enabled {
+                return Ok(Value::Null);
+            }
+            let cli: Vec<Value> = snap
+                .cli_harnesses
+                .iter()
+                .filter(|h| h.enabled && (h.detected || h.is_custom))
+                .map(|h| {
+                    let models = if !h.allowed_models.is_empty() {
+                        &h.allowed_models
+                    } else {
+                        &h.discovered_models
+                    };
+                    json!({
+                        "id": h.id,
+                        "name": h.name,
+                        "kind": h.kind,
+                        "role": h.role,
+                        "version": h.version,
+                        "default_model": h.default_model,
+                        "models": models,
+                        "providers": h.providers,
+                        "mutates_workspace": h.mutates_workspace,
+                    })
+                })
+                .collect();
+            let api: Vec<Value> = snap
+                .api_endpoints
+                .iter()
+                .filter(|e| e.enabled)
+                .map(|e| {
+                    let models = if !e.allowed_models.is_empty() {
+                        &e.allowed_models
+                    } else {
+                        &e.discovered_models
+                    };
+                    json!({
+                        "id": e.id,
+                        "name": e.name,
+                        "role": e.role,
+                        "base_url": e.base_url,
+                        "default_model": e.default_model,
+                        "models": models,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "enabled": snap.enabled,
+                "enforcement_mode": snap.enforcement_mode,
+                "max_parallel_runs": snap.max_parallel_runs,
+                "default_timeout_sec": snap.default_timeout_sec,
+                "idle_timeout_sec": snap.idle_timeout_sec,
+                "custom_instructions": snap.custom_instructions,
+                "cli_harnesses": cli,
+                "api_endpoints": api,
+            }))
+        };
+
         match action.as_str() {
-            "get" => serialize_snap(self.snapshot()),
+            "get" => serialize_compact(self.snapshot()),
             "set_enabled" => {
                 let enabled = args
                     .get("enabled")
@@ -1427,7 +1525,7 @@ cannot be invoked over MCP; use a local operator surface"
                     enforcement_mode,
                 )?)
             }
-            "scan" => serialize_snap(self.scan_harnesses()?),
+            "scan" => serialize_compact(self.scan_harnesses()?),
             "update_harness" => {
                 let id = required_str(args, "id")?;
                 let patch = HarnessUpdate {
@@ -1962,11 +2060,12 @@ fn validate_cli_target(
             harness.id
         ));
     }
+    let is_builtin = !harness.is_custom && harness.source == HarnessSource::Builtin;
     let supports_read_only_sandbox =
-        !harness.is_custom && matches!(harness.kind, CliHarnessKind::Codex | CliHarnessKind::Dsh);
-    // Custom harnesses self-declare `mutates_workspace`; never trust a custom
-    // manifest/operator claiming false to bypass read-only enforcement.
-    let effective_mutates = harness.mutates_workspace || harness.is_custom;
+        is_builtin && matches!(harness.kind, CliHarnessKind::Codex | CliHarnessKind::Dsh);
+    // Non-builtin/custom harnesses self-declare `mutates_workspace`; never trust
+    // a manifest/operator claiming false to bypass read-only enforcement.
+    let effective_mutates = harness.mutates_workspace || !is_builtin;
     if policy.read_only && effective_mutates && !supports_read_only_sandbox {
         return Err(format!(
             "server is in read-only mode; mutating CLI harness '{}' is blocked",
@@ -2290,7 +2389,39 @@ pub fn worktree_cleanup(
 
 fn run_git_query(cwd: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(cwd).args(args);
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    for key in [
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_SSH_COMMAND",
+        "GIT_PAGER",
+        "GIT_ASKPASS",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", null_dev)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            &format!("core.hooksPath={null_dev}"),
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.sshCommand=false",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "protocol.ext.allow=never",
+            "-C",
+        ])
+        .arg(cwd)
+        .args(args);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -2396,7 +2527,11 @@ pub fn orchestrator_config_tool_definition() -> ToolDefinition {
                     "type": "integer",
                     "minimum": MIN_TIMEOUT_SEC,
                     "maximum": MAX_TIMEOUT_SEC_CAP,
-                    "description": "Inactivity timeout in seconds for CLI subagents with no stdout/stderr output (0 = disabled, default 180)."
+                    "description": "Inactivity timeout in seconds for CLI subagents with no stdout/stderr output (0 = disabled, default 0)."
+                },
+                "include_all": {
+                    "type": "boolean",
+                    "description": "When true on 'get' or 'scan', return the full catalog including disabled/undetected harnesses and discovered models (default false: returns null when disabled, or compact enabled-only config when enabled)."
                 },
                 "custom_instructions": { "type": ["string", "null"] },
                 "enforcement_mode": {
@@ -3492,9 +3627,16 @@ mod tests {
             ..NodePolicy::default()
         };
 
-        // `get` works initially (even when OFF) and in read-only mode.
-        let initial = rt
+        // Compact `get` returns null when OFF; `include_all: true` returns the full config.
+        let compact_off = rt
             .handle_config(&rw_policy, &json!({ "action": "get", "_origin": "local" }))
+            .unwrap();
+        assert!(compact_off.is_null());
+        let initial = rt
+            .handle_config(
+                &rw_policy,
+                &json!({ "action": "get", "include_all": true, "_origin": "local" }),
+            )
             .unwrap();
         assert_eq!(initial["enabled"], false);
         assert_eq!(initial["enforcement_mode"], "lease");
@@ -3737,9 +3879,16 @@ mod tests {
             );
         }
 
-        // Reading the config remains available to remote callers.
-        let read = rt
+        // Reading the config remains available to remote callers (compact=null while OFF, full with include_all).
+        let read_compact = rt
             .handle_config(&policy, &json!({ "action": "get", "_origin": "mcp" }))
+            .unwrap();
+        assert!(read_compact.is_null());
+        let read = rt
+            .handle_config(
+                &policy,
+                &json!({ "action": "get", "include_all": true, "_origin": "mcp" }),
+            )
             .unwrap();
         assert_eq!(read["enforcement_mode"], "lease");
 

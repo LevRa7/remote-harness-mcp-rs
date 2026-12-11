@@ -1940,7 +1940,12 @@ async fn clear_logs_control_action_empties_recent_logs() {
     }));
     assert_eq!(lock_recent_logs(&state.recent_logs).len(), 1);
 
-    let resp = dispatch_control_action(&state, json!({ "action": "clear_logs" })).await;
+    let resp = dispatch_control_action(
+        &state,
+        json!({ "action": "clear_logs" }),
+        super::local_control::ControlOrigin::Local,
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
         .await
@@ -1951,7 +1956,12 @@ async fn clear_logs_control_action_empties_recent_logs() {
     assert!(lock_recent_logs(&state.recent_logs).is_empty());
 
     // Clearing an already-empty log is still a successful no-op.
-    let resp = dispatch_control_action(&state, json!({ "action": "clear_logs" })).await;
+    let resp = dispatch_control_action(
+        &state,
+        json!({ "action": "clear_logs" }),
+        super::local_control::ControlOrigin::Local,
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(lock_recent_logs(&state.recent_logs).is_empty());
 }
@@ -3759,11 +3769,27 @@ async fn web_login_mints_secure_cookies_only_over_https() {
     assert!(cookie.contains("SameSite=Strict"), "{cookie}");
     assert!(!cookie.contains("Secure"), "{cookie}");
 
-    // x-forwarded-proto: https -> Secure.
+    // Spoofed x-forwarded-proto: https without a trusted loopback proxy is ignored.
     let resp = web_login(
         State(state.clone()),
         proxied.clone(),
         Extensions::new(),
+        Json(json!({ "token": "tok-secure-1" })),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!set_cookie_str(&resp).contains("; Secure"));
+
+    // Trusted loopback proxy with x-forwarded-proto: https -> Secure.
+    let loopback_addr = SocketAddr::from(([127, 0, 0, 1], 54321));
+    let mut trusted_state = state.clone();
+    trusted_state.trust_cf_headers = true;
+    let mut loopback_ext = Extensions::new();
+    loopback_ext.insert(ConnectInfo(loopback_addr));
+    let resp = web_login(
+        State(trusted_state.clone()),
+        proxied.clone(),
+        loopback_ext.clone(),
         Json(json!({ "token": "tok-secure-1" })),
     )
     .await;
@@ -3801,12 +3827,12 @@ async fn web_login_mints_secure_cookies_only_over_https() {
         "direct loopback over plain HTTP must not set Secure"
     );
 
-    // The same loopback Host behind a TLS-terminating proxy does.
+    // The same loopback Host behind a trusted TLS-terminating loopback proxy does.
     local_headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
     let resp = web_login(
-        State(state.clone()),
+        State(trusted_state.clone()),
         local_headers,
-        Extensions::new(),
+        loopback_ext.clone(),
         Json(json!({ "token": "tok-secure-1" })),
     )
     .await;
@@ -3817,23 +3843,29 @@ async fn web_login_mints_secure_cookies_only_over_https() {
     // `Secure` (a plain-HTTP client would drop the cookie entirely).
     *lock_public_url(&state.public_url) = None;
 
-    // The browser landing (web_app_response) follows the same rule.
+    // The browser landing (web_app_response_with_peer) follows the same rule.
     let mut params = HashMap::new();
     params.insert("token".to_string(), "tok-secure-1".to_string());
-    let resp = web_app_response(&state, &proxied, &params, false);
+    let resp = web_app_response_with_peer(
+        &trusted_state,
+        &proxied,
+        &params,
+        false,
+        Some(loopback_addr),
+    );
     assert!(
         set_cookie_str(&resp).contains("; Secure"),
         "landing cookie must be Secure over https"
     );
 
     // Logout clears the cookie with the same scheme decision.
-    let resp = web_logout(State(state.clone()), proxied).await;
+    let resp = web_logout(State(trusted_state.clone()), proxied, loopback_ext).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let cookie = set_cookie_str(&resp);
     assert!(cookie.starts_with("rhm_web_session=;"), "{cookie}");
     assert!(cookie.contains("; Secure"), "{cookie}");
 
-    let resp = web_logout(State(state), HeaderMap::new()).await;
+    let resp = web_logout(State(state), HeaderMap::new(), Extensions::new()).await;
     let cookie = set_cookie_str(&resp);
     assert!(!cookie.contains("Secure"), "{cookie}");
 }
@@ -3940,6 +3972,7 @@ async fn streamable_rpc_sse_emits_keep_alive_comments_and_final_message() {
     let buffer = Arc::new(StreamableSseBuffer::default());
     let resp = streamable_rpc_sse_response(
         buffer,
+        None,
         Some(json!(1)),
         Some("sess-keepalive-1"),
         Duration::from_millis(25),
@@ -4355,6 +4388,7 @@ async fn streamable_rpc_mid_stream_disconnect_preserves_tool_task_and_replays_vi
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
     let resp = streamable_rpc_sse_response(
         Arc::clone(&buffer),
+        None,
         Some(json!(99)),
         Some("sess-replay-1"),
         Duration::from_secs(10),

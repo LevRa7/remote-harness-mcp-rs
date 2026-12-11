@@ -338,19 +338,31 @@ fn desktop_folder() -> Option<PathBuf> {
 }
 
 fn ps_escape(s: &str) -> String {
-    s.replace('\'', "''")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\0' | '\r' | '\n') {
+            continue;
+        }
+        // PowerShell treats ASCII ' and Unicode single quotes U+2018..=U+201B
+        // as single-quoted string delimiters; double all five.
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+        }
+        out.push(ch);
+    }
+    out
 }
 
-fn create_lnk(
+fn create_lnk_script(
     lnk_path: &Path,
     target: &Path,
     arguments: &str,
     working_dir: &Path,
     description: &str,
-) -> Result<()> {
+) -> String {
     let target_str = target.display().to_string();
     let icon_location = format!("{target_str},0");
-    let script = format!(
+    format!(
         "$ws = New-Object -ComObject WScript.Shell; \
          $s = $ws.CreateShortcut('{}'); \
          $s.TargetPath = '{}'; \
@@ -365,10 +377,21 @@ fn create_lnk(
         ps_escape(&working_dir.display().to_string()),
         ps_escape(description),
         ps_escape(&icon_location),
-    );
+    )
+}
 
-    let status = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+fn create_lnk(
+    lnk_path: &Path,
+    target: &Path,
+    arguments: &str,
+    working_dir: &Path,
+    description: &str,
+) -> Result<()> {
+    let script = create_lnk_script(lnk_path, target, arguments, working_dir, description);
+    let encoded = encode_powershell_command(&script);
+
+    let status = Command::new(powershell_exe())
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .context("Failed to run PowerShell to create shortcut")?;
@@ -493,5 +516,25 @@ mod tests {
                 .join("v1.0")
                 .join("powershell.exe")
         ));
+    }
+
+    #[test]
+    fn create_lnk_script_encodes_cleanly_for_encoded_command() {
+        let script = create_lnk_script(
+            Path::new(r"C:\Users\Alice\Desktop\O'Brien App.lnk"),
+            Path::new(r"C:\Program Files\RHM\rhm-desktop.exe"),
+            "--minimized",
+            Path::new(r"C:\Program Files\RHM"),
+            "Launch Remote Harness MCP",
+        );
+        let encoded = encode_powershell_command(&script);
+        let decoded = decode_encoded_command(&encoded);
+        assert_eq!(decoded, script);
+        assert!(decoded.contains("O''Brien App.lnk"));
+        assert!(decoded.contains("$s.Save()"));
+        assert_eq!(
+            ps_escape("a'b\u{2018}c\u{2019}d\u{201A}e\u{201B}\r\n\0"),
+            "a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201A}\u{201A}e\u{201B}\u{201B}"
+        );
     }
 }

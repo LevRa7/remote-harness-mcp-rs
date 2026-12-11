@@ -6,6 +6,7 @@
 //! single registry, and hosts that do not provide a bridge receive an explicit
 //! "unavailable" result rather than a command-not-found failure.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use serde_json::{json, Value};
@@ -26,6 +27,17 @@ pub trait DeviceBridge: Send + Sync {
 
 static DEVICE_BRIDGE: OnceLock<RwLock<Option<Arc<dyn DeviceBridge>>>> = OnceLock::new();
 static DEVICE_BRIDGE_POLICY: OnceLock<RwLock<DeviceBridgePolicy>> = OnceLock::new();
+static DEVICE_BRIDGE_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonically increasing revision bumped whenever the bridge registration or
+/// device bridge policy changes. Used by MCP `tools/list` caching.
+pub fn revision() -> u64 {
+    DEVICE_BRIDGE_REVISION.load(Ordering::Acquire)
+}
+
+fn bump_revision() {
+    DEVICE_BRIDGE_REVISION.fetch_add(1, Ordering::AcqRel);
+}
 
 fn registry() -> &'static RwLock<Option<Arc<dyn DeviceBridge>>> {
     DEVICE_BRIDGE.get_or_init(|| RwLock::new(None))
@@ -41,6 +53,7 @@ pub fn set_device_bridge_policy(policy: DeviceBridgePolicy) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *active = policy;
+    bump_revision();
 }
 
 /// Return the process-wide native device tool policy.
@@ -66,6 +79,7 @@ pub fn register_device_bridge(bridge: Arc<dyn DeviceBridge>) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *active = Some(bridge);
+    bump_revision();
 }
 
 /// Remove the process-wide native device bridge, if any.
@@ -74,6 +88,7 @@ pub fn clear_device_bridge() {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *active = None;
+    bump_revision();
 }
 
 /// Return true when a native device bridge is currently registered.

@@ -404,6 +404,13 @@ a UTC time such as 09:30 or an RFC 3339 timestamp such as 2026-12-10T09:30:00Z."
 // node_control
 // ---------------------------------------------------------------------------
 
+/// Reset the process-global paused flag (used by embedded hosts such as
+/// `rhm-desktop` when starting, stopping, or restarting the node in-process).
+pub fn reset_paused_state() {
+    let mut state = lock_node_state();
+    state.paused = false;
+}
+
 /// Apply one node-control action against the supplied policy lock.
 ///
 /// A caller that does not stamp `_origin` is treated as the remote MCP model,
@@ -429,7 +436,11 @@ pub fn node_control(policy_lock: &Mutex<NodePolicy>, args: &Value) -> Result<Val
         }
     }
 
-    if state.paused && actor != "local" && action != "status" {
+    if state.paused
+        && actor != "local"
+        && action != "status"
+        && !(actor == "web" && action == "resume")
+    {
         return Err(format!(
             "node_paused: this node is paused; a remote caller can only query 'status' \
 (attempted '{action}'). Resume it at the machine (rhm)."
@@ -3140,7 +3151,7 @@ mod tests {
             json!({ "action": "sandbox", "enabled": true, "workspace": sub.to_string_lossy(), "_origin": "mcp" }),
             json!({ "action": "remote_control", "enabled": false, "_origin": "web" }),
             json!({ "action": "pause", "_origin": "mcp" }),
-            json!({ "action": "resume", "_origin": "web" }),
+            json!({ "action": "resume", "_origin": "mcp" }),
             json!({ "action": "resume", "_origin": "other" }),
         ];
         for args in mutating_calls {

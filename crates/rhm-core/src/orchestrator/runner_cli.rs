@@ -203,6 +203,120 @@ fn extract_matching_line(text: &str, pattern_lower: &str) -> String {
     pattern_lower.to_string()
 }
 
+/// Single-pass placeholder substitution so values inside `prompt` (such as
+/// `{model}` or `{{cwd}}`) are never re-expanded by subsequent replacements.
+fn render_template_arg(
+    template: &str,
+    prompt: &str,
+    model: &str,
+    cwd: &str,
+    allow_single_brace: bool,
+) -> (String, bool) {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    let mut prompt_injected = false;
+    let double_tokens: &[(&str, &str, bool)] = &[
+        ("{{prompt}}", prompt, true),
+        ("{{model}}", model, false),
+        ("{{workspace}}", cwd, false),
+        ("{{cwd}}", cwd, false),
+    ];
+    let single_tokens: &[(&str, &str, bool)] = &[
+        ("{prompt}", prompt, true),
+        ("{model}", model, false),
+        ("{workspace}", cwd, false),
+        ("{cwd}", cwd, false),
+    ];
+    while !rest.is_empty() {
+        let mut matched = false;
+        for &(tok, val, is_prompt) in double_tokens {
+            if let Some(after) = rest.strip_prefix(tok) {
+                out.push_str(val);
+                if is_prompt {
+                    prompt_injected = true;
+                }
+                rest = after;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        if allow_single_brace {
+            for &(tok, val, is_prompt) in single_tokens {
+                if let Some(after) = rest.strip_prefix(tok) {
+                    out.push_str(val);
+                    if is_prompt {
+                        prompt_injected = true;
+                    }
+                    rest = after;
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    (out, prompt_injected)
+}
+
+fn redact_cli_error_snippet(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut redact_next = false;
+    for part in text.split_inclusive(|c: char| c.is_whitespace()) {
+        let trimmed = part.trim_end();
+        let ws = &part[trimmed.len()..];
+        if redact_next {
+            out.push_str("[REDACTED]");
+            out.push_str(ws);
+            redact_next = false;
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "bearer" || lower == "basic" {
+            out.push_str(trimmed);
+            out.push_str(ws);
+            redact_next = true;
+            continue;
+        }
+        let looks_secret = trimmed.starts_with("sk-")
+            || trimmed.starts_with("ghp_")
+            || trimmed.starts_with("gho_")
+            || trimmed.starts_with("github_pat_")
+            || trimmed.starts_with("AIza")
+            || trimmed.starts_with("xoxb-")
+            || trimmed.starts_with("xoxp-")
+            || trimmed.starts_with("rhm_");
+        if looks_secret && trimmed.len() >= 12 {
+            out.push_str("[REDACTED]");
+            out.push_str(ws);
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+fn write_restricted_temp_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content)?;
+    Ok(())
+}
+
 /// Build a direct `Command::new` invocation by rendering `harness.args_template`
 /// placeholders (`{prompt}`, `{model}`, `{cwd}` as well as `{{prompt}}`, `{{model}}`,
 /// `{{cwd}}`, `{{workspace}}`) without touching `Dsh` Electron resolution.
@@ -222,18 +336,11 @@ pub fn build_template_cli_invocation(
     let mut args = Vec::with_capacity(harness.args_template.len() + 1);
     let mut prompt_injected = false;
     for template in &harness.args_template {
-        if template.contains("{{prompt}}") || template.contains("{prompt}") {
+        let (replaced, had_prompt) =
+            render_template_arg(template, prompt, model_str, &cwd_str, true);
+        if had_prompt {
             prompt_injected = true;
         }
-        let replaced = template
-            .replace("{{model}}", model_str)
-            .replace("{{workspace}}", &cwd_str)
-            .replace("{{cwd}}", &cwd_str)
-            .replace("{{prompt}}", prompt)
-            .replace("{model}", model_str)
-            .replace("{workspace}", &cwd_str)
-            .replace("{cwd}", &cwd_str)
-            .replace("{prompt}", prompt);
         args.push(replaced);
     }
 
@@ -454,9 +561,15 @@ pub fn build_cli_invocation(
 
                 let patch_yaml = build_dsh_patch_yaml(provider, model_name, &prov_cfg)?;
                 let seq = PATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-                let patch_path = std::env::temp_dir()
-                    .join(format!("rhm-dsh-patch-{}-{seq}.yml", std::process::id()));
-                fs::write(&patch_path, patch_yaml)
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let patch_path = std::env::temp_dir().join(format!(
+                    "rhm-dsh-patch-{}-{seq}-{nonce:x}.yml",
+                    std::process::id()
+                ));
+                write_restricted_temp_file(&patch_path, patch_yaml.as_bytes())
                     .map_err(|e| format!("failed to write dsh patch file: {e}"))?;
                 args.push("--patch".to_string());
                 args.push(patch_path.to_string_lossy().into_owned());
@@ -481,13 +594,11 @@ pub fn build_cli_invocation(
             let model_str = model_opt.unwrap_or("");
             let mut prompt_injected = false;
             for template in &harness.args_template {
-                if template.contains("{{prompt}}") {
+                let (replaced, had_prompt) =
+                    render_template_arg(template, prompt, model_str, &cwd_str, false);
+                if had_prompt {
                     prompt_injected = true;
                 }
-                let replaced = template
-                    .replace("{{model}}", model_str)
-                    .replace("{{workspace}}", &cwd_str)
-                    .replace("{{prompt}}", prompt);
                 args.push(replaced);
             }
             if harness.prompt_via_stdin {
@@ -861,6 +972,7 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
         cmd.stdin(Stdio::null());
     }
 
+    crate::shell_tools::strip_sensitive_child_env(&mut cmd);
     for (k, v) in &inv.env {
         cmd.env(k, v);
     }
@@ -1047,9 +1159,38 @@ pub fn run_cli(req: CliRunRequest) -> CliRunOutcome {
 
     let extracted = extract_cli_output(req.harness.kind, &raw_stdout);
     if matches!(status, RunStatus::Succeeded | RunStatus::Failed) {
-        if let Some(json_err) = detect_json_cli_error(req.harness.kind, &raw_stdout) {
+        if let Some(json_err) = detect_json_cli_error(req.harness.kind, &raw_stdout)
+            .or_else(|| detect_json_cli_error(req.harness.kind, &raw_stderr))
+        {
             status = RunStatus::Failed;
             error = Some(json_err);
+        } else if status == RunStatus::Failed {
+            let detail_src = if !raw_stderr.trim().is_empty() {
+                raw_stderr.trim()
+            } else {
+                raw_stdout.trim()
+            };
+            if !detail_src.is_empty() {
+                let tail: String = detail_src
+                    .lines()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let snippet: String = redact_cli_error_snippet(&tail).chars().take(400).collect();
+                if let Some(base) = error.take() {
+                    if !base.contains(&snippet) {
+                        error = Some(format!("{base}: {snippet}"));
+                    } else {
+                        error = Some(base);
+                    }
+                } else {
+                    error = Some(snippet);
+                }
+            }
         }
     }
     // `agy` can soft-deny every tool call yet still exit 0; surface that as a

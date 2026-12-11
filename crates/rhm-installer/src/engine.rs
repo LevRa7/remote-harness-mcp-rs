@@ -881,6 +881,57 @@ fn download_checksums(
     Ok(checksums)
 }
 
+fn has_arch_token(lower_name: &str, aliases: &[&str]) -> bool {
+    let bytes = lower_name.as_bytes();
+    aliases.iter().any(|alias| {
+        lower_name.match_indices(alias).any(|(start, matched)| {
+            let end = start + matched.len();
+            let left_ok = start == 0 || matches!(bytes[start - 1], b'-' | b'_' | b'.');
+            let right_ok = end == bytes.len() || matches!(bytes[end], b'-' | b'_' | b'.');
+            left_ok && right_ok
+        })
+    })
+}
+
+fn windows_zip_arch(lower_name: &str) -> Option<&'static str> {
+    // Check x86_64 aliases before x86 so `x86_64` is never misclassified as `x86`.
+    if has_arch_token(lower_name, &["x86_64", "x86-64", "x64", "amd64"]) {
+        Some("x86_64")
+    } else if has_arch_token(lower_name, &["arm64", "aarch64"]) {
+        Some("aarch64")
+    } else if has_arch_token(lower_name, &["x86", "i686"]) {
+        Some("x86")
+    } else {
+        None
+    }
+}
+
+fn select_windows_release_asset<'a>(
+    assets: &'a [GithubAsset],
+    arch: &str,
+) -> Option<&'a GithubAsset> {
+    let is_windows_zip = |asset: &&GithubAsset| {
+        let lower = asset.name.to_ascii_lowercase();
+        lower.contains("windows") && lower.ends_with(".zip")
+    };
+
+    assets
+        .iter()
+        .filter(is_windows_zip)
+        .find(|asset| windows_zip_arch(&asset.name.to_ascii_lowercase()) == Some(arch))
+        .or_else(|| {
+            assets
+                .iter()
+                .filter(is_windows_zip)
+                .find(|asset| windows_zip_arch(&asset.name.to_ascii_lowercase()).is_none())
+        })
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|asset| asset.name.eq_ignore_ascii_case(PRIMARY_BINARY))
+        })
+}
+
 fn download_latest_release_binaries(install_dir: &Path) -> Result<Vec<String>> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
     let client = reqwest::blocking::Client::builder()
@@ -910,21 +961,14 @@ fn download_latest_release_binaries(install_dir: &Path) -> Result<Vec<String>> {
         })?;
     let checksums = download_checksums(&client, &checksum_asset.browser_download_url)?;
 
-    // Prefer a Windows zip bundle, else direct rhm-node.exe asset
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| {
-            let lower = a.name.to_ascii_lowercase();
-            lower.contains("windows") && lower.ends_with(".zip")
-        })
-        .or_else(|| {
-            release
-                .assets
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case(PRIMARY_BINARY))
-        })
-        .context("No Windows binary asset found in the latest GitHub Release")?;
+    // Prefer an architecture-matching Windows zip bundle, else an untagged Windows zip or direct rhm-node.exe asset
+    let asset = select_windows_release_asset(&release.assets, std::env::consts::ARCH)
+        .with_context(|| {
+            format!(
+                "No Windows ({}) binary asset found in the latest GitHub Release",
+                std::env::consts::ARCH
+            )
+        })?;
 
     let bytes = download_bytes_limited(
         &client,
@@ -1328,6 +1372,68 @@ mod tests {
         let copied = extract_zip_entry_limited(Cursor::new(vec![b'y'; 16]), &dst, 16).unwrap();
         assert_eq!(copied, 16);
         assert_eq!(fs::read(dst).unwrap(), vec![b'y'; 16]);
+    }
+
+    #[test]
+    fn windows_release_asset_selection_matches_cpu_architecture() {
+        let assets = vec![
+            GithubAsset {
+                name: "RemoteHarnessMCP-Windows-arm64.zip".to_string(),
+                browser_download_url: "https://example.test/arm64.zip".to_string(),
+            },
+            GithubAsset {
+                name: "RemoteHarnessMCP-Windows-x64.zip".to_string(),
+                browser_download_url: "https://example.test/x64.zip".to_string(),
+            },
+            GithubAsset {
+                name: "RemoteHarnessMCP-Windows-x86.zip".to_string(),
+                browser_download_url: "https://example.test/x86.zip".to_string(),
+            },
+        ];
+
+        assert_eq!(
+            select_windows_release_asset(&assets, "x86_64").map(|a| a.name.as_str()),
+            Some("RemoteHarnessMCP-Windows-x64.zip")
+        );
+        assert_eq!(
+            select_windows_release_asset(&assets, "aarch64").map(|a| a.name.as_str()),
+            Some("RemoteHarnessMCP-Windows-arm64.zip")
+        );
+        assert_eq!(
+            select_windows_release_asset(&assets, "x86").map(|a| a.name.as_str()),
+            Some("RemoteHarnessMCP-Windows-x86.zip")
+        );
+
+        let alt_assets = vec![
+            GithubAsset {
+                name: "rhm-windows-aarch64.zip".to_string(),
+                browser_download_url: "https://example.test/aarch64.zip".to_string(),
+            },
+            GithubAsset {
+                name: "rhm-windows-x86_64.zip".to_string(),
+                browser_download_url: "https://example.test/x86_64.zip".to_string(),
+            },
+        ];
+        assert_eq!(
+            select_windows_release_asset(&alt_assets, "x86_64").map(|a| a.name.as_str()),
+            Some("rhm-windows-x86_64.zip")
+        );
+        assert_eq!(
+            select_windows_release_asset(&alt_assets, "aarch64").map(|a| a.name.as_str()),
+            Some("rhm-windows-aarch64.zip")
+        );
+        // `x86` must never match `x86_64` when no `x86`/`i686` asset exists.
+        assert!(select_windows_release_asset(&alt_assets, "x86").is_none());
+
+        let amd64_only = vec![GithubAsset {
+            name: "rhm-windows-amd64.zip".to_string(),
+            browser_download_url: "https://example.test/amd64.zip".to_string(),
+        }];
+        assert_eq!(
+            select_windows_release_asset(&amd64_only, "x86_64").map(|a| a.name.as_str()),
+            Some("rhm-windows-amd64.zip")
+        );
+        assert!(select_windows_release_asset(&amd64_only, "aarch64").is_none());
     }
 
     struct EndlessReader {

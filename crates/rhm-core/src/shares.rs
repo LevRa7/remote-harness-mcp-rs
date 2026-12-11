@@ -917,11 +917,21 @@ fn write_method_not_allowed(stream: &mut TcpStream) -> io::Result<()> {
     stream.flush()
 }
 
+fn sanitize_redirect_location(location: &str) -> String {
+    let cleaned: String = location.chars().filter(|c| !c.is_control()).collect();
+    if cleaned.starts_with("//") || cleaned.starts_with("/\\") || !cleaned.starts_with('/') {
+        "/".to_string()
+    } else {
+        cleaned
+    }
+}
+
 fn write_redirect(stream: &mut TcpStream, location: &str) -> io::Result<()> {
+    let safe_location = sanitize_redirect_location(location);
     write!(
         stream,
         "HTTP/1.1 301 Moved Permanently\r\n\
-         Location: {location}\r\n\
+         Location: {safe_location}\r\n\
          Content-Length: 0\r\n\
          Connection: close\r\n\r\n"
     )?;
@@ -1403,7 +1413,20 @@ fn is_protected_source(path: &Path, directory: bool) -> bool {
     ) {
         return true;
     }
-    name.ends_with(".env") || name.ends_with(".db") || name.ends_with(".token")
+    let lower = name.to_ascii_lowercase();
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".env")
+        || lower == ".mcp_token"
+        || lower.ends_with(".db")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.ends_with(".db-journal")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite3")
+        || lower.ends_with(".sqlite-wal")
+        || lower.ends_with(".sqlite-shm")
+        || lower.ends_with(".token")
 }
 
 fn is_inside_protected_config(path: &Path) -> bool {

@@ -833,9 +833,10 @@ fn fetch_release_detailed(config: &UpdaterConfig) -> Result<ReleaseInfo, CheckEr
         )
     };
 
-    let client = http_client(HTTP_TIMEOUT).map_err(CheckError::Api)?;
+    let client = shared_http_client().map_err(CheckError::Api)?;
     let mut request = client
         .get(&url)
+        .timeout(HTTP_TIMEOUT)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
     if let Some(token) = config.token.as_deref().filter(|_| is_github_api_url(&url)) {
@@ -845,9 +846,20 @@ fn fetch_release_detailed(config: &UpdaterConfig) -> Result<ReleaseInfo, CheckEr
         CheckError::Connectivity(format!("failed to reach the GitHub Releases API: {error}"))
     })?;
     let status = response.status();
-    let body = response.text().map_err(|error| {
-        CheckError::Connectivity(format!("failed to read the GitHub response: {error}"))
-    })?;
+    const MAX_GITHUB_API_BODY: usize = 2 * 1024 * 1024;
+    let mut raw_body = Vec::new();
+    response
+        .take(MAX_GITHUB_API_BODY as u64 + 1)
+        .read_to_end(&mut raw_body)
+        .map_err(|error| {
+            CheckError::Connectivity(format!("failed to read the GitHub response: {error}"))
+        })?;
+    if raw_body.len() > MAX_GITHUB_API_BODY {
+        return Err(CheckError::Api(
+            "GitHub Releases API response exceeded 2 MiB limit".to_string(),
+        ));
+    }
+    let body = String::from_utf8_lossy(&raw_body).into_owned();
 
     if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS {
         return Err(CheckError::Api(format!(
@@ -1177,12 +1189,17 @@ fn remove_file_if_exists(path: &Path) {
 // HTTP
 // ---------------------------------------------------------------------------
 
-fn http_client(timeout: Duration) -> Result<Client, String> {
-    Client::builder()
-        .timeout(timeout)
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|error| format!("failed to build the HTTP client: {error}"))
+fn shared_http_client() -> Result<&'static Client, String> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .user_agent(USER_AGENT)
+                .build()
+                .map_err(|error| format!("failed to build the HTTP client: {error}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn download_checksums(url: &str, token: Option<&str>) -> Result<BTreeMap<String, String>, String> {
@@ -1214,8 +1231,11 @@ fn is_github_api_url(url: &str) -> bool {
 }
 
 fn download_limited(url: &str, token: Option<&str>, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let client = http_client(DOWNLOAD_TIMEOUT)?;
-    let mut request = client.get(url).header("Accept", "application/octet-stream");
+    let client = shared_http_client()?;
+    let mut request = client
+        .get(url)
+        .timeout(DOWNLOAD_TIMEOUT)
+        .header("Accept", "application/octet-stream");
     if let Some(token) = token.filter(|_| is_github_api_url(url)) {
         request = request.bearer_auth(token);
     }
@@ -1307,8 +1327,11 @@ fn download_to_file_with_progress<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
-    let client = http_client(DOWNLOAD_TIMEOUT)?;
-    let mut request = client.get(url).header("Accept", "application/octet-stream");
+    let client = shared_http_client()?;
+    let mut request = client
+        .get(url)
+        .timeout(DOWNLOAD_TIMEOUT)
+        .header("Accept", "application/octet-stream");
     if let Some(token) = token.filter(|_| is_github_api_url(url)) {
         request = request.bearer_auth(token);
     }

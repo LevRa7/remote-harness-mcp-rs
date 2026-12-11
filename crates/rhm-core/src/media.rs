@@ -389,6 +389,42 @@ fn screen_capture_via_device_bridge(
         }
     };
 
+    if !target_path_str.is_empty() {
+        if let Some(returned_path) = response
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            let src = PathBuf::from(&returned_path);
+            let dst = PathBuf::from(&target_path_str);
+            let src_canon = crate::policy::canonicalize_lossy(&src);
+            let dst_canon = crate::policy::canonicalize_lossy(&dst);
+            if src_canon != dst_canon
+                && src.is_file()
+                && policy.check_write(&dst, Some(&target_path_str)).is_ok()
+            {
+                if let Some(parent) = dst.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let moved = fs::rename(&src, &dst).is_ok() || {
+                    let tmp = dst.with_extension(format!("rhm-tmp-{}", std::process::id()));
+                    if fs::copy(&src, &tmp).is_ok() && fs::rename(&tmp, &dst).is_ok() {
+                        let _ = fs::remove_file(&src);
+                        true
+                    } else {
+                        let _ = fs::remove_file(&tmp);
+                        false
+                    }
+                };
+                if moved {
+                    if let Some(obj) = response.as_object_mut() {
+                        obj.insert("path".to_string(), json!(target_path_str));
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(obj) = response.as_object_mut() {
         obj.entry("elapsed_ms".to_string())
             .or_insert_with(|| json!(elapsed_ms(started)));

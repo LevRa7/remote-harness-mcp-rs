@@ -602,7 +602,7 @@ fn extract_shell_command_paths(cwd: &Path, command: &str) -> Vec<PathBuf> {
         c.is_whitespace()
             || matches!(
                 c,
-                ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>' | '`' | '"' | '\'' | ','
+                ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`' | '"' | '\'' | ','
             )
     }) {
         let token = raw_token.trim();
@@ -649,6 +649,15 @@ fn collect_shell_candidate_paths(cwd: &Path, raw: &str, out: &mut Vec<PathBuf>) 
         out.push(crate::policy::normalize_lexically(&joined));
         return;
     }
+    let tilde_target = candidate
+        .trim_start_matches(['<', '>'])
+        .rsplit_once('=')
+        .map(|(_, v)| v)
+        .unwrap_or(candidate.trim_start_matches(['<', '>']));
+    if tilde_target.starts_with('~') {
+        out.push(PathBuf::from("/__unexpanded_home_user__"));
+        return;
+    }
 
     let upper = candidate.to_ascii_uppercase();
     if [
@@ -669,8 +678,32 @@ fn collect_shell_candidate_paths(cwd: &Path, raw: &str, out: &mut Vec<PathBuf>) 
         "%TMP%",
         "$OLDPWD",
         "${OLDPWD}",
+        "$PWD",
+        "${PWD}",
+        "%CD%",
+        "$CD",
+        "${CD}",
+        "$PSHOME",
         "$ENV:HOME",
         "$ENV:USERPROFILE",
+        "$ENV:PWD",
+        "$ENV:TEMP",
+        "$ENV:TMP",
+        "$ENV:APPDATA",
+        "$ENV:LOCALAPPDATA",
+        "$TMPDIR",
+        "${TMPDIR",
+        "$XDG_CONFIG_HOME",
+        "${XDG_CONFIG_HOME",
+        "$XDG_DATA_HOME",
+        "${XDG_DATA_HOME",
+        "$XDG_STATE_HOME",
+        "${XDG_STATE_HOME",
+        "${HOME",
+        "${USERPROFILE",
+        "${PWD",
+        "${OLDPWD",
+        "${CD",
     ]
     .iter()
     .any(|var| upper.contains(var))

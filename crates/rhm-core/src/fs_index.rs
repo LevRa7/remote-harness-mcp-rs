@@ -1064,9 +1064,10 @@ impl FsIndex {
             if !matcher.matches(relative, &entry.name) {
                 continue;
             }
-            // Defense-in-depth: an index built by an older version or modified
-            // externally may still contain sensitive rows, so never surface them.
-            if crate::policy::is_sensitive_read_path(Path::new(entry.path.as_str())) {
+            // Fast lexical pre-check during full scan; full canonicalize-backed
+            // check runs below on the final candidate set to avoid thousands of
+            // redundant syscalls on large roots.
+            if crate::policy::is_sensitive_read_path_fast(Path::new(entry.path.as_str()), false) {
                 continue;
             }
             matched.push(entry.path.clone());
@@ -1074,8 +1075,19 @@ impl FsIndex {
 
         matched.sort();
         matched.dedup();
-        let truncated = matched.len() > max_results;
-        matched.truncate(max_results);
+        let mut filtered = Vec::with_capacity(matched.len().min(max_results));
+        let mut truncated = false;
+        for path_str in matched {
+            if crate::policy::is_sensitive_read_path(Path::new(path_str.as_str())) {
+                continue;
+            }
+            if filtered.len() >= max_results {
+                truncated = true;
+                break;
+            }
+            filtered.push(path_str);
+        }
+        let matched = filtered;
         let count = matched.len();
 
         Ok(Some(json!({
@@ -1664,14 +1676,6 @@ fn load_root_signatures(
 }
 
 fn ensure_schema(connection: &Connection) -> Result<(), String> {
-    let had_fts: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files_fts')",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(false);
-
     connection
         .execute_batch(
             r#"CREATE TABLE IF NOT EXISTS roots (
@@ -1689,39 +1693,16 @@ fn ensure_schema(connection: &Connection) -> Result<(), String> {
                    size INTEGER
                );
                CREATE INDEX IF NOT EXISTS idx_files_root ON files(root);
-               CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
-                   path,
-                   name,
-                   content='files',
-                   content_rowid='rowid',
-                   tokenize='unicode61'
-               );
-               CREATE TRIGGER IF NOT EXISTS files_fts_ai AFTER INSERT ON files BEGIN
-                   INSERT INTO files_fts(rowid, path, name)
-                   VALUES (new.rowid, new.path, new.name);
-               END;
-               CREATE TRIGGER IF NOT EXISTS files_fts_ad AFTER DELETE ON files BEGIN
-                   INSERT INTO files_fts(files_fts, rowid, path, name)
-                   VALUES ('delete', old.rowid, old.path, old.name);
-               END;
-               CREATE TRIGGER IF NOT EXISTS files_fts_au AFTER UPDATE ON files BEGIN
-                   INSERT INTO files_fts(files_fts, rowid, path, name)
-                   VALUES ('delete', old.rowid, old.path, old.name);
-                   INSERT INTO files_fts(rowid, path, name)
-                   VALUES (new.rowid, new.path, new.name);
-               END;"#,
+               DROP TRIGGER IF EXISTS files_fts_ai;
+               DROP TRIGGER IF EXISTS files_fts_ad;
+               DROP TRIGGER IF EXISTS files_fts_au;
+               DROP TABLE IF EXISTS files_fts;"#,
         )
         .map_err(db_err)?;
 
     // Older databases predate the incremental-refresh stamp columns.  Add them
     // in place; existing rows have NULL stamps and are simply re-indexed once.
     ensure_file_columns(connection)?;
-
-    // If the virtual table did not exist yet but content rows did (for example
-    // an old database from before FTS was enabled), populate it once.
-    if !had_fts {
-        rebuild_fts(connection)?;
-    }
     Ok(())
 }
 
@@ -1754,13 +1735,6 @@ fn ensure_file_columns(connection: &Connection) -> Result<(), String> {
             .execute("ALTER TABLE files ADD COLUMN size INTEGER", [])
             .map_err(db_err)?;
     }
-    Ok(())
-}
-
-fn rebuild_fts(connection: &Connection) -> Result<(), String> {
-    connection
-        .execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')", [])
-        .map_err(db_err)?;
     Ok(())
 }
 
@@ -3414,15 +3388,15 @@ mod tests {
             .expect("covered root");
         assert_eq!(none["count"], 0);
 
-        // The FTS table itself must be populated, not merely the content table.
+        // The files table must be populated with the indexed row.
         let connection = Connection::open(env.index().db_path()).expect("open db");
         let hits: i64 = connection
             .query_row(
-                "SELECT COUNT(*) FROM files_fts WHERE files_fts MATCH 'alpha'",
+                "SELECT COUNT(*) FROM files WHERE name LIKE '%alpha%'",
                 [],
                 |row| row.get(0),
             )
-            .expect("fts query");
+            .expect("files query");
         assert_eq!(hits, 1);
     }
 
@@ -3485,11 +3459,11 @@ mod tests {
         assert_eq!(file_rows, 1);
         let deleted_hits: i64 = connection
             .query_row(
-                "SELECT COUNT(*) FROM files_fts WHERE files_fts MATCH 'alpha'",
+                "SELECT COUNT(*) FROM files WHERE name LIKE '%alpha%'",
                 [],
                 |row| row.get(0),
             )
-            .expect("count deleted fts rows");
+            .expect("count deleted file rows");
         assert_eq!(deleted_hits, 0);
 
         // A refresh of a different root must prune too (v0.7.6 behavior).

@@ -59,10 +59,13 @@ pub(super) fn remote_tool_arguments(params: &Value) -> Value {
 }
 
 fn cached_tools_list_payload() -> Value {
-    static CACHED_TOOLS_LIST: std::sync::OnceLock<Mutex<Option<(u64, Value)>>> =
-        std::sync::OnceLock::new();
+    type ToolsListCache = Mutex<Option<((u64, u64), Value)>>;
+    static CACHED_TOOLS_LIST: std::sync::OnceLock<ToolsListCache> = std::sync::OnceLock::new();
     let cache = CACHED_TOOLS_LIST.get_or_init(|| Mutex::new(None));
-    let rev = rhm_core::orchestrator::state_revision();
+    let rev = (
+        rhm_core::orchestrator::state_revision(),
+        rhm_core::device_bridge::revision(),
+    );
     let mut guard = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -649,6 +652,7 @@ pub(super) async fn mcp_rpc(
         let session_for_task = requested_session.clone();
         return streamable_rpc_sse_response(
             Arc::clone(&state.streamable_sse_buffer),
+            Some(Arc::clone(&state.active_sse_streams)),
             request_id,
             requested_session.as_deref(),
             STREAMABLE_HTTP_KEEP_ALIVE_INTERVAL,

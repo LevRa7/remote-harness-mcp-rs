@@ -26,7 +26,26 @@ const MAX_TOOL_LOOP_CONTEXT_CHARS: usize = 256_000;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum number of upstream error-body characters included in an error.
 const HTTP_ERROR_PREVIEW_MAX_CHARS: usize = 160;
+/// Cap on HTTP response body bytes read from an upstream endpoint to prevent OOM.
+const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const USER_AGENT: &str = concat!("remote-harness-mcp/", env!("CARGO_PKG_VERSION"));
+
+fn read_response_body_capped(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    resp.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read HTTP response body: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "upstream HTTP response exceeded {max_bytes} byte limit"
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 
 /// Process-wide blocking HTTP client, reused across endpoint requests.
 ///
@@ -490,7 +509,18 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
         };
 
         let status_code = resp.status();
-        let resp_text = resp.text().unwrap_or_default();
+        let resp_text = match read_response_body_capped(resp, MAX_HTTP_RESPONSE_BYTES) {
+            Ok(text) => text,
+            Err(err) => {
+                return HttpRunOutcome {
+                    status: RunStatus::Failed,
+                    turns_used,
+                    output: last_text,
+                    truncated: false,
+                    error: Some(err),
+                };
+            }
+        };
         if !status_code.is_success() {
             let preview = error_response_preview(&resp_text);
             let msg = redact_all_secrets(
@@ -588,13 +618,16 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
                     let func = call.get("function").unwrap_or(&Value::Null);
                     let tool_name = func.get("name").and_then(Value::as_str).unwrap_or("");
                     let raw_args = func.get("arguments").unwrap_or(&Value::Null);
-                    let parsed_args = match raw_args {
-                        Value::String(s) if s.trim().is_empty() => json!({}),
-                        Value::String(s) => {
-                            serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
-                        }
-                        Value::Object(_) => raw_args.clone(),
-                        _ => json!({}),
+                    let parsed_args: Result<Value, String> = match raw_args {
+                        Value::String(s) if s.trim().is_empty() => Ok(json!({})),
+                        Value::String(s) => serde_json::from_str::<Value>(s).map_err(|e| {
+                            format!("invalid JSON arguments for tool '{tool_name}': {e}")
+                        }),
+                        Value::Object(_) => Ok(raw_args.clone()),
+                        Value::Null => Ok(json!({})),
+                        _ => Err(format!(
+                            "invalid arguments type for tool '{tool_name}': expected JSON object or string"
+                        )),
                     };
 
                     let tool_output = if !is_subagent_tool_allowed(tool_name, &subagent_policy) {
@@ -602,13 +635,16 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
                             "error": format!("tool '{tool_name}' is not permitted for subagents")
                         })
                     } else {
-                        match crate::tools::call_tool_for_dispatched_subagent(
-                            &subagent_policy,
-                            tool_name,
-                            &parsed_args,
-                        ) {
-                            Ok(val) => val,
+                        match parsed_args {
                             Err(err) => json!({ "error": err }),
+                            Ok(args_val) => match crate::tools::call_tool_for_dispatched_subagent(
+                                &subagent_policy,
+                                tool_name,
+                                &args_val,
+                            ) {
+                                Ok(val) => val,
+                                Err(err) => json!({ "error": err }),
+                            },
                         }
                     };
 
@@ -799,7 +835,18 @@ fn run_decisions_request(
     };
 
     let status_code = resp.status();
-    let resp_text = resp.text().unwrap_or_default();
+    let resp_text = match read_response_body_capped(resp, MAX_HTTP_RESPONSE_BYTES) {
+        Ok(text) => text,
+        Err(err) => {
+            return HttpRunOutcome {
+                status: RunStatus::Failed,
+                turns_used: 1,
+                output: String::new(),
+                truncated: false,
+                error: Some(err),
+            };
+        }
+    };
     if !status_code.is_success() {
         let preview = error_response_preview(&resp_text);
         let msg = redact_all_secrets(

@@ -917,8 +917,10 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
         val maxSide = args.optInt("max_side", 1600).coerceAtLeast(0)
         val requestedPath = args.optString("path", "").trim()
         val outputFile = if (requestedPath.isNotEmpty()) {
-            resolveSafeCacheOutputFile(requestedPath)
-                ?: return errorObject("invalid path: output must stay within app cache directory")
+            resolveSafeCaptureOutputFile(requestedPath)
+                ?: return errorObject(
+                    "invalid path: output must stay within allowed app or workspace directories",
+                )
         } else {
             File(appContext.cacheDir, "rhm_screen_${System.currentTimeMillis()}.$ext")
         }
@@ -930,6 +932,33 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
         )
     }
 
+    private fun resolveSafeCaptureOutputFile(requestedPath: String): File? {
+        if (requestedPath.contains('\u0000')) return null
+        val rawTarget = File(requestedPath)
+        if (!rawTarget.isAbsolute) {
+            return resolveSafeCacheOutputFile(requestedPath)
+        }
+        return try {
+            val candidate = rawTarget.canonicalFile
+            if (candidate.isDirectory || isInsideProtectedFilesSubpath(candidate)) {
+                return null
+            }
+            val allowedDirs = buildList<File> {
+                add(appContext.cacheDir)
+                appContext.externalCacheDir?.let(::add)
+                appContext.getExternalFilesDir(null)?.let(::add)
+                runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let(::add)
+            }
+            if (allowedDirs.any { dir -> isWithinDirectory(candidate, dir) }) {
+                candidate
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun resolveSafeCacheOutputFile(requestedPath: String): File? {
         if (requestedPath.contains('\u0000')) return null
         return try {
@@ -937,15 +966,33 @@ class AndroidDeviceBridgeImpl(private val context: Context) {
             val rawTarget = File(requestedPath)
             val candidate = (if (rawTarget.isAbsolute) rawTarget else File(allowedDir, requestedPath))
                 .canonicalFile
-            val allowedPrefix = if (allowedDir.path.endsWith(File.separator)) {
-                allowedDir.path
+            if (!candidate.isDirectory && isWithinDirectory(candidate, allowedDir)) {
+                candidate
             } else {
-                allowedDir.path + File.separator
+                null
             }
-            if (candidate.path.startsWith(allowedPrefix)) candidate else null
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun isWithinDirectory(candidate: File, directory: File): Boolean {
+        val allowedDir = directory.canonicalFile
+        val allowedPrefix = if (allowedDir.path.endsWith(File.separator)) {
+            allowedDir.path
+        } else {
+            allowedDir.path + File.separator
+        }
+        return candidate.path.startsWith(allowedPrefix)
+    }
+
+    private fun isInsideProtectedFilesSubpath(candidate: File): Boolean {
+        val filesDir = appContext.filesDir.canonicalFile
+        val tokenFile = File(filesDir, ".mcp_token").canonicalFile
+        val stateDir = File(filesDir, "tsnet-state").canonicalFile
+        return candidate == tokenFile ||
+            candidate == stateDir ||
+            isWithinDirectory(candidate, stateDir)
     }
 
     private fun cameraPhotoAction(args: JSONObject): JSONObject {

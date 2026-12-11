@@ -335,6 +335,7 @@ pub(super) fn ensure_session(state: &AppState, preferred: Option<String>) -> Str
     id
 }
 
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 pub(super) fn attach_sse(
     state: &AppState,
@@ -453,25 +454,106 @@ fn sse_stream(
     )
 }
 
-fn sse_response(state: &AppState, endpoint_path: &str, preferred: Option<String>) -> Response {
-    // A soft reconnect supersedes the active stream for an existing session.
-    // Its slot is already counted (and is released when the superseded stream
-    // drops), so it must not be rejected by the net-new stream cap.
-    let replacing_existing = preferred
-        .as_deref()
-        .is_some_and(|id| session_is_streaming(&state.sessions, id));
-    let Some(stream_guard) =
-        SseStreamGuard::acquire(Arc::clone(&state.active_sse_streams), replacing_existing)
-    else {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({ "error": "too many active SSE streams" })),
-        )
-            .into_response();
+#[allow(clippy::type_complexity)]
+fn attach_sse_guarded(
+    state: &AppState,
+    preferred: Option<String>,
+) -> Result<
+    (
+        String,
+        mpsc::Sender<SsePayload>,
+        mpsc::Receiver<SsePayload>,
+        SessionGuard,
+        SseStreamGuard,
+    ),
+    StatusCode,
+> {
+    // Acquire the active-stream slot while holding the session mutex so
+    // `replacing_existing` cannot race with concurrent reconnects or disconnects.
+    if let Some(id) = preferred.filter(|id| !id.is_empty()) {
+        let now = Instant::now();
+        let (tx, rx, generation, stream_guard) = {
+            let mut sessions = lock_sessions(&state.sessions);
+            prune_stale_sessions(&mut sessions, now);
+            let Some(entry) = sessions.get_mut(&id) else {
+                return Err(StatusCode::NOT_FOUND);
+            };
+            let replacing_existing = entry.streaming;
+            let Some(stream_guard) =
+                SseStreamGuard::acquire(Arc::clone(&state.active_sse_streams), replacing_existing)
+            else {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            };
+
+            if entry.streaming {
+                let generation = next_session_generation();
+                let (new_tx, new_rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+                entry.tx = new_tx;
+                entry.rx = None;
+                entry.streaming = true;
+                entry.detached_at = None;
+                entry.last_seen = now;
+                entry.generation = generation;
+                (entry.tx.clone(), new_rx, generation, stream_guard)
+            } else {
+                let generation = next_session_generation();
+                entry.generation = generation;
+                let rx = match entry.rx.take() {
+                    Some(rx) => rx,
+                    None => {
+                        let (new_tx, new_rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+                        entry.tx = new_tx;
+                        new_rx
+                    }
+                };
+                entry.streaming = true;
+                entry.detached_at = None;
+                entry.last_seen = now;
+                (entry.tx.clone(), rx, generation, stream_guard)
+            }
+        };
+        let guard = SessionGuard::new(id.clone(), generation, Arc::clone(&state.sessions));
+        return Ok((id, tx, rx, guard, stream_guard));
+    }
+
+    let id = new_session_id();
+    let now = Instant::now();
+    let generation = next_session_generation();
+    let (tx, rx, stream_guard) = {
+        let mut sessions = lock_sessions(&state.sessions);
+        prune_stale_sessions(&mut sessions, now);
+        while sessions.len() >= MAX_SESSIONS && evict_oldest_idle_session(&mut sessions) {}
+        if sessions.len() >= MAX_SESSIONS {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        let Some(stream_guard) =
+            SseStreamGuard::acquire(Arc::clone(&state.active_sse_streams), false)
+        else {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        };
+        let (tx, rx) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+        sessions.insert(
+            id.clone(),
+            SessionEntry {
+                tx: tx.clone(),
+                rx: None,
+                streaming: true,
+                created_at: now,
+                last_seen: now,
+                generation,
+                detached_at: None,
+            },
+        );
+        (tx, rx, stream_guard)
     };
 
-    match attach_sse(state, preferred) {
-        Ok((id, tx, rx, session_guard)) => {
+    let guard = SessionGuard::new(id.clone(), generation, Arc::clone(&state.sessions));
+    Ok((id, tx, rx, guard, stream_guard))
+}
+
+fn sse_response(state: &AppState, endpoint_path: &str, preferred: Option<String>) -> Response {
+    match attach_sse_guarded(state, preferred) {
+        Ok((id, tx, rx, session_guard, stream_guard)) => {
             let endpoint = format!("{endpoint_path}?session_id={id}");
             let _ = tx.try_send(SsePayload {
                 event: Some("endpoint"),
@@ -487,6 +569,8 @@ fn sse_response(state: &AppState, endpoint_path: &str, preferred: Option<String>
                 "unknown MCP session"
             } else if status == StatusCode::CONFLICT {
                 "MCP session is already streaming"
+            } else if status == StatusCode::TOO_MANY_REQUESTS {
+                "too many active SSE streams"
             } else {
                 "cannot open event stream"
             };
@@ -947,6 +1031,7 @@ struct BufferedSseStreamState {
     emit_priming: bool,
     ticker: tokio::time::Interval,
     done: bool,
+    _stream_guard: Option<SseStreamGuard>,
 }
 
 fn buffered_sse_stream_response(
@@ -955,6 +1040,7 @@ fn buffered_sse_stream_response(
     emit_priming: bool,
     requested_session: Option<&str>,
     keep_alive_interval: Duration,
+    stream_guard: Option<SseStreamGuard>,
 ) -> Response {
     let watch_rx = handle.watch_tx.subscribe();
     let start = tokio::time::Instant::now() + keep_alive_interval;
@@ -969,6 +1055,7 @@ fn buffered_sse_stream_response(
         emit_priming,
         ticker,
         done: false,
+        _stream_guard: stream_guard,
     };
 
     let stream = stream::unfold(initial_state, |mut st| async move {
@@ -1041,6 +1128,7 @@ fn buffered_sse_stream_response(
 /// tool call and clients can replay missed events via `Last-Event-ID`.
 pub(super) fn streamable_rpc_sse_response<F>(
     buffer: Arc<StreamableSseBuffer>,
+    active_sse_streams: Option<Arc<AtomicUsize>>,
     request_id: Option<Value>,
     requested_session: Option<&str>,
     keep_alive_interval: Duration,
@@ -1049,6 +1137,19 @@ pub(super) fn streamable_rpc_sse_response<F>(
 where
     F: std::future::Future<Output = Option<String>> + Send + 'static,
 {
+    let stream_guard = match active_sse_streams {
+        Some(counter) => match SseStreamGuard::acquire(counter, false) {
+            Some(guard) => Some(guard),
+            None => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(json!({ "error": "too many active SSE streams" })),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
     let handle = buffer.create_stream(requested_session.map(str::to_string));
     let buffer_bg = Arc::clone(&buffer);
     let handle_bg = Arc::clone(&handle);
@@ -1068,7 +1169,14 @@ where
         buffer_bg.mark_completed(&handle_bg);
     });
 
-    buffered_sse_stream_response(handle, 0, true, requested_session, keep_alive_interval)
+    buffered_sse_stream_response(
+        handle,
+        0,
+        true,
+        requested_session,
+        keep_alive_interval,
+        stream_guard,
+    )
 }
 
 /// Replay missed SSE events from [`StreamableSseBuffer`] for a `GET /mcp` or
@@ -1097,12 +1205,21 @@ pub(super) fn replay_sse_response(
         )
             .into_response();
     };
+    let Some(stream_guard) = SseStreamGuard::acquire(Arc::clone(&state.active_sse_streams), false)
+    else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many active SSE streams" })),
+        )
+            .into_response();
+    };
     buffered_sse_stream_response(
         handle,
         after_seq,
         false,
         requested_session,
         keep_alive_interval,
+        Some(stream_guard),
     )
 }
 

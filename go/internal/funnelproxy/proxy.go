@@ -108,6 +108,12 @@ func NewReverseProxyForURL(target *url.URL) *httputil.ReverseProxy {
 		req.Header.Del("Tailscale-User-Login")
 		req.Header.Del("X-Forwarded-Host")
 		req.Header.Del("X-Forwarded-Proto")
+		// Tailscale Funnel terminates TLS before forwarding to localhost.
+		req.Header.Set("X-Forwarded-Proto", "https")
+		// Assign nil so net/http/httputil.ReverseProxy does not re-append X-Forwarded-For.
+		req.Header["X-Forwarded-For"] = nil
+		req.Header.Del("Forwarded")
+		req.Header.Del("Cf-Connecting-Ip")
 		req.Header.Del("X-Rhm-Client-Ip")
 		if clientIP := ClientIPFromRemoteAddr(req.RemoteAddr); clientIP != "" {
 			req.Header.Set("X-Rhm-Client-Ip", clientIP)
@@ -127,13 +133,13 @@ func NewReverseProxyForURL(target *url.URL) *httputil.ReverseProxy {
 	return proxy
 }
 
-// NewAuthMiddleware wraps next with Funnel path/auth enforcement:
-//   - /local/ is always rejected with 403 Forbidden.
-//   - Public endpoints (/, /health, /share/*), web dashboard routes (/api/web/*),
-//     and browser navigation to /mcp or /sse are forwarded to rhm-node.
-//   - All other routes require expectedToken (or <token>:<password>) in the
-//     Authorization: Bearer header, or via ?token= unless strictHeaderAuth is true.
-func NewAuthMiddleware(next http.Handler, expectedToken string, strictHeaderAuth bool) http.Handler {
+// NewAuthMiddleware wraps next with Funnel edge path enforcement:
+//   - /local/ is always rejected with 403 Forbidden (after path.Clean).
+//   - All other routes (including /mcp, /sse, /messages, /api/web/*, /, /health,
+//     and /share/*) are forwarded to rhm-node so rhm-node serves as the single
+//     source of truth for bearer token verification, 2FA, strict header mode,
+//     and unified per-IP AuthRateLimiter lockouts.
+func NewAuthMiddleware(next http.Handler, _ string, _ bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Normalize the path before the /local/ blocklist check: path.Clean
 		// collapses duplicate slashes and dot segments so "//local/control" or
@@ -142,35 +148,6 @@ func NewAuthMiddleware(next http.Handler, expectedToken string, strictHeaderAuth
 		if cleanPath == "/local" || strings.HasPrefix(cleanPath, "/local/") {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
-		}
-		// Match public/web routes against the normalized path too, so a
-		// traversal such as "/api/web/../mcp" cannot skip token verification.
-		publicOrWeb := cleanPath == "/health" ||
-			cleanPath == "/" ||
-			strings.HasPrefix(cleanPath, "/share/") ||
-			strings.HasPrefix(cleanPath, "/api/web/") ||
-			((cleanPath == "/mcp" || cleanPath == "/sse") && IsBrowserNav(r))
-		if expectedToken != "" && !publicOrWeb {
-			const bearerPrefix = "Bearer "
-			authHeader := r.Header.Get("Authorization")
-			headerMatch := len(authHeader) >= len(bearerPrefix) &&
-				strings.EqualFold(authHeader[:len(bearerPrefix)], bearerPrefix) &&
-				TokenMatches(authHeader[len(bearerPrefix):], expectedToken)
-			if strictHeaderAuth {
-				// SEC-08 strict mode: credentials must travel in the
-				// Authorization header; ?token= query auth is rejected
-				// (tokens in URLs leak via logs, referrers, and history).
-				if !headerMatch {
-					http.Error(w, "Unauthorized", http.StatusUnauthorized)
-					return
-				}
-			} else {
-				queryMatch := TokenMatches(r.URL.Query().Get("token"), expectedToken)
-				if !headerMatch && !queryMatch {
-					http.Error(w, "Unauthorized", http.StatusUnauthorized)
-					return
-				}
-			}
 		}
 		next.ServeHTTP(w, r)
 	})

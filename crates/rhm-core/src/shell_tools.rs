@@ -752,9 +752,45 @@ fn unix_shell_binary() -> PathBuf {
     PathBuf::from("sh")
 }
 
+/// Sensitive host environment variables stripped from spawned child shells and
+/// CLI subagents so untrusted commands cannot read daemon auth secrets.
+pub(crate) fn strip_sensitive_child_env(cmd: &mut Command) {
+    for key in SENSITIVE_CHILD_ENV {
+        cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str() {
+            let upper = name.to_ascii_uppercase();
+            if upper.starts_with("RHM_")
+                && (upper.contains("TOKEN")
+                    || upper.contains("SECRET")
+                    || upper.contains("KEY")
+                    || upper.contains("PASSWORD"))
+            {
+                cmd.env_remove(&key);
+            }
+        }
+    }
+}
+
+pub(crate) const SENSITIVE_CHILD_ENV: &[&str] = &[
+    "RHM_TOKEN",
+    "RHM_BEARER_TOKEN",
+    "RHM_AUTH_TOKEN",
+    "RHM_WEB_PASSWORD",
+    "RHM_2FA_SECRET",
+    "RHM_TOTP_SECRET",
+    "RHM_ADMIN_TOKEN",
+    "RHM_API_KEY",
+    "RHM_ENCRYPTION_KEY",
+    "RHM_MASTER_KEY",
+    "RHM_SIGNING_KEY",
+    "RHM_COOKIE_SECRET",
+];
+
 fn build_shell_command(command: &str) -> Command {
     #[cfg(windows)]
-    {
+    let mut builder = {
         use std::os::windows::process::CommandExt;
         let mut builder = Command::new("powershell");
         let utf8_command = format!(
@@ -763,9 +799,9 @@ fn build_shell_command(command: &str) -> Command {
         builder.args(["-NoProfile", "-NonInteractive", "-Command", &utf8_command]);
         builder.creation_flags(CREATE_NO_WINDOW);
         builder
-    }
+    };
     #[cfg(not(windows))]
-    {
+    let mut builder = {
         let mut builder = Command::new(unix_shell_binary());
         builder.arg("-c").arg(command);
         #[cfg(unix)]
@@ -776,7 +812,9 @@ fn build_shell_command(command: &str) -> Command {
             builder.process_group(0);
         }
         builder
-    }
+    };
+    strip_sensitive_child_env(&mut builder);
+    builder
 }
 
 #[cfg(windows)]

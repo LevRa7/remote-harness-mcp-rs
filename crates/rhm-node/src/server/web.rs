@@ -22,7 +22,7 @@ use super::auth::{
     rate_limited_response, record_token_auth_result, request_is_authorized, request_presents_token,
     set_session_cookie_header, two_factor_required_response,
 };
-use super::local_control::dispatch_control_action;
+use super::local_control::{dispatch_control_action, ControlOrigin};
 use super::{
     lock_lang, lock_policy, lock_public_url, lock_recent_logs, lock_sessions,
     public_base_from_headers, AppState, WEB_SESSION_COOKIE_NAME,
@@ -155,7 +155,9 @@ pub(super) fn web_app_response_with_peer(
     )
         .into_response();
     if let Some(sid) = minted_session {
-        if let Ok(cookie) = set_session_cookie_header(&sid, https_session_active(state, headers)) {
+        if let Ok(cookie) =
+            set_session_cookie_header(&sid, https_session_active(state, headers, peer_addr))
+        {
             response.headers_mut().insert(header::SET_COOKIE, cookie);
         }
     }
@@ -433,7 +435,8 @@ pub(super) async fn web_login(
             false
         }
     } else {
-        true
+        // Fail closed when auth is enabled but no non-empty token is configured.
+        false
     };
 
     if !token_ok {
@@ -467,22 +470,31 @@ pub(super) async fn web_login(
     state.auth_rate_limiter.record_success(&rl_key);
     let session_id = state.web_sessions.create();
     let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
-    if let Ok(cookie) =
-        set_session_cookie_header(&session_id, https_session_active(&state, &headers))
-    {
+    if let Ok(cookie) = set_session_cookie_header(
+        &session_id,
+        https_session_active(&state, &headers, peer_addr_from_extensions(&extensions)),
+    ) {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     response
 }
 
-pub(super) async fn web_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub(super) async fn web_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: Extensions,
+) -> Response {
     if let Some(sid) = extract_cookie(&headers, WEB_SESSION_COOKIE_NAME) {
         state.web_sessions.remove(&sid);
     }
     let mut response = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        clear_session_cookie_header(https_session_active(&state, &headers)),
+        clear_session_cookie_header(https_session_active(
+            &state,
+            &headers,
+            peer_addr_from_extensions(&extensions),
+        )),
     );
     response
 }
@@ -793,7 +805,7 @@ pub(super) async fn web_state(
         rhm_core::qr::build_client_config_json(&server_name, &mcp_url, effective_token);
     let qr_svg = cached_qr_svg(&state, &mcp_endpoint);
     let language = lock_lang(&state.landing_lang).clone();
-    let orchestrator = rhm_core::orchestrator::snapshot();
+    let orchestrator = cached_orchestrator_snapshot_value();
     // Keep the polling payload light: compact run summaries via
     // `list_run_summaries` (no full prompt, no `full_output`, bounded compact
     // actions) and slim log rows. The heavy bodies are served on demand by
@@ -862,7 +874,23 @@ pub(super) async fn web_control(
     {
         return resp;
     }
-    dispatch_control_action(&state, args).await
+    dispatch_control_action(&state, args, ControlOrigin::Web).await
+}
+
+fn cached_orchestrator_snapshot_value() -> Value {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(u64, Value)>>> =
+        std::sync::OnceLock::new();
+    let rev = rhm_core::orchestrator::state_revision();
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((cached_rev, ref val)) = *guard {
+        if cached_rev == rev {
+            return val.clone();
+        }
+    }
+    let val = serde_json::to_value(rhm_core::orchestrator::snapshot()).unwrap_or(Value::Null);
+    *guard = Some((rev, val.clone()));
+    val
 }
 
 // ---------------------------------------------------------------------------

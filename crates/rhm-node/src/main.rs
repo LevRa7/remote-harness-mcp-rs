@@ -451,6 +451,11 @@ async fn main() -> anyhow::Result<()> {
         if cli.strict_header_auth { "1" } else { "0" },
     );
 
+    rhm_core::policy::register_sensitive_path(&cli.token_file);
+    if let Some(ref sd) = cli.state_dir {
+        rhm_core::policy::register_sensitive_path(sd);
+    }
+
     let config = NodeConfig {
         host: cli.host,
         port: cli.port,

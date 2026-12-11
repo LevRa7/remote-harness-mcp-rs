@@ -298,27 +298,28 @@ fn atomic_write_with_mode(path: &Path, data: &[u8], mode: Option<u32>) -> Result
                     let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(effective));
                 }
 
-                #[cfg(windows)]
-                {
-                    // Windows only has the read-only attribute. Mirror Python's
-                    // os.chmod() behaviour there so an explicit 0444 request
-                    // still has its documented effect.
-                    if let Some(mode) = mode {
-                        if let Ok(metadata) = fs::metadata(&temporary) {
-                            let mut permissions = metadata.permissions();
-                            permissions.set_readonly((mode & 0o200) == 0);
-                            let _ = fs::set_permissions(&temporary, permissions);
-                        }
-                    }
-                }
-
                 #[cfg(not(any(unix, windows)))]
                 {
                     let _ = mode;
                 }
 
                 match fs::rename(&temporary, path) {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        #[cfg(windows)]
+                        {
+                            // Apply Windows read-only attribute AFTER rename so the
+                            // rename itself (and cleanup on error) cannot fail with
+                            // ACCESS_DENIED on a read-only temp file.
+                            if let Some(mode) = mode {
+                                if let Ok(metadata) = fs::metadata(path) {
+                                    let mut permissions = metadata.permissions();
+                                    permissions.set_readonly((mode & 0o200) == 0);
+                                    let _ = fs::set_permissions(path, permissions);
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
                     Err(error) => {
                         let _ = fs::remove_file(&temporary);
                         return Err(format!("rename failed: {error}"));
@@ -753,7 +754,7 @@ where
         .map(|(index, raw)| parse_read_op(index, raw))
         .collect();
 
-    let mut slots: Vec<Option<Value>> = vec![None; parsed.len()];
+    let mut slots: Vec<Option<(Value, usize)>> = vec![None; parsed.len()];
     let mut queued = Vec::with_capacity(parsed.len());
 
     for op in &parsed {
@@ -762,22 +763,26 @@ where
         };
 
         if let Some(error) = &op.error {
-            *slot = Some(json!({
+            let entry = json!({
                 "id": op.id.clone(),
                 "tool": op.tool.clone().unwrap_or_default(),
                 "ok": false,
                 "error": error,
-            }));
+            });
+            let len = serialized_char_len(&entry);
+            *slot = Some((entry, len));
             continue;
         }
 
         if Instant::now() >= deadline {
-            *slot = Some(json!({
+            let entry = json!({
                 "id": op.id.clone(),
                 "tool": op.tool.clone().unwrap_or_default(),
                 "ok": false,
                 "error": "cancelled: time_budget_ms exceeded before start",
-            }));
+            });
+            let len = serialized_char_len(&entry);
+            *slot = Some((entry, len));
             continue;
         }
 
@@ -845,15 +850,17 @@ where
             match receiver.recv_timeout(deadline - now) {
                 Ok((index, result)) => {
                     if let Some(slot) = slots.get_mut(index) {
-                        *slot = Some(read_result_entry(&parsed[index], result));
+                        let entry = read_result_entry(&parsed[index], result);
+                        let len = serialized_char_len(&entry);
+                        *slot = Some((entry, len));
                     }
                     pending -= 1;
 
                     while prefix_idx < slots.len() {
-                        let Some(entry) = slots[prefix_idx].as_ref() else {
+                        let Some((_, serialized_len)) = slots[prefix_idx].as_ref() else {
                             break;
                         };
-                        let serialized_len = serialized_char_len(entry);
+                        let serialized_len = *serialized_len;
                         if !(prefix_chars.saturating_add(serialized_len) > max_total_chars
                             && prefix_has_entry)
                         {
@@ -901,12 +908,14 @@ where
                 } else {
                     "time_budget_ms exceeded".to_string()
                 };
-                *slot = Some(json!({
+                let entry = json!({
                     "id": op.id.clone(),
                     "tool": op.tool.clone().unwrap_or_default(),
                     "ok": false,
                     "error": error,
-                }));
+                });
+                let len = serialized_char_len(&entry);
+                *slot = Some((entry, len));
             }
         }
     }
@@ -917,15 +926,16 @@ where
     let mut truncated = false;
 
     for item in slots {
-        let entry = item.unwrap_or_else(|| {
-            json!({
+        let (entry, serialized_len) = item.unwrap_or_else(|| {
+            let e = json!({
                 "id": "?",
                 "tool": "",
                 "ok": false,
                 "error": "internal batch error",
-            })
+            });
+            let l = serialized_char_len(&e);
+            (e, l)
         });
-        let serialized_len = serialized_char_len(&entry);
 
         if used_chars.saturating_add(serialized_len) > max_total_chars && !results.is_empty() {
             truncated = true;

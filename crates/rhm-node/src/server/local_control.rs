@@ -754,24 +754,112 @@ async fn handle_two_factor_control(state: &AppState, args: &Value) -> Result<Val
     }
 }
 
-pub(super) async fn dispatch_control_action(state: &AppState, mut args: Value) -> Response {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControlOrigin {
+    Local,
+    Web,
+}
+
+fn web_forbidden_response(msg: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "ok": false, "error": msg })),
+    )
+        .into_response()
+}
+
+pub(super) async fn dispatch_control_action(
+    state: &AppState,
+    mut args: Value,
+    origin: ControlOrigin,
+) -> Response {
     match args.get("action").and_then(Value::as_str) {
-        Some("orchestrator") => match handle_local_orchestrator_control(state, &args).await {
-            Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
-            Err(err) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": err })),
-            )
-                .into_response(),
-        },
-        Some("two_factor") => match handle_two_factor_control(state, &args).await {
-            Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
-            Err(err) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "ok": false, "error": err })),
-            )
-                .into_response(),
-        },
+        Some("orchestrator") => {
+            if origin == ControlOrigin::Web {
+                let op = args
+                    .get("op")
+                    .or_else(|| args.get("subaction"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let allowed_op = matches!(
+                    op,
+                    "get"
+                        | "scan"
+                        | "set_enabled"
+                        | "update_settings"
+                        | "list_runs"
+                        | "get_run"
+                        | "cancel_run"
+                        | "clear_runs"
+                        | "worktree_list"
+                        | "worktree_diff"
+                        | "worktree_cleanup"
+                        | "update_harness"
+                );
+                let update_harness_fields_ok = if op == "update_harness" {
+                    args.as_object().is_some_and(|obj| {
+                        obj.keys().all(|k| {
+                            matches!(
+                                k.as_str(),
+                                "action"
+                                    | "op"
+                                    | "subaction"
+                                    | "id"
+                                    | "enabled"
+                                    | "default_model"
+                                    | "allowed_models"
+                                    | "role"
+                                    | "providers"
+                                    | "mutates_workspace"
+                                    | "_origin"
+                            )
+                        })
+                    })
+                } else {
+                    true
+                };
+                if !allowed_op || !update_harness_fields_ok {
+                    return web_forbidden_response(
+                        "privileged orchestrator mutation requires local loopback control",
+                    );
+                }
+            }
+            match handle_local_orchestrator_control(state, &args).await {
+                Ok(val) => {
+                    (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response()
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                )
+                    .into_response(),
+            }
+        }
+        Some("two_factor") => {
+            if origin == ControlOrigin::Web {
+                let op = args
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .unwrap_or("status")
+                    .trim();
+                if op != "status" {
+                    return web_forbidden_response(
+                        "two_factor mutation requires local loopback control",
+                    );
+                }
+            }
+            match handle_two_factor_control(state, &args).await {
+                Ok(val) => {
+                    (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response()
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                )
+                    .into_response(),
+            }
+        }
         Some("language") => {
             let lang = args
                 .get("language")
@@ -795,6 +883,11 @@ pub(super) async fn dispatch_control_action(state: &AppState, mut args: Value) -
                 .into_response()
         }
         Some("start_update") => {
+            if origin == ControlOrigin::Web {
+                return web_forbidden_response(
+                    "binary update installation requires local loopback control",
+                );
+            }
             let policy = lock_policy(&state.policy).clone();
             match rhm_core::updater::start_update_download(&policy) {
                 Ok(snap) => {
@@ -808,6 +901,11 @@ pub(super) async fn dispatch_control_action(state: &AppState, mut args: Value) -
             }
         }
         Some("restart_to_update") => {
+            if origin == ControlOrigin::Web {
+                return web_forbidden_response(
+                    "restarting for update requires local loopback control",
+                );
+            }
             if lock_policy(&state.policy).read_only {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -831,8 +929,12 @@ pub(super) async fn dispatch_control_action(state: &AppState, mut args: Value) -
             (StatusCode::OK, Json(json!({ "ok": true, "update": snap }))).into_response()
         }
         _ => {
+            let origin_str = match origin {
+                ControlOrigin::Local => "local",
+                ControlOrigin::Web => "web",
+            };
             if let Some(obj) = args.as_object_mut() {
-                obj.insert("_origin".to_string(), json!("local"));
+                obj.insert("_origin".to_string(), json!(origin_str));
             }
             match node_tools::node_control(&state.policy, &args) {
                 Ok(val) => {
@@ -874,5 +976,5 @@ pub(super) async fn local_control(
         )
             .into_response();
     }
-    dispatch_control_action(&state, args).await
+    dispatch_control_action(&state, args, ControlOrigin::Local).await
 }

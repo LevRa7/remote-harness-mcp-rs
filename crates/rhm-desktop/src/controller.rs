@@ -76,6 +76,7 @@ pub struct NodeController {
     config_path: PathBuf,
     runtime: Mutex<RuntimeView>,
     handle: Mutex<Option<NodeHandle>>,
+    lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     logs: Mutex<VecDeque<LogEntry>>,
     next_log_id: AtomicU64,
     on_change: Mutex<Option<StateChangedCallback>>,
@@ -112,6 +113,7 @@ impl NodeController {
                 ..RuntimeView::default()
             }),
             handle: Mutex::new(None),
+            lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOGS)),
             next_log_id: AtomicU64::new(1),
             on_change: Mutex::new(None),
@@ -263,9 +265,20 @@ impl NodeController {
 
     /// Start the embedded `rhm-node` server asynchronously.
     pub fn start_node(self: &Arc<Self>) {
+        let lifecycle_lock = Arc::clone(&self.lifecycle_lock);
+        let ctrl = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _guard = lifecycle_lock.lock().await;
+            ctrl.start_node_locked().await;
+        });
+    }
+
+    async fn start_node_locked(self: &Arc<Self>) {
         if lock(&self.handle).is_some() {
             return;
         }
+        rhm_core::node_tools::reset_paused_state();
+
         let cfg = {
             let mut cfg = lock(&self.config);
             cfg.onboarding_completed = true;
@@ -331,117 +344,114 @@ impl NodeController {
             }
         });
 
-        let ctrl = Arc::clone(self);
-        self.rt.spawn(async move {
-            match rhm_node::server::start_node(node_cfg, Some(on_event)).await {
-                Ok(handle) => {
-                    handle.set_language(&cfg.language);
-                    handle.set_remote_control(cfg.remote_control);
-                    handle.set_sandbox(cfg.isolation.is_enabled(), cfg.isolation.has_network());
-                    let bound_port = handle.local_addr().port();
-                    let auth_mode = handle.auth_mode().to_string();
-                    let bearer = handle.bearer_token().map(str::to_string);
-                    let cf_url = handle.cloudflare_url().map(str::to_string);
+        match rhm_node::server::start_node(node_cfg, Some(on_event)).await {
+            Ok(handle) => {
+                handle.set_language(&cfg.language);
+                handle.set_remote_control(cfg.remote_control);
+                handle.set_sandbox(cfg.isolation.is_enabled(), cfg.isolation.has_network());
+                let bound_port = handle.local_addr().port();
+                let auth_mode = handle.auth_mode().to_string();
+                let bearer = handle.bearer_token().map(str::to_string);
+                let cf_url = handle.cloudflare_url().map(str::to_string);
 
-                    *lock(&ctrl.handle) = Some(handle);
-                    {
-                        let mut view = lock(&ctrl.runtime);
-                        view.bound_port = Some(bound_port);
-                        view.auth_mode = auth_mode;
-                        view.active_token = bearer;
-                        if let Some(url) = cf_url.as_ref() {
-                            view.public_url = Some(url.clone());
+                *lock(&self.handle) = Some(handle);
+                {
+                    let mut view = lock(&self.runtime);
+                    view.bound_port = Some(bound_port);
+                    view.auth_mode = auth_mode;
+                    view.active_token = bearer;
+                    if let Some(url) = cf_url.as_ref() {
+                        view.public_url = Some(url.clone());
+                    }
+                    match cfg.tunnel_mode {
+                        TunnelMode::Localhost => {
+                            view.tunnel_verified = true;
+                            view.status = if view.paused {
+                                NodeStatus::Paused
+                            } else {
+                                NodeStatus::Online
+                            };
                         }
-                        match cfg.tunnel_mode {
-                            TunnelMode::Localhost => {
+                        TunnelMode::Cloudflare => {
+                            if cf_url.is_some() || view.public_url.is_some() {
                                 view.tunnel_verified = true;
                                 view.status = if view.paused {
                                     NodeStatus::Paused
                                 } else {
                                     NodeStatus::Online
                                 };
+                            } else if !matches!(view.status, NodeStatus::Paused) {
+                                view.status = NodeStatus::Starting;
                             }
-                            TunnelMode::Cloudflare => {
-                                if cf_url.is_some() || view.public_url.is_some() {
-                                    view.tunnel_verified = true;
-                                    view.status = if view.paused {
-                                        NodeStatus::Paused
-                                    } else {
-                                        NodeStatus::Online
-                                    };
-                                } else if !matches!(view.status, NodeStatus::Paused) {
-                                    view.status = NodeStatus::Starting;
-                                }
-                            }
-                            TunnelMode::TailscaleFunnel => {
-                                if view.tunnel_verified {
-                                    view.status = if view.paused {
-                                        NodeStatus::Paused
-                                    } else {
-                                        NodeStatus::Online
-                                    };
-                                } else if !matches!(view.status, NodeStatus::Paused) {
-                                    view.status = NodeStatus::Starting;
-                                }
+                        }
+                        TunnelMode::TailscaleFunnel => {
+                            if view.tunnel_verified {
+                                view.status = if view.paused {
+                                    NodeStatus::Paused
+                                } else {
+                                    NodeStatus::Online
+                                };
+                            } else if !matches!(view.status, NodeStatus::Paused) {
+                                view.status = NodeStatus::Starting;
                             }
                         }
                     }
-                    ctrl.notify_changed();
                 }
-                Err(err) => {
-                    {
-                        let mut view = lock(&ctrl.runtime);
-                        view.status = NodeStatus::Error;
-                        view.last_error = Some(err.to_string());
-                    }
-                    ctrl.push_log("ERROR", format!("Failed to start node: {err}"));
-                    ctrl.notify_changed();
-                }
+                self.notify_changed();
             }
-        });
+            Err(err) => {
+                {
+                    let mut view = lock(&self.runtime);
+                    view.status = NodeStatus::Error;
+                    view.last_error = Some(err.to_string());
+                }
+                self.push_log("ERROR", format!("Failed to start node: {err}"));
+                self.notify_changed();
+            }
+        }
     }
 
     /// Gracefully stop the embedded `rhm-node` server asynchronously.
     pub fn stop_node(self: &Arc<Self>) {
+        let lifecycle_lock = Arc::clone(&self.lifecycle_lock);
+        let ctrl = Arc::clone(self);
+        self.rt.spawn(async move {
+            let _guard = lifecycle_lock.lock().await;
+            ctrl.stop_node_locked().await;
+        });
+    }
+
+    async fn stop_node_locked(&self) {
         let handle = lock(&self.handle).take();
         if let Some(handle) = handle {
             self.push_log("INFO", "Stopping node...");
-            let ctrl = Arc::clone(self);
-            self.rt.spawn(async move {
-                if let Err(err) = handle.shutdown().await {
-                    ctrl.push_log("WARN", format!("Node shutdown warning: {err}"));
-                }
-                {
-                    let mut view = lock(&ctrl.runtime);
-                    view.status = NodeStatus::Stopped;
-                    view.public_url = None;
-                    view.tunnel_verified = false;
-                    view.tailscale_auth_url = None;
-                    view.tailscale_state = None;
-                    view.cloudflare_edge = None;
-                    view.paused = false;
-                }
-                ctrl.notify_changed();
-            });
-        } else {
+            if let Err(err) = handle.shutdown().await {
+                self.push_log("WARN", format!("Node shutdown warning: {err}"));
+            }
+        }
+        rhm_core::node_tools::reset_paused_state();
+        {
             let mut view = lock(&self.runtime);
             view.status = NodeStatus::Stopped;
+            view.public_url = None;
             view.tunnel_verified = false;
-            drop(view);
-            self.notify_changed();
+            view.tailscale_auth_url = None;
+            view.tailscale_state = None;
+            view.cloudflare_edge = None;
+            view.paused = false;
         }
+        self.notify_changed();
     }
 
     /// Stop the running node (if any) and start a fresh instance.
     pub fn restart_node(self: &Arc<Self>) {
-        let handle = lock(&self.handle).take();
+        let lifecycle_lock = Arc::clone(&self.lifecycle_lock);
         let ctrl = Arc::clone(self);
         self.push_log("INFO", "Restarting node...");
         self.rt.spawn(async move {
-            if let Some(handle) = handle {
-                let _ = handle.shutdown().await;
-            }
-            ctrl.start_node();
+            let _guard = lifecycle_lock.lock().await;
+            ctrl.stop_node_locked().await;
+            ctrl.start_node_locked().await;
         });
     }
 
@@ -526,6 +536,7 @@ impl NodeController {
                 );
             }
             NodeEvent::TailscaleState { state } => {
+                let mut is_unverified = false;
                 {
                     let mut view = lock(&self.runtime);
                     view.tailscale_state = Some(state.clone());
@@ -538,9 +549,26 @@ impl NodeController {
                         if !matches!(view.status, NodeStatus::Paused | NodeStatus::Stopped) {
                             view.status = NodeStatus::Online;
                         }
+                    } else if state == "Unverified" {
+                        // Hairpin-NAT networks often block self-probing of the public Funnel URL;
+                        // mark the tunnel and credentials ready so users are not stuck in Starting/Error.
+                        view.tunnel_verified = true;
+                        view.tailscale_auth_url = None;
+                        view.last_error = None;
+                        if !matches!(view.status, NodeStatus::Paused | NodeStatus::Stopped) {
+                            view.status = NodeStatus::Online;
+                        }
+                        is_unverified = true;
                     }
                 }
-                self.push_log("DEBUG", format!("Tailscale state: {state}"));
+                if is_unverified {
+                    self.push_log(
+                        "WARN",
+                        "Tailscale Funnel self-verification returned Unverified (likely hairpin NAT); node marked online",
+                    );
+                } else {
+                    self.push_log("DEBUG", format!("Tailscale state: {state}"));
+                }
             }
             NodeEvent::TailscaleAuthUrl { url } => {
                 if url.trim().is_empty() {
@@ -2288,6 +2316,46 @@ mod tests {
         assert_eq!(snap.status, NodeStatus::Online);
         assert!(snap.tunnel_verified);
         assert!(snap.last_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailscale_unverified_marks_online_and_credentials_ready_with_warning() {
+        let (ctrl, dir) = test_controller("ts-unverified");
+        assert_eq!(
+            ctrl.handle_command(UiCommand::SetTunnelMode {
+                mode: TunnelMode::TailscaleFunnel,
+            }),
+            CommandOutcome::Handled
+        );
+
+        {
+            let mut view = lock(&ctrl.runtime);
+            view.status = NodeStatus::Starting;
+            view.tunnel_verified = false;
+        }
+
+        ctrl.on_node_event(NodeEvent::TailscaleReady {
+            url: "https://test-node.tail123.ts.net".to_string(),
+            mcp_url: "https://test-node.tail123.ts.net/mcp".to_string(),
+        });
+        ctrl.on_node_event(NodeEvent::TailscaleState {
+            state: "Unverified".to_string(),
+        });
+
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.status, NodeStatus::Online);
+        assert!(snap.tunnel_verified);
+        assert!(snap.credentials_ready);
+        assert_eq!(snap.tailscale_state.as_deref(), Some("Unverified"));
+        assert!(snap.last_error.is_none());
+        assert!(
+            snap.logs
+                .iter()
+                .any(|entry| entry.level == "WARN" && entry.message.contains("Unverified")),
+            "expected non-fatal WARN log entry for Unverified state"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

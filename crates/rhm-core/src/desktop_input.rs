@@ -608,7 +608,7 @@ mod windows_backend {
                     .to_string(),
             );
         }
-        ensure_dpi_awareness();
+        let _dpi_guard = ThreadDpiGuard::enter();
 
         match action {
             "get_cursor" => get_cursor(),
@@ -743,9 +743,28 @@ mod windows_backend {
 
         let mut segments = normalized.split('\n').peekable();
         while let Some(segment) = segments.next() {
-            for unit in segment.encode_utf16() {
-                events.push(key_event(0, unit, KEYEVENTF_UNICODE));
-                events.push(key_event(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+            let mut buf = [0u16; 2];
+            for ch in segment.chars() {
+                let encoded = ch.encode_utf16(&mut buf);
+                if encoded.len() == 2 {
+                    // Win32 SendInput expects surrogate pairs as [H_down, L_down, H_up, L_up].
+                    events.push(key_event(0, encoded[0], KEYEVENTF_UNICODE));
+                    events.push(key_event(0, encoded[1], KEYEVENTF_UNICODE));
+                    events.push(key_event(
+                        0,
+                        encoded[0],
+                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    ));
+                    events.push(key_event(
+                        0,
+                        encoded[1],
+                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    ));
+                } else {
+                    let unit = encoded[0];
+                    events.push(key_event(0, unit, KEYEVENTF_UNICODE));
+                    events.push(key_event(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                }
             }
             if segments.peek().is_some() {
                 events.push(key_event(0x0D, 0, KEYBD_EVENT_FLAGS(0)));
@@ -1266,39 +1285,55 @@ mod windows_backend {
         }
     }
 
-    fn ensure_dpi_awareness() {
-        use std::sync::Once;
+    /// Thread-scoped DPI awareness RAII guard so desktop_input calls get
+    /// physical coordinates without mutating the host process DPI mode.
+    struct ThreadDpiGuard {
+        prev: isize,
+        restore_fn: Option<unsafe extern "system" fn(isize) -> isize>,
+    }
 
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| unsafe {
-            type SetDpiContext = unsafe extern "system" fn(isize) -> i32;
-            type SetDpiAware = unsafe extern "system" fn() -> i32;
-
-            // `windows` 0.58 with the features enabled for this crate does not
-            // expose the HiDpi module, so resolve the DPI APIs dynamically.
-            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4.
-            let user32 = GetModuleHandleW(windows::core::w!("user32.dll").as_ptr());
-            if user32.is_null() {
-                return;
-            }
-
-            let set_context = GetProcAddress(
-                user32,
-                c"SetProcessDpiAwarenessContext".as_ptr().cast::<u8>(),
-            );
-            if !set_context.is_null() {
-                let set_context: SetDpiContext = std::mem::transmute(set_context);
-                if set_context(-4) != 0 {
-                    return;
+    impl ThreadDpiGuard {
+        fn enter() -> Self {
+            unsafe {
+                type SetThreadDpiContext = unsafe extern "system" fn(isize) -> isize;
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4.
+                let user32 = GetModuleHandleW(windows::core::w!("user32.dll").as_ptr());
+                if user32.is_null() {
+                    return Self {
+                        prev: 0,
+                        restore_fn: None,
+                    };
+                }
+                let proc = GetProcAddress(
+                    user32,
+                    c"SetThreadDpiAwarenessContext".as_ptr().cast::<u8>(),
+                );
+                if proc.is_null() {
+                    return Self {
+                        prev: 0,
+                        restore_fn: None,
+                    };
+                }
+                let set_thread: SetThreadDpiContext = std::mem::transmute(proc);
+                let prev = set_thread(-4);
+                Self {
+                    prev,
+                    restore_fn: if prev != 0 { Some(set_thread) } else { None },
                 }
             }
+        }
+    }
 
-            let set_aware = GetProcAddress(user32, c"SetProcessDPIAware".as_ptr().cast::<u8>());
-            if !set_aware.is_null() {
-                let set_aware: SetDpiAware = std::mem::transmute(set_aware);
-                let _ = set_aware();
+    impl Drop for ThreadDpiGuard {
+        fn drop(&mut self) {
+            if let Some(restore) = self.restore_fn {
+                if self.prev != 0 {
+                    unsafe {
+                        let _ = restore(self.prev);
+                    }
+                }
             }
-        });
+        }
     }
 }
 
