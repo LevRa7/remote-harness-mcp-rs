@@ -338,21 +338,9 @@
   .main {
     flex: 1;
     min-height: 0;
+    width: 100%;
     overflow-y: auto;
     padding: var(--space-main-y) var(--space-main-x) clamp(12px, 2vh, 20px);
-  }
-
-  #dashboardView .main {
-    width: 100%;
-    max-width: 1380px;
-    margin: 0 auto;
-  }
-
-  .main:has(#view-orchestrator.active),
-  #dashboardView .main:has(#tab-orchestrator:not(.hidden)) {
-    max-width: 1440px;
-    width: 100%;
-    margin: 0 auto;
   }
 
   .main::-webkit-scrollbar {
