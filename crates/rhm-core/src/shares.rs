@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,14 +40,93 @@ const DRIVE_UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files
 const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const DRIVE_FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const TRANSFER_FOLDER_NAME: &str = "_remote_harness_transfer";
+const MAX_GDRIVE_OAUTH_POLL_THREADS: usize = 2;
 
-// Optional compile-time OAuth 2.0 client for "TVs and Limited Input devices"
-// (non-sensitive drive.file scope only), injected via RHM_GDRIVE_CLIENT_ID /
-// RHM_GDRIVE_CLIENT_SECRET at build time (CI secrets or local env).
-// Users can override at runtime via RHM_GDRIVE_CLIENT_ID / RHM_GDRIVE_CLIENT_SECRET
-// or by placing their own gdrive_client.json in the node's config directory.
-const BUILTIN_GDRIVE_CLIENT_ID: Option<&str> = option_env!("RHM_GDRIVE_CLIENT_ID");
-const BUILTIN_GDRIVE_CLIENT_SECRET: Option<&str> = option_env!("RHM_GDRIVE_CLIENT_SECRET");
+static GDRIVE_OAUTH_POLL_GENERATION: AtomicU64 = AtomicU64::new(0);
+static GDRIVE_OAUTH_POLL_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct PollThreadGuard<'a>(&'a AtomicUsize);
+
+impl Drop for PollThreadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_poll_slot(active: &AtomicUsize, max: usize) -> Option<PollThreadGuard<'_>> {
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= max {
+            return None;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(PollThreadGuard(active)),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+// Optional compile-time public OAuth token-exchange proxy URL (never an OAuth
+// client secret). Public open-source releases must never embed Google OAuth
+// client secrets in binaries. Users can configure either a stateless OAuth
+// proxy via RHM_GDRIVE_OAUTH_PROXY_URL (or gdrive_client.json) or their own
+// BYOK credentials via RHM_GDRIVE_CLIENT_ID / RHM_GDRIVE_CLIENT_SECRET or
+// gdrive_client.json in the node's config directory.
+const BUILTIN_GDRIVE_OAUTH_PROXY_URL: Option<&str> = option_env!("RHM_GDRIVE_OAUTH_PROXY_URL");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GDriveAuthConfig {
+    Direct {
+        client_id: String,
+        client_secret: String,
+    },
+    Proxy {
+        base_url: String,
+    },
+}
+
+impl GDriveAuthConfig {
+    fn device_code_url(&self) -> String {
+        match self {
+            Self::Direct { .. } => DEVICE_CODE_URL.to_string(),
+            Self::Proxy { base_url } => format!("{base_url}/device/code"),
+        }
+    }
+
+    fn token_url(&self) -> String {
+        match self {
+            Self::Direct { .. } => TOKEN_URL.to_string(),
+            Self::Proxy { base_url } => format!("{base_url}/token"),
+        }
+    }
+}
+
+fn normalize_oauth_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("RHM_GDRIVE_OAUTH_PROXY_URL must not be empty".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_https = lower.starts_with("https://");
+    let is_loopback_http = lower.starts_with("http://127.0.0.1:")
+        || lower == "http://127.0.0.1"
+        || lower.starts_with("http://localhost:")
+        || lower == "http://localhost"
+        || lower.starts_with("http://[::1]:")
+        || lower == "http://[::1]";
+    if !is_https && !is_loopback_http {
+        return Err(
+            "RHM_GDRIVE_OAUTH_PROXY_URL must use https:// (or http://127.0.0.1 / http://localhost for local testing)"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
 
 pub static SHARE_REGISTRY: OnceLock<Mutex<ShareRegistry>> = OnceLock::new();
 static PUBLIC_BASE_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -2022,17 +2101,21 @@ fn refresh_access_token(
     client: &reqwest::blocking::Client,
     refresh_token: &str,
 ) -> Result<Option<String>, String> {
-    let (client_id, client_secret) = load_client_credentials()?;
-    let (status, data) = post_form(
-        client,
-        TOKEN_URL,
-        &[
-            ("client_id", client_id),
-            ("client_secret", client_secret),
-            ("refresh_token", refresh_token.to_string()),
-            ("grant_type", "refresh_token".to_string()),
-        ],
-    )?;
+    let auth = load_gdrive_auth_config()?;
+    let mut form = vec![
+        ("refresh_token", refresh_token.to_string()),
+        ("grant_type", "refresh_token".to_string()),
+    ];
+    if let GDriveAuthConfig::Direct {
+        client_id,
+        client_secret,
+    } = &auth
+    {
+        form.push(("client_id", client_id.clone()));
+        form.push(("client_secret", client_secret.clone()));
+    }
+    let token_url = auth.token_url();
+    let (status, data) = post_form(client, &token_url, &form)?;
     if status == 200 {
         let access = data
             .get("access_token")
@@ -2050,15 +2133,13 @@ fn refresh_access_token(
 }
 
 fn start_device_flow(client: &reqwest::blocking::Client) -> Result<Value, String> {
-    let (client_id, client_secret) = load_client_credentials()?;
-    let (status, data) = post_form(
-        client,
-        DEVICE_CODE_URL,
-        &[
-            ("client_id", client_id.clone()),
-            ("scope", DRIVE_FILE_SCOPE.to_string()),
-        ],
-    )?;
+    let auth = load_gdrive_auth_config()?;
+    let mut form = vec![("scope", DRIVE_FILE_SCOPE.to_string())];
+    if let GDriveAuthConfig::Direct { client_id, .. } = &auth {
+        form.push(("client_id", client_id.clone()));
+    }
+    let device_code_url = auth.device_code_url();
+    let (status, data) = post_form(client, &device_code_url, &form)?;
     if status != 200 {
         return Err(format!("Failed to start Google Device Flow: {data}"));
     }
@@ -2089,18 +2170,29 @@ fn start_device_flow(client: &reqwest::blocking::Client) -> Result<Value, String
          enter code {user_code}, approve drive.file access, then retry share_gdrive."
     );
 
+    let poll_slot = try_acquire_poll_slot(&GDRIVE_OAUTH_POLL_ACTIVE, MAX_GDRIVE_OAUTH_POLL_THREADS)
+        .ok_or_else(|| {
+            "Google Drive OAuth authorization is already in progress; \
+             please complete or wait for the active device flow before starting another"
+                .to_string()
+        })?;
+    let generation = GDRIVE_OAUTH_POLL_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+
     let poll_client = client.clone();
     let poll_device_code = device_code;
     thread::Builder::new()
         .name("rhm-gdrive-oauth-poll".to_string())
         .spawn(move || {
+            let _slot = poll_slot;
             poll_device_token(
                 poll_client,
-                client_id,
-                client_secret,
+                auth,
                 poll_device_code,
                 interval,
                 expires_in,
+                generation,
             );
         })
         .map_err(|error| format!("could not start the Google OAuth polling thread: {error}"))?;
@@ -2117,31 +2209,77 @@ fn start_device_flow(client: &reqwest::blocking::Client) -> Result<Value, String
 
 fn poll_device_token(
     client: reqwest::blocking::Client,
-    client_id: String,
-    client_secret: String,
+    auth: GDriveAuthConfig,
+    device_code: String,
+    interval: i64,
+    expires_in: i64,
+    generation: u64,
+) {
+    let token_url = auth.token_url();
+    poll_device_token_with(
+        client,
+        auth,
+        device_code,
+        interval,
+        expires_in,
+        generation,
+        &GDRIVE_OAUTH_POLL_GENERATION,
+        &token_url,
+        Duration::from_millis(250),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_device_token_with(
+    client: reqwest::blocking::Client,
+    auth: GDriveAuthConfig,
     device_code: String,
     mut interval: i64,
     expires_in: i64,
+    generation: u64,
+    generation_counter: &AtomicU64,
+    token_url: &str,
+    sleep_step: Duration,
 ) {
     let deadline = now_epoch_f64() + expires_in as f64;
     while now_epoch_f64() < deadline {
-        thread::sleep(Duration::from_secs(interval.max(5) as u64));
-        let result = post_form(
-            &client,
-            TOKEN_URL,
-            &[
-                ("client_id", client_id.clone()),
-                ("client_secret", client_secret.clone()),
-                ("device_code", device_code.clone()),
-                (
-                    "grant_type",
-                    "urn:ietf:params:oauth:grant-type:device_code".to_string(),
-                ),
-            ],
-        );
+        if generation_counter.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let total_sleep = Duration::from_secs(interval.max(5) as u64);
+        let sleep_start = std::time::Instant::now();
+        while sleep_start.elapsed() < total_sleep {
+            if generation_counter.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let remaining = total_sleep.saturating_sub(sleep_start.elapsed());
+            thread::sleep(remaining.min(sleep_step));
+        }
+        if generation_counter.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let mut form = vec![
+            ("device_code", device_code.clone()),
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:device_code".to_string(),
+            ),
+        ];
+        if let GDriveAuthConfig::Direct {
+            client_id,
+            client_secret,
+        } = &auth
+        {
+            form.push(("client_id", client_id.clone()));
+            form.push(("client_secret", client_secret.clone()));
+        }
+        let result = post_form(&client, token_url, &form);
         let Ok((status, data)) = result else {
             continue;
         };
+        if generation_counter.load(Ordering::Acquire) != generation {
+            return;
+        }
         if status == 200 && data.get("access_token").and_then(Value::as_str).is_some() {
             let _ = save_token(&data, None);
             return;
@@ -2157,7 +2295,7 @@ fn poll_device_token(
     }
 }
 
-fn load_client_credentials() -> Result<(String, String), String> {
+fn load_gdrive_auth_config() -> Result<GDriveAuthConfig, String> {
     if let (Ok(client_id), Ok(client_secret)) = (
         std::env::var("RHM_GDRIVE_CLIENT_ID"),
         std::env::var("RHM_GDRIVE_CLIENT_SECRET"),
@@ -2165,7 +2303,18 @@ fn load_client_credentials() -> Result<(String, String), String> {
         let client_id = client_id.trim().to_string();
         let client_secret = client_secret.trim().to_string();
         if !client_id.is_empty() && !client_secret.is_empty() {
-            return Ok((client_id, client_secret));
+            return Ok(GDriveAuthConfig::Direct {
+                client_id,
+                client_secret,
+            });
+        }
+    }
+
+    if let Ok(proxy_url) = std::env::var("RHM_GDRIVE_OAUTH_PROXY_URL") {
+        if !proxy_url.trim().is_empty() {
+            return Ok(GDriveAuthConfig::Proxy {
+                base_url: normalize_oauth_proxy_url(&proxy_url)?,
+            });
         }
     }
 
@@ -2201,23 +2350,36 @@ fn load_client_credentials() -> Result<(String, String), String> {
             .trim()
             .to_string();
         if !client_id.is_empty() && !client_secret.is_empty() {
-            return Ok((client_id, client_secret));
+            return Ok(GDriveAuthConfig::Direct {
+                client_id,
+                client_secret,
+            });
+        }
+        let proxy_url = section
+            .get("oauth_proxy_url")
+            .or_else(|| section.get("proxy_url"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if !proxy_url.is_empty() {
+            return Ok(GDriveAuthConfig::Proxy {
+                base_url: normalize_oauth_proxy_url(proxy_url)?,
+            });
         }
     }
 
-    if let (Some(id), Some(secret)) = (BUILTIN_GDRIVE_CLIENT_ID, BUILTIN_GDRIVE_CLIENT_SECRET) {
-        let id = id.trim();
-        let secret = secret.trim();
-        if !id.is_empty() && !secret.is_empty() {
-            return Ok((id.to_string(), secret.to_string()));
+    if let Some(proxy_url) = BUILTIN_GDRIVE_OAUTH_PROXY_URL {
+        if !proxy_url.trim().is_empty() {
+            return Ok(GDriveAuthConfig::Proxy {
+                base_url: normalize_oauth_proxy_url(proxy_url)?,
+            });
         }
     }
 
     Err(format!(
-        "Google Drive OAuth client credentials are not configured. \
-         Set RHM_GDRIVE_CLIENT_ID and RHM_GDRIVE_CLIENT_SECRET, or provide \
-         gdrive_client.json in {} (official release builds embed OAuth \
-         credentials at CI build time).",
+        "Google Drive OAuth is not configured. Set RHM_GDRIVE_OAUTH_PROXY_URL to a \
+         stateless OAuth proxy, or provide your own Google OAuth credentials via \
+         RHM_GDRIVE_CLIENT_ID and RHM_GDRIVE_CLIENT_SECRET or gdrive_client.json in {}.",
         gdrive_config_dir().display()
     ))
 }
@@ -3221,7 +3383,7 @@ mod tests {
     }
 
     #[test]
-    fn share_gdrive_load_client_credentials_requires_config_when_not_embedded() {
+    fn share_gdrive_load_auth_config_supports_byok_and_proxy_without_embedded_secrets() {
         let dir = TestDir::new("gdrive-creds");
         let _guard = crate::policy::TEST_HOME_ENV_LOCK
             .lock()
@@ -3229,43 +3391,83 @@ mod tests {
 
         let prev_id = std::env::var_os("RHM_GDRIVE_CLIENT_ID");
         let prev_secret = std::env::var_os("RHM_GDRIVE_CLIENT_SECRET");
+        let prev_proxy = std::env::var_os("RHM_GDRIVE_OAUTH_PROXY_URL");
         let prev_cfg = std::env::var_os("MESH_CONFIG_DIR");
         let prev_home = std::env::var_os("HOME");
         let prev_userprofile = std::env::var_os("USERPROFILE");
 
         std::env::remove_var("RHM_GDRIVE_CLIENT_ID");
         std::env::remove_var("RHM_GDRIVE_CLIENT_SECRET");
+        std::env::remove_var("RHM_GDRIVE_OAUTH_PROXY_URL");
         std::env::set_var("MESH_CONFIG_DIR", dir.path.as_os_str());
         std::env::set_var("HOME", dir.path.as_os_str());
         std::env::set_var("USERPROFILE", dir.path.as_os_str());
 
-        let has_builtin = BUILTIN_GDRIVE_CLIENT_ID
+        let has_builtin_proxy = BUILTIN_GDRIVE_OAUTH_PROXY_URL
             .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-            && BUILTIN_GDRIVE_CLIENT_SECRET
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
+            .unwrap_or(false);
 
-        let result_without_env = load_client_credentials();
-        if !has_builtin {
+        let result_without_env = load_gdrive_auth_config();
+        if !has_builtin_proxy {
             let err = result_without_env
-                .expect_err("must error when no env, file, or builtin credentials exist");
+                .expect_err("must error when no env, file, or builtin proxy exists");
+            assert!(err.contains("RHM_GDRIVE_OAUTH_PROXY_URL"), "{err}");
             assert!(err.contains("RHM_GDRIVE_CLIENT_ID"), "{err}");
             assert!(err.contains("RHM_GDRIVE_CLIENT_SECRET"), "{err}");
             assert!(err.contains("gdrive_client.json"), "{err}");
         } else {
-            assert!(result_without_env.is_ok());
+            assert!(matches!(
+                result_without_env,
+                Ok(GDriveAuthConfig::Proxy { .. })
+            ));
         }
+
+        let cfg_file = dir.path.join("gdrive_client.json");
+        fs::write(
+            &cfg_file,
+            r#"{"oauth_proxy_url": "https://oauth.example.com/"}"#,
+        )
+        .expect("write proxy json");
+        let from_file = load_gdrive_auth_config().expect("proxy json should load");
+        assert_eq!(
+            from_file,
+            GDriveAuthConfig::Proxy {
+                base_url: "https://oauth.example.com".to_string()
+            }
+        );
+
+        std::env::set_var("RHM_GDRIVE_OAUTH_PROXY_URL", "http://insecure.example.com");
+        assert!(load_gdrive_auth_config().is_err());
+
+        std::env::set_var(
+            "RHM_GDRIVE_OAUTH_PROXY_URL",
+            "https://proxy.rhm.workers.dev/",
+        );
+        let from_env_proxy = load_gdrive_auth_config().expect("env proxy should load");
+        assert_eq!(
+            from_env_proxy,
+            GDriveAuthConfig::Proxy {
+                base_url: "https://proxy.rhm.workers.dev".to_string()
+            }
+        );
+        assert_eq!(
+            from_env_proxy.device_code_url(),
+            "https://proxy.rhm.workers.dev/device/code"
+        );
+        assert_eq!(
+            from_env_proxy.token_url(),
+            "https://proxy.rhm.workers.dev/token"
+        );
 
         std::env::set_var("RHM_GDRIVE_CLIENT_ID", "test-client-id");
         std::env::set_var("RHM_GDRIVE_CLIENT_SECRET", "test-client-secret");
-        let runtime = load_client_credentials().expect("runtime env credentials should load");
+        let runtime = load_gdrive_auth_config().expect("runtime env credentials should load");
         assert_eq!(
             runtime,
-            (
-                "test-client-id".to_string(),
-                "test-client-secret".to_string()
-            )
+            GDriveAuthConfig::Direct {
+                client_id: "test-client-id".to_string(),
+                client_secret: "test-client-secret".to_string(),
+            }
         );
 
         let restore = |key: &str, value: Option<std::ffi::OsString>| match value {
@@ -3274,6 +3476,7 @@ mod tests {
         };
         restore("RHM_GDRIVE_CLIENT_ID", prev_id);
         restore("RHM_GDRIVE_CLIENT_SECRET", prev_secret);
+        restore("RHM_GDRIVE_OAUTH_PROXY_URL", prev_proxy);
         restore("MESH_CONFIG_DIR", prev_cfg);
         restore("HOME", prev_home);
         restore("USERPROFILE", prev_userprofile);
@@ -3749,5 +3952,78 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(refused, "port {port} still accepts after shutdown");
+    }
+
+    #[test]
+    fn gdrive_oauth_poll_caps_active_threads_and_exits_when_superseded() {
+        let active = AtomicUsize::new(0);
+        let slot1 = try_acquire_poll_slot(&active, MAX_GDRIVE_OAUTH_POLL_THREADS)
+            .expect("first slot must succeed");
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        let slot2 = try_acquire_poll_slot(&active, MAX_GDRIVE_OAUTH_POLL_THREADS)
+            .expect("second slot must succeed");
+        assert_eq!(active.load(Ordering::Acquire), 2);
+
+        assert!(
+            try_acquire_poll_slot(&active, MAX_GDRIVE_OAUTH_POLL_THREADS).is_none(),
+            "third concurrent poll thread must be refused while 2 are active"
+        );
+
+        drop(slot1);
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        let slot3 = try_acquire_poll_slot(&active, MAX_GDRIVE_OAUTH_POLL_THREADS)
+            .expect("slot must be reusable once dropped");
+        assert_eq!(active.load(Ordering::Acquire), 2);
+        drop(slot2);
+        drop(slot3);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+
+        // Bind a local listener that would accept any unexpected HTTP poll attempt.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let port = listener.local_addr().unwrap().port();
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking listener");
+
+        let gen = Arc::new(AtomicU64::new(1));
+        let gen_bg = Arc::clone(&gen);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{port}/token");
+
+        let started = std::time::Instant::now();
+        let handle = thread::spawn(move || {
+            poll_device_token_with(
+                client,
+                GDriveAuthConfig::Direct {
+                    client_id: "cid".to_string(),
+                    client_secret: "csec".to_string(),
+                },
+                "dcode".to_string(),
+                5,
+                60,
+                1,
+                &gen_bg,
+                &url,
+                Duration::from_millis(15),
+            );
+        });
+
+        // Advance generation so the poll thread sees it has been superseded and exits promptly.
+        thread::sleep(Duration::from_millis(30));
+        gen.store(2, Ordering::Release);
+        handle.join().expect("poll thread must exit cleanly");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "superseded poll thread took {:?} to exit",
+            started.elapsed()
+        );
+        assert!(
+            listener.accept().is_err(),
+            "superseded poll thread must not send token HTTP requests"
+        );
     }
 }
