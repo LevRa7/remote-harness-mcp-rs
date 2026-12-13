@@ -232,9 +232,12 @@ PLIST
 codesign --force --deep --sign - "$INSTALLER_APP" >/dev/null 2>&1 || true
 
 DMG_PATH="$OUT_DIR_ABS/RemoteHarnessMCP-macOS-${DMG_LABEL}.dmg"
+DMG_SIZE_MB=$(( $(du -sm "$DMG_STAGE" | awk '{print $1}') + 64 ))
 hdiutil create \
   -volname "RemoteHarnessMCP" \
   -srcfolder "$DMG_STAGE" \
+  -fs HFS+ \
+  -size "${DMG_SIZE_MB}m" \
   -ov \
   -format UDZO \
   "$DMG_PATH"
