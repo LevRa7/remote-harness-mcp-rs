@@ -1880,15 +1880,18 @@ mod tests {
         }
 
         // Out-of-scope paths inside `command` are rejected even when `cwd` is in-scope.
-        for bad_cmd in [
+        let mut bad_cmds = vec![
             "cat ../outside/secret.txt",
             "cd .. && ls",
-            "type ..\\outside\\secret.txt",
             "cat /etc/passwd",
             "cat ~/.ssh/id_rsa",
             "cargo test --manifest-path=../outside/Cargo.toml",
             "cat $HOME/.ssh/id_rsa",
-        ] {
+        ];
+        if cfg!(windows) {
+            bad_cmds.push("type ..\\outside\\secret.txt");
+        }
+        for bad_cmd in bad_cmds {
             for tool in ["bash_exec", "run_job"] {
                 let err = call_tool(
                     &policy,

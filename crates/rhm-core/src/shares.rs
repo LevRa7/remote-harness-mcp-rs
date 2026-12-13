@@ -355,17 +355,18 @@ pub fn share_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "share_gdrive",
             description: "Upload files to Google Drive (OAuth Device Flow, drive.file scope), \
-                          share access with trusted Google accounts or anyone with the link, \
-                          delete temporary transfers, clean up old transfers, or log out. \
-                          Cross-account workflow: after upload, try accessing the returned file_id \
-                          with your Google Drive tool. If access fails (host Drive account differs \
-                          from the client's Google account), look up your own Google account email \
-                          (e.g. profile:get_self_profile) and call share_gdrive(action='share', \
-                          share_with_email='<email>') once to add it as a trusted reader on the \
-                          transfer folder (covers existing and future uploads), then retry. If the \
-                          client has no Google account / Drive tool, call share_gdrive(action='share', \
-                          file_id='<id>', anyone_with_link=true) (or pass anyone_with_link=true on \
-                          upload) to get a direct download URL accessible by link.",
+                          share explicit Drive links, delete temporary transfers, clean up old \
+                          transfers, or log out. \
+                          Account workflow: if you are running in a Google-authenticated client \
+                          (e.g. Gemini), first look up your own Google email (e.g. \
+                          profile:get_self_profile) and pass it in account='<email>' on every \
+                          share_gdrive call so each account uses its own isolated token file \
+                          (gdrive_token_<email>.json) and uploads directly to your own Drive; if \
+                          that account has no token yet, share_gdrive returns status='auth_required' \
+                          so the user can authorize it once. If you have no Google account (non-Google \
+                          MCP client) and the user did not specifically ask for Google Drive, use \
+                          share_file or serve_dir instead. Use action='share' with anyone_with_link=true \
+                          when the user explicitly requests a shareable Google Drive link.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -388,6 +389,10 @@ pub fn share_tool_definitions() -> Vec<ToolDefinition> {
                     "file_ids": {
                         "type": "array",
                         "items": { "type": "string" }
+                    },
+                    "account": {
+                        "type": "string",
+                        "description": "Google account email selecting an isolated per-account OAuth token (gdrive_token_<email>.json). Pass your own Google email to keep accounts isolated."
                     },
                     "share_with_email": {
                         "type": "string",
@@ -1613,14 +1618,24 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
         .and_then(Value::as_str)
         .map(|value| value.trim().to_ascii_lowercase())
         .unwrap_or_else(|| "upload".to_string());
+    let account = match args
+        .get("account")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(validate_gdrive_email(raw)?),
+        None => None,
+    };
 
     match action.as_str() {
         "cleanup" | "logout" => {
-            if !gdrive_token_path().is_file() {
+            if !gdrive_token_path_for(account.as_deref()).is_file() {
                 return Ok(json!({
                     "ok": true,
                     "status": "not_authenticated",
                     "action": action.clone(),
+                    "account": account,
                     "cleaned": 0,
                     "deleted_count": 0,
                     "revoked_remotely": false,
@@ -1629,7 +1644,7 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
                 }));
             }
             if action == "logout" {
-                return gdrive_logout();
+                return gdrive_logout(account.as_deref());
             }
             let max_age_hours = args
                 .get("max_age_hours")
@@ -1641,9 +1656,9 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .unwrap_or(TRANSFER_FOLDER_NAME);
-            cleanup_gdrive_transfers(max_age_hours, folder_name)
+            cleanup_gdrive_transfers(max_age_hours, folder_name, account.as_deref())
         }
-        "share" => share_gdrive_access(args),
+        "share" => share_gdrive_access(args, account.as_deref()),
         "delete" => {
             let file_id = args
                 .get("file_id")
@@ -1652,16 +1667,20 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
                 .filter(|value| !value.is_empty())
                 .map(str::to_string);
             let file_ids = string_array(args.get("file_ids"))?;
-            delete_gdrive_files(file_id.as_deref(), &file_ids)
+            delete_gdrive_files(file_id.as_deref(), &file_ids, account.as_deref())
         }
-        "upload" => upload_gdrive(policy, args),
+        "upload" => upload_gdrive(policy, args, account.as_deref()),
         other => Err(format!(
             "Unknown action '{other}'. Use 'upload', 'share', 'delete', 'cleanup', or 'logout'."
         )),
     }
 }
 
-fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+fn upload_gdrive(
+    policy: &NodePolicy,
+    args: &Value,
+    account: Option<&str>,
+) -> Result<Value, String> {
     let path = args
         .get("path")
         .and_then(Value::as_str)
@@ -1739,7 +1758,7 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     }
 
     let client = http_client()?;
-    let access_token = match get_access_token(&client)? {
+    let access_token = match get_access_token(&client, account)? {
         AuthState::Authorized(token) => token,
         AuthState::Required(prompt) => return Ok(prompt),
     };
@@ -2066,7 +2085,7 @@ fn grant_gdrive_anyone_reader(
     ))
 }
 
-fn share_gdrive_access(args: &Value) -> Result<Value, String> {
+fn share_gdrive_access(args: &Value, account: Option<&str>) -> Result<Value, String> {
     let share_with_email = match args
         .get("share_with_email")
         .and_then(Value::as_str)
@@ -2116,7 +2135,7 @@ fn share_gdrive_access(args: &Value) -> Result<Value, String> {
         .unwrap_or(TRANSFER_FOLDER_NAME);
 
     let client = http_client()?;
-    let access_token = match get_access_token(&client)? {
+    let access_token = match get_access_token(&client, account)? {
         AuthState::Authorized(token) => token,
         AuthState::Required(prompt) => return Ok(prompt),
     };
@@ -2160,7 +2179,11 @@ fn share_gdrive_access(args: &Value) -> Result<Value, String> {
     Ok(response)
 }
 
-fn delete_gdrive_files(file_id: Option<&str>, file_ids: &[String]) -> Result<Value, String> {
+fn delete_gdrive_files(
+    file_id: Option<&str>,
+    file_ids: &[String],
+    account: Option<&str>,
+) -> Result<Value, String> {
     let mut targets: Vec<String> = Vec::new();
     if let Some(file_id) = file_id {
         let trimmed = file_id.trim();
@@ -2182,7 +2205,7 @@ fn delete_gdrive_files(file_id: Option<&str>, file_ids: &[String]) -> Result<Val
     }
 
     let client = http_client()?;
-    let access_token = match get_access_token(&client)? {
+    let access_token = match get_access_token(&client, account)? {
         AuthState::Authorized(token) => token,
         AuthState::Required(prompt) => return Ok(prompt),
     };
@@ -2214,9 +2237,13 @@ fn delete_gdrive_files(file_id: Option<&str>, file_ids: &[String]) -> Result<Val
     }))
 }
 
-fn cleanup_gdrive_transfers(max_age_hours: f64, folder_name: &str) -> Result<Value, String> {
+fn cleanup_gdrive_transfers(
+    max_age_hours: f64,
+    folder_name: &str,
+    account: Option<&str>,
+) -> Result<Value, String> {
     let client = http_client()?;
-    let access_token = match get_access_token(&client)? {
+    let access_token = match get_access_token(&client, account)? {
         AuthState::Authorized(token) => token,
         AuthState::Required(prompt) => return Ok(prompt),
     };
@@ -2277,8 +2304,8 @@ fn cleanup_gdrive_transfers(max_age_hours: f64, folder_name: &str) -> Result<Val
     }))
 }
 
-fn gdrive_logout() -> Result<Value, String> {
-    let token_path = gdrive_token_path();
+fn gdrive_logout(account: Option<&str>) -> Result<Value, String> {
+    let token_path = gdrive_token_path_for(account);
     if !token_path.is_file() {
         return Ok(json!({
             "ok": true,
@@ -2320,8 +2347,11 @@ fn gdrive_logout() -> Result<Value, String> {
     }))
 }
 
-fn get_access_token(client: &reqwest::blocking::Client) -> Result<AuthState, String> {
-    let token_path = gdrive_token_path();
+fn get_access_token(
+    client: &reqwest::blocking::Client,
+    account: Option<&str>,
+) -> Result<AuthState, String> {
+    let token_path = gdrive_token_path_for(account);
     if let Some(token) = load_token(&token_path) {
         let expires_at = token
             .get("expires_at")
@@ -2339,7 +2369,7 @@ fn get_access_token(client: &reqwest::blocking::Client) -> Result<AuthState, Str
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
         {
-            match refresh_access_token(client, refresh) {
+            match refresh_access_token(client, refresh, &token_path) {
                 Ok(Some(access)) => return Ok(AuthState::Authorized(access)),
                 Ok(None) => {
                     let _ = fs::remove_file(&token_path);
@@ -2349,12 +2379,13 @@ fn get_access_token(client: &reqwest::blocking::Client) -> Result<AuthState, Str
         }
     }
 
-    Ok(AuthState::Required(start_device_flow(client)?))
+    Ok(AuthState::Required(start_device_flow(client, account)?))
 }
 
 fn refresh_access_token(
     client: &reqwest::blocking::Client,
     refresh_token: &str,
+    token_path: &Path,
 ) -> Result<Option<String>, String> {
     let auth = load_gdrive_auth_config()?;
     let mut form = vec![
@@ -2377,7 +2408,7 @@ fn refresh_access_token(
             .and_then(Value::as_str)
             .map(str::to_string);
         if let Some(access) = access {
-            save_token(&data, Some(refresh_token))?;
+            save_token_to_path(&data, Some(refresh_token), token_path)?;
             return Ok(Some(access));
         }
     }
@@ -2387,7 +2418,10 @@ fn refresh_access_token(
     Err(format!("Failed to refresh Google Drive token: {data}"))
 }
 
-fn start_device_flow(client: &reqwest::blocking::Client) -> Result<Value, String> {
+fn start_device_flow(
+    client: &reqwest::blocking::Client,
+    account: Option<&str>,
+) -> Result<Value, String> {
     let auth = load_gdrive_auth_config()?;
     let mut form = vec![("scope", DRIVE_FILE_SCOPE.to_string())];
     if let GDriveAuthConfig::Direct { client_id, .. } = &auth {
@@ -2420,10 +2454,18 @@ fn start_device_flow(client: &reqwest::blocking::Client) -> Result<Value, String
         .unwrap_or(1_800)
         .max(1);
     let interval = data.get("interval").and_then(json_i64).unwrap_or(5).max(5);
-    let message = format!(
-        "Google Drive authorization is required. Open {verification_url} on any device, \
-         enter code {user_code}, approve drive.file access, then retry share_gdrive."
-    );
+    let token_path = gdrive_token_path_for(account);
+    let message = match account {
+        Some(email) => format!(
+            "Google Drive authorization is required for {email}. Open {verification_url} on any \
+             device, sign in specifically with {email}, enter code {user_code}, approve drive.file \
+             access, then retry share_gdrive with account='{email}'."
+        ),
+        None => format!(
+            "Google Drive authorization is required. Open {verification_url} on any device, \
+             enter code {user_code}, approve drive.file access, then retry share_gdrive."
+        ),
+    };
 
     let poll_slot = try_acquire_poll_slot(&GDRIVE_OAUTH_POLL_ACTIVE, MAX_GDRIVE_OAUTH_POLL_THREADS)
         .ok_or_else(|| {
@@ -2437,6 +2479,7 @@ fn start_device_flow(client: &reqwest::blocking::Client) -> Result<Value, String
 
     let poll_client = client.clone();
     let poll_device_code = device_code;
+    let poll_token_path = token_path.clone();
     thread::Builder::new()
         .name("rhm-gdrive-oauth-poll".to_string())
         .spawn(move || {
@@ -2448,18 +2491,23 @@ fn start_device_flow(client: &reqwest::blocking::Client) -> Result<Value, String
                 interval,
                 expires_in,
                 generation,
+                poll_token_path,
             );
         })
         .map_err(|error| format!("could not start the Google OAuth polling thread: {error}"))?;
 
-    Ok(json!({
+    let mut prompt = json!({
         "status": "auth_required",
         "verification_url": verification_url,
         "user_code": user_code,
         "expires_in": expires_in,
-        "token_storage_path": gdrive_token_path().to_string_lossy(),
+        "token_storage_path": token_path.to_string_lossy(),
         "message": message
-    }))
+    });
+    if let Some(email) = account {
+        prompt["account"] = Value::String(email.to_string());
+    }
+    Ok(prompt)
 }
 
 fn poll_device_token(
@@ -2469,6 +2517,7 @@ fn poll_device_token(
     interval: i64,
     expires_in: i64,
     generation: u64,
+    token_path: PathBuf,
 ) {
     let token_url = auth.token_url();
     poll_device_token_with(
@@ -2481,6 +2530,7 @@ fn poll_device_token(
         &GDRIVE_OAUTH_POLL_GENERATION,
         &token_url,
         Duration::from_millis(250),
+        Some(&token_path),
     );
 }
 
@@ -2495,6 +2545,7 @@ fn poll_device_token_with(
     generation_counter: &AtomicU64,
     token_url: &str,
     sleep_step: Duration,
+    token_path: Option<&Path>,
 ) {
     let deadline = now_epoch_f64() + expires_in as f64;
     while now_epoch_f64() < deadline {
@@ -2536,7 +2587,10 @@ fn poll_device_token_with(
             return;
         }
         if status == 200 && data.get("access_token").and_then(Value::as_str).is_some() {
-            let _ = save_token(&data, None);
+            let _ = match token_path {
+                Some(p) => save_token_to_path(&data, None, p),
+                None => save_token(&data, None),
+            };
             return;
         }
         match data.get("error").and_then(Value::as_str) {
@@ -2802,6 +2856,14 @@ fn load_token(path: &Path) -> Option<Value> {
 }
 
 fn save_token(token_data: &Value, existing_refresh: Option<&str>) -> Result<(), String> {
+    save_token_to_path(token_data, existing_refresh, &gdrive_token_path())
+}
+
+fn save_token_to_path(
+    token_data: &Value,
+    existing_refresh: Option<&str>,
+    path: &Path,
+) -> Result<(), String> {
     let access_token = token_data
         .get("access_token")
         .and_then(Value::as_str)
@@ -2831,7 +2893,7 @@ fn save_token(token_data: &Value, existing_refresh: Option<&str>) -> Result<(), 
     });
     let raw = serde_json::to_vec_pretty(&record)
         .map_err(|error| format!("could not serialize the Google Drive token: {error}"))?;
-    atomic_write_private(&gdrive_token_path(), &raw)
+    atomic_write_private(path, &raw)
 }
 
 fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -2900,6 +2962,32 @@ pub fn gdrive_token_path() -> PathBuf {
         }
     }
     gdrive_config_dir().join("gdrive_token.json")
+}
+
+/// Resolve the token path for an optional Google account email.
+/// When `account` is `Some(email)`, stores an isolated token file
+/// `gdrive_token_<sanitized_email>.json` in `gdrive_config_dir()`.
+pub fn gdrive_token_path_for(account: Option<&str>) -> PathBuf {
+    let Some(email) = account.map(str::trim).filter(|value| !value.is_empty()) else {
+        return gdrive_token_path();
+    };
+    let slug: String = email
+        .to_ascii_lowercase()
+        .replace('@', "_at_")
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches(|ch| matches!(ch, '.' | '_' | '-'));
+    if slug.is_empty() {
+        return gdrive_token_path();
+    }
+    gdrive_config_dir().join(format!("gdrive_token_{slug}.json"))
 }
 
 /// Alias for [`gdrive_token_path`].
@@ -3426,6 +3514,7 @@ mod tests {
             "keep",
             "file_id",
             "file_ids",
+            "account",
             "share_with_email",
             "anyone_with_link",
             "max_age_hours",
@@ -4294,6 +4383,7 @@ mod tests {
                 &gen_bg,
                 &url,
                 Duration::from_millis(15),
+                None,
             );
         });
 
