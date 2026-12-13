@@ -355,13 +355,23 @@ pub fn share_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "share_gdrive",
             description: "Upload files to Google Drive (OAuth Device Flow, drive.file scope), \
-                          delete temporary transfers, clean up old transfers, or log out.",
+                          share access with trusted Google accounts or anyone with the link, \
+                          delete temporary transfers, clean up old transfers, or log out. \
+                          Cross-account workflow: after upload, try accessing the returned file_id \
+                          with your Google Drive tool. If access fails (host Drive account differs \
+                          from the client's Google account), look up your own Google account email \
+                          (e.g. profile:get_self_profile) and call share_gdrive(action='share', \
+                          share_with_email='<email>') once to add it as a trusted reader on the \
+                          transfer folder (covers existing and future uploads), then retry. If the \
+                          client has no Google account / Drive tool, call share_gdrive(action='share', \
+                          file_id='<id>', anyone_with_link=true) (or pass anyone_with_link=true on \
+                          upload) to get a direct download URL accessible by link.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["upload", "delete", "cleanup", "logout"]
+                        "enum": ["upload", "share", "delete", "cleanup", "logout"]
                     },
                     "path": { "type": "string" },
                     "paths": {
@@ -378,6 +388,14 @@ pub fn share_tool_definitions() -> Vec<ToolDefinition> {
                     "file_ids": {
                         "type": "array",
                         "items": { "type": "string" }
+                    },
+                    "share_with_email": {
+                        "type": "string",
+                        "description": "Google account email to grant reader access (no notification email) on the transfer folder (and file_id if provided)."
+                    },
+                    "anyone_with_link": {
+                        "type": "boolean",
+                        "description": "If true, grant anyone-with-the-link reader access on uploaded file(s) or specified file_id(s) and return direct_download_url."
                     },
                     "max_age_hours": { "type": "number" }
                 },
@@ -1625,6 +1643,7 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
                 .unwrap_or(TRANSFER_FOLDER_NAME);
             cleanup_gdrive_transfers(max_age_hours, folder_name)
         }
+        "share" => share_gdrive_access(args),
         "delete" => {
             let file_id = args
                 .get("file_id")
@@ -1637,7 +1656,7 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
         }
         "upload" => upload_gdrive(policy, args),
         other => Err(format!(
-            "Unknown action '{other}'. Use 'upload', 'delete', 'cleanup', or 'logout'."
+            "Unknown action '{other}'. Use 'upload', 'share', 'delete', 'cleanup', or 'logout'."
         )),
     }
 }
@@ -1663,6 +1682,16 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         .filter(|value| !value.is_empty())
         .unwrap_or("*");
     let keep = truthy(args.get("keep"));
+    let anyone_with_link = truthy(args.get("anyone_with_link"));
+    let share_with_email = match args
+        .get("share_with_email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(validate_gdrive_email(raw)?),
+        None => None,
+    };
     let folder_name = args
         .get("folder_name")
         .and_then(Value::as_str)
@@ -1715,6 +1744,9 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         AuthState::Required(prompt) => return Ok(prompt),
     };
     let folder_id = get_or_create_transfer_folder(&client, &access_token, &folder_name)?;
+    if let Some(email) = share_with_email.as_deref() {
+        grant_gdrive_email_reader(&client, &access_token, &folder_id, email)?;
+    }
 
     if let Some(source) = single {
         let uploaded = upload_file(&client, &access_token, &source, &folder_id, None, keep)?;
@@ -1746,6 +1778,9 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("https://drive.google.com/file/d/{file_id}/view"));
+        if anyone_with_link {
+            grant_gdrive_anyone_reader(&client, &access_token, file_id)?;
+        }
         let mut result = json!({
             "status": "ok",
             "file_id": file_id,
@@ -1756,6 +1791,23 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
             "folder_name": folder_name,
             "ephemeral": !keep
         });
+        if let Some(email) = share_with_email.as_deref() {
+            result["shared_with_email"] = Value::String(email.to_string());
+        }
+        if anyone_with_link {
+            result["anyone_with_link"] = Value::Bool(true);
+            result["direct_download_url"] = Value::String(format!(
+                "https://drive.google.com/uc?export=download&id={file_id}"
+            ));
+        } else {
+            result["access_hint"] = Value::String(format!(
+                "If your Google Drive tool cannot read file_id '{file_id}' (account mismatch), \
+                 look up your own Google email and call share_gdrive(action='share', \
+                 share_with_email='<email>') to trust your account on '{folder_name}', or call \
+                 share_gdrive(action='share', file_id='{file_id}', anyone_with_link=true) if you \
+                 have no Google account."
+            ));
+        }
         if !keep {
             result["cleanup_hint"] = Value::String(format!(
                 "Temporary transfer: call share_gdrive(action='delete', file_id='{file_id}') \
@@ -1832,7 +1884,14 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
                     .get("size")
                     .and_then(json_u64)
                     .unwrap_or_else(|| fs::metadata(zip_path).map(|meta| meta.len()).unwrap_or(0));
-                batches.push(json!({
+                if anyone_with_link {
+                    if let Err(error) = grant_gdrive_anyone_reader(&client, &access_token, &file_id)
+                    {
+                        let _ = fs::remove_dir_all(&temp_dir);
+                        return Err(error);
+                    }
+                }
+                let mut batch_entry = json!({
                     "chunk": index + 1,
                     "file_id": file_id,
                     "name": uploaded
@@ -1842,7 +1901,13 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
                     "file_count": chunk_file_count(collected_count, total_chunks, index),
                     "size_bytes": size_bytes,
                     "web_view_link": web_view_link
-                }));
+                });
+                if anyone_with_link {
+                    batch_entry["direct_download_url"] = Value::String(format!(
+                        "https://drive.google.com/uc?export=download&id={file_id}"
+                    ));
+                }
+                batches.push(batch_entry);
             }
             Err(error) => {
                 let _ = fs::remove_dir_all(&temp_dir);
@@ -1868,6 +1933,19 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         .cloned();
     if let Some(first) = single_id {
         response["file_id"] = first;
+    }
+    if let Some(email) = share_with_email.as_deref() {
+        response["shared_with_email"] = Value::String(email.to_string());
+    }
+    if anyone_with_link {
+        response["anyone_with_link"] = Value::Bool(true);
+    } else {
+        response["access_hint"] = Value::String(format!(
+            "If your Google Drive tool cannot read these file_ids (account mismatch), look up your \
+             own Google email and call share_gdrive(action='share', share_with_email='<email>') to \
+             trust your account on '{folder_name}', or call share_gdrive(action='share', \
+             file_ids=[...], anyone_with_link=true) if you have no Google account."
+        ));
     }
     if !keep {
         response["cleanup_hint"] = Value::String(
@@ -1903,6 +1981,183 @@ fn validate_gdrive_file_id(file_id: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn validate_gdrive_email(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 254
+        && !trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        && match trimmed.split_once('@') {
+            Some((local, domain)) => {
+                !local.is_empty()
+                    && !domain.is_empty()
+                    && domain.contains('.')
+                    && !domain.contains('@')
+            }
+            None => false,
+        };
+    if !valid {
+        return Err(format!("invalid share_with_email address: {raw:?}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn grant_gdrive_email_reader(
+    client: &reqwest::blocking::Client,
+    access_token: &str,
+    target_id: &str,
+    email: &str,
+) -> Result<Value, String> {
+    validate_gdrive_file_id(target_id)?;
+    let url = format!("{DRIVE_FILES_URL}/{target_id}/permissions");
+    let response = client
+        .post(&url)
+        .bearer_auth(access_token)
+        .query(&[
+            ("sendNotificationEmail", "false"),
+            ("fields", "id,type,role,emailAddress"),
+        ])
+        .json(&json!({
+            "type": "user",
+            "role": "reader",
+            "emailAddress": email
+        }))
+        .send()
+        .map_err(|error| format!("Drive share permission request failed: {error}"))?;
+    let (status, data) = parse_response(response)?;
+    if matches!(status, 200 | 201) {
+        return Ok(data);
+    }
+    let msg = data.to_string().to_ascii_lowercase();
+    if status == 400 && (msg.contains("owner") || msg.contains("already")) {
+        return Ok(json!({ "already_has_access": true, "emailAddress": email }));
+    }
+    Err(format!(
+        "Failed to share Google Drive target '{target_id}' with {email} ({status}): {data}"
+    ))
+}
+
+fn grant_gdrive_anyone_reader(
+    client: &reqwest::blocking::Client,
+    access_token: &str,
+    file_id: &str,
+) -> Result<Value, String> {
+    validate_gdrive_file_id(file_id)?;
+    let url = format!("{DRIVE_FILES_URL}/{file_id}/permissions");
+    let response = client
+        .post(&url)
+        .bearer_auth(access_token)
+        .query(&[("fields", "id,type,role")])
+        .json(&json!({
+            "type": "anyone",
+            "role": "reader"
+        }))
+        .send()
+        .map_err(|error| format!("Drive public-link permission request failed: {error}"))?;
+    let (status, data) = parse_response(response)?;
+    if matches!(status, 200 | 201) {
+        return Ok(data);
+    }
+    Err(format!(
+        "Failed to enable anyone-with-link access on Google Drive file '{file_id}' ({status}): {data}"
+    ))
+}
+
+fn share_gdrive_access(args: &Value) -> Result<Value, String> {
+    let share_with_email = match args
+        .get("share_with_email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(validate_gdrive_email(raw)?),
+        None => None,
+    };
+    let anyone_with_link = truthy(args.get("anyone_with_link"));
+    if share_with_email.is_none() && !anyone_with_link {
+        return Err(
+            "action='share' requires share_with_email and/or anyone_with_link=true".to_string(),
+        );
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(id) = args
+        .get("file_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        targets.push(id.to_string());
+    }
+    for id in string_array(args.get("file_ids"))? {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !targets.iter().any(|existing| existing == trimmed) {
+            targets.push(trimmed.to_string());
+        }
+    }
+    for id in &targets {
+        validate_gdrive_file_id(id)?;
+    }
+    if anyone_with_link && targets.is_empty() {
+        return Err(
+            "anyone_with_link=true requires file_id or file_ids (refusing to make the whole transfer folder public)"
+                .to_string(),
+        );
+    }
+
+    let folder_name = args
+        .get("folder_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(TRANSFER_FOLDER_NAME);
+
+    let client = http_client()?;
+    let access_token = match get_access_token(&client)? {
+        AuthState::Authorized(token) => token,
+        AuthState::Required(prompt) => return Ok(prompt),
+    };
+
+    let mut response = json!({
+        "ok": true,
+        "status": "ok",
+        "action": "share"
+    });
+
+    if let Some(email) = share_with_email.as_deref() {
+        let folder_id = get_or_create_transfer_folder(&client, &access_token, folder_name)?;
+        grant_gdrive_email_reader(&client, &access_token, &folder_id, email)?;
+        for id in &targets {
+            grant_gdrive_email_reader(&client, &access_token, id, email)?;
+        }
+        response["trusted_email"] = Value::String(email.to_string());
+        response["folder_name"] = Value::String(folder_name.to_string());
+        response["folder_id"] = Value::String(folder_id);
+    }
+
+    if anyone_with_link {
+        let mut links = Vec::with_capacity(targets.len());
+        for id in &targets {
+            grant_gdrive_anyone_reader(&client, &access_token, id)?;
+            links.push(json!({
+                "file_id": id,
+                "web_view_link": format!("https://drive.google.com/file/d/{id}/view"),
+                "direct_download_url": format!("https://drive.google.com/uc?export=download&id={id}")
+            }));
+        }
+        response["anyone_with_link"] = Value::Bool(true);
+        if links.len() == 1 {
+            response["file_id"] = links[0]["file_id"].clone();
+            response["web_view_link"] = links[0]["web_view_link"].clone();
+            response["direct_download_url"] = links[0]["direct_download_url"].clone();
+        }
+        response["links"] = Value::Array(links);
+    }
+
+    Ok(response)
 }
 
 fn delete_gdrive_files(file_id: Option<&str>, file_ids: &[String]) -> Result<Value, String> {
@@ -3158,7 +3413,7 @@ mod tests {
         assert_eq!(schema("unshare")["required"], json!(["name"]));
         assert_eq!(
             schema("share_gdrive")["properties"]["action"]["enum"],
-            json!(["upload", "delete", "cleanup", "logout"])
+            json!(["upload", "share", "delete", "cleanup", "logout"])
         );
         for key in [
             "path",
@@ -3171,6 +3426,8 @@ mod tests {
             "keep",
             "file_id",
             "file_ids",
+            "share_with_email",
+            "anyone_with_link",
             "max_age_hours",
         ] {
             assert!(
@@ -3370,6 +3627,34 @@ mod tests {
             Some(value) => std::env::set_var("MESH_GDRIVE_TOKEN_FILE", value),
             None => std::env::remove_var("MESH_GDRIVE_TOKEN_FILE"),
         }
+    }
+
+    #[test]
+    fn share_gdrive_share_action_validates_inputs_without_network() {
+        let policy = NodePolicy::default();
+        let err = share_gdrive(&policy, &json!({ "action": "share" })).unwrap_err();
+        assert!(err.contains("share_with_email"), "{err}");
+
+        let err = share_gdrive(
+            &policy,
+            &json!({ "action": "share", "share_with_email": "not-an-email" }),
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid share_with_email"), "{err}");
+
+        let err = share_gdrive(
+            &policy,
+            &json!({ "action": "share", "anyone_with_link": true }),
+        )
+        .unwrap_err();
+        assert!(err.contains("file_id"), "{err}");
+
+        let err = share_gdrive(
+            &policy,
+            &json!({ "action": "share", "file_id": "../bad", "anyone_with_link": true }),
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid Google Drive file_id"), "{err}");
     }
 
     #[test]

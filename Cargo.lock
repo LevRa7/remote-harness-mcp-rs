@@ -3994,7 +3994,7 @@ dependencies = [
 
 [[package]]
 name = "rhm-android"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "rhm-core",
  "rhm-node",
@@ -4006,7 +4006,7 @@ dependencies = [
 
 [[package]]
 name = "rhm-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4035,7 +4035,7 @@ dependencies = [
 
 [[package]]
 name = "rhm-desktop"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4057,7 +4057,7 @@ dependencies = [
 
 [[package]]
 name = "rhm-installer"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -4077,7 +4077,7 @@ dependencies = [
 
 [[package]]
 name = "rhm-node"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "axum",
