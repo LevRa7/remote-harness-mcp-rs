@@ -1410,6 +1410,7 @@ fn is_protected_source(path: &Path, directory: bool) -> bool {
             | "onboarding.pending.json"
             | "gdrive_token.json"
             | "gdrive_client.json"
+            | "gui_agent.json"
     ) {
         return true;
     }

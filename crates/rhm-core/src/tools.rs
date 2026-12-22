@@ -11,6 +11,7 @@ use crate::fs_index;
 use crate::fs_search;
 use crate::fs_tools;
 use crate::git_tools;
+use crate::gui_agent;
 use crate::media;
 use crate::node_tools;
 use crate::orchestrator;
@@ -172,6 +173,9 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     tools.extend(updater::updater_tool_definitions());
     if desktop_input::is_desktop_input_available() {
         tools.extend(desktop_input::desktop_input_tool_definitions());
+        if gui_agent::is_enabled() {
+            tools.extend(gui_agent::gui_agent_tool_definitions());
+        }
     }
     if device_bridge::active_device_bridge().is_some() {
         tools.extend(device_bridge::device_bridge_tool_definitions());
@@ -239,7 +243,7 @@ pub fn tool_annotations(name: &str) -> ToolAnnotations {
             idempotent_hint: true,
             open_world_hint: false,
         },
-        "edit_file" | "batch_edit" | "desktop_input" => ToolAnnotations {
+        "edit_file" | "batch_edit" | "desktop_input" | "gui_agent" => ToolAnnotations {
             read_only_hint: false,
             destructive_hint: true,
             idempotent_hint: false,
@@ -383,6 +387,7 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         "schedule" => tool_response(node_tools::schedule(&policy, args)),
         "win_places" => tool_response(win_places::win_places(args)),
         "desktop_input" => tool_response(desktop_input::desktop_input(&policy, args)),
+        "gui_agent" => tool_response(gui_agent::tool_gui_agent(&policy, args)),
         "screen_capture" => tool_response(media::screen_capture(&policy, args)),
         "read_media" => tool_response(media::read_media(&policy, args)),
         "share_file" => tool_response(shares::share_file(&policy, args)),

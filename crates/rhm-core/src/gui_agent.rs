@@ -1,0 +1,1811 @@
+//! Visual GUI Agent (`gui_agent`): Planner + Fast Local/API Grounding Actor.
+//!
+//! Provides:
+//! - Persistent configuration (`gui_agent.json` in the RHM config directory) for
+//!   either a managed local Hugging Face GGUF VLM (`llama-server`, zero Python)
+//!   or an OpenAI-compatible Vision API endpoint.
+//! - Curated Hugging Face GUI-grounding model catalog with live hardware fit
+//!   estimation (RAM / free disk / recommended compute backend).
+//! - Managed Hugging Face downloader (with HTTP `Range` resume & progress state)
+//!   and on-demand `llama-server` lifecycle management with idle unload.
+//! - Conditional MCP tool `gui_agent` (only exposed in `tools/list` when enabled
+//!   and configured) running a tight local capture -> ground/act -> diff-wait
+//!   loop with physical mouse-move kill-switch and destructive-action pauses.
+
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sysinfo::{Disks, System};
+
+use crate::desktop_input;
+use crate::media;
+use crate::policy::NodePolicy;
+use crate::protocol::ToolDefinition;
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_LLAMA_PORT: u16 = 18099;
+pub const DEFAULT_IDLE_UNLOAD_SEC: u64 = 300;
+pub const DEFAULT_MAX_STEPS: u32 = 12;
+pub const MAX_STEPS_CAP: u32 = 30;
+const KILL_SWITCH_DRIFT_PX: i64 = 40;
+
+// ---------------------------------------------------------------------------
+// Configuration & Sanitized Snapshot
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GuiAgentBackend {
+    #[default]
+    LocalHf,
+    Api,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalHfConfig {
+    #[serde(default)]
+    pub catalog_id: Option<String>,
+    #[serde(default)]
+    pub repo_id: String,
+    #[serde(default)]
+    pub gguf_file: String,
+    #[serde(default)]
+    pub mmproj_file: Option<String>,
+    #[serde(default = "default_llama_port")]
+    pub llama_port: u16,
+    #[serde(default = "default_gpu_layers")]
+    pub gpu_layers: i32,
+    #[serde(default = "default_idle_unload_sec")]
+    pub idle_unload_sec: u64,
+}
+
+fn default_llama_port() -> u16 {
+    DEFAULT_LLAMA_PORT
+}
+fn default_gpu_layers() -> i32 {
+    99
+}
+fn default_idle_unload_sec() -> u64 {
+    DEFAULT_IDLE_UNLOAD_SEC
+}
+
+impl Default for LocalHfConfig {
+    fn default() -> Self {
+        Self {
+            catalog_id: None,
+            repo_id: String::new(),
+            gguf_file: String::new(),
+            mmproj_file: None,
+            llama_port: DEFAULT_LLAMA_PORT,
+            gpu_layers: 99,
+            idle_unload_sec: DEFAULT_IDLE_UNLOAD_SEC,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ApiBackendConfig {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub orchestrator_endpoint_id: Option<String>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+impl ApiBackendConfig {
+    pub fn has_api_key(&self) -> bool {
+        self.api_key
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+    }
+
+    pub fn api_key_hint(&self) -> Option<String> {
+        let key = self.api_key.as_deref()?.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let chars: Vec<char> = key.chars().collect();
+        if chars.len() <= 8 {
+            return Some("****".to_string());
+        }
+        let prefix: String = chars.iter().take(3).collect();
+        let suffix: String = chars.iter().skip(chars.len() - 4).collect();
+        Some(format!("{prefix}...{suffix}"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuiAgentConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub backend: GuiAgentBackend,
+    #[serde(default)]
+    pub local: LocalHfConfig,
+    #[serde(default)]
+    pub api: ApiBackendConfig,
+    #[serde(default = "default_max_steps")]
+    pub default_max_steps: u32,
+    #[serde(default = "default_true")]
+    pub confirm_destructive: bool,
+    #[serde(default = "default_true")]
+    pub kill_switch_enabled: bool,
+}
+
+fn default_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+fn default_max_steps() -> u32 {
+    DEFAULT_MAX_STEPS
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for GuiAgentConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            enabled: false,
+            backend: GuiAgentBackend::LocalHf,
+            local: LocalHfConfig::default(),
+            api: ApiBackendConfig::default(),
+            default_max_steps: DEFAULT_MAX_STEPS,
+            confirm_destructive: true,
+            kill_switch_enabled: true,
+        }
+    }
+}
+
+impl GuiAgentConfig {
+    pub fn normalize(&mut self) {
+        if self.schema_version == 0 {
+            self.schema_version = CONFIG_SCHEMA_VERSION;
+        }
+        if self.local.llama_port == 0 {
+            self.local.llama_port = DEFAULT_LLAMA_PORT;
+        }
+        self.default_max_steps = self.default_max_steps.clamp(1, MAX_STEPS_CAP);
+        self.api.base_url = self.api.base_url.trim().trim_end_matches('/').to_string();
+        self.api.model = self.api.model.trim().to_string();
+        self.local.repo_id = self.local.repo_id.trim().to_string();
+        self.local.gguf_file = self.local.gguf_file.trim().to_string();
+        if let Some(ref mut mm) = self.local.mmproj_file {
+            let trimmed = mm.trim().to_string();
+            if trimmed.is_empty() {
+                self.local.mmproj_file = None;
+            } else {
+                *mm = trimmed;
+            }
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        match self.backend {
+            GuiAgentBackend::Api => {
+                !self.api.base_url.trim().is_empty() && !self.api.model.trim().is_empty()
+            }
+            GuiAgentBackend::LocalHf => {
+                !self.local.repo_id.trim().is_empty() && !self.local.gguf_file.trim().is_empty()
+            }
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.is_configured()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SanitizedApiBackend {
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    pub model: String,
+    pub orchestrator_endpoint_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuiAgentSnapshot {
+    pub schema_version: u32,
+    pub enabled: bool,
+    pub configured: bool,
+    pub active: bool,
+    pub backend: GuiAgentBackend,
+    pub local: LocalHfConfig,
+    pub api: SanitizedApiBackend,
+    pub default_max_steps: u32,
+    pub confirm_destructive: bool,
+    pub kill_switch_enabled: bool,
+    pub hardware: HardwareProfile,
+    pub runtime: RuntimeStatusSnapshot,
+    pub state_revision: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Hardware Detection & Curated Hugging Face Catalog
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HardwareFit {
+    Recommended,
+    Tight,
+    InsufficientRam,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HardwareProfile {
+    pub total_ram_gb: f64,
+    pub available_ram_gb: f64,
+    pub free_disk_gb: f64,
+    pub os: String,
+    pub arch: String,
+    pub recommended_compute: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuiModelCatalogEntry {
+    pub id: String,
+    pub display_name: String,
+    pub repo_id: String,
+    pub gguf_file: String,
+    pub mmproj_file: Option<String>,
+    pub quant: String,
+    pub disk_gb: f64,
+    pub peak_ram_gb: f64,
+    pub role: String,
+    pub summary: String,
+    pub action_dialect: String,
+    pub fit: HardwareFit,
+    pub downloaded: bool,
+}
+
+pub fn detect_hardware_profile() -> HardwareProfile {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    let total_ram_gb = round1(sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0));
+    let available_ram_gb = round1(sys.available_memory() as f64 / (1024.0 * 1024.0 * 1024.0));
+
+    let models_dir = models_storage_dir();
+    let disks = Disks::new_with_refreshed_list();
+    let free_disk_gb = disks
+        .iter()
+        .filter(|d| models_dir.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .or_else(|| disks.first())
+        .map(|d| round1(d.available_space() as f64 / (1024.0 * 1024.0 * 1024.0)))
+        .unwrap_or(0.0);
+
+    let recommended_compute = if cfg!(target_os = "macos") {
+        "metal".to_string()
+    } else {
+        "vulkan".to_string()
+    };
+
+    HardwareProfile {
+        total_ram_gb,
+        available_ram_gb,
+        free_disk_gb,
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        recommended_compute,
+    }
+}
+
+pub fn estimate_fit(total_ram_gb: f64, peak_ram_gb: f64) -> HardwareFit {
+    if total_ram_gb <= 0.0 {
+        return HardwareFit::Tight;
+    }
+    if total_ram_gb >= peak_ram_gb + 5.0 {
+        HardwareFit::Recommended
+    } else if total_ram_gb >= peak_ram_gb + 1.5 {
+        HardwareFit::Tight
+    } else {
+        HardwareFit::InsufficientRam
+    }
+}
+
+pub fn curated_model_catalog(hw: &HardwareProfile) -> Vec<GuiModelCatalogEntry> {
+    let raw = [
+        (
+            "ui-tars-1.5-7b-q4km",
+            "UI-TARS 1.5 7B (Q4_K_M)",
+            "mradermacher/UI-TARS-1.5-7B-GGUF",
+            "UI-TARS-1.5-7B.Q4_K_M.gguf",
+            Some("mmproj-UI-TARS-1.5-7B-f16.gguf"),
+            "Q4_K_M",
+            5.0,
+            6.8,
+            "full_gui_agent",
+            "Best all-round GUI agent & grounder (clicks, drags, hotkeys).",
+            "ui_tars",
+        ),
+        (
+            "ui-tars-1.5-7b-iq3xs",
+            "UI-TARS 1.5 7B (IQ3_XS — 16 GB RAM friendly)",
+            "Mungert/UI-TARS-1.5-7B-GGUF",
+            "UI-TARS-1.5-7B-iq3_xs.gguf",
+            Some("mmproj-UI-TARS-1.5-7B-f16.gguf"),
+            "IQ3_XS",
+            3.6,
+            5.0,
+            "full_gui_agent",
+            "Compact 3-bit quant tailored for 16 GB laptops with browser & IDE open.",
+            "ui_tars",
+        ),
+        (
+            "fara-7b-q4km",
+            "Fara 7B (Q4_K_M — safety-aware)",
+            "Mungert/Fara-7B-GGUF",
+            "Fara-7B-q4_k_m.gguf",
+            Some("Fara-7B-mmproj-f16.gguf"),
+            "Q4_K_M",
+            5.0,
+            6.8,
+            "full_gui_agent",
+            "Computer-use VLM with built-in critical-point pause behavior.",
+            "json",
+        ),
+        (
+            "qwen2.5-vl-3b-q4km",
+            "Qwen2.5-VL 3B Instruct (Q4_K_M — Lightweight)",
+            "ggml-org/Qwen2.5-VL-3B-Instruct-GGUF",
+            "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf",
+            Some("mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf"),
+            "Q4_K_M",
+            2.6,
+            3.8,
+            "fast_grounding",
+            "Fast, low-RAM vision model for lightweight laptops and CPU-only hosts.",
+            "json",
+        ),
+    ];
+
+    let models_root = models_storage_dir();
+    raw.into_iter()
+        .map(
+            |(id, name, repo, gguf, mmproj, quant, disk, ram, role, summary, dialect)| {
+                let model_dir = models_root.join(sanitize_path_segment(repo));
+                let downloaded = model_dir.join(gguf).is_file()
+                    && mmproj.is_none_or(|m| model_dir.join(m).is_file());
+                GuiModelCatalogEntry {
+                    id: id.to_string(),
+                    display_name: name.to_string(),
+                    repo_id: repo.to_string(),
+                    gguf_file: gguf.to_string(),
+                    mmproj_file: mmproj.map(ToOwned::to_owned),
+                    quant: quant.to_string(),
+                    disk_gb: disk,
+                    peak_ram_gb: ram,
+                    role: role.to_string(),
+                    summary: summary.to_string(),
+                    action_dialect: dialect.to_string(),
+                    fit: estimate_fit(hw.total_ram_gb, ram),
+                    downloaded,
+                }
+            },
+        )
+        .collect()
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+// ---------------------------------------------------------------------------
+// Config Storage & Global State
+// ---------------------------------------------------------------------------
+
+static STATE_REVISION: AtomicU64 = AtomicU64::new(1);
+
+pub fn state_revision() -> u64 {
+    STATE_REVISION.load(Ordering::Relaxed)
+}
+
+fn bump_revision() {
+    STATE_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(value) = std::env::var("MESH_CONFIG_DIR") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    home_dir().join(".config").join("remote-harness-mcp")
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("gui_agent.json")
+}
+
+pub fn models_storage_dir() -> PathBuf {
+    config_dir().join("models").join("gui-agent")
+}
+
+pub fn runtime_storage_dir() -> PathBuf {
+    config_dir().join("runtimes").join("llama")
+}
+
+fn home_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return PathBuf::from(profile);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home);
+        }
+    }
+    PathBuf::from(".")
+}
+
+fn sanitize_path_segment(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn load_config() -> GuiAgentConfig {
+    let path = config_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return GuiAgentConfig::default();
+    };
+    let mut cfg: GuiAgentConfig = serde_json::from_str(&raw).unwrap_or_default();
+    cfg.normalize();
+    cfg
+}
+
+pub fn save_config(cfg: &GuiAgentConfig) -> Result<(), String> {
+    let mut normalized = cfg.clone();
+    normalized.normalize();
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create config dir {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(&normalized)
+        .map_err(|e| format!("failed to serialize gui_agent config: {e}"))?;
+    fs::write(&tmp, body).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &path)
+        .map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
+    bump_revision();
+    Ok(())
+}
+
+pub fn is_enabled() -> bool {
+    load_config().is_active()
+}
+
+pub fn snapshot() -> GuiAgentSnapshot {
+    let cfg = load_config();
+    let hw = detect_hardware_profile();
+    GuiAgentSnapshot {
+        schema_version: cfg.schema_version,
+        enabled: cfg.enabled,
+        configured: cfg.is_configured(),
+        active: cfg.is_active(),
+        backend: cfg.backend,
+        local: cfg.local.clone(),
+        api: SanitizedApiBackend {
+            base_url: cfg.api.base_url.clone(),
+            has_api_key: cfg.api.has_api_key(),
+            api_key_hint: cfg.api.api_key_hint(),
+            model: cfg.api.model.clone(),
+            orchestrator_endpoint_id: cfg.api.orchestrator_endpoint_id.clone(),
+        },
+        default_max_steps: cfg.default_max_steps,
+        confirm_destructive: cfg.confirm_destructive,
+        kill_switch_enabled: cfg.kill_switch_enabled,
+        hardware: hw,
+        runtime: runtime_status_snapshot(),
+        state_revision: state_revision(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Managed Local Runtime (llama-server + Hugging Face Downloader)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct RuntimeStatusSnapshot {
+    pub state: String,
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub port: Option<u16>,
+    pub loaded_model: Option<String>,
+    pub current_file: Option<String>,
+    pub bytes_downloaded: u64,
+    pub bytes_total: u64,
+    pub percent: f64,
+    pub message: Option<String>,
+    pub llama_server_found: bool,
+}
+
+struct ManagedRuntime {
+    child: Option<Child>,
+    port: Option<u16>,
+    loaded_model: Option<String>,
+    last_used_unix_sec: u64,
+    state: String,
+    current_file: Option<String>,
+    bytes_downloaded: u64,
+    bytes_total: u64,
+    message: Option<String>,
+}
+
+impl Default for ManagedRuntime {
+    fn default() -> Self {
+        Self {
+            child: None,
+            port: None,
+            loaded_model: None,
+            last_used_unix_sec: 0,
+            state: "idle".to_string(),
+            current_file: None,
+            bytes_downloaded: 0,
+            bytes_total: 0,
+            message: None,
+        }
+    }
+}
+
+static RUNTIME: OnceLock<Mutex<ManagedRuntime>> = OnceLock::new();
+
+fn runtime_lock() -> &'static Mutex<ManagedRuntime> {
+    RUNTIME.get_or_init(|| Mutex::new(ManagedRuntime::default()))
+}
+
+fn now_unix_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn find_llama_server_binary() -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let managed = runtime_storage_dir().join(exe_name);
+    if managed.is_file() {
+        return Some(managed);
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn runtime_status_snapshot() -> RuntimeStatusSnapshot {
+    let mut rt = runtime_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(ref mut child) = rt.child {
+        if let Ok(Some(_)) = child.try_wait() {
+            rt.child = None;
+            rt.loaded_model = None;
+            if rt.state == "ready" {
+                rt.state = "idle".to_string();
+            }
+        }
+    }
+    let running = rt.child.is_some();
+    let pid = rt.child.as_ref().map(Child::id);
+    let percent = if rt.bytes_total > 0 {
+        round1((rt.bytes_downloaded as f64 / rt.bytes_total as f64) * 100.0).min(100.0)
+    } else {
+        0.0
+    };
+    RuntimeStatusSnapshot {
+        state: rt.state.clone(),
+        running,
+        pid,
+        port: rt.port,
+        loaded_model: rt.loaded_model.clone(),
+        current_file: rt.current_file.clone(),
+        bytes_downloaded: rt.bytes_downloaded,
+        bytes_total: rt.bytes_total,
+        percent,
+        message: rt.message.clone(),
+        llama_server_found: find_llama_server_binary().is_some(),
+    }
+}
+
+pub fn stop_local_runtime() -> Result<(), String> {
+    let mut rt = runtime_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(mut child) = rt.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    rt.loaded_model = None;
+    rt.port = None;
+    rt.state = "idle".to_string();
+    rt.message = Some("Local runtime stopped".to_string());
+    bump_revision();
+    Ok(())
+}
+
+/// Download a single file from Hugging Face Hub with HTTP `Range` resume.
+pub fn download_hf_file(repo_id: &str, filename: &str, dest_dir: &Path) -> Result<PathBuf, String> {
+    if repo_id.contains("..") || filename.contains("..") {
+        return Err("invalid Hugging Face repo_id or filename".to_string());
+    }
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("failed to create model dir {}: {e}", dest_dir.display()))?;
+    let final_path = dest_dir.join(filename);
+    if final_path.is_file() {
+        return Ok(final_path);
+    }
+    let part_path = dest_dir.join(format!("{filename}.part"));
+    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+
+    let url = format!("https://huggingface.co/{repo_id}/resolve/main/{filename}");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| format!("http client init failed: {e}"))?;
+
+    let mut req = client.get(&url);
+    if existing_len > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
+    }
+    if let Ok(token) = std::env::var("HF_TOKEN") {
+        let token = token.trim();
+        if !token.is_empty() {
+            req = req.bearer_auth(token);
+        }
+    }
+
+    let mut resp = req
+        .send()
+        .map_err(|e| format!("Hugging Face download failed for {url}: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(format!("Hugging Face returned HTTP {status} for {url}"));
+    }
+
+    let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0;
+    let content_len = resp.content_length().unwrap_or(0);
+    let total = if resumed {
+        existing_len + content_len
+    } else {
+        content_len
+    };
+
+    {
+        let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+        rt.state = "downloading_model".to_string();
+        rt.current_file = Some(filename.to_string());
+        rt.bytes_downloaded = if resumed { existing_len } else { 0 };
+        rt.bytes_total = total;
+        rt.message = Some(format!("Downloading {filename}"));
+    }
+    bump_revision();
+
+    let mut file = if resumed {
+        OpenOptions::new()
+            .append(true)
+            .open(&part_path)
+            .map_err(|e| format!("failed to reopen {}: {e}", part_path.display()))?
+    } else {
+        fs::File::create(&part_path)
+            .map_err(|e| format!("failed to create {}: {e}", part_path.display()))?
+    };
+
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded = if resumed { existing_len } else { 0 };
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| format!("download read error for {filename}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("disk write error for {filename}: {e}"))?;
+        downloaded += n as u64;
+        if let Ok(mut rt) = runtime_lock().try_lock() {
+            rt.bytes_downloaded = downloaded;
+        }
+    }
+    file.flush()
+        .map_err(|e| format!("flush error for {filename}: {e}"))?;
+    drop(file);
+
+    fs::rename(&part_path, &final_path)
+        .map_err(|e| format!("failed to finalize {}: {e}", final_path.display()))?;
+    {
+        let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+        rt.bytes_downloaded = downloaded;
+        rt.bytes_total = downloaded;
+        rt.message = Some(format!("Downloaded {filename}"));
+    }
+    bump_revision();
+    Ok(final_path)
+}
+
+/// Ensure the local `llama-server` process is running for `cfg.local`.
+pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, String> {
+    let port = cfg.local.llama_port;
+    let model_key = format!("{}/{}", cfg.local.repo_id, cfg.local.gguf_file);
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+
+    {
+        let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ref mut child) = rt.child {
+            if matches!(child.try_wait(), Ok(None))
+                && rt.port == Some(port)
+                && rt.loaded_model.as_deref() == Some(model_key.as_str())
+            {
+                rt.last_used_unix_sec = now_unix_sec();
+                return Ok(base_url);
+            }
+        }
+    }
+
+    let binary = find_llama_server_binary().ok_or_else(|| {
+        format!(
+            "llama-server binary not found in {} or PATH. Install llama.cpp or download it from the GUI Agent tab.",
+            runtime_storage_dir().display()
+        )
+    })?;
+
+    let model_dir = models_storage_dir().join(sanitize_path_segment(&cfg.local.repo_id));
+    let gguf_path = model_dir.join(&cfg.local.gguf_file);
+    if !gguf_path.is_file() {
+        return Err(format!(
+            "local GGUF model not downloaded yet: {}",
+            gguf_path.display()
+        ));
+    }
+
+    let mut cmd = Command::new(&binary);
+    cmd.arg("-m")
+        .arg(&gguf_path)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("-ngl")
+        .arg(cfg.local.gpu_layers.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(ref mmproj) = cfg.local.mmproj_file {
+        let mm_path = model_dir.join(mmproj);
+        if !mm_path.is_file() {
+            return Err(format!(
+                "mmproj file not downloaded yet: {}",
+                mm_path.display()
+            ));
+        }
+        cmd.arg("--mmproj").arg(&mm_path);
+    }
+
+    let _ = stop_local_runtime();
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch llama-server ({}): {e}", binary.display()))?;
+
+    {
+        let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+        rt.child = Some(child);
+        rt.port = Some(port);
+        rt.loaded_model = Some(model_key);
+        rt.last_used_unix_sec = now_unix_sec();
+        rt.state = "starting".to_string();
+        rt.message = Some(format!("Starting llama-server on 127.0.0.1:{port}"));
+    }
+    bump_revision();
+
+    // Poll /health up to 30 seconds for model load.
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| format!("http client init failed: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok(resp) = client.get(&health_url).send() {
+            if resp.status().is_success() {
+                let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+                rt.state = "ready".to_string();
+                rt.last_used_unix_sec = now_unix_sec();
+                rt.message = Some("Ready".to_string());
+                bump_revision();
+                spawn_idle_unload_watcher(cfg.local.idle_unload_sec);
+                return Ok(base_url);
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    let _ = stop_local_runtime();
+    Err(format!(
+        "llama-server did not become healthy on 127.0.0.1:{port} within 30s"
+    ))
+}
+
+fn spawn_idle_unload_watcher(idle_sec: u64) {
+    if idle_sec == 0 {
+        return;
+    }
+    static WATCHER_STARTED: OnceLock<()> = OnceLock::new();
+    WATCHER_STARTED.get_or_init(|| {
+        let _ = thread::Builder::new()
+            .name("rhm-gui-idle-unload".to_string())
+            .spawn(move || loop {
+                thread::sleep(Duration::from_secs(15));
+                let cfg = load_config();
+                let timeout = cfg.local.idle_unload_sec;
+                if timeout == 0 {
+                    continue;
+                }
+                let should_stop = {
+                    let rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+                    rt.child.is_some()
+                        && now_unix_sec().saturating_sub(rt.last_used_unix_sec) >= timeout
+                };
+                if should_stop {
+                    let _ = stop_local_runtime();
+                }
+            });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Action & Coordinate Parser (JSON + UI-TARS Dialect)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedGuiAction {
+    Click {
+        x: i64,
+        y: i64,
+        button: String,
+        count: u32,
+    },
+    Move {
+        x: i64,
+        y: i64,
+    },
+    Drag {
+        x: i64,
+        y: i64,
+        to_x: i64,
+        to_y: i64,
+    },
+    TypeText {
+        text: String,
+    },
+    KeyPress {
+        keys: Vec<String>,
+    },
+    Scroll {
+        x: Option<i64>,
+        y: Option<i64>,
+        delta_y: i64,
+    },
+    Wait {
+        ms: u64,
+    },
+    Sequence {
+        steps: Vec<Value>,
+    },
+    Done {
+        summary: String,
+    },
+    NeedsConfirmation {
+        reason: String,
+        proposed_action: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedModelStep {
+    pub thought: Option<String>,
+    pub action: ParsedGuiAction,
+}
+
+/// Scale model coordinates to actual screen pixels.
+/// If `coord_space == "normalized_1000"` (or UI-TARS 0..=1000 box), maps
+/// `[0, 1000]` onto `[0, screen_w/screen_h]`. Otherwise clamps to screen bounds.
+pub fn scale_coord(raw: i64, screen_dim: i64, normalized_1000: bool) -> i64 {
+    if screen_dim <= 0 {
+        return raw.max(0);
+    }
+    if normalized_1000 {
+        let clamped = raw.clamp(0, 1000);
+        ((clamped as f64 / 1000.0) * (screen_dim - 1) as f64).round() as i64
+    } else {
+        raw.clamp(0, screen_dim - 1)
+    }
+}
+
+/// Parse a VLM response into a structured [`ParsedModelStep`].
+/// Supports both JSON objects (optionally fenced in ```json) and UI-TARS syntax
+/// (`Thought: ...\nAction: click(start_box='(x,y)')`).
+pub fn parse_model_step(raw: &str, screen_w: i64, screen_h: i64) -> Result<ParsedModelStep, String> {
+    let trimmed = raw.trim();
+    if let Some(json_str) = extract_json_object(trimmed) {
+        if let Ok(val) = serde_json::from_str::<Value>(json_str) {
+            if let Ok(step) = parse_json_step(&val, screen_w, screen_h) {
+                return Ok(step);
+            }
+        }
+    }
+    parse_ui_tars_step(trimmed, screen_w, screen_h)
+}
+
+fn extract_json_object(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end > start {
+        Some(&text[start..=end])
+    } else {
+        None
+    }
+}
+
+fn parse_json_step(val: &Value, screen_w: i64, screen_h: i64) -> Result<ParsedModelStep, String> {
+    let thought = val
+        .get("thought")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let norm = val
+        .get("coord_space")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("normalized_1000"));
+    let action_name = val
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing 'action' field in JSON".to_string())?
+        .to_ascii_lowercase();
+
+    let action = match action_name.as_str() {
+        "click" | "left_click" | "double_click" | "right_click" => {
+            let x = val
+                .get("x")
+                .and_then(Value::as_i64)
+                .ok_or("click missing 'x'")?;
+            let y = val
+                .get("y")
+                .and_then(Value::as_i64)
+                .ok_or("click missing 'y'")?;
+            let button = val
+                .get("button")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    if action_name == "right_click" {
+                        "right".to_string()
+                    } else {
+                        "left".to_string()
+                    }
+                });
+            let count = val
+                .get("count")
+                .and_then(Value::as_u64)
+                .map(|c| c as u32)
+                .unwrap_or(if action_name == "double_click" { 2 } else { 1 });
+            ParsedGuiAction::Click {
+                x: scale_coord(x, screen_w, norm),
+                y: scale_coord(y, screen_h, norm),
+                button,
+                count,
+            }
+        }
+        "move" => {
+            let x = val.get("x").and_then(Value::as_i64).ok_or("move missing x")?;
+            let y = val.get("y").and_then(Value::as_i64).ok_or("move missing y")?;
+            ParsedGuiAction::Move {
+                x: scale_coord(x, screen_w, norm),
+                y: scale_coord(y, screen_h, norm),
+            }
+        }
+        "drag" => {
+            let x = val.get("x").and_then(Value::as_i64).ok_or("drag missing x")?;
+            let y = val.get("y").and_then(Value::as_i64).ok_or("drag missing y")?;
+            let to_x = val
+                .get("to_x")
+                .and_then(Value::as_i64)
+                .ok_or("drag missing to_x")?;
+            let to_y = val
+                .get("to_y")
+                .and_then(Value::as_i64)
+                .ok_or("drag missing to_y")?;
+            ParsedGuiAction::Drag {
+                x: scale_coord(x, screen_w, norm),
+                y: scale_coord(y, screen_h, norm),
+                to_x: scale_coord(to_x, screen_w, norm),
+                to_y: scale_coord(to_y, screen_h, norm),
+            }
+        }
+        "type_text" | "type" => {
+            let text = val
+                .get("text")
+                .or_else(|| val.get("content"))
+                .and_then(Value::as_str)
+                .ok_or("type_text missing text")?
+                .to_string();
+            ParsedGuiAction::TypeText { text }
+        }
+        "key_press" | "hotkey" => {
+            let keys = if let Some(arr) = val.get("keys").and_then(Value::as_array) {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .collect()
+            } else if let Some(k) = val.get("key").and_then(Value::as_str) {
+                k.split(['+', ' '])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            } else {
+                return Err("key_press missing 'key' or 'keys'".to_string());
+            };
+            ParsedGuiAction::KeyPress { keys }
+        }
+        "scroll" => {
+            let x = val
+                .get("x")
+                .and_then(Value::as_i64)
+                .map(|v| scale_coord(v, screen_w, norm));
+            let y = val
+                .get("y")
+                .and_then(Value::as_i64)
+                .map(|v| scale_coord(v, screen_h, norm));
+            let delta_y = val.get("delta_y").and_then(Value::as_i64).unwrap_or(-3);
+            ParsedGuiAction::Scroll { x, y, delta_y }
+        }
+        "wait" => {
+            let ms = val.get("ms").and_then(Value::as_u64).unwrap_or(500).min(5000);
+            ParsedGuiAction::Wait { ms }
+        }
+        "sequence" => {
+            let steps = val
+                .get("steps")
+                .and_then(Value::as_array)
+                .ok_or("sequence missing 'steps'")?
+                .clone();
+            ParsedGuiAction::Sequence { steps }
+        }
+        "done" | "finished" => {
+            let summary = val
+                .get("summary")
+                .or_else(|| val.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("Goal completed")
+                .to_string();
+            ParsedGuiAction::Done { summary }
+        }
+        "needs_confirmation" => {
+            let reason = val
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("Destructive action requires confirmation")
+                .to_string();
+            let proposed = val
+                .get("proposed_action")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            ParsedGuiAction::NeedsConfirmation {
+                reason,
+                proposed_action: proposed,
+            }
+        }
+        other => return Err(format!("unsupported gui_agent JSON action '{other}'")),
+    };
+
+    Ok(ParsedModelStep { thought, action })
+}
+
+fn parse_ui_tars_step(
+    raw: &str,
+    screen_w: i64,
+    screen_h: i64,
+) -> Result<ParsedModelStep, String> {
+    let mut thought = None;
+    let mut action_line = raw;
+    for line in raw.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("Thought:") {
+            thought = Some(rest.trim().to_string());
+        } else if let Some(rest) = l.strip_prefix("Action:") {
+            action_line = rest.trim();
+        }
+    }
+
+    let lower = action_line.to_ascii_lowercase();
+    if lower.starts_with("finished(") {
+        let summary = extract_quoted_arg(action_line, "content")
+            .unwrap_or_else(|| "Goal completed".to_string());
+        return Ok(ParsedModelStep {
+            thought,
+            action: ParsedGuiAction::Done { summary },
+        });
+    }
+    if lower.starts_with("click(")
+        || lower.starts_with("left_double(")
+        || lower.starts_with("right_single(")
+    {
+        let (rx, ry) = extract_box_point(action_line)
+            .ok_or_else(|| format!("could not parse UI-TARS coordinates from '{action_line}'"))?;
+        let norm = rx <= 1000 && ry <= 1000 && (screen_w > 1000 || screen_h > 1000);
+        let button = if lower.starts_with("right_single(") {
+            "right"
+        } else {
+            "left"
+        };
+        let count = if lower.starts_with("left_double(") {
+            2
+        } else {
+            1
+        };
+        return Ok(ParsedModelStep {
+            thought,
+            action: ParsedGuiAction::Click {
+                x: scale_coord(rx, screen_w, norm),
+                y: scale_coord(ry, screen_h, norm),
+                button: button.to_string(),
+                count,
+            },
+        });
+    }
+    if lower.starts_with("type(") {
+        let text = extract_quoted_arg(action_line, "content")
+            .ok_or_else(|| format!("could not parse UI-TARS type content from '{action_line}'"))?;
+        return Ok(ParsedModelStep {
+            thought,
+            action: ParsedGuiAction::TypeText { text },
+        });
+    }
+    if lower.starts_with("hotkey(") {
+        let key = extract_quoted_arg(action_line, "key")
+            .ok_or_else(|| format!("could not parse UI-TARS hotkey from '{action_line}'"))?;
+        let keys = key
+            .split(['+', ' '])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        return Ok(ParsedModelStep {
+            thought,
+            action: ParsedGuiAction::KeyPress { keys },
+        });
+    }
+    if lower.starts_with("wait(") {
+        return Ok(ParsedModelStep {
+            thought,
+            action: ParsedGuiAction::Wait { ms: 1000 },
+        });
+    }
+
+    Err(format!(
+        "could not parse GUI action from model output: {}",
+        raw.chars().take(160).collect::<String>()
+    ))
+}
+
+fn extract_box_point(line: &str) -> Option<(i64, i64)> {
+    let start = line.find('(')?;
+    let inner = &line[start + 1..];
+    let p_start = inner.find('(')?;
+    let p_end = inner[p_start + 1..].find(')')?;
+    let coords = &inner[p_start + 1..p_start + 1 + p_end];
+    let nums: Vec<i64> = coords
+        .split([',', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f64>().ok().map(|f| f.round() as i64))
+        .collect();
+    match nums.as_slice() {
+        [x, y] => Some((*x, *y)),
+        [x1, y1, x2, y2] => Some(((x1 + x2) / 2, (y1 + y2) / 2)),
+        _ => None,
+    }
+}
+
+fn extract_quoted_arg(line: &str, key: &str) -> Option<String> {
+    for quote in ['\'', '"'] {
+        let needle = format!("{key}={quote}");
+        if let Some(pos) = line.find(&needle) {
+            let rest = &line[pos + needle.len()..];
+            if let Some(end) = rest.find(quote) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// MCP Tool Definition & Execution Loop
+// ---------------------------------------------------------------------------
+
+pub fn gui_agent_tool_definitions() -> Vec<ToolDefinition> {
+    vec![ToolDefinition {
+        name: "gui_agent",
+        description: "Delegate a visual desktop GUI task to the fast local/API vision grounding agent. Captures the screen, locates UI elements, and executes mouse/keyboard actions locally in a tight loop with user mouse-move kill-switch.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": "Natural-language visual task or target element description."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["act", "locate", "observe"],
+                    "default": "act",
+                    "description": "'act' runs the full local loop, 'locate' returns coordinates without clicking, 'observe' summarizes current screen state."
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "description": "Maximum local perceive-act iterations (default from GUI Agent config, up to 30)."
+                },
+                "window": {
+                    "type": "string",
+                    "description": "Optional window title hint to prioritize in UI Automation tree context."
+                },
+                "confirm_destructive": {
+                    "type": "boolean",
+                    "description": "Pause and return needs_confirmation before irreversible actions (default true)."
+                }
+            },
+            "required": ["goal"]
+        }),
+    }]
+}
+
+struct VisionEndpoint {
+    url: String,
+    model: String,
+    api_key: Option<String>,
+    extra_headers: BTreeMap<String, String>,
+}
+
+/// Resolve active OpenAI-compatible vision endpoint.
+fn resolve_vision_endpoint(cfg: &GuiAgentConfig) -> Result<VisionEndpoint, String> {
+    match cfg.backend {
+        GuiAgentBackend::Api => {
+            if cfg.api.base_url.trim().is_empty() || cfg.api.model.trim().is_empty() {
+                return Err("GUI Agent API backend is missing base_url or model".to_string());
+            }
+            let base = cfg.api.base_url.trim().trim_end_matches('/');
+            let url = if base.ends_with("/chat/completions") {
+                base.to_string()
+            } else {
+                format!("{base}/chat/completions")
+            };
+            Ok(VisionEndpoint {
+                url,
+                model: cfg.api.model.clone(),
+                api_key: cfg.api.api_key.clone(),
+                extra_headers: cfg.api.extra_headers.clone(),
+            })
+        }
+        GuiAgentBackend::LocalHf => {
+            let base = ensure_local_runtime_started(cfg)?;
+            Ok(VisionEndpoint {
+                url: format!("{base}/chat/completions"),
+                model: cfg.local.gguf_file.clone(),
+                api_key: None,
+                extra_headers: BTreeMap::new(),
+            })
+        }
+    }
+}
+
+pub fn call_vision_model(
+    url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    system_prompt: &str,
+    user_text: &str,
+    image_b64_jpeg: &str,
+) -> Result<String, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("vision HTTP client error: {e}"))?;
+
+    let payload = json!({
+        "model": model,
+        "temperature": 0.0,
+        "max_tokens": 512,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": user_text },
+                    {
+                        "type": "image_url",
+                        "image_url": { "url": format!("data:image/jpeg;base64,{image_b64_jpeg}") }
+                    }
+                ]
+            }
+        ]
+    });
+
+    let mut req = client.post(url).json(&payload);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    for (k, v) in extra_headers {
+        req = req.header(k, v);
+    }
+
+    let resp = req
+        .send()
+        .map_err(|e| format!("vision API request failed ({url}): {e}"))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .map_err(|e| format!("vision API returned invalid JSON (HTTP {status}): {e}"))?;
+    if !status.is_success() {
+        return Err(format!("vision API HTTP {status}: {body}"));
+    }
+    body.pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("vision API response missing choices[0].message.content: {body}"))
+}
+
+fn capture_frame_jpeg(policy: &NodePolicy) -> Result<(String, i64, i64), String> {
+    let cap = media::screen_capture(
+        policy,
+        &json!({ "format": "jpeg", "max_side": 1280, "quality": 75 }),
+    )?;
+    if cap.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("screen_capture failed: {cap}"));
+    }
+    let path_str = cap
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("screen_capture missing path")?;
+    let width = cap.get("width").and_then(Value::as_i64).unwrap_or(1280);
+    let height = cap.get("height").and_then(Value::as_i64).unwrap_or(720);
+    let bytes =
+        fs::read(path_str).map_err(|e| format!("failed to read captured frame {path_str}: {e}"))?;
+    let _ = fs::remove_file(path_str);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok((b64, width, height))
+}
+
+fn current_cursor(policy: &NodePolicy) -> Option<(i64, i64)> {
+    let res = desktop_input::desktop_input(policy, &json!({ "action": "get_cursor" })).ok()?;
+    let x = res.get("x").and_then(Value::as_i64)?;
+    let y = res.get("y").and_then(Value::as_i64)?;
+    Some((x, y))
+}
+
+fn execute_parsed_action(policy: &NodePolicy, action: &ParsedGuiAction) -> Result<Value, String> {
+    match action {
+        ParsedGuiAction::Click {
+            x,
+            y,
+            button,
+            count,
+        } => desktop_input::desktop_input(
+            policy,
+            &json!({ "action": "click", "x": x, "y": y, "button": button, "count": count }),
+        ),
+        ParsedGuiAction::Move { x, y } => desktop_input::desktop_input(
+            policy,
+            &json!({ "action": "move", "x": x, "y": y }),
+        ),
+        ParsedGuiAction::Drag { x, y, to_x, to_y } => desktop_input::desktop_input(
+            policy,
+            &json!({ "action": "drag", "x": x, "y": y, "to_x": to_x, "to_y": to_y }),
+        ),
+        ParsedGuiAction::TypeText { text } => desktop_input::desktop_input(
+            policy,
+            &json!({ "action": "type_text", "text": text }),
+        ),
+        ParsedGuiAction::KeyPress { keys } => desktop_input::desktop_input(
+            policy,
+            &json!({ "action": "key_press", "keys": keys }),
+        ),
+        ParsedGuiAction::Scroll { x, y, delta_y } => {
+            let mut payload = json!({ "action": "scroll", "delta_y": delta_y });
+            if let (Some(cx), Some(cy)) = (x, y) {
+                payload["x"] = json!(cx);
+                payload["y"] = json!(cy);
+            }
+            desktop_input::desktop_input(policy, &payload)
+        }
+        ParsedGuiAction::Wait { ms } => {
+            thread::sleep(Duration::from_millis((*ms).min(5000)));
+            Ok(json!({ "ok": true, "waited_ms": ms }))
+        }
+        ParsedGuiAction::Sequence { steps } => desktop_input::desktop_input(
+            policy,
+            &json!({ "action": "sequence", "steps": steps }),
+        ),
+        ParsedGuiAction::Done { .. } | ParsedGuiAction::NeedsConfirmation { .. } => {
+            Ok(json!({ "ok": true }))
+        }
+    }
+}
+
+/// Entry point for the `gui_agent` MCP tool.
+pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    let cfg = load_config();
+    if !cfg.is_active() {
+        return Err(
+            "gui_agent is disabled or not configured. Enable it in the GUI Agent tab.".to_string(),
+        );
+    }
+
+    let goal = args
+        .get("goal")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("gui_agent requires a non-empty 'goal' string")?;
+
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("act")
+        .to_ascii_lowercase();
+    if !matches!(mode.as_str(), "act" | "locate" | "observe") {
+        return Err(format!(
+            "invalid mode '{mode}'; expected 'act', 'locate', or 'observe'"
+        ));
+    }
+
+    let max_steps = args
+        .get("max_steps")
+        .and_then(Value::as_u64)
+        .map(|v| (v as u32).clamp(1, MAX_STEPS_CAP))
+        .unwrap_or(cfg.default_max_steps);
+    let confirm_destructive = args
+        .get("confirm_destructive")
+        .and_then(Value::as_bool)
+        .unwrap_or(cfg.confirm_destructive);
+    let window_hint = args.get("window").and_then(Value::as_str);
+
+    let VisionEndpoint {
+        url,
+        model,
+        api_key,
+        extra_headers,
+    } = resolve_vision_endpoint(&cfg)?;
+    let (b64, width, height) = capture_frame_jpeg(policy)?;
+
+    if mode == "observe" {
+        let content = call_vision_model(
+            &url,
+            &model,
+            api_key.as_deref(),
+            &extra_headers,
+            "You are a concise desktop screen observer. Describe what is visible and directly answer the user's question.",
+            goal,
+            &b64,
+        )?;
+        return Ok(json!({
+            "ok": true,
+            "mode": "observe",
+            "status": "completed",
+            "summary": content,
+            "screen": { "width": width, "height": height },
+        }));
+    }
+
+    if mode == "locate" {
+        let sys = "You are a GUI grounding model. Locate the requested UI element on the screenshot and respond ONLY with JSON: {\"action\":\"click\",\"x\":<int>,\"y\":<int>,\"coord_space\":\"normalized_1000\",\"thought\":\"<brief>\"}.";
+        let raw = call_vision_model(
+            &url,
+            &model,
+            api_key.as_deref(),
+            &extra_headers,
+            sys,
+            goal,
+            &b64,
+        )?;
+        let parsed = parse_model_step(&raw, width, height)?;
+        let (x, y) = match parsed.action {
+            ParsedGuiAction::Click { x, y, .. } | ParsedGuiAction::Move { x, y } => (x, y),
+            other => {
+                return Err(format!(
+                    "locate mode expected coordinates, got {:?}",
+                    other
+                ))
+            }
+        };
+        return Ok(json!({
+            "ok": true,
+            "mode": "locate",
+            "status": "completed",
+            "coordinates": { "x": x, "y": y },
+            "thought": parsed.thought,
+            "screen": { "width": width, "height": height },
+        }));
+    }
+
+    // Full 'act' loop
+    let uia_hint = desktop_input::desktop_input(
+        policy,
+        &json!({ "action": "get_tree", "window": window_hint, "max_items": 40 }),
+    )
+    .ok()
+    .and_then(|v| serde_json::to_string(&v).ok())
+    .map(|s| s.chars().take(2000).collect::<String>());
+
+    let system_prompt = format!(
+        "You are a fast desktop GUI automation agent. Screen size is {width}x{height}. \
+         Respond ONLY with a single JSON object with keys: thought, action, and action parameters. \
+         Allowed actions: click(x,y,button?,count?), move(x,y), drag(x,y,to_x,to_y), \
+         type_text(text), key_press(keys), scroll(x?,y?,delta_y), wait(ms), sequence(steps), \
+         done(summary), needs_confirmation(reason,proposed_action). \
+         Use coord_space='normalized_1000' (0..1000) or exact pixels. \
+         {}",
+        if confirm_destructive {
+            "Before permanently deleting files, sending messages, or making payments, return action='needs_confirmation'."
+        } else {
+            ""
+        }
+    );
+
+    let mut history: Vec<String> = Vec::new();
+    let mut last_expected_cursor: Option<(i64, i64)> = None;
+    let mut current_frame = (b64, width, height);
+
+    for step_idx in 1..=max_steps {
+        // Kill-switch: abort if physical mouse moved unexpectedly since our last action.
+        if cfg.kill_switch_enabled {
+            if let (Some((ex, ey)), Some((cx, cy))) =
+                (last_expected_cursor, current_cursor(policy))
+            {
+                if (cx - ex).abs() > KILL_SWITCH_DRIFT_PX
+                    || (cy - ey).abs() > KILL_SWITCH_DRIFT_PX
+                {
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "act",
+                        "status": "aborted_by_user",
+                        "steps_taken": step_idx - 1,
+                        "summary": "Aborted immediately because physical mouse movement was detected.",
+                        "history": history,
+                    }));
+                }
+            }
+        }
+
+        let mut user_prompt = format!("Goal: {goal}\nStep: {step_idx}/{max_steps}");
+        if !history.is_empty() {
+            user_prompt.push_str("\nPrevious steps:\n");
+            for h in &history {
+                user_prompt.push_str("- ");
+                user_prompt.push_str(h);
+                user_prompt.push('\n');
+            }
+        }
+        if step_idx == 1 {
+            if let Some(ref tree) = uia_hint {
+                user_prompt.push_str("\nActive UI tree snippet:\n");
+                user_prompt.push_str(tree);
+            }
+        }
+
+        let raw = call_vision_model(
+            &url,
+            &model,
+            api_key.as_deref(),
+            &extra_headers,
+            &system_prompt,
+            &user_prompt,
+            &current_frame.0,
+        )?;
+        let parsed = parse_model_step(&raw, current_frame.1, current_frame.2)?;
+
+        match &parsed.action {
+            ParsedGuiAction::Done { summary } => {
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "act",
+                    "status": "completed",
+                    "steps_taken": step_idx,
+                    "summary": summary,
+                    "history": history,
+                }));
+            }
+            ParsedGuiAction::NeedsConfirmation {
+                reason,
+                proposed_action,
+            } => {
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "act",
+                    "status": "needs_confirmation",
+                    "steps_taken": step_idx,
+                    "reason": reason,
+                    "proposed_action": proposed_action,
+                    "history": history,
+                }));
+            }
+            _ => {
+                let exec_res = execute_parsed_action(policy, &parsed.action)?;
+                last_expected_cursor = current_cursor(policy);
+                history.push(format!(
+                    "step {step_idx}: {:?} -> ok={}",
+                    parsed.action,
+                    exec_res.get("ok").and_then(Value::as_bool).unwrap_or(true)
+                ));
+            }
+        }
+
+        if step_idx < max_steps {
+            thread::sleep(Duration::from_millis(250));
+            current_frame = capture_frame_jpeg(policy)?;
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "mode": "act",
+        "status": "max_steps_reached",
+        "steps_taken": max_steps,
+        "summary": "Reached max_steps before model reported completion.",
+        "history": history,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn hardware_fit_estimates_tiers_correctly() {
+        assert_eq!(estimate_fit(16.0, 6.8), HardwareFit::Recommended);
+        assert_eq!(estimate_fit(10.0, 6.8), HardwareFit::Tight);
+        assert_eq!(estimate_fit(8.0, 6.8), HardwareFit::InsufficientRam);
+    }
+
+    #[test]
+    fn parses_json_normalized_and_pixel_actions() {
+        let raw = r#"```json
+        {"thought":"click save","action":"click","x":500,"y":250,"coord_space":"normalized_1000"}
+        ```"#;
+        let step = parse_model_step(raw, 2000, 1000).expect("parse normalized click");
+        assert_eq!(step.thought.as_deref(), Some("click save"));
+        assert_eq!(
+            step.action,
+            ParsedGuiAction::Click {
+                x: 1000,
+                y: 250,
+                button: "left".to_string(),
+                count: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_ui_tars_dialect_actions() {
+        let raw = "Thought: open settings\nAction: left_double(start_box='(500,500)')";
+        let step = parse_model_step(raw, 1920, 1080).expect("parse ui-tars double click");
+        assert_eq!(step.thought.as_deref(), Some("open settings"));
+        assert_eq!(
+            step.action,
+            ParsedGuiAction::Click {
+                x: 960,
+                y: 540,
+                button: "left".to_string(),
+                count: 2,
+            }
+        );
+
+        let done = parse_model_step("Action: finished(content='All set')", 1920, 1080)
+            .expect("parse finished");
+        assert_eq!(
+            done.action,
+            ParsedGuiAction::Done {
+                summary: "All set".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn config_roundtrip_and_sanitization_hide_api_key() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("rhm-gui-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("MESH_CONFIG_DIR");
+        std::env::set_var("MESH_CONFIG_DIR", &dir);
+
+        let mut cfg = GuiAgentConfig {
+            enabled: true,
+            backend: GuiAgentBackend::Api,
+            ..Default::default()
+        };
+        cfg.api.base_url = "https://api.example.com/v1/".to_string();
+        cfg.api.api_key = Some("sk-secret-1234567890".to_string());
+        cfg.api.model = "vision-fast".to_string();
+        save_config(&cfg).expect("save config");
+
+        let loaded = load_config();
+        assert!(loaded.is_active());
+        assert_eq!(loaded.api.base_url, "https://api.example.com/v1");
+
+        let snap = snapshot();
+        assert!(snap.active);
+        assert!(snap.api.has_api_key);
+        assert_eq!(snap.api.api_key_hint.as_deref(), Some("sk-...7890"));
+
+        if let Some(p) = prev {
+            std::env::set_var("MESH_CONFIG_DIR", p);
+        } else {
+            std::env::remove_var("MESH_CONFIG_DIR");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curated_catalog_lists_models_with_fit_badges() {
+        let hw = HardwareProfile {
+            total_ram_gb: 16.0,
+            available_ram_gb: 10.0,
+            free_disk_gb: 50.0,
+            os: "windows".to_string(),
+            arch: "x86_64".to_string(),
+            recommended_compute: "vulkan".to_string(),
+        };
+        let catalog = curated_model_catalog(&hw);
+        assert!(catalog.len() >= 4);
+        assert!(catalog.iter().any(|m| m.id == "ui-tars-1.5-7b-q4km"));
+        assert!(catalog.iter().all(|m| m.disk_gb > 0.0 && m.peak_ram_gb > 0.0));
+    }
+}
