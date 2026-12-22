@@ -836,6 +836,24 @@ pub(super) async fn dispatch_control_action(
                     .into_response(),
             }
         }
+        Some("gui_agent") => {
+            let res = tokio::task::spawn_blocking(move || {
+                rhm_core::gui_agent::handle_control_action(&args)
+            })
+            .await
+            .map_err(|e| format!("gui_agent control task failed: {e}"))
+            .and_then(|r| r);
+            match res {
+                Ok(val) => {
+                    (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response()
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                )
+                    .into_response(),
+            }
+        }
         Some("two_factor") => {
             if origin == ControlOrigin::Web {
                 let op = args

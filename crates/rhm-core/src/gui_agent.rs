@@ -1701,6 +1701,415 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
     }))
 }
 
+// ---------------------------------------------------------------------------
+// llama-server Auto-Installer & Unified UI / HTTP Control API
+// ---------------------------------------------------------------------------
+
+/// Combined snapshot + curated catalog payload for Desktop & Web UIs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GuiAgentUiPayload {
+    pub snapshot: GuiAgentSnapshot,
+    pub catalog: Vec<GuiModelCatalogEntry>,
+}
+
+pub fn ui_payload() -> GuiAgentUiPayload {
+    let snap = snapshot();
+    let catalog = curated_model_catalog(&snap.hardware);
+    GuiAgentUiPayload {
+        snapshot: snap,
+        catalog,
+    }
+}
+
+/// Select the best prebuilt `llama.cpp` release zip asset name for this host.
+fn select_llama_release_asset(assets: &[Value]) -> Option<(String, String)> {
+    let patterns: &[&str] = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        &["bin-win-vulkan-x64.zip", "bin-win-avx2-x64.zip", "bin-win-cpu-x64.zip"]
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        &["bin-macos-arm64.zip"]
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        &["bin-macos-x64.zip"]
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        &["bin-ubuntu-vulkan-x64.zip", "bin-ubuntu-x64.zip"]
+    } else {
+        &[]
+    };
+
+    for suffix in patterns {
+        for asset in assets {
+            let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
+            let url = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if name.ends_with(suffix) && !url.is_empty() {
+                return Some((name.to_string(), url.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Auto-download prebuilt `llama-server` from `ggml-org/llama.cpp` GitHub Releases.
+pub fn download_llama_server() -> Result<PathBuf, String> {
+    if let Some(existing) = find_llama_server_binary() {
+        return Ok(existing);
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .user_agent("remote-harness-mcp-gui-agent")
+        .build()
+        .map_err(|e| format!("http client init failed: {e}"))?;
+
+    {
+        let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+        rt.state = "downloading_runtime".to_string();
+        rt.current_file = Some("llama.cpp release metadata".to_string());
+        rt.bytes_downloaded = 0;
+        rt.bytes_total = 0;
+        rt.message = Some("Checking latest llama.cpp release...".to_string());
+    }
+    bump_revision();
+
+    let rel: Value = client
+        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
+        .send()
+        .map_err(|e| format!("failed to query llama.cpp releases: {e}"))?
+        .json()
+        .map_err(|e| format!("invalid llama.cpp release JSON: {e}"))?;
+
+    let assets = rel
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or("llama.cpp release missing assets array")?;
+    let (asset_name, download_url) = select_llama_release_asset(assets)
+        .ok_or("no matching llama.cpp prebuilt archive found for this OS/arch")?;
+
+    let dir = runtime_storage_dir();
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create runtime dir {}: {e}", dir.display()))?;
+    let zip_path = dir.join(&asset_name);
+
+    let mut resp = client
+        .get(&download_url)
+        .send()
+        .map_err(|e| format!("failed to download {asset_name}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub returned HTTP {} for {asset_name}", resp.status()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    {
+        let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+        rt.current_file = Some(asset_name.clone());
+        rt.bytes_downloaded = 0;
+        rt.bytes_total = total;
+        rt.message = Some(format!("Downloading {asset_name}"));
+    }
+    bump_revision();
+
+    let mut out = fs::File::create(&zip_path)
+        .map_err(|e| format!("failed to create {}: {e}", zip_path.display()))?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut downloaded = 0u64;
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| format!("read error downloading {asset_name}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])
+            .map_err(|e| format!("write error saving {asset_name}: {e}"))?;
+        downloaded += n as u64;
+        if let Ok(mut rt) = runtime_lock().try_lock() {
+            rt.bytes_downloaded = downloaded;
+        }
+    }
+    drop(out);
+
+    let zip_file = fs::File::open(&zip_path)
+        .map_err(|e| format!("failed to reopen {}: {e}", zip_path.display()))?;
+    let mut archive = zip::ZipArchive::new(zip_file)
+        .map_err(|e| format!("invalid zip archive {asset_name}: {e}"))?;
+    for idx in 0..archive.len() {
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("zip entry error: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Ok(entry_name) = entry.name() else {
+            continue;
+        };
+        let Some(fname) = Path::new(entry_name.as_ref())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(ToOwned::to_owned)
+        else {
+            continue;
+        };
+        let keep = fname == "llama-server"
+            || fname == "llama-server.exe"
+            || fname.ends_with(".dll")
+            || fname.ends_with(".dylib")
+            || fname.contains(".so");
+        if !keep {
+            continue;
+        }
+        let dest = dir.join(fname);
+        let mut f = fs::File::create(&dest)
+            .map_err(|e| format!("failed to extract {}: {e}", dest.display()))?;
+        std::io::copy(&mut entry, &mut f)
+            .map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
+        #[cfg(unix)]
+        if fname == "llama-server" {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _ = fs::remove_file(&zip_path);
+
+    find_llama_server_binary().ok_or_else(|| {
+        format!("extracted {asset_name}, but llama-server executable was not found")
+    })
+}
+
+/// Spawn a background download + setup + activation task for a local HF model.
+pub fn start_download_and_activate_local(
+    catalog_id: Option<String>,
+    repo_id: String,
+    gguf_file: String,
+    mmproj_file: Option<String>,
+) -> Result<(), String> {
+    if repo_id.trim().is_empty() || gguf_file.trim().is_empty() {
+        return Err("repo_id and gguf_file are required".to_string());
+    }
+    {
+        let rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(
+            rt.state.as_str(),
+            "downloading_runtime" | "downloading_model" | "starting"
+        ) {
+            return Err(format!("GUI Agent runtime is already busy ({})", rt.state));
+        }
+    }
+
+    let _ = thread::Builder::new()
+        .name("rhm-gui-download".to_string())
+        .spawn(move || {
+            let result: Result<(), String> = (|| {
+                let _ = download_llama_server()?;
+                let dest_dir = models_storage_dir().join(sanitize_path_segment(&repo_id));
+                let _ = download_hf_file(&repo_id, &gguf_file, &dest_dir)?;
+                if let Some(ref mm) = mmproj_file {
+                    if !mm.trim().is_empty() {
+                        let _ = download_hf_file(&repo_id, mm, &dest_dir)?;
+                    }
+                }
+                let mut cfg = load_config();
+                cfg.backend = GuiAgentBackend::LocalHf;
+                cfg.enabled = true;
+                cfg.local.catalog_id = catalog_id;
+                cfg.local.repo_id = repo_id;
+                cfg.local.gguf_file = gguf_file;
+                cfg.local.mmproj_file = mmproj_file;
+                save_config(&cfg)?;
+                Ok(())
+            })();
+
+            let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+            match result {
+                Ok(()) => {
+                    rt.state = "idle".to_string();
+                    rt.current_file = None;
+                    rt.message = Some("Model downloaded & GUI Agent activated (on-demand)".to_string());
+                }
+                Err(err) => {
+                    rt.state = "error".to_string();
+                    rt.message = Some(err);
+                }
+            }
+            drop(rt);
+            bump_revision();
+        });
+
+    Ok(())
+}
+
+/// Test reachability of an OpenAI-compatible Vision API endpoint.
+pub fn test_api_endpoint(base_url: &str, api_key: Option<&str>) -> Result<Value, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("base_url must not be empty".to_string());
+    }
+    let models_url = if base.ends_with("/chat/completions") {
+        base.trim_end_matches("/chat/completions").to_string() + "/models"
+    } else {
+        format!("{base}/models")
+    };
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("http client error: {e}"))?;
+    let mut req = client.get(&models_url);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let started = Instant::now();
+    let resp = req
+        .send()
+        .map_err(|e| format!("API test failed ({models_url}): {e}"))?;
+    let status = resp.status();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if !status.is_success() {
+        return Err(format!("API endpoint returned HTTP {status} ({elapsed_ms}ms)"));
+    }
+    Ok(json!({
+        "ok": true,
+        "status": status.as_u16(),
+        "elapsed_ms": elapsed_ms,
+    }))
+}
+
+/// Unified control action dispatcher for Desktop IPC and Web/Local HTTP control.
+pub fn handle_control_action(args: &Value) -> Result<Value, String> {
+    let op = args
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("status");
+
+    match op {
+        "status" => serde_json::to_value(ui_payload())
+            .map_err(|e| format!("failed to serialize gui_agent state: {e}")),
+        "set_enabled" => {
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or("missing boolean 'enabled'")?;
+            let mut cfg = load_config();
+            cfg.enabled = enabled;
+            save_config(&cfg)?;
+            serde_json::to_value(ui_payload())
+                .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
+        }
+        "download_and_activate_local" => {
+            let hw = detect_hardware_profile();
+            let catalog = curated_model_catalog(&hw);
+            let (catalog_id, repo_id, gguf_file, mmproj_file) =
+                if let Some(cid) = args.get("catalog_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    let entry = catalog
+                        .into_iter()
+                        .find(|m| m.id == cid)
+                        .ok_or_else(|| format!("unknown catalog_id '{cid}'"))?;
+                    (Some(entry.id), entry.repo_id, entry.gguf_file, entry.mmproj_file)
+                } else {
+                    let repo = args
+                        .get("repo_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let gguf = args
+                        .get("gguf_file")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let mm = args
+                        .get("mmproj_file")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    (None, repo, gguf, mm)
+                };
+            start_download_and_activate_local(catalog_id, repo_id, gguf_file, mmproj_file)?;
+            serde_json::to_value(ui_payload())
+                .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
+        }
+        "configure_api" => {
+            let base_url = args
+                .get("base_url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let model = args
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if base_url.is_empty() || model.is_empty() {
+                return Err("base_url and model are required".to_string());
+            }
+            let mut cfg = load_config();
+            cfg.backend = GuiAgentBackend::Api;
+            cfg.api.base_url = base_url;
+            cfg.api.model = model;
+            if let Some(key) = args.get("api_key").and_then(Value::as_str) {
+                if !key.trim().is_empty() {
+                    cfg.api.api_key = Some(key.trim().to_string());
+                }
+            }
+            if let Some(oid) = args.get("orchestrator_endpoint_id").and_then(Value::as_str) {
+                cfg.api.orchestrator_endpoint_id = if oid.trim().is_empty() {
+                    None
+                } else {
+                    Some(oid.trim().to_string())
+                };
+            }
+            if args.get("activate").and_then(Value::as_bool).unwrap_or(true) {
+                cfg.enabled = true;
+            }
+            save_config(&cfg)?;
+            serde_json::to_value(ui_payload())
+                .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
+        }
+        "test_api" => {
+            let cfg = load_config();
+            let base = args
+                .get("base_url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&cfg.api.base_url);
+            let key = args
+                .get("api_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or(cfg.api.api_key.as_deref());
+            test_api_endpoint(base, key)
+        }
+        "stop_runtime" => {
+            stop_local_runtime()?;
+            serde_json::to_value(ui_payload())
+                .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
+        }
+        "update_settings" => {
+            let mut cfg = load_config();
+            if let Some(v) = args.get("default_max_steps").and_then(Value::as_u64) {
+                cfg.default_max_steps = (v as u32).clamp(1, MAX_STEPS_CAP);
+            }
+            if let Some(v) = args.get("confirm_destructive").and_then(Value::as_bool) {
+                cfg.confirm_destructive = v;
+            }
+            if let Some(v) = args.get("kill_switch_enabled").and_then(Value::as_bool) {
+                cfg.kill_switch_enabled = v;
+            }
+            if let Some(v) = args.get("idle_unload_sec").and_then(Value::as_u64) {
+                cfg.local.idle_unload_sec = v;
+            }
+            if let Some(v) = args.get("gpu_layers").and_then(Value::as_i64) {
+                cfg.local.gpu_layers = v.clamp(0, 999) as i32;
+            }
+            save_config(&cfg)?;
+            serde_json::to_value(ui_payload())
+                .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
+        }
+        other => Err(format!("unknown gui_agent op '{other}'")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

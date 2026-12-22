@@ -109,6 +109,7 @@ pub struct DesktopStateSnapshot {
     pub language: String,
     pub logs: Vec<LogEntry>,
     pub orchestrator: SanitizedOrchestratorSnapshot,
+    pub gui_agent: rhm_core::gui_agent::GuiAgentUiPayload,
     pub orchestrator_scanning: bool,
     pub orchestrator_fetching_models: bool,
     pub orchestrator_testing_endpoint: Option<String>,

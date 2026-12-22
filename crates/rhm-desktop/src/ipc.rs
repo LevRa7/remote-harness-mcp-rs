@@ -148,6 +148,10 @@ pub enum UiCommand {
     StartUpdate,
     RestartToUpdate,
     CheckUpdate,
+    GuiAgentAction {
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
     QuitApp,
 }
 

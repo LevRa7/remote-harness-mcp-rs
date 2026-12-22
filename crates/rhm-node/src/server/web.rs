@@ -849,6 +849,7 @@ pub(super) async fn web_state(
             "token": state.token.as_deref(),
             "language": language,
             "orchestrator": orchestrator,
+            "gui_agent": rhm_core::gui_agent::ui_payload(),
             "recent_runs": recent_runs,
             "recent_logs": recent_logs,
             "update": rhm_core::updater::live_update_snapshot(),

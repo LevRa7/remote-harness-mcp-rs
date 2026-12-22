@@ -62,6 +62,7 @@ struct RuntimeView {
     orchestrator_toast: Option<String>,
     orchestrator_toast_seq: u64,
     last_orch_revision: u64,
+    last_gui_agent_revision: u64,
     last_orch_output_notify: Option<Instant>,
     expanded_run_ids: HashSet<String>,
     last_worktree_diff: Option<WorktreeDiffPreview>,
@@ -110,6 +111,7 @@ impl NodeController {
                 auth_mode,
                 active_token: initial_token,
                 last_orch_revision: orchestrator::state_revision(),
+                last_gui_agent_revision: rhm_core::gui_agent::state_revision(),
                 ..RuntimeView::default()
             }),
             handle: Mutex::new(None),
@@ -698,6 +700,18 @@ impl NodeController {
         // (backed by `RunManager::counts()`) instead of cloning up to 64 full
         // `SubagentRunSnapshot` structs every second.
         let orch_rev = orchestrator::state_revision();
+        let gui_rev = rhm_core::gui_agent::state_revision();
+        let gui_busy = matches!(
+            rhm_core::gui_agent::runtime_status_snapshot().state.as_str(),
+            "downloading_runtime" | "downloading_model" | "starting"
+        );
+        {
+            let mut view = lock(&self.runtime);
+            if view.last_gui_agent_revision != gui_rev || gui_busy {
+                view.last_gui_agent_revision = gui_rev;
+                changed = true;
+            }
+        }
         let has_active_runs = has_active_runs_in_summary(&orchestrator::health_summary());
         {
             let mut view = lock(&self.runtime);
@@ -1662,6 +1676,34 @@ impl NodeController {
                 self.notify_changed();
                 CommandOutcome::Handled
             }
+            UiCommand::GuiAgentAction { payload } => {
+                let op = payload
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("status")
+                    .to_string();
+                let ctrl = Arc::clone(self);
+                std::thread::spawn(move || {
+                    match rhm_core::gui_agent::handle_control_action(&payload) {
+                        Ok(_) => {
+                            ctrl.push_log("GUI", format!("GUI Agent action '{op}' succeeded"));
+                            if op == "test_api" {
+                                ctrl.push_orchestrator_toast("GUI Agent API connection OK");
+                            } else if op == "configure_api" {
+                                ctrl.push_orchestrator_toast("GUI Agent API saved & activated");
+                            } else if op == "download_and_activate_local" {
+                                ctrl.push_orchestrator_toast("Downloading GUI Agent model...");
+                            }
+                        }
+                        Err(err) => {
+                            ctrl.push_log("WARN", format!("[GUI] action '{op}' failed: {err}"));
+                            ctrl.push_orchestrator_toast(err);
+                        }
+                    }
+                    ctrl.notify_changed();
+                });
+                CommandOutcome::Handled
+            }
             UiCommand::QuitApp => CommandOutcome::QuitApp,
         }
     }
@@ -1792,6 +1834,7 @@ impl NodeController {
             orchestrator_toast_seq: view.orchestrator_toast_seq,
             last_worktree_diff: view.last_worktree_diff.clone(),
             update: rhm_core::updater::live_update_snapshot(),
+            gui_agent: rhm_core::gui_agent::ui_payload(),
         }
     }
 }
