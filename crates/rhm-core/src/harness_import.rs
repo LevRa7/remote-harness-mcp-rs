@@ -161,6 +161,17 @@ fn env_path(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn local_appdata_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        return env_path("LOCALAPPDATA");
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 fn binary_on_path(names: &[&str]) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
@@ -366,6 +377,9 @@ fn harness_paths(harness_id: &str) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)
             push_unique_path(&mut roots, home.join(".hermes"));
             if let Some(ad) = appdata {
                 push_unique_path(&mut roots, ad.join("hermes"));
+            }
+            if let Some(lad) = local_appdata_dir() {
+                push_unique_path(&mut roots, lad.join("hermes"));
             }
             for root in roots {
                 push_unique_path(&mut markers, root.clone());
