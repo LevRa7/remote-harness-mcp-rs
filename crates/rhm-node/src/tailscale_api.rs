@@ -2,6 +2,7 @@ use reqwest::Client;
 use serde_json::json;
 use std::env;
 use std::error::Error;
+use std::time::Duration;
 
 /// Exchange OAuth secrets for an Ephemeral Auth Key linked to `tag:mcp`
 pub async fn get_ephemeral_auth_key() -> Result<String, Box<dyn Error>> {
@@ -11,7 +12,10 @@ pub async fn get_ephemeral_auth_key() -> Result<String, Box<dyn Error>> {
     let client_secret = env::var("TS_CLIENT_SECRET")
         .map_err(|_| "TS_CLIENT_SECRET environment variable is missing")?;
 
-    let client = Client::new();
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()?;
 
     // 1. Obtain OAuth Bearer token
     let token_resp = client

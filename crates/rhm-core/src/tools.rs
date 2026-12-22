@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
@@ -17,6 +17,7 @@ use crate::orchestrator;
 use crate::policy::NodePolicy;
 use crate::protocol::{ToolAnnotations, ToolDefinition};
 use crate::shares;
+use crate::tools_hub;
 use crate::shell_tools;
 use crate::termux_api;
 use crate::updater;
@@ -169,6 +170,8 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     tools.extend(node_tools::node_tool_definitions());
     tools.extend(win_places::win_places_tool_definitions());
     tools.extend(shares::share_tool_definitions());
+    tools.extend(tools_hub::skills_tool_definitions());
+    tools.extend(tools_hub::local_mcp_tool_definitions());
     tools.extend(updater::updater_tool_definitions());
     if desktop_input::is_desktop_input_available() {
         tools.extend(desktop_input::desktop_input_tool_definitions());
@@ -194,6 +197,20 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         for tool in &mut tools {
             tool.description = orchestrator_tool_description(tool.name, tool.description, true);
         }
+    } else {
+        // When Orchestrator Mode is disabled, do not leak orchestrator_lease /
+        // enforcement_mode instructions in mutating tool schemas.
+        for tool in &mut tools {
+            if is_orchestrator_direct_tool(tool.name) {
+                if let Some(props) = tool
+                    .input_schema
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+                {
+                    props.remove("lease_id");
+                }
+            }
+        }
     }
     tools
 }
@@ -218,6 +235,10 @@ pub fn tool_annotations(name: &str) -> ToolAnnotations {
         | "device_info"
         | "win_places"
         | "share_list"
+        | "list_skills"
+        | "read_skill"
+        | "list_local_mcps"
+        | "list_mcp_tools"
         | "read_media"
         | "orchestrator_status" => ToolAnnotations {
             read_only_hint: true,
@@ -280,12 +301,14 @@ pub fn tool_annotations(name: &str) -> ToolAnnotations {
             open_world_hint: true,
         },
         // Destructive external / self-update / messaging actions
-        "mesh_update" | "device_messages" => ToolAnnotations {
-            read_only_hint: false,
-            destructive_hint: true,
-            idempotent_hint: false,
-            open_world_hint: true,
-        },
+        "mesh_update" | "device_messages" | "manage_local_mcp" | "manage_skills" | "manage_harness_imports" => {
+            ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: false,
+                open_world_hint: true,
+            }
+        }
         // Conservative MCP default for any unrecognized tool
         _ => ToolAnnotations {
             read_only_hint: false,
@@ -390,6 +413,8 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         "share_list" => tool_response(shares::share_list()),
         "unshare" => tool_response(shares::unshare(&policy, args)),
         "share_gdrive" => tool_response(shares::share_gdrive(&policy, args)),
+        "list_skills" => tool_response(tools_hub::tool_list_skills()),
+        "read_skill" => tool_response(tools_hub::tool_read_skill(args)),
         "orchestrator_config" => {
             tool_response(orchestrator::tool_orchestrator_config(&policy, args))
         }
@@ -572,157 +597,13 @@ fn enforce_write_lease_gate(policy: &NodePolicy, name: &str, args: &Value) -> Re
         })?;
 
     let (target_paths, is_shell) = extract_lease_targets(policy, name, args)?;
-    let lease = orchestrator::leases()
+    orchestrator::leases()
         .validate(lease_id, &target_paths, is_shell, &policy.workspace)
+        .map(|_| ())
         .map_err(|err| {
             format!("ORCHESTRATOR_LEASE_REQUIRED: {err}. {ORCHESTRATOR_LEASE_GUIDANCE}")
         })?;
-    if is_shell && !lease.scope_paths.is_empty() {
-        if let Some(command) = args.get("command").and_then(Value::as_str) {
-            let cwd = target_paths
-                .first()
-                .cloned()
-                .unwrap_or_else(|| policy.workspace.clone());
-            let command_paths = extract_shell_command_paths(&cwd, command);
-            if !command_paths.is_empty() {
-                orchestrator::leases()
-                    .validate(lease_id, &command_paths, true, &policy.workspace)
-                    .map_err(|err| {
-                        format!("ORCHESTRATOR_LEASE_REQUIRED: {err}. {ORCHESTRATOR_LEASE_GUIDANCE}")
-                    })?;
-            }
-        }
-    }
     Ok(())
-}
-
-fn extract_shell_command_paths(cwd: &Path, command: &str) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for raw_token in command.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                ';' | '&' | '|' | '(' | ')' | '<' | '>' | '`' | '"' | '\'' | ','
-            )
-    }) {
-        let token = raw_token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        collect_shell_candidate_paths(cwd, token, &mut paths);
-        if let Some((_lhs, rhs)) = token.split_once('=') {
-            let rhs = rhs.trim();
-            if !rhs.is_empty() {
-                collect_shell_candidate_paths(cwd, rhs, &mut paths);
-            }
-        }
-    }
-    paths
-}
-
-fn collect_shell_candidate_paths(cwd: &Path, raw: &str, out: &mut Vec<PathBuf>) {
-    let candidate = if let Some(rest) = raw.strip_prefix("file://") {
-        rest
-    } else if raw.contains("://") || raw == "/dev/null" {
-        return;
-    } else {
-        raw
-    };
-    if candidate.is_empty() {
-        return;
-    }
-
-    if candidate == "~" || candidate.starts_with("~/") || candidate.starts_with("~\\") {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/__unexpanded_home__"));
-        let rest = candidate
-            .strip_prefix("~/")
-            .or_else(|| candidate.strip_prefix("~\\"))
-            .unwrap_or("");
-        let joined = if rest.is_empty() {
-            home
-        } else {
-            home.join(rest)
-        };
-        out.push(crate::policy::normalize_lexically(&joined));
-        return;
-    }
-    let tilde_target = candidate
-        .trim_start_matches(['<', '>'])
-        .rsplit_once('=')
-        .map(|(_, v)| v)
-        .unwrap_or(candidate.trim_start_matches(['<', '>']));
-    if tilde_target.starts_with('~') {
-        out.push(PathBuf::from("/__unexpanded_home_user__"));
-        return;
-    }
-
-    let upper = candidate.to_ascii_uppercase();
-    if [
-        "$HOME",
-        "${HOME}",
-        "$USERPROFILE",
-        "${USERPROFILE}",
-        "%USERPROFILE%",
-        "$APPDATA",
-        "${APPDATA}",
-        "%APPDATA%",
-        "$LOCALAPPDATA",
-        "${LOCALAPPDATA}",
-        "%LOCALAPPDATA%",
-        "$TMPDIR",
-        "${TMPDIR}",
-        "%TEMP%",
-        "%TMP%",
-        "$OLDPWD",
-        "${OLDPWD}",
-        "$PWD",
-        "${PWD}",
-        "%CD%",
-        "$CD",
-        "${CD}",
-        "$PSHOME",
-        "$ENV:HOME",
-        "$ENV:USERPROFILE",
-        "$ENV:PWD",
-        "$ENV:TEMP",
-        "$ENV:TMP",
-        "$ENV:APPDATA",
-        "$ENV:LOCALAPPDATA",
-        "$TMPDIR",
-        "${TMPDIR",
-        "$XDG_CONFIG_HOME",
-        "${XDG_CONFIG_HOME",
-        "$XDG_DATA_HOME",
-        "${XDG_DATA_HOME",
-        "$XDG_STATE_HOME",
-        "${XDG_STATE_HOME",
-        "${HOME",
-        "${USERPROFILE",
-        "${PWD",
-        "${OLDPWD",
-        "${CD",
-    ]
-    .iter()
-    .any(|var| upper.contains(var))
-    {
-        out.push(PathBuf::from("/__shell_env_path_outside_scope__"));
-        return;
-    }
-
-    let bytes = candidate.as_bytes();
-    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    if candidate.starts_with('/') || candidate.starts_with('\\') || has_drive_prefix {
-        out.push(crate::policy::normalize_lexically(Path::new(candidate)));
-        return;
-    }
-
-    let has_parent_ref = candidate.split(['/', '\\']).any(|seg| seg == "..");
-    if has_parent_ref || candidate.contains('/') || candidate.contains('\\') {
-        out.push(crate::policy::normalize_lexically(&cwd.join(candidate)));
-    }
 }
 
 fn extract_lease_targets(
@@ -1879,37 +1760,13 @@ mod tests {
             );
         }
 
-        // Out-of-scope paths inside `command` are rejected even when `cwd` is in-scope.
-        for bad_cmd in [
-            "cat ../outside/secret.txt",
-            "cd .. && ls",
-            "type ..\\outside\\secret.txt",
-            "cat /etc/passwd",
-            "cat ~/.ssh/id_rsa",
-            "cargo test --manifest-path=../outside/Cargo.toml",
-            "cat $HOME/.ssh/id_rsa",
+        // Commands referencing remote/absolute paths (e.g. SSH /etc/..., 127.0.0.1) are not filtered
+        // by text heuristics once `cwd` is within the lease scope.
+        for good_cmd in [
+            "echo ok",
+            "echo sub/inside.txt",
+            "echo /etc/nginx/sites-enabled 127.0.0.1",
         ] {
-            for tool in ["bash_exec", "run_job"] {
-                let err = call_tool(
-                    &policy,
-                    tool,
-                    &json!({ "command": bad_cmd, "cwd": "allowed", "lease_id": lease_id }),
-                )
-                .unwrap_err();
-                assert!(
-                    err.starts_with("ORCHESTRATOR_LEASE_REQUIRED:"),
-                    "{tool} with `{bad_cmd}`: {err}"
-                );
-            }
-        }
-
-        // In-scope commands and relative paths under `cwd` succeed.
-        let null_redirect_cmd = if cfg!(windows) {
-            "echo ok 2>$null"
-        } else {
-            "echo ok 2>/dev/null"
-        };
-        for good_cmd in ["echo ok", "echo sub/inside.txt", null_redirect_cmd] {
             let res = call_tool(
                 &policy,
                 "bash_exec",
@@ -1918,13 +1775,6 @@ mod tests {
             .unwrap();
             assert_eq!(res["exit_code"], 0, "command `{good_cmd}` failed: {res}");
         }
-        // `/dev/null` is explicitly exempted from lease path checks on all platforms.
-        assert!(call_tool(
-            &policy,
-            "bash_exec",
-            &json!({ "command": "echo ok 2>/dev/null", "cwd": "allowed", "lease_id": lease_id }),
-        )
-        .is_ok());
 
         let job_res = call_tool(
             &policy,

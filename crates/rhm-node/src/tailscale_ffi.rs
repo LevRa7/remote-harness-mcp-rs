@@ -487,9 +487,14 @@ impl Drop for FunnelWatchdogHandle {
 }
 
 static ACTIVE_WATCHDOG: OnceLock<Mutex<Option<FunnelWatchdogHandle>>> = OnceLock::new();
+static FUNNEL_LIFECYCLE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn active_watchdog_slot() -> &'static Mutex<Option<FunnelWatchdogHandle>> {
     ACTIVE_WATCHDOG.get_or_init(|| Mutex::new(None))
+}
+
+fn funnel_lifecycle_lock() -> &'static Mutex<()> {
+    FUNNEL_LIFECYCLE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn install_health_hook(tracker: FunnelHealthTracker) {
@@ -518,7 +523,10 @@ pub fn spawn_funnel_ex(
     auth_token: &str,
     on_event: Option<TailscaleEventCallback>,
 ) {
-    stop_funnel();
+    let _lifecycle_guard = funnel_lifecycle_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    stop_funnel_locked();
     set_event_callback(on_event);
 
     let hostname = hostname.to_string();
@@ -563,6 +571,13 @@ pub fn spawn_funnel(hostname: &str, auth_key: &str, mcp_port: u16, auth_token: &
 /// Stop any active Tailscale Funnel server/subprocess, cancel the watchdog
 /// without spurious restarts, and clear the event callback.
 pub fn stop_funnel() {
+    let _lifecycle_guard = funnel_lifecycle_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    stop_funnel_locked();
+}
+
+fn stop_funnel_locked() {
     set_event_callback(None);
     set_health_hook(None);
     let existing = {
@@ -581,6 +596,39 @@ pub fn stop_funnel() {
 /// Query the Go tsnet Funnel liveness flag when available.
 pub fn is_funnel_healthy() -> bool {
     imp::is_funnel_healthy()
+}
+
+/// Sign out of the active Tailscale Funnel session and clear local `.tsnet-state`
+/// so the next start prompts for a fresh Tailscale authorization.
+pub fn logout_funnel(state_dir: Option<&std::path::Path>) -> Result<(), String> {
+    let _lifecycle_guard = funnel_lifecycle_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    stop_funnel_locked();
+
+    let dir_str = state_dir.and_then(|p| p.to_str());
+    let ffi_res = imp::logout_funnel(dir_str);
+
+    // Always ensure the local state directory is removed even if the Go library
+    // wasn't loaded yet or was compiled without LogoutTailscaleFunnel.
+    if let Some(dir) = state_dir {
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).map_err(|e| {
+                format!(
+                    "failed to remove Tailscale state directory {}: {e}",
+                    dir.display()
+                )
+            })?;
+        }
+    }
+
+    if let Err(err) = ffi_res {
+        if state_dir.is_none() {
+            return Err(err);
+        }
+        eprintln!("[tsnet] logout FFI notice (local state cleared): {err}");
+    }
+    Ok(())
 }
 
 #[cfg(all(feature = "tsnet", target_os = "windows"))]
@@ -780,6 +828,33 @@ mod imp {
             false
         }
 
+        pub unsafe fn call_logout_funnel(
+            state_dir: *const c_char,
+            event_cb: EventCb,
+        ) -> Result<(), String> {
+            type LogoutFunnelFn = unsafe extern "C" fn(*const c_char, EventCb) -> c_int;
+            let mut handle = DLL_HANDLE.load(Ordering::Acquire) as *mut c_void;
+            if handle.is_null() {
+                let dll_path = resolve_dll_path();
+                handle = load_tsfunnel_dll(&dll_path);
+                if handle.is_null() {
+                    return Err(format!("tsfunnel DLL not loaded ({})", dll_path.display()));
+                }
+                DLL_HANDLE.store(handle as usize, Ordering::Release);
+            }
+            let sym = b"LogoutTailscaleFunnel\0";
+            let proc = GetProcAddress(handle, sym.as_ptr() as *const c_char);
+            if proc.is_null() {
+                return Err("LogoutTailscaleFunnel symbol not found in tsfunnel DLL".to_string());
+            }
+            let func: LogoutFunnelFn = std::mem::transmute(proc);
+            if func(state_dir, event_cb) != 0 {
+                Ok(())
+            } else {
+                Err("LogoutTailscaleFunnel returned failure".to_string())
+            }
+        }
+
         #[cfg(test)]
         mod tests {
             use super::*;
@@ -884,6 +959,12 @@ mod imp {
     pub fn is_funnel_healthy() -> bool {
         unsafe { win_loader::call_is_funnel_healthy() }
     }
+
+    pub fn logout_funnel(state_dir: Option<&str>) -> Result<(), String> {
+        let dir_c = std::ffi::CString::new(state_dir.unwrap_or(""))
+            .map_err(|e| format!("invalid state_dir: {e}"))?;
+        unsafe { win_loader::call_logout_funnel(dir_c.as_ptr(), None) }
+    }
 }
 
 #[cfg(all(
@@ -909,6 +990,10 @@ mod imp {
         );
         fn StopTailscaleFunnel();
         fn IsTailscaleFunnelHealthy() -> c_int;
+        fn LogoutTailscaleFunnel(
+            state_dir: *const c_char,
+            event_cb: Option<extern "C" fn(*const c_char, *const c_char)>,
+        ) -> c_int;
     }
 
     pub fn run_funnel_blocking(
@@ -961,6 +1046,17 @@ mod imp {
 
     pub fn is_funnel_healthy() -> bool {
         unsafe { IsTailscaleFunnelHealthy() != 0 }
+    }
+
+    pub fn logout_funnel(state_dir: Option<&str>) -> Result<(), String> {
+        let dir_c = std::ffi::CString::new(state_dir.unwrap_or(""))
+            .map_err(|e| format!("invalid state_dir: {e}"))?;
+        let ok = unsafe { LogoutTailscaleFunnel(dir_c.as_ptr(), None) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err("LogoutTailscaleFunnel returned failure".to_string())
+        }
     }
 }
 
@@ -1065,6 +1161,11 @@ mod imp {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         slot.is_some()
+    }
+
+    pub fn logout_funnel(_state_dir: Option<&str>) -> Result<(), String> {
+        stop_funnel();
+        Ok(())
     }
 
     pub fn run_funnel_blocking(
@@ -1232,6 +1333,10 @@ mod imp {
 
     pub fn is_funnel_healthy() -> bool {
         false
+    }
+
+    pub fn logout_funnel(_state_dir: Option<&str>) -> Result<(), String> {
+        Ok(())
     }
 }
 

@@ -118,6 +118,7 @@ pub struct DesktopStateSnapshot {
     pub orchestrator_toast_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_worktree_diff: Option<WorktreeDiffPreview>,
+    pub tools_hub: rhm_core::tools_hub::ToolsHubSnapshot,
     pub update: rhm_core::updater::UpdateStatusSnapshot,
 }
 

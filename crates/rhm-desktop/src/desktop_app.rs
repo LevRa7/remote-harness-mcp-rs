@@ -40,6 +40,7 @@ enum UserEvent {
     TrayMenu(MenuId),
     TrayLeftClick,
     Toast(String),
+    FillMcpModal(String),
     RestartToUpdate(PathBuf),
 }
 
@@ -431,6 +432,10 @@ pub fn run() -> anyhow::Result<()> {
                 });
             }
 
+            Event::UserEvent(UserEvent::FillMcpModal(json_str)) => {
+                let script = format!("window.__rhmFillMcpModal && window.__rhmFillMcpModal({json_str});");
+                let _ = webview.evaluate_script(&script);
+            }
             Event::UserEvent(UserEvent::Toast(msg)) => {
                 if let Ok(encoded) = serde_json::to_string(&msg) {
                     let script = format!("window.__rhmToast && window.__rhmToast({encoded});");
@@ -489,8 +494,87 @@ pub fn run() -> anyhow::Result<()> {
                             let _ = proxy.send_event(UserEvent::Toast(msg));
                         }
                     }
+                    CommandOutcome::PickMcpFolder => {
+                        let ctrl = Arc::clone(&controller);
+                        let proxy = proxy.clone();
+                        let snap = ctrl.snapshot();
+                        let is_ru = snap.language == "ru";
+                        std::thread::spawn(move || {
+                            let title = if is_ru {
+                                "Выберите папку с MCP-сервером"
+                            } else {
+                                "Select Local MCP Server Folder"
+                            };
+                            if let Some(folder) = pick_folder_native(title, None) {
+                                match rhm_core::tools_hub::detect_mcp_from_folder(&folder) {
+                                    Ok(detected) => {
+                                        if let Ok(json_str) = serde_json::to_string(&detected) {
+                                            let _ = proxy.send_event(UserEvent::FillMcpModal(json_str));
+                                        }
+                                        let msg = if is_ru {
+                                            format!("Определён MCP: {}", detected.name)
+                                        } else {
+                                            format!("Detected MCP: {}", detected.name)
+                                        };
+                                        let _ = proxy.send_event(UserEvent::Toast(msg));
+                                    }
+                                    Err(err) => {
+                                        let _ = proxy.send_event(UserEvent::Toast(err));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    CommandOutcome::PickSkillsDir => {
+                        let ctrl = Arc::clone(&controller);
+                        let proxy = proxy.clone();
+                        let snap = ctrl.snapshot();
+                        let current = snap.tools_hub.skills_dir;
+                        let is_ru = snap.language == "ru";
+                        std::thread::spawn(move || {
+                            let title = if is_ru {
+                                "Выберите папку Skills"
+                            } else {
+                                "Select Skills Folder"
+                            };
+                            let cur_path = PathBuf::from(&current);
+                            let initial_dir = cur_path.is_dir().then_some(cur_path);
+                            if let Some(folder) = pick_folder_native(title, initial_dir.as_deref()) {
+                                let chosen = folder.to_string_lossy().into_owned();
+                                let _ = ctrl.handle_command(UiCommand::ToolsSetSkillsDir {
+                                    path: Some(chosen),
+                                });
+                                let msg = if is_ru {
+                                    "Папка Skills обновлена"
+                                } else {
+                                    "Skills folder updated"
+                                };
+                                let _ = proxy.send_event(UserEvent::Toast(msg.to_string()));
+                            }
+                        });
+                    }
+                    CommandOutcome::OpenFolder { path } => {
+                        #[cfg(windows)]
+                        {
+                            let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            let _ = std::process::Command::new("open").arg(&path).spawn();
+                        }
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        {
+                            let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+                        }
+                    }
                     CommandOutcome::OpenUrl { url } => {
                         open_url_in_browser(&url);
+                    }
+                    CommandOutcome::ShowMcpQr { payload_json } => {
+                        let script = format!(
+                            "window.openQrModalFor && window.openQrModalFor({payload_json});"
+                        );
+                        let _ = webview.evaluate_script(&script);
                     }
                     CommandOutcome::QuitApp => {
                         controller.shutdown_blocking();
@@ -530,6 +614,7 @@ pub fn run() -> anyhow::Result<()> {
                 } else if id == id_reset_ui {
                     let _ = std::fs::remove_file(app_data_dir.join(UI_OVERRIDE_FILENAME));
                     let _ = std::fs::remove_file(app_data_dir.join(CUSTOM_CSS_FILENAME));
+                    allow_internal_html_load.store(true, Ordering::Release);
                     let _ = webview.load_html(&assemble_desktop_html(INDEX_HTML));
                     let is_ru = controller.snapshot().language == "ru";
                     let msg = if is_ru {

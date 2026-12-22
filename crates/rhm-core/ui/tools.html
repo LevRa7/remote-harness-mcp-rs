@@ -1,0 +1,133 @@
+<!-- Shared Tools Hub View (Harness Imports + Local MCP Servers + Skills Manager) -->
+<div class="tools-hub-grid">
+  <!-- Card 0: One-Click Harness Imports -->
+  <section class="card tools-card tools-card-wide" id="toolsHarnessImportsCard">
+    <div class="card-header">
+      <div class="tools-title-wrap">
+        <span class="card-title" data-i18n="toolsHarnessImportsTitle">IMPORT FROM HARNESSES</span>
+        <span id="toolsHarnessCountPill" class="pill pill-muted">0</span>
+      </div>
+    </div>
+    <p class="tools-hint" data-i18n="toolsHarnessImportsHint">
+      One-click import of MCP servers and skills from installed AI harnesses (OpenCode, Codex, Antigravity, Claude Code, DeepSeek Harness, Hermes). Toggle a harness ON to expose its tools below, or expand it to preview what's inside.
+    </p>
+    <div id="toolsHarnessImportList" class="harness-import-list"></div>
+  </section>
+
+  <!-- Card 1: Local MCP Servers -->
+  <section class="card tools-card" id="toolsMcpCard">
+    <div class="card-header">
+      <div class="tools-title-wrap">
+        <span class="card-title" data-i18n="toolsMcpTitle">LOCAL MCP SERVERS</span>
+        <span id="toolsTunnelPill" class="pill pill-muted">Localhost</span>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" id="btnAddLocalMcp" onclick="openLocalMcpModal(null)" data-i18n="toolsAddMcp">+ Add MCP</button>
+    </div>
+    <p class="tools-hint" data-i18n="toolsMcpHint">
+      Local MCP servers added here are automatically exposed at <code>/mcp/&lt;slug&gt;</code> through your active tunnel (Tailscale Funnel, Cloudflare, or Localhost) using this node's auth token.
+    </p>
+    <div id="toolsMcpList" class="tools-list"></div>
+  </section>
+
+  <!-- Card 2: Skills Directory & Manager -->
+  <section class="card tools-card" id="toolsSkillsCard">
+    <div class="card-header">
+      <div class="tools-title-wrap">
+        <span class="card-title" data-i18n="toolsSkillsTitle">SKILLS</span>
+        <span id="toolsSkillsCountPill" class="pill pill-muted">0</span>
+      </div>
+      <div class="tools-header-actions">
+        <button type="button" class="btn btn-sm" id="btnOpenSkillsDir" onclick="onOpenSkillsDir()" data-i18n="toolsOpenFolder">Open Folder</button>
+        <button type="button" class="btn btn-sm" id="btnResetSkillsDir" onclick="onResetSkillsDir()" data-i18n="toolsResetDefault">Default</button>
+      </div>
+    </div>
+    <div class="tools-dir-row">
+      <input type="text" id="toolsSkillsDirInput" class="input mono" placeholder="~/.config/remote-harness-mcp/skills" />
+      <button type="button" class="btn btn-sm" id="btnPickSkillsDir" onclick="onPickSkillsDir()" data-i18n="btnBrowse">Browse</button>
+      <button type="button" class="btn btn-primary btn-sm" id="btnSaveSkillsDir" onclick="onSaveSkillsDir()" data-i18n="btnSave">Save</button>
+    </div>
+    <p class="tools-hint" data-i18n="toolsSkillsHint">
+      Drop any <code>&lt;skill-name&gt;/SKILL.md</code> folder or <code>&lt;name&gt;.md</code> file into this directory — it appears in the list automatically.
+    </p>
+    <div id="toolsSkillsList" class="tools-list"></div>
+  </section>
+</div>
+
+<!-- Add / Edit Local MCP Server Modal -->
+<div id="localMcpModal" class="modal-backdrop hidden" onclick="if(event.target===this)closeLocalMcpModal()">
+  <div class="modal-card tools-modal-card" role="dialog" aria-modal="true" aria-labelledby="localMcpModalTitle">
+    <div class="modal-header">
+      <h3 id="localMcpModalTitle" data-i18n="toolsModalAddTitle">Add Local MCP Server</h3>
+      <button type="button" class="btn btn-icon btn-sm" onclick="closeLocalMcpModal()">✕</button>
+    </div>
+    <div class="modal-body tools-form">
+      <div class="tools-quick-bar">
+        <button type="button" class="btn btn-sm" id="btnDetectMcpFolder" onclick="onPickMcpFolder()" data-i18n="toolsDetectFolder">📁 Auto-detect Folder</button>
+        <button type="button" class="btn btn-sm" id="btnToggleMcpJson" onclick="toggleMcpJsonPaste()" data-i18n="toolsPasteJson">{ } Paste JSON</button>
+      </div>
+      <div id="mcpJsonPasteBox" class="tools-json-box hidden">
+        <textarea id="mcpJsonInput" class="input mono" rows="5" placeholder='{"mcpServers": {"telegram": {"command": "uv", "args": ["--directory", "/path/to/telegram-mcp", "run", "telegram-mcp"]}}}'></textarea>
+        <div class="tools-json-actions">
+          <span class="tools-hint" data-i18n="toolsPasteJsonHint">Paste mcpServers JSON from GitHub README — 1 server fills the form, multiple import all.</span>
+          <button type="button" class="btn btn-primary btn-sm" onclick="applyMcpJsonPaste()" data-i18n="toolsApplyJson">Parse / Import</button>
+        </div>
+      </div>
+      <div class="tools-form-row">
+        <label class="field-label">
+          <span data-i18n="toolsFieldName">Name</span>
+          <input type="text" id="mcpFieldName" class="input" placeholder="Blender MCP" oninput="onMcpNameInput()" />
+        </label>
+        <label class="field-label">
+          <span data-i18n="toolsFieldSlug">Endpoint Slug (/mcp/...)</span>
+          <input type="text" id="mcpFieldSlug" class="input mono" placeholder="blender-mcp" />
+        </label>
+      </div>
+
+      <label class="field-label">
+        <span data-i18n="toolsFieldTransport">Transport</span>
+        <select id="mcpFieldTransport" class="input" onchange="onMcpTransportChange()">
+          <option value="stdio">Stdio (local command / npx / uvx / python)</option>
+          <option value="http">HTTP / Streamable HTTP (local URL)</option>
+        </select>
+      </label>
+
+      <div id="mcpStdioFields" class="tools-form-group">
+        <div class="tools-form-row">
+          <label class="field-label">
+            <span data-i18n="toolsFieldCommand">Command</span>
+            <input type="text" id="mcpFieldCommand" class="input mono" placeholder="uvx" />
+          </label>
+          <label class="field-label">
+            <span data-i18n="toolsFieldArgs">Arguments (space-separated)</span>
+            <input type="text" id="mcpFieldArgs" class="input mono" placeholder="blender-mcp --port 9876" />
+          </label>
+        </div>
+        <label class="field-label">
+          <span data-i18n="toolsFieldCwd">Working Directory (optional)</span>
+          <input type="text" id="mcpFieldCwd" class="input mono" placeholder="" />
+        </label>
+        <label class="field-label">
+          <span data-i18n="toolsFieldEnv">Environment Variables (KEY=VALUE per line, optional)</span>
+          <textarea id="mcpFieldEnv" class="input mono" rows="2" placeholder="API_KEY=..."></textarea>
+        </label>
+      </div>
+
+      <div id="mcpHttpFields" class="tools-form-group hidden">
+        <label class="field-label">
+          <span data-i18n="toolsFieldUrl">Local MCP Endpoint URL</span>
+          <input type="text" id="mcpFieldUrl" class="input mono" placeholder="http://127.0.0.1:8765/mcp" />
+        </label>
+        <label class="field-label">
+          <span data-i18n="toolsFieldHeaders">Headers (Header: Value per line, optional)</span>
+          <textarea id="mcpFieldHeaders" class="input mono" rows="2" placeholder="Authorization: Bearer ..."></textarea>
+        </label>
+      </div>
+
+      <div id="mcpModalError" class="tools-error hidden"></div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-sm" onclick="closeLocalMcpModal()" data-i18n="btnCancel">Cancel</button>
+      <button type="button" class="btn btn-primary btn-sm" onclick="saveLocalMcpModal()" data-i18n="btnSave">Save</button>
+    </div>
+  </div>
+</div>

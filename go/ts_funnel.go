@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -234,6 +235,99 @@ func StopTailscaleFunnel() {
 	}
 }
 
+func resolveStateDir(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		if runtime.GOOS == "darwin" {
+			if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
+				raw = filepath.Join(cfgDir, "remote-harness-mcp", ".tsnet-state")
+			}
+		}
+		if raw == "" {
+			raw = "./.tsnet-state"
+		}
+	}
+	absStateDir, err := filepath.Abs(raw)
+	if err != nil {
+		absStateDir = raw
+	}
+	if err := os.MkdirAll(absStateDir, 0700); err != nil {
+		if runtime.GOOS == "darwin" {
+			if cfgDir, cfgErr := os.UserConfigDir(); cfgErr == nil && strings.TrimSpace(cfgDir) != "" {
+				fallback := filepath.Join(cfgDir, "remote-harness-mcp", ".tsnet-state")
+				if mkErr := os.MkdirAll(fallback, 0700); mkErr == nil {
+					fmt.Fprintf(os.Stderr, "[tsnet] state dir %s not writable (%v); using %s\n", absStateDir, err, fallback)
+					return fallback, nil
+				}
+			}
+		}
+		return "", err
+	}
+	return absStateDir, nil
+}
+
+func cleanupStaleSocket(stateDir string) {
+	for _, name := range []string{"tailscaled.sock", "tailscaled.sock.lock"} {
+		p := filepath.Join(stateDir, name)
+		if info, err := os.Lstat(p); err == nil && !info.IsDir() {
+			if remErr := os.Remove(p); remErr == nil {
+				fmt.Fprintf(os.Stderr, "[tsnet] removed stale socket artifact: %s\n", p)
+			}
+		}
+	}
+}
+
+//export LogoutTailscaleFunnel
+func LogoutTailscaleFunnel(stateDir *C.char, eventCb C.rhm_ts_event_cb) C.int {
+	// Best-effort remote node logout if a server is currently active.
+	activeMu.Lock()
+	srv := activeServer
+	activeMu.Unlock()
+	if srv != nil {
+		if lc, err := srv.LocalClient(); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := lc.Logout(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "[tsnet] LocalClient.Logout warning: %v\n", err)
+			} else {
+				fmt.Fprintf(os.Stderr, "[tsnet] LocalClient.Logout completed\n")
+			}
+			cancel()
+		}
+	}
+
+	StopTailscaleFunnel()
+
+	rawStateDir := ""
+	if stateDir != nil {
+		rawStateDir = strings.TrimSpace(C.GoString(stateDir))
+	}
+	if rawStateDir == "" {
+		if runtime.GOOS == "darwin" {
+			if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
+				rawStateDir = filepath.Join(cfgDir, "remote-harness-mcp", ".tsnet-state")
+			}
+		}
+		if rawStateDir == "" {
+			rawStateDir = "./.tsnet-state"
+		}
+	}
+	absStateDir, err := filepath.Abs(rawStateDir)
+	if err != nil {
+		absStateDir = rawStateDir
+	}
+	if absStateDir != "" && absStateDir != "/" && absStateDir != "." {
+		if err := os.RemoveAll(absStateDir); err != nil {
+			fmt.Fprintf(os.Stderr, "[tsnet] failed to clear state dir %s: %v\n", absStateDir, err)
+			emitEvent(eventCb, "error", fmt.Sprintf("failed to clear Tailscale state: %v", err))
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "[tsnet] cleared Tailscale state dir: %s\n", absStateDir)
+	}
+	emitEvent(eventCb, "auth_url", "")
+	emitEvent(eventCb, "state", "LoggedOut")
+	return 1
+}
+
 func sanitizeHostname(raw string) string {
 	raw = strings.TrimSpace(strings.ToLower(raw))
 	if raw == "" {
@@ -301,27 +395,22 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 	fmt.Fprintf(os.Stderr, "[tsnet] StartTailscaleFunnelEx entered (hostname=%s, target_port=%d, has_auth_key=%v, strict_header_auth=%v)\n", goHostname, port, goAuthKey != "", strictHeaderAuth)
 
 	// Resolve the state directory: an explicit value wins, otherwise fall back
-	// to the historical ./.tsnet-state location made absolute.
+	// to a macOS-safe Application Support dir or ./.tsnet-state.
 	rawStateDir := ""
 	if stateDir != nil {
 		rawStateDir = strings.TrimSpace(C.GoString(stateDir))
 	}
-	if rawStateDir == "" {
-		rawStateDir = "./.tsnet-state"
-	}
-	absStateDir, err := filepath.Abs(rawStateDir)
+	absStateDir, err := resolveStateDir(rawStateDir)
 	if err != nil {
-		absStateDir = rawStateDir
-	}
-	if err := os.MkdirAll(absStateDir, 0700); err != nil {
-		fmt.Fprintf(os.Stderr, "[tsnet] failed to create state dir %s: %v\n", absStateDir, err)
-		emitEvent(eventCb, "error", err.Error())
+		fmt.Fprintf(os.Stderr, "[tsnet] failed to create state dir %s: %v\n", rawStateDir, err)
+		emitEvent(eventCb, "error", fmt.Sprintf("failed to create Tailscale state dir: %v", err))
 		return
 	}
-	fmt.Fprintf(os.Stderr, "[tsnet] state dir: %s\n", absStateDir)
+	fmt.Fprintf(os.Stderr, "[tsnet] state dir: %s (goos=%s goarch=%s)\n", absStateDir, runtime.GOOS, runtime.GOARCH)
 
 	// Cleanly stop any previously active in-process funnel before starting a new one.
 	StopTailscaleFunnel()
+	cleanupStaleSocket(absStateDir)
 	startEpoch := stopEpoch.Load()
 	runCtx, runCancel := context.WithCancel(context.Background())
 
@@ -339,20 +428,24 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 		},
 		Logf: func(format string, args ...any) {
 			msg := fmt.Sprintf(format, args...)
-			if strings.Contains(msg, "login.tailscale.com") ||
-				strings.Contains(msg, "AuthURL") ||
-				strings.Contains(msg, "NeedsLogin") ||
-				strings.Contains(msg, "cert") ||
-				strings.Contains(msg, "Cert") ||
-				strings.Contains(msg, "acme") ||
-				strings.Contains(msg, "ACME") ||
-				strings.Contains(msg, "tls") ||
-				strings.Contains(msg, "TLS") ||
-				strings.Contains(msg, "funnel") ||
-				strings.Contains(msg, "Funnel") ||
-				strings.Contains(msg, "error") ||
-				strings.Contains(msg, "Error") ||
-				strings.Contains(msg, "fail") {
+			lower := strings.ToLower(msg)
+			if strings.Contains(lower, "login.tailscale.com") ||
+				strings.Contains(lower, "authurl") ||
+				strings.Contains(lower, "needslogin") ||
+				strings.Contains(lower, "cert") ||
+				strings.Contains(lower, "acme") ||
+				strings.Contains(lower, "tls") ||
+				strings.Contains(lower, "funnel") ||
+				strings.Contains(lower, "error") ||
+				strings.Contains(lower, "fail") ||
+				strings.Contains(lower, "denied") ||
+				strings.Contains(lower, "permission") ||
+				strings.Contains(lower, "socket") ||
+				strings.Contains(lower, "bind") ||
+				strings.Contains(lower, "timeout") ||
+				strings.Contains(lower, "refused") ||
+				strings.Contains(lower, "darwin") ||
+				strings.Contains(lower, "control") {
 				fmt.Fprintf(os.Stderr, "[tsnet-debug] %s\n", msg)
 			}
 		},
@@ -484,7 +577,24 @@ func StartTailscaleFunnelEx(hostname *C.char, authKey *C.char, stateDir *C.char,
 
 	// Wait for Tailscale login/startup to finish, then immediately transition the UI
 	// to Step 2 (Verifying / Checking HTTPS & Funnel) before entering ListenFunnel.
+	// Emit a diagnostic hint if startup stalls without transitioning (e.g. macOS Local Network
+	// permission or network/VPN blocking controlplane).
+	upDone := make(chan struct{})
+	go func() {
+		select {
+		case <-upDone:
+		case <-runCtx.Done():
+		case <-time.After(25 * time.Second):
+			hint := "Tailscale is taking longer than expected to connect. Check internet/VPN or try signing out of Tailscale."
+			if runtime.GOOS == "darwin" {
+				hint = "Tailscale is taking longer than expected on macOS. Check System Settings -> Privacy & Security -> Local Network for Remote Harness MCP, or try signing out of Tailscale."
+			}
+			fmt.Fprintf(os.Stderr, "[tsnet] startup stall hint: %s\n", hint)
+			emitEvent(eventCb, "error", hint)
+		}
+	}()
 	upSt, upErr := s.Up(runCtx)
+	close(upDone)
 	if upErr != nil {
 		if runCtx.Err() != nil {
 			return

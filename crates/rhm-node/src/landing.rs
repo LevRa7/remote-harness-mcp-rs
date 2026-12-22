@@ -818,6 +818,10 @@ __SHARED_CSS__
           <span data-i18n="tabOrchestrator">Orchestrator</span>
           <span id="orchTabBadge" class="tab-badge">OFF</span>
         </button>
+        <button type="button" class="nav-tab" data-tab="tools" onclick="switchTab('tools')">
+          <span data-i18n="tabTools">Tools</span>
+          <span id="toolsTabBadge" class="tab-badge">0</span>
+        </button>
         <button type="button" class="nav-tab" data-tab="logs" onclick="switchTab('logs')">
           <span data-i18n="tabLogs">Logs</span>
           <span id="logCountBadge" class="tab-badge">0</span>
@@ -926,6 +930,11 @@ __MCP_CARD_HTML__
 __ORCHESTRATOR_HTML__
     </section>
 
+    <!-- Tab 2b: Tools -->
+    <section id="tab-tools" class="stack hidden">
+__TOOLS_HTML__
+    </section>
+
     <!-- Tab 3: Logs -->
     <section id="tab-logs" class="stack hidden">
 __LOGS_HTML__
@@ -963,7 +972,31 @@ __CUSTOM_CLI_MODAL_HTML__
     en: {
       tabNode: "Node",
       tabOrchestrator: "Orchestrator",
+      tabTools: "Tools",
       tabLogs: "Logs",
+      toolsHarnessImportsTitle: "IMPORT FROM HARNESSES",
+      toolsHarnessImportsHint: "One-click import of MCP servers and skills from installed AI harnesses (OpenCode, Codex, Antigravity, Claude Code, DeepSeek Harness, Hermes). Toggle a harness ON to expose its tools below, or expand it to inspect what is inside.",
+      toolsMcpTitle: "LOCAL MCP SERVERS",
+      toolsAddMcp: "+ Add MCP",
+      toolsMcpHint: "Local MCP servers added here are automatically exposed at /mcp/<slug> through your active tunnel (Tailscale Funnel, Cloudflare, or Localhost) using this node's auth token.",
+      toolsMcpEmpty: "No local MCP servers yet. Click \"+ Add MCP\" to expose a local stdio or HTTP MCP server over your active tunnel.",
+      toolsSkillsTitle: "SKILLS",
+      toolsOpenFolder: "Open Folder",
+      toolsResetDefault: "Default",
+      toolsSkillsHint: "Drop any <skill-name>/SKILL.md folder or <name>.md file into this directory — it appears in the list automatically.",
+      toolsSkillsEmpty: "No skills found in this folder yet. Drop a <name>/SKILL.md folder or <name>.md file to add one.",
+      toolsModalAddTitle: "Add Local MCP Server",
+      toolsFieldName: "Name",
+      toolsFieldSlug: "Endpoint Slug (/mcp/...)",
+      toolsFieldTransport: "Transport",
+      toolsFieldCommand: "Command",
+      toolsFieldArgs: "Arguments (space-separated)",
+      toolsFieldCwd: "Working Directory (optional)",
+      toolsFieldEnv: "Environment Variables (KEY=VALUE per line, optional)",
+      toolsFieldUrl: "Local MCP Endpoint URL",
+      toolsFieldHeaders: "Headers (Header: Value per line, optional)",
+      btnSave: "Save",
+      btnCancel: "Cancel",
       btnConnect: "Connect",
       btnLogout: "Logout",
       btnPause: "Pause",
@@ -1192,7 +1225,31 @@ __CUSTOM_CLI_MODAL_HTML__
     ru: {
       tabNode: "Узел",
       tabOrchestrator: "Оркестратор",
+      tabTools: "Инструменты",
       tabLogs: "Логи",
+      toolsHarnessImportsTitle: "ИМПОРТ ИЗ ХАРНЕСОВ",
+      toolsHarnessImportsHint: "Быстрый импорт MCP-серверов и скиллов из установленных харнесов (OpenCode, Codex, Antigravity, Claude Code, DeepSeek Harness, Hermes) в один клик. Включите переключатель харнеса, чтобы добавить его инструменты в список ниже, или раскройте для просмотра.",
+      toolsMcpTitle: "ЛОКАЛЬНЫЕ MCP СЕРВЕРЫ",
+      toolsAddMcp: "+ Добавить MCP",
+      toolsMcpHint: "Добавленные локальные MCP-серверы автоматически публикуются по пути /mcp/<slug> через активный туннель (Tailscale Funnel, Cloudflare или Localhost) с защитой токеном узла.",
+      toolsMcpEmpty: "Локальных MCP-серверов пока нет. Нажми «+ Добавить MCP», чтобы поднять эндпоинт через активный туннель.",
+      toolsSkillsTitle: "СКИЛЛЫ (SKILLS)",
+      toolsOpenFolder: "Открыть папку",
+      toolsResetDefault: "По умолчанию",
+      toolsSkillsHint: "Положи в эту папку директорию <имя>/SKILL.md или файл <имя>.md — скилл сразу появится в списке.",
+      toolsSkillsEmpty: "В этой папке пока нет скиллов. Закинь <имя>/SKILL.md или <имя>.md, и он появится автоматически.",
+      toolsModalAddTitle: "Добавить локальный MCP-сервер",
+      toolsFieldName: "Название",
+      toolsFieldSlug: "Slug эндпоинта (/mcp/...)",
+      toolsFieldTransport: "Транспорт",
+      toolsFieldCommand: "Команда",
+      toolsFieldArgs: "Аргументы (через пробел)",
+      toolsFieldCwd: "Рабочая папка (опционально)",
+      toolsFieldEnv: "Переменные окружения (KEY=VALUE построчно)",
+      toolsFieldUrl: "Локальный URL MCP-сервера",
+      toolsFieldHeaders: "Заголовки (Header: Value построчно)",
+      btnSave: "Сохранить",
+      btnCancel: "Отмена",
       btnConnect: "Подключить",
       btnLogout: "Выйти",
       btnPause: "Пауза",
@@ -1964,7 +2021,7 @@ __CUSTOM_CLI_MODAL_HTML__
     document.querySelectorAll(".nav-tab").forEach(function (btn) {
       btn.classList.toggle("active", btn.getAttribute("data-tab") === tab);
     });
-    ["node", "orchestrator", "logs"].forEach(function (name) {
+    ["node", "orchestrator", "tools", "logs"].forEach(function (name) {
       const sec = document.getElementById("tab-" + name);
       if (sec) sec.classList.toggle("hidden", name !== tab);
     });
@@ -5396,7 +5453,29 @@ __SHARED_UI_JS__
     renderOrchestrator();
     renderRuns();
     renderLogs(force);
+    if (typeof window.renderToolsHub === "function") {
+      const pubUrl = String(appState.publicUrl || "");
+      const tLabel = pubUrl.includes(".ts.net")
+        ? "Tailscale Funnel"
+        : (pubUrl.includes("trycloudflare.com") ? "Cloudflare" : "Localhost");
+      window.renderToolsHub(appState.toolsHub, tLabel, false);
+    }
   }
+
+  window.__rhmToolsHubAction = async function (op, payload) {
+    try {
+      const res = await postControl(Object.assign({ action: "tools_hub", op: op }, payload || {}));
+      if (op === "qr") {
+        if (res && typeof window.openQrModalFor === "function") {
+          window.openQrModalFor(res);
+        }
+        return;
+      }
+      await fetchState(true);
+    } catch (e) {
+      showToast(e && e.message ? e.message : String(e));
+    }
+  };
 
   async function fetchState(force) {
     if (!appState.authenticated) return;

@@ -8,6 +8,7 @@ mod auth;
 mod compression;
 mod local_control;
 mod mcp;
+mod mcp_proxy;
 mod runtime_info;
 mod sse;
 #[cfg(test)]
@@ -20,7 +21,6 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
 
 use axum::http::{header, HeaderMap};
 use axum::middleware;
@@ -29,7 +29,6 @@ use axum::Router;
 use rhm_core::node_tools;
 use rhm_core::policy::NodePolicy;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -159,11 +158,35 @@ pub struct NodeHandle {
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     tool_calls: Arc<AtomicU64>,
     landing_lang: Arc<Mutex<String>>,
+    mcp_proxy: Arc<mcp_proxy::McpProxyManager>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: JoinHandle<anyhow::Result<()>>,
 }
 
 impl NodeHandle {
+    /// Runtime status of managed local MCP proxy servers (`running` slugs and error map).
+    pub fn tools_hub_runtime(
+        &self,
+    ) -> (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeMap<String, String>,
+    ) {
+        (
+            self.mcp_proxy.running_slugs(),
+            self.mcp_proxy.errors_snapshot(),
+        )
+    }
+
+    /// Stop a running stdio MCP proxy child (e.g. after edit, disable, or delete).
+    pub async fn stop_mcp_proxy(&self, slug: &str) {
+        self.mcp_proxy.stop_server(slug).await;
+    }
+
+    /// Stop all running stdio MCP proxy children.
+    pub async fn stop_all_mcp_proxies(&self) {
+        self.mcp_proxy.stop_all().await;
+    }
+
     /// The address the listener is actually bound to.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
@@ -463,6 +486,7 @@ pub async fn start_node(
     let requested_port = Arc::clone(&state.requested_port);
     requested_port.store(port, Ordering::Relaxed);
     let public_url = Arc::clone(&state.public_url);
+    let mcp_proxy = Arc::clone(&state.mcp_proxy);
     let app = build_router(state);
 
     let listener = bind_with_port_fallback(&host, port).await?;
@@ -650,76 +674,10 @@ pub async fn start_node(
         sessions,
         tool_calls,
         landing_lang,
+        mcp_proxy,
         shutdown_tx: Some(shutdown_tx),
         join_handle,
     })
-}
-
-/// Successful 2FA verifications are cached for a short window so the 100k-round
-/// password hash is not recomputed for every MCP tool call. The cache is keyed
-/// by SHA-256 over the candidate credential plus the password generation
-/// counter and is invalidated whenever the password is set or cleared.
-pub(super) const TWO_FACTOR_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-pub(super) const MAX_TWO_FACTOR_CACHE_ENTRIES: usize = 256;
-
-#[derive(Default)]
-pub(super) struct TwoFactorVerificationCache {
-    pub(super) verified_at: HashMap<[u8; 32], Instant>,
-}
-
-impl TwoFactorVerificationCache {
-    pub(super) fn contains(&mut self, key: &[u8; 32]) -> bool {
-        let Some(verified_at) = self.verified_at.get(key).copied() else {
-            return false;
-        };
-        if Instant::now().saturating_duration_since(verified_at) < TWO_FACTOR_CACHE_TTL {
-            return true;
-        }
-        self.verified_at.remove(key);
-        false
-    }
-
-    pub(super) fn insert(&mut self, key: [u8; 32]) {
-        let now = Instant::now();
-        self.verified_at.retain(|_, verified_at| {
-            now.saturating_duration_since(*verified_at) < TWO_FACTOR_CACHE_TTL
-        });
-        while self.verified_at.len() >= MAX_TWO_FACTOR_CACHE_ENTRIES {
-            let oldest = self
-                .verified_at
-                .iter()
-                .min_by_key(|(_, verified_at)| **verified_at)
-                .map(|(key, _)| *key);
-            match oldest {
-                Some(key) => {
-                    self.verified_at.remove(&key);
-                }
-                None => break,
-            }
-        }
-        self.verified_at.insert(key, now);
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.verified_at.clear();
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.verified_at.len()
-    }
-}
-
-/// Cache key for one verified 2FA credential. Including the password
-/// generation means a password change immediately partitions the cache even
-/// before the old entries are dropped.
-pub(super) fn two_factor_cache_key(generation: u64, credential: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"rhm-2fa-verified-v1\0");
-    hasher.update(generation.to_le_bytes());
-    hasher.update(b"\0");
-    hasher.update(credential.as_bytes());
-    hasher.finalize().into()
 }
 
 #[derive(Clone)]
@@ -738,10 +696,6 @@ pub(super) struct AppState {
     pub(super) public_url: Arc<Mutex<Option<String>>>,
     pub(super) on_event: Option<EventCallback>,
     pub(super) password_store: Arc<PasswordStore>,
-    /// Bumped whenever the 2FA password changes so cached verifications from
-    /// the previous credential cannot be reused.
-    pub(super) password_generation: Arc<AtomicU64>,
-    pub(super) two_factor_cache: Arc<Mutex<TwoFactorVerificationCache>>,
     pub(super) web_sessions: Arc<WebSessionStore>,
     pub(super) auth_rate_limiter: Arc<AuthRateLimiter>,
     /// When enabled, bearer tokens are only accepted from the `Authorization`
@@ -752,6 +706,7 @@ pub(super) struct AppState {
     pub(super) recent_logs: Arc<Mutex<VecDeque<Value>>>,
     /// Small bounded LRU of rendered `(mcp endpoint url, qr svg)` pairs.
     pub(super) qr_svg_cache: Arc<Mutex<Vec<(String, String)>>>,
+    pub(super) mcp_proxy: Arc<mcp_proxy::McpProxyManager>,
 }
 
 fn initial_landing_lang() -> String {
@@ -808,8 +763,6 @@ impl AppState {
             public_url: Arc::new(Mutex::new(None)),
             on_event: None,
             password_store,
-            password_generation: Arc::new(AtomicU64::new(0)),
-            two_factor_cache: Arc::new(Mutex::new(TwoFactorVerificationCache::default())),
             web_sessions: Arc::new(WebSessionStore::new()),
             auth_rate_limiter: Arc::new(AuthRateLimiter::new()),
             strict_header_auth: false,
@@ -817,49 +770,24 @@ impl AppState {
             trust_tailscale_headers: false,
             recent_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOGS))),
             qr_svg_cache: Arc::new(Mutex::new(Vec::new())),
+            mcp_proxy: Arc::new(mcp_proxy::McpProxyManager::new()),
         }
     }
 
-    /// Verify a 2FA credential, reusing a recent successful verification so
-    /// the expensive stretched SHA-256 hash only runs once per credential per
-    /// [`TWO_FACTOR_CACHE_TTL`] window.
+    /// Verify a 2FA credential via [`PasswordStore::verify`], which reuses its
+    /// internal positive-verification TTL cache so the stretched SHA-256 hash
+    /// is not recomputed for every request.
     pub(super) async fn verify_two_factor_password(&self, password: &str) -> bool {
-        let generation = self.password_generation.load(Ordering::Acquire);
-        let cache_key = two_factor_cache_key(generation, password);
-        {
-            let mut cache = self
-                .two_factor_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if cache.contains(&cache_key) {
-                return true;
-            }
-        }
-
         let password_store = Arc::clone(&self.password_store);
         let candidate = password.to_string();
-        let verified = tokio::task::spawn_blocking(move || password_store.verify(&candidate))
+        tokio::task::spawn_blocking(move || password_store.verify(&candidate))
             .await
-            .unwrap_or(false);
-        // Only cache when the password generation did not change while the hash
-        // was being computed; otherwise the result belongs to a stale credential.
-        if verified && self.password_generation.load(Ordering::Acquire) == generation {
-            let mut cache = self
-                .two_factor_cache
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.insert(cache_key);
-        }
-        verified
+            .unwrap_or(false)
     }
 
     /// Invalidate every cached 2FA verification after a password change.
     pub(super) fn invalidate_two_factor_cache(&self) {
-        self.password_generation.fetch_add(1, Ordering::AcqRel);
-        self.two_factor_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        self.password_store.clear_verify_cache();
     }
 
     pub(super) fn notify_tools_list_changed(&self) {
@@ -903,28 +831,63 @@ pub(super) fn first_header_token(headers: &HeaderMap, name: &str) -> Option<Stri
         .map(str::to_string)
 }
 
-pub(super) fn public_base_from_headers(headers: &HeaderMap, fallback_port: u16) -> String {
+fn is_valid_public_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.chars().any(|ch| {
+            ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '@' | '?' | '#' | '\\')
+        })
+}
+
+pub(super) fn public_base_from_request(
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+    trust_tailscale_headers: bool,
+    trust_cf_headers: bool,
+    fallback_port: u16,
+) -> String {
     let port = if fallback_port == 0 {
         18096
     } else {
         fallback_port
     };
-    let host = first_header_token(headers, "x-forwarded-host")
-        .or_else(|| first_header_token(headers, header::HOST.as_str()))
+    let trust_forwarded = peer_addr.is_some_and(|addr| addr.ip().is_loopback())
+        && (trust_tailscale_headers || trust_cf_headers);
+    let forwarded_host = if trust_forwarded {
+        first_header_token(headers, "x-forwarded-host").filter(|host| is_valid_public_host(host))
+    } else {
+        None
+    };
+    let header_host = first_header_token(headers, header::HOST.as_str())
+        .filter(|host| is_valid_public_host(host));
+    let host = forwarded_host
+        .or(header_host)
         .unwrap_or_else(|| format!("127.0.0.1:{port}"));
-    let host_without_port = host.split(':').next().unwrap_or(&host).to_ascii_lowercase();
-    let proto = first_header_token(headers, "x-forwarded-proto")
-        .map(|proto| proto.to_ascii_lowercase())
-        .unwrap_or_else(|| {
-            if host_without_port.ends_with(".ts.net")
-                || host_without_port.ends_with(".trycloudflare.com")
-            {
-                "https".to_string()
-            } else {
-                "http".to_string()
-            }
-        });
+    let host_without_port = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.split(']').next())
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(&host))
+        .to_ascii_lowercase();
+    let default_proto = if host_without_port.ends_with(".ts.net")
+        || host_without_port.ends_with(".trycloudflare.com")
+    {
+        "https"
+    } else {
+        "http"
+    };
+    let proto = if trust_forwarded {
+        first_header_token(headers, "x-forwarded-proto")
+            .map(|proto| proto.to_ascii_lowercase())
+            .filter(|proto| matches!(proto.as_str(), "http" | "https"))
+            .unwrap_or_else(|| default_proto.to_string())
+    } else {
+        default_proto.to_string()
+    };
     format!("{proto}://{host}")
+}
+
+#[cfg(test)]
+pub(super) fn public_base_from_headers(headers: &HeaderMap, fallback_port: u16) -> String {
+    public_base_from_request(headers, None, false, false, fallback_port)
 }
 
 pub(super) fn build_router(state: AppState) -> Router {
@@ -947,6 +910,12 @@ pub(super) fn build_router(state: AppState) -> Router {
             get(sse::sse_mcp)
                 .post(mcp::mcp_rpc)
                 .delete(sse::delete_session),
+        )
+        .route(
+            "/mcp/{slug}",
+            get(mcp_proxy::proxy_mcp_get)
+                .post(mcp_proxy::proxy_mcp_post)
+                .delete(mcp_proxy::proxy_mcp_delete),
         )
         .route("/local/control", post(local_control::local_control))
         .layer(middleware::from_fn_with_state(

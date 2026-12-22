@@ -952,7 +952,7 @@ fn is_macos_internal_recent_path(path: &Path, home: Option<&Path>) -> bool {
 
 /// Parse newline-delimited `/usr/bin/mdfind` paths into `win_places` recent-file
 /// entries, filtering hidden and `Library` internal files.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(dead_code)]
 fn parse_macos_recent_files(
     output: &str,
     limit: usize,

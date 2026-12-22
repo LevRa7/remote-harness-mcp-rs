@@ -19,6 +19,7 @@ pub const MAX_ACTION_DETAIL_BYTES: usize = 16 * 1024;
 pub const DEFAULT_WAIT_MS: u64 = 45_000;
 pub const MAX_WAIT_MS: u64 = 50_000;
 const PREVIEW_MAX_CHARS: usize = 240;
+const OUTPUT_CHAR_CHECKPOINT_STRIDE: usize = 4096;
 
 /// Clamp an optional `wait_ms` parameter to `[0, MAX_WAIT_MS]`, defaulting to `DEFAULT_WAIT_MS`.
 pub fn clamp_wait_ms(wait_ms: Option<u64>) -> u64 {
@@ -258,6 +259,7 @@ struct RunState {
     turns_used: usize,
     output: String,
     output_chars: usize,
+    char_byte_offsets: Vec<usize>,
     truncated: bool,
     error: Option<String>,
     finished_elapsed_ms: Option<u64>,
@@ -456,17 +458,21 @@ impl RunEntry {
             let chunk = if offset == end {
                 String::new()
             } else {
-                let mut start_byte = st.output.len();
-                let mut end_byte = st.output.len();
-                for (char_idx, (byte_idx, _)) in st.output.char_indices().enumerate() {
-                    if char_idx == offset {
-                        start_byte = byte_idx;
-                    }
-                    if char_idx == end {
-                        end_byte = byte_idx;
-                        break;
-                    }
-                }
+                let start_byte =
+                    byte_offset_for_char(&st.output, &st.char_byte_offsets, total, offset);
+                let end_byte = if end == total {
+                    st.output.len()
+                } else if end / OUTPUT_CHAR_CHECKPOINT_STRIDE
+                    == offset / OUTPUT_CHAR_CHECKPOINT_STRIDE
+                {
+                    st.output[start_byte..]
+                        .char_indices()
+                        .nth(end - offset)
+                        .map(|(rel, _)| start_byte + rel)
+                        .unwrap_or(st.output.len())
+                } else {
+                    byte_offset_for_char(&st.output, &st.char_byte_offsets, total, end)
+                };
                 st.output[start_byte..end_byte].to_string()
             };
             let next = if end < total { Some(end) } else { None };
@@ -572,6 +578,7 @@ impl RunManager {
                 turns_used: 0,
                 output: String::new(),
                 output_chars: 0,
+                char_byte_offsets: Vec::new(),
                 truncated: false,
                 error: None,
                 finished_elapsed_ms: None,
@@ -652,12 +659,10 @@ impl RunManager {
             if remaining_bytes == 0 {
                 st.truncated = true;
             } else if chunk.len() <= remaining_bytes {
-                st.output.push_str(chunk);
-                st.output_chars += chunk.chars().count();
+                push_output_text(&mut st, chunk);
             } else {
                 let prefix = truncate_str_to_bytes(chunk, remaining_bytes);
-                st.output.push_str(prefix);
-                st.output_chars += prefix.chars().count();
+                push_output_text(&mut st, prefix);
                 st.truncated = true;
             }
         }
@@ -744,15 +749,7 @@ impl RunManager {
             st.turns_used = turns_used;
             if let Some(out) = final_output {
                 if !out.is_empty() {
-                    if out.len() > MAX_OUTPUT_BYTES_STORED {
-                        let prefix = truncate_str_to_bytes(&out, MAX_OUTPUT_BYTES_STORED);
-                        st.output_chars = prefix.chars().count();
-                        st.output = prefix.to_string();
-                        st.truncated = true;
-                    } else {
-                        st.output_chars = out.chars().count();
-                        st.output = out;
-                    }
+                    replace_output_text(&mut st, out);
                 }
             }
             st.truncated = st.truncated || truncated;
@@ -1155,6 +1152,86 @@ impl Drop for SlotGuard<'_> {
         slots.active = slots.active.saturating_sub(1);
         self.manager.slot_cv.notify_one();
     }
+}
+
+fn record_char_checkpoints(
+    checkpoints: &mut Vec<usize>,
+    base_byte: usize,
+    base_char: usize,
+    text: &str,
+) -> usize {
+    if text.is_empty() {
+        return base_char;
+    }
+    if text.is_ascii() {
+        let mut next_checkpoint = if base_char == 0 {
+            0
+        } else {
+            ((base_char - 1) / OUTPUT_CHAR_CHECKPOINT_STRIDE + 1) * OUTPUT_CHAR_CHECKPOINT_STRIDE
+        };
+        let new_total = base_char + text.len();
+        while next_checkpoint < new_total {
+            checkpoints.push(base_byte + (next_checkpoint - base_char));
+            next_checkpoint += OUTPUT_CHAR_CHECKPOINT_STRIDE;
+        }
+        new_total
+    } else {
+        let mut char_idx = base_char;
+        for (rel_byte, _) in text.char_indices() {
+            if char_idx.is_multiple_of(OUTPUT_CHAR_CHECKPOINT_STRIDE) {
+                checkpoints.push(base_byte + rel_byte);
+            }
+            char_idx += 1;
+        }
+        char_idx
+    }
+}
+
+fn push_output_text(st: &mut RunState, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let base_byte = st.output.len();
+    let new_total =
+        record_char_checkpoints(&mut st.char_byte_offsets, base_byte, st.output_chars, text);
+    st.output.push_str(text);
+    st.output_chars = new_total;
+}
+
+fn replace_output_text(st: &mut RunState, mut out: String) {
+    st.output.clear();
+    st.output_chars = 0;
+    st.char_byte_offsets.clear();
+    if out.len() > MAX_OUTPUT_BYTES_STORED {
+        let valid_len = truncate_str_to_bytes(&out, MAX_OUTPUT_BYTES_STORED).len();
+        out.truncate(valid_len);
+        st.truncated = true;
+    }
+    st.output_chars = record_char_checkpoints(&mut st.char_byte_offsets, 0, 0, &out);
+    st.output = out;
+}
+
+fn byte_offset_for_char(
+    output: &str,
+    checkpoints: &[usize],
+    total_chars: usize,
+    target_char: usize,
+) -> usize {
+    if target_char >= total_chars {
+        return output.len();
+    }
+    let cp_idx = target_char / OUTPUT_CHAR_CHECKPOINT_STRIDE;
+    let base_char = cp_idx * OUTPUT_CHAR_CHECKPOINT_STRIDE;
+    let base_byte = checkpoints.get(cp_idx).copied().unwrap_or(0);
+    let rem = target_char - base_char;
+    if rem == 0 {
+        return base_byte;
+    }
+    output[base_byte..]
+        .char_indices()
+        .nth(rem)
+        .map(|(rel, _)| base_byte + rel)
+        .unwrap_or(output.len())
 }
 
 fn truncate_str_to_bytes(s: &str, max_bytes: usize) -> &str {
@@ -2169,5 +2246,90 @@ mod tests {
         assert_eq!(no_tail.len(), 2);
         assert_eq!(no_tail[0].actions_total, 4);
         assert!(no_tail[0].actions_tail.is_empty());
+    }
+
+    #[test]
+    fn read_output_page_checkpoint_index_matches_exact_char_slices_across_boundaries() {
+        let mgr = RunManager::new(1);
+        let entry = mgr
+            .register_run(
+                None,
+                "target-cp".to_string(),
+                "cli".to_string(),
+                None,
+                AgentRole::Coding,
+                "checkpoint pagination",
+            )
+            .expect("register run");
+
+        // Append mixed ASCII and 4-byte UTF-8 chunks crossing multiple 4096-char checkpoints.
+        let mut expected = String::new();
+        for i in 0..45 {
+            let chunk = if i % 3 == 0 {
+                format!("chunk-{i:02}-🦀🎉-")
+            } else {
+                "x".repeat(430)
+            };
+            expected.push_str(&chunk);
+            mgr.append_output(&entry, &chunk);
+        }
+        let total_chars = expected.chars().count();
+        assert!(total_chars > OUTPUT_CHAR_CHECKPOINT_STRIDE * 3);
+
+        {
+            let st = lock_or_recover(&entry.state);
+            assert_eq!(st.output_chars, total_chars);
+            let expected_cp_count = (total_chars - 1) / OUTPUT_CHAR_CHECKPOINT_STRIDE + 1;
+            assert_eq!(st.char_byte_offsets.len(), expected_cp_count);
+            for (k, &byte_off) in st.char_byte_offsets.iter().enumerate() {
+                let expected_byte = expected
+                    .char_indices()
+                    .nth(k * OUTPUT_CHAR_CHECKPOINT_STRIDE)
+                    .unwrap()
+                    .0;
+                assert_eq!(byte_off, expected_byte, "checkpoint {k} mismatch");
+            }
+        }
+
+        // Verify slices around checkpoint boundaries and multi-checkpoint spans.
+        for (cursor, max_chars) in [
+            (0, 17),
+            (4094, 5),
+            (4096, 1),
+            (4096, 4096),
+            (8190, 10),
+            (1000, 10_000),
+            (total_chars.saturating_sub(12), 50),
+        ] {
+            let page = entry.read_output_page(cursor, max_chars);
+            let expected_slice: String = expected.chars().skip(cursor).take(max_chars).collect();
+            assert_eq!(
+                page.output, expected_slice,
+                "cursor={cursor}, max_chars={max_chars}"
+            );
+            let expected_next = if cursor + max_chars < total_chars {
+                Some(cursor + max_chars)
+            } else {
+                None
+            };
+            assert_eq!(page.next_cursor, expected_next);
+        }
+
+        // Replacing output in finish_run clears and rebuilds checkpoints cleanly.
+        let replaced = format!("{}{}", "🚀".repeat(5_000), "end");
+        mgr.finish_run(
+            &entry,
+            RunStatus::Succeeded,
+            Some(0),
+            1,
+            Some(replaced.clone()),
+            false,
+            None,
+        );
+        let p_cross = entry.read_output_page(4095, 4);
+        assert_eq!(p_cross.output, "🚀🚀🚀🚀");
+        let p_tail = entry.read_output_page(5_000, 10);
+        assert_eq!(p_tail.output, "end");
+        assert_eq!(p_tail.next_cursor, None);
     }
 }

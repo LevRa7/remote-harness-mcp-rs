@@ -242,6 +242,64 @@ const RUNTIME_INFO_FILENAME: &str = "runtime.json";
 struct RuntimeInfoFile {
     bound_port: u16,
     port_drifted: bool,
+    pid: u32,
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    extern "system" {
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut c_void;
+        fn GetExitCodeProcess(hProcess: *mut c_void, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    // SAFETY: `OpenProcess`, `GetExitCodeProcess`, `CloseHandle`, and
+    // `GetLastError` are standard Win32 kernel32 functions; `exit_code` is
+    // valid stack storage and `handle` is closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+}
+
+#[cfg(unix)]
+fn is_process_alive(pid: u32) -> bool {
+    use std::os::raw::c_int;
+
+    const EPERM: i32 = 1;
+
+    extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+
+    let Ok(pid) = c_int::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 performs an existence/permission check without sending
+    // any signal to the target process.
+    let rc = unsafe { kill(pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn is_process_alive(_pid: u32) -> bool {
+    true
 }
 
 /// Path used by `rhm-node` for `runtime.json`: an explicit `RHM_CONFIG_DIR`
@@ -259,7 +317,13 @@ fn runtime_info_path() -> PathBuf {
 fn runtime_drifted_bound_port(path: &Path) -> Option<u16> {
     let raw = fs::read_to_string(path).ok()?;
     let info = serde_json::from_str::<RuntimeInfoFile>(&raw).ok()?;
-    (info.port_drifted && info.bound_port > 0).then_some(info.bound_port)
+    if !info.port_drifted || info.bound_port == 0 {
+        return None;
+    }
+    if info.pid > 0 && !is_process_alive(info.pid) {
+        return None;
+    }
+    Some(info.bound_port)
 }
 
 /// Resolved connection target for local CLI control requests.
@@ -1412,5 +1476,53 @@ mod tests {
                 "mismatch for {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn runtime_drifted_bound_port_ignores_stale_dead_pid_and_accepts_live_pid() {
+        let dir = unique_temp_dir("runtime-pid");
+        let runtime_path = dir.join(RUNTIME_INFO_FILENAME);
+
+        // Live PID (current process) with port_drifted=true -> returns bound_port.
+        fs::write(
+            &runtime_path,
+            format!(
+                r#"{{"bound_port": 19876, "port_drifted": true, "pid": {}}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        assert_eq!(runtime_drifted_bound_port(&runtime_path), Some(19876));
+
+        // port_drifted=false -> ignored even with live PID.
+        fs::write(
+            &runtime_path,
+            format!(
+                r#"{{"bound_port": 19876, "port_drifted": false, "pid": {}}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        assert_eq!(runtime_drifted_bound_port(&runtime_path), None);
+
+        // Dead PID (spawn a quick child, wait for exit, drop handle) -> ignored.
+        let mut child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn exited helper");
+        let dead_pid = child.id();
+        let _ = child.wait();
+        drop(child);
+
+        fs::write(
+            &runtime_path,
+            format!(r#"{{"bound_port": 19876, "port_drifted": true, "pid": {dead_pid}}}"#),
+        )
+        .unwrap();
+        assert_eq!(runtime_drifted_bound_port(&runtime_path), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

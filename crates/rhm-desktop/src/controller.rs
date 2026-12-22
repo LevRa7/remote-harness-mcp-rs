@@ -26,6 +26,28 @@ const MAX_LOGS: usize = 400;
 /// The complete action history is fetched only for the expanded run.
 const DESKTOP_RUN_ACTIONS_TAIL: usize = 12;
 
+fn compute_skills_sig() -> String {
+    let cfg = rhm_core::tools_hub::load_config();
+    let eff = rhm_core::tools_hub::effective_skills_dir(&cfg);
+    let list = rhm_core::tools_hub::effective_skills(&cfg);
+    let mut sig = format!(
+        "{}:{}:{}:{}",
+        rhm_core::tools_hub::state_revision(),
+        eff.display(),
+        cfg.mcp_servers.len(),
+        cfg.imported_harnesses.len()
+    );
+    for s in list {
+        sig.push('|');
+        sig.push_str(&s.id);
+        sig.push(':');
+        sig.push(if s.enabled { '1' } else { '0' });
+        sig.push(':');
+        sig.push_str(&s.size_bytes.to_string());
+    }
+    sig
+}
+
 /// Callback fired whenever state changes so the UI & tray can re-render.
 pub type StateChangedCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -35,8 +57,12 @@ pub type StateChangedCallback = Arc<dyn Fn() + Send + Sync>;
 pub enum CommandOutcome {
     Handled,
     PickWorkspace,
+    PickSkillsDir,
+    PickMcpFolder,
+    OpenFolder { path: String },
     CopyText { label: String, text: String },
     OpenUrl { url: String },
+    ShowMcpQr { payload_json: String },
     QuitApp,
 }
 
@@ -51,6 +77,7 @@ struct RuntimeView {
     tailscale_auth_url: Option<String>,
     cloudflare_edge: Option<String>,
     last_error: Option<String>,
+    last_skills_sig: String,
     paused: bool,
     auth_mode: String,
     active_token: Option<String>,
@@ -110,6 +137,7 @@ impl NodeController {
                 auth_mode,
                 active_token: initial_token,
                 last_orch_revision: orchestrator::state_revision(),
+                last_skills_sig: compute_skills_sig(),
                 ..RuntimeView::default()
             }),
             handle: Mutex::new(None),
@@ -697,6 +725,14 @@ impl NodeController {
         // embedded HTTP node isn't started yet. Use lightweight `health_summary`
         // (backed by `RunManager::counts()`) instead of cloning up to 64 full
         // `SubagentRunSnapshot` structs every second.
+        let skills_sig = compute_skills_sig();
+        {
+            let mut view = lock(&self.runtime);
+            if view.last_skills_sig != skills_sig {
+                view.last_skills_sig = skills_sig;
+                changed = true;
+            }
+        }
         let orch_rev = orchestrator::state_revision();
         let has_active_runs = has_active_runs_in_summary(&orchestrator::health_summary());
         {
@@ -849,6 +885,267 @@ impl NodeController {
                 CommandOutcome::Handled
             }
             UiCommand::PickWorkspace => CommandOutcome::PickWorkspace,
+            UiCommand::ToolsPickSkillsDir => CommandOutcome::PickSkillsDir,
+            UiCommand::ToolsPickMcpFolder => CommandOutcome::PickMcpFolder,
+            UiCommand::ToolsRegenerateMcpKey { id } => {
+                match rhm_core::tools_hub::regenerate_mcp_api_key(&id) {
+                    Ok(_) => {
+                        self.push_log("TOOLS", format!("Regenerated API key for MCP '{id}'"));
+                        self.push_orchestrator_toast(format!("API key regenerated for '{id}'"));
+                    }
+                    Err(err) => {
+                        self.push_log("ERROR", format!("Regenerate API key for '{id}' failed: {err}"));
+                        self.push_orchestrator_toast(format!("Error: {err}"));
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::ToolsMcpQr { id } => {
+                let tools_cfg = rhm_core::tools_hub::load_config();
+                let effective = rhm_core::tools_hub::effective_mcp_servers(&tools_cfg);
+                let Some(srv) = effective.iter().find(|s| s.id == id) else {
+                    self.push_orchestrator_toast(format!("MCP server '{id}' not found"));
+                    self.notify_changed();
+                    return CommandOutcome::Handled;
+                };
+                let (base_origin, _) = {
+                    let cfg = lock(&self.config);
+                    let view = lock(&self.runtime);
+                    let port = view.bound_port.unwrap_or(cfg.port);
+                    let origin = view
+                        .public_url
+                        .clone()
+                        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+                    (origin, port)
+                };
+                let endpoint_url = format!(
+                    "{}/mcp/{}",
+                    base_origin.trim_end_matches('/'),
+                    srv.id
+                );
+                let full_url = if srv.api_key.is_empty() {
+                    endpoint_url.clone()
+                } else {
+                    format!("{endpoint_url}?token={}", srv.api_key)
+                };
+                let client_json = serde_json::to_string_pretty(&serde_json::json!({
+                    "mcpServers": {
+                        srv.id.clone(): {
+                            "url": endpoint_url,
+                            "headers": {
+                                "Authorization": format!("Bearer {}", srv.api_key)
+                            }
+                        }
+                    }
+                }))
+                .unwrap_or_default();
+                let url_svg = render_qr_svg(&full_url).unwrap_or_default();
+                let json_svg = render_qr_svg(&client_json).unwrap_or_default();
+                let payload_json = serde_json::json!({
+                    "id": srv.id,
+                    "name": srv.name,
+                    "endpoint_url": endpoint_url,
+                    "url": full_url,
+                    "json": client_json,
+                    "url_svg": url_svg,
+                    "json_svg": json_svg,
+                })
+                .to_string();
+                CommandOutcome::ShowMcpQr { payload_json }
+            }
+            UiCommand::TailscaleLogout => {
+                let lifecycle_lock = Arc::clone(&self.lifecycle_lock);
+                let ctrl = Arc::clone(self);
+                let state_dir = DesktopConfig::app_data_dir().join(".tsnet-state");
+                self.push_log("INFO", "Signing out of Tailscale Funnel...");
+                self.rt.spawn(async move {
+                    let _guard = lifecycle_lock.lock().await;
+                    let was_running = lock(&ctrl.handle).is_some();
+                    ctrl.stop_node_locked().await;
+                    let dir_clone = state_dir.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        rhm_node::tailscale_ffi::logout_funnel(Some(&dir_clone))
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(())) => {
+                            ctrl.push_log("INFO", "Signed out of Tailscale (local state cleared)");
+                            ctrl.push_orchestrator_toast("Signed out of Tailscale");
+                            let is_ts_mode =
+                                lock(&ctrl.config).tunnel_mode == TunnelMode::TailscaleFunnel;
+                            if was_running && is_ts_mode {
+                                ctrl.start_node_locked().await;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            ctrl.push_log("ERROR", format!("Tailscale sign-out failed: {err}"));
+                            ctrl.push_orchestrator_toast(format!("Sign-out failed: {err}"));
+                        }
+                        Err(err) => {
+                            ctrl.push_log("ERROR", format!("Tailscale sign-out task failed: {err}"));
+                            ctrl.push_orchestrator_toast("Tailscale sign-out failed");
+                        }
+                    }
+                    ctrl.notify_changed();
+                });
+                CommandOutcome::Handled
+            }
+            UiCommand::ToolsOpenSkillsDir => {
+                let eff = rhm_core::tools_hub::effective_skills_dir(&rhm_core::tools_hub::load_config());
+                CommandOutcome::OpenFolder {
+                    path: eff.to_string_lossy().into_owned(),
+                }
+            }
+            UiCommand::ToolsUpsertMcp {
+                id,
+                name,
+                transport,
+                enabled,
+                command,
+                args,
+                env,
+                cwd,
+                url,
+                headers,
+            } => {
+                let tr = if transport.eq_ignore_ascii_case("http") || transport.eq_ignore_ascii_case("sse") {
+                    rhm_core::tools_hub::McpTransport::Http
+                } else {
+                    rhm_core::tools_hub::McpTransport::Stdio
+                };
+                match rhm_core::tools_hub::upsert_mcp_server(rhm_core::tools_hub::LocalMcpServer {
+                    id,
+                    name,
+                    transport: tr,
+                    enabled,
+                    command,
+                    args,
+                    env,
+                    cwd,
+                    url,
+                    headers,
+                    api_key: String::new(),
+                    source: None,
+                }) {
+                    Ok(saved) => {
+                        let slug = saved.id.clone();
+                        if let Some(h) = lock(&self.handle).as_ref() {
+                            self.rt.block_on(h.stop_mcp_proxy(&slug));
+                        }
+                        self.push_log("TOOLS", format!("Saved local MCP server '{}'", saved.id));
+                        self.push_orchestrator_toast(format!("MCP server '{}' saved", saved.name));
+                    }
+                    Err(err) => {
+                        self.push_log("ERROR", format!("Save MCP server failed: {err}"));
+                        self.push_orchestrator_toast(format!("Error: {err}"));
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::ToolsToggleMcp { id, enabled } => {
+                match rhm_core::tools_hub::set_mcp_enabled(&id, enabled) {
+                    Ok(_) => {
+                        if !enabled {
+                            let slug = id.clone();
+                            if let Some(h) = lock(&self.handle).as_ref() {
+                                self.rt.block_on(h.stop_mcp_proxy(&slug));
+                            }
+                        }
+                        self.push_log("TOOLS", format!("MCP '{}' {}", id, if enabled { "enabled" } else { "disabled" }));
+                    }
+                    Err(err) => {
+                        self.push_log("ERROR", format!("Toggle MCP '{}' failed: {err}", id));
+                        self.push_orchestrator_toast(format!("Error: {err}"));
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::ToolsDeleteMcp { id } => {
+                let slug = id.clone();
+                if let Some(h) = lock(&self.handle).as_ref() {
+                    self.rt.block_on(h.stop_mcp_proxy(&slug));
+                }
+                match rhm_core::tools_hub::delete_mcp_server(&id) {
+                    Ok(()) => {
+                        self.push_log("TOOLS", format!("Deleted local MCP server '{id}'"));
+                        self.push_orchestrator_toast(format!("MCP server '{id}' deleted"));
+                    }
+                    Err(err) => {
+                        self.push_log("ERROR", format!("Delete MCP '{id}' failed: {err}"));
+                        self.push_orchestrator_toast(format!("Error: {err}"));
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::ToolsSetSkillsDir { path } => {
+                match rhm_core::tools_hub::set_skills_dir(path) {
+                    Ok(eff) => {
+                        self.push_log("TOOLS", format!("Skills dir set to {}", eff.display()));
+                        self.push_orchestrator_toast(format!("Skills dir: {}", eff.display()));
+                    }
+                    Err(err) => {
+                        self.push_log("ERROR", format!("Set skills dir failed: {err}"));
+                        self.push_orchestrator_toast(format!("Error: {err}"));
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::ToolsToggleSkill { id, enabled } => {
+                if let Err(err) = rhm_core::tools_hub::set_skill_enabled(&id, enabled) {
+                    self.push_log("ERROR", format!("Toggle skill '{id}' failed: {err}"));
+                    self.push_orchestrator_toast(format!("Error: {err}"));
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::ToolsToggleHarnessImport { harness, enabled } => {
+                match rhm_core::tools_hub::set_harness_import_enabled(&harness, enabled) {
+                    Ok(summary) => {
+                        if !enabled {
+                            if let Some(h) = lock(&self.handle).as_ref() {
+                                for m in &summary.mcp_servers {
+                                    self.rt.block_on(h.stop_mcp_proxy(&m.id));
+                                }
+                            }
+                        }
+                        self.push_log(
+                            "TOOLS",
+                            format!(
+                                "Harness import '{}' {} ({} MCP, {} skills)",
+                                summary.name,
+                                if enabled { "enabled" } else { "disabled" },
+                                summary.mcp_count,
+                                summary.skill_count
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        self.push_log("ERROR", format!("Toggle harness import '{}' failed: {err}", harness));
+                        self.push_orchestrator_toast(format!("Error: {err}"));
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::ToolsDeleteSkill { id } => {
+                match rhm_core::tools_hub::delete_skill(&id) {
+                    Ok(()) => {
+                        self.push_log("TOOLS", format!("Deleted skill '{id}'"));
+                        self.push_orchestrator_toast(format!("Skill '{id}' deleted"));
+                    }
+                    Err(err) => {
+                        self.push_log("ERROR", format!("Delete skill '{id}' failed: {err}"));
+                        self.push_orchestrator_toast(format!("Error: {err}"));
+                    }
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
             UiCommand::SetIsolation { mode } => {
                 {
                     let mut cfg = lock(&self.config);
@@ -1712,7 +2009,7 @@ impl NodeController {
 
         let effective_port = view.bound_port.unwrap_or(cfg.port);
         let local_url = format!("http://127.0.0.1:{effective_port}");
-        let base_origin = view.public_url.as_deref().unwrap_or(&local_url);
+        let base_origin = view.public_url.clone().unwrap_or_else(|| local_url.clone());
         let effective_no_auth = cfg.no_auth && cfg.tunnel_mode == TunnelMode::Cloudflare;
         let token = if effective_no_auth {
             None
@@ -1721,7 +2018,7 @@ impl NodeController {
         };
 
         let mcp_base_url = format!("{}/mcp", base_origin.trim_end_matches('/'));
-        let mcp_endpoint = build_mcp_endpoint_url(base_origin, token.as_deref());
+        let mcp_endpoint = build_mcp_endpoint_url(&base_origin, token.as_deref());
         let client_config_json =
             build_client_config_json(&cfg.server_name, &mcp_base_url, token.as_deref());
         let qr_url_svg = match &view.qr_url_cache {
@@ -1791,6 +2088,18 @@ impl NodeController {
             orchestrator_toast: view.orchestrator_toast.clone(),
             orchestrator_toast_seq: view.orchestrator_toast_seq,
             last_worktree_diff: view.last_worktree_diff.clone(),
+            tools_hub: {
+                let (running, errs) = lock(&self.handle)
+                    .as_ref()
+                    .map(|h| h.tools_hub_runtime())
+                    .unwrap_or_default();
+                rhm_core::tools_hub::build_snapshot(
+                    &rhm_core::tools_hub::load_config(),
+                    Some(&base_origin),
+                    &running,
+                    &errs,
+                )
+            },
             update: rhm_core::updater::live_update_snapshot(),
         }
     }

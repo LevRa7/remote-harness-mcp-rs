@@ -1,6 +1,49 @@
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::Result;
 
 use crate::cli::Cli;
+
+#[cfg(windows)]
+fn installer_webview2_data_dir() -> Option<PathBuf> {
+    installer_webview2_data_dir_from(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("APPDATA").as_deref(),
+    )
+}
+
+#[cfg(any(windows, test))]
+fn installer_webview2_data_dir_from(
+    local_app_data: Option<&std::ffi::OsStr>,
+    app_data: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    local_app_data
+        .filter(|v| !v.is_empty())
+        .or_else(|| app_data.filter(|v| !v.is_empty()))
+        .map(|base| {
+            PathBuf::from(base)
+                .join("RemoteHarnessMCP")
+                .join("InstallerWebView2")
+        })
+}
+
+/// Allow only `about:blank` or a single app-initiated `data:text/html` load
+/// used by Windows WebView2's `NavigateToString` (`with_html`); block all
+/// external, `file://`, `javascript:`, and subsequent `data:` navigations.
+#[cfg(any(windows, test))]
+fn is_allowed_installer_navigation(url: &str, allow_initial_html: &AtomicBool) -> bool {
+    let trimmed = url.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    trimmed
+        .get(..14)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:text/html"))
+        && allow_initial_html.swap(false, Ordering::AcqRel)
+}
 
 fn resolve_lang(env_override: Option<&str>, windows_lang_id: Option<u16>) -> &'static str {
     if let Some(raw) = env_override {
@@ -54,6 +97,8 @@ pub fn run_gui(_cli: Cli) -> Result<()> {
 #[cfg(windows)]
 mod win_gui {
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     use std::thread;
 
     use anyhow::Result;
@@ -179,10 +224,25 @@ mod win_gui {
 
         let cli_shared = cli.clone();
         let ipc_proxy = proxy.clone();
+        let mut web_context = {
+            let data_dir = super::installer_webview2_data_dir();
+            if let Some(ref dir) = data_dir {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            wry::WebContext::new(data_dir)
+        };
+        let allow_initial_html = Arc::new(AtomicBool::new(true));
+        let nav_allow_html = Arc::clone(&allow_initial_html);
 
-        let webview = WebViewBuilder::new()
+        let webview = WebViewBuilder::with_web_context(&mut web_context)
             .with_background_color((14, 20, 20, 255))
+            .with_devtools(cfg!(debug_assertions))
             .with_html(INDEX_HTML)
+            .with_navigation_handler(move |url| {
+                super::is_allowed_installer_navigation(&url, &nav_allow_html)
+            })
+            .with_new_window_req_handler(|_| false)
+            .with_drag_drop_handler(|_| true)
             .with_ipc_handler(move |req| {
                 let body = req.body();
                 let Ok(cmd) = serde_json::from_str::<IpcCommand>(body) else {
@@ -374,7 +434,11 @@ mod win_gui {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_lang;
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{installer_webview2_data_dir_from, is_allowed_installer_navigation, resolve_lang};
 
     #[test]
     fn resolve_lang_detects_russian_windows_lcid() {
@@ -393,5 +457,56 @@ mod tests {
         // Unrecognized or empty override falls back to Windows LCID
         assert_eq!(resolve_lang(Some(""), Some(0x0419)), "ru");
         assert_eq!(resolve_lang(Some("fr"), Some(0x0419)), "ru");
+    }
+
+    #[test]
+    fn installer_navigation_allows_only_blank_and_single_initial_html() {
+        let allow = AtomicBool::new(true);
+        assert!(is_allowed_installer_navigation("about:blank", &allow));
+        assert!(is_allowed_installer_navigation("ABOUT:BLANK", &allow));
+        assert!(allow.load(Ordering::Acquire));
+
+        assert!(is_allowed_installer_navigation(
+            "data:text/html;charset=utf-8;base64,PGh0bWw+PC9odG1sPg==",
+            &allow
+        ));
+        assert!(!allow.load(Ordering::Acquire));
+        assert!(!is_allowed_installer_navigation(
+            "data:text/html,<script>alert(1)</script>",
+            &allow
+        ));
+
+        assert!(!is_allowed_installer_navigation(
+            "https://example.com",
+            &AtomicBool::new(true)
+        ));
+        assert!(!is_allowed_installer_navigation(
+            "http://127.0.0.1:8080/",
+            &AtomicBool::new(true)
+        ));
+        assert!(!is_allowed_installer_navigation(
+            "file:///C:/Windows/win.ini",
+            &AtomicBool::new(true)
+        ));
+        assert!(!is_allowed_installer_navigation(
+            "javascript:alert(1)",
+            &AtomicBool::new(true)
+        ));
+    }
+
+    #[test]
+    fn installer_webview2_data_dir_prefers_local_app_data() {
+        let dir = installer_webview2_data_dir_from(
+            Some(OsStr::new(r"C:\Users\Test\AppData\Local")),
+            Some(OsStr::new(r"C:\Users\Test\AppData\Roaming")),
+        )
+        .expect("resolved data dir");
+        assert_eq!(
+            dir,
+            PathBuf::from(r"C:\Users\Test\AppData\Local")
+                .join("RemoteHarnessMCP")
+                .join("InstallerWebView2")
+        );
+        assert!(installer_webview2_data_dir_from(Some(OsStr::new("")), None).is_none());
     }
 }

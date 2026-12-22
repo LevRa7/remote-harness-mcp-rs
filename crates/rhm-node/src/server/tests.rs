@@ -838,70 +838,38 @@ async fn strict_header_auth_rejects_query_token_and_accepts_bearer() {
     .expect("query token auth is allowed outside strict mode");
 }
 
-#[test]
-fn two_factor_cache_keys_are_generation_scoped_and_bounded() {
-    let mut cache = TwoFactorVerificationCache::default();
-    let key = two_factor_cache_key(1, "correct-password");
-    assert!(!cache.contains(&key), "empty cache must miss");
-    cache.insert(key);
-    assert!(cache.contains(&key), "inserted credential must hit");
-
-    // A password change bumps the generation, so the old verification key
-    // can never satisfy the new credential.
-    let next_generation = two_factor_cache_key(2, "correct-password");
-    assert!(!cache.contains(&next_generation));
-    assert_ne!(key, next_generation);
-
-    // Entries are bounded even under a unique-credential flood.
-    for index in 0..(MAX_TWO_FACTOR_CACHE_ENTRIES + 32) {
-        cache.insert(two_factor_cache_key(3, &format!("credential-{index}")));
-    }
-    assert!(
-        cache.len() <= MAX_TWO_FACTOR_CACHE_ENTRIES,
-        "2FA cache grew beyond its cap: {}",
-        cache.len()
-    );
-
-    // Expired entries are treated as misses.
-    let expired = two_factor_cache_key(4, "expired");
-    cache.verified_at.insert(
-        expired,
-        Instant::now() - TWO_FACTOR_CACHE_TTL - Duration::from_secs(1),
-    );
-    assert!(!cache.contains(&expired));
-}
-
 #[tokio::test]
-async fn verified_two_factor_credentials_are_reused_from_the_cache() {
-    let mut state = two_factor_state("correct-password");
+async fn verified_two_factor_credentials_use_password_store_cache_and_invalidate() {
+    let state = two_factor_state("correct-password");
     assert!(
         state.verify_two_factor_password("correct-password").await,
-        "first verification must consult the password store"
+        "first verification must succeed"
     );
-    assert_eq!(
-        state
-            .two_factor_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len(),
-        1,
-        "successful verification must populate the cache"
-    );
-
-    // Swap in a store that cannot verify anything: the cached result must
-    // still authenticate without another 100k-round hash.
-    state.password_store = Arc::new(PasswordStore::in_memory());
     assert!(
         state.verify_two_factor_password("correct-password").await,
-        "second verification must be served from the TTL cache"
+        "second verification must succeed via PasswordStore cache"
+    );
+    assert!(
+        !state.verify_two_factor_password("wrong-password").await,
+        "wrong password must still be rejected"
     );
 
-    // Invalidating on a password change drops the cached verification.
+    // Explicit invalidation clears the underlying PasswordStore cache without
+    // breaking subsequent valid verifications.
     state.invalidate_two_factor_cache();
     assert!(
-        !state.verify_two_factor_password("correct-password").await,
-        "invalidated cache must fall back to the (now empty) password store"
+        state.verify_two_factor_password("correct-password").await,
+        "valid password must re-verify cleanly after cache invalidation"
     );
+
+    // Changing the password invalidates the previous credential immediately.
+    state
+        .password_store
+        .set_password("new-password")
+        .expect("update 2FA password");
+    state.invalidate_two_factor_cache();
+    assert!(!state.verify_two_factor_password("correct-password").await);
+    assert!(state.verify_two_factor_password("new-password").await);
 }
 
 #[test]
@@ -1110,6 +1078,7 @@ fn public_base_from_headers_infers_scheme_and_host() {
         "https://matebook16-mcp.tail.ts.net"
     );
 
+    // Without a trusted loopback proxy peer, x-forwarded-* headers are ignored.
     let mut cf_headers = HeaderMap::new();
     cf_headers.insert(
         "x-forwarded-host",
@@ -1117,6 +1086,12 @@ fn public_base_from_headers_infers_scheme_and_host() {
     );
     assert_eq!(
         public_base_from_headers(&cf_headers, 18096),
+        "http://127.0.0.1:18096"
+    );
+
+    let loopback: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+    assert_eq!(
+        public_base_from_request(&cf_headers, Some(loopback), false, true, 18096),
         "https://demo.trycloudflare.com"
     );
 
@@ -1127,13 +1102,91 @@ fn public_base_from_headers_infers_scheme_and_host() {
         HeaderValue::from_static("mcp.example.com"),
     );
     assert_eq!(
-        public_base_from_headers(&forwarded, 18096),
+        public_base_from_request(&forwarded, Some(loopback), true, false, 18096),
         "https://mcp.example.com"
     );
 
     assert_eq!(
         public_base_from_headers(&HeaderMap::new(), 19000),
         "http://127.0.0.1:19000"
+    );
+}
+
+#[test]
+fn public_base_from_request_enforces_trusted_loopback_proxy_and_validates_scheme_and_host() {
+    let loopback: SocketAddr = "127.0.0.1:43210".parse().unwrap();
+    let remote: SocketAddr = "203.0.113.42:43210".parse().unwrap();
+
+    let mut spoofed = HeaderMap::new();
+    spoofed.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18096"));
+    spoofed.insert(
+        "x-forwarded-host",
+        HeaderValue::from_static("evil.attacker.example"),
+    );
+    spoofed.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+
+    // Untrusted flags -> x-forwarded-* ignored even from loopback.
+    assert_eq!(
+        public_base_from_request(&spoofed, Some(loopback), false, false, 18096),
+        "http://127.0.0.1:18096"
+    );
+    // Non-loopback peer -> x-forwarded-* ignored even when trust flags are set.
+    assert_eq!(
+        public_base_from_request(&spoofed, Some(remote), true, true, 18096),
+        "http://127.0.0.1:18096"
+    );
+    // Missing peer -> x-forwarded-* ignored even when trust flags are set.
+    assert_eq!(
+        public_base_from_request(&spoofed, None, true, true, 18096),
+        "http://127.0.0.1:18096"
+    );
+
+    // Invalid schemes (e.g. javascript:, data:) fall back to http/https.
+    for bad_proto in ["javascript", "data", "ftp", "http://evil"] {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-proto", HeaderValue::from_static(bad_proto));
+        h.insert("x-forwarded-host", HeaderValue::from_static("demo.ts.net"));
+        assert_eq!(
+            public_base_from_request(&h, Some(loopback), true, false, 18096),
+            "https://demo.ts.net",
+            "bad proto {bad_proto} must fall back to https for .ts.net"
+        );
+
+        let mut h2 = HeaderMap::new();
+        h2.insert("x-forwarded-proto", HeaderValue::from_static(bad_proto));
+        h2.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("mcp.example.com"),
+        );
+        assert_eq!(
+            public_base_from_request(&h2, Some(loopback), false, true, 18096),
+            "http://mcp.example.com",
+            "bad proto {bad_proto} must fall back to http for generic host"
+        );
+    }
+
+    // Invalid host characters (whitespace, /, @, control chars) are rejected.
+    for bad_host in [
+        "evil.com/path",
+        "user@evil.com",
+        "bad host.com",
+        "bad\thost.com",
+    ] {
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18096"));
+        h.insert("x-forwarded-host", HeaderValue::from_static(bad_host));
+        assert_eq!(
+            public_base_from_request(&h, Some(loopback), true, false, 18096),
+            "http://127.0.0.1:18096",
+            "malformed forwarded host {bad_host:?} must be rejected"
+        );
+    }
+
+    let mut bad_direct_host = HeaderMap::new();
+    bad_direct_host.insert(header::HOST, HeaderValue::from_static("evil.com/bad"));
+    assert_eq!(
+        public_base_from_request(&bad_direct_host, Some(loopback), false, false, 19001),
+        "http://127.0.0.1:19001"
     );
 }
 
@@ -1302,7 +1355,33 @@ fn initialize_includes_instructions_when_orchestrator_enabled() {
         .expect("initialize response")
         .result
         .expect("initialize result");
-    assert!(off.get("instructions").is_none());
+    if let Some(instr) = off.get("instructions").and_then(|v| v.as_str()) {
+        assert!(
+            !instr.contains("Orchestrator Mode") && !instr.contains("orchestrator_dispatch"),
+            "orchestrator instructions must not leak when disabled: {instr}"
+        );
+    }
+
+    // Verify mutating tools do not advertise lease_id when orchestrator is disabled.
+    let tools_off = dispatch_rpc(
+        &state,
+        request(json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {} })),
+        None,
+    )
+    .response
+    .expect("tools/list response")
+    .result
+    .expect("tools/list result");
+    let write_tool = tools_off["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "write_file")
+        .expect("write_file tool");
+    assert!(
+        write_tool["inputSchema"]["properties"].get("lease_id").is_none(),
+        "lease_id must not appear in write_file schema when orchestrator is disabled"
+    );
 
     rhm_core::orchestrator::set_enabled(true).expect("enable orchestrator");
     let on = dispatch_rpc(&state, init_req(), None)
@@ -4793,4 +4872,184 @@ async fn web_state_uses_list_run_summaries_and_preserves_polling_shape() {
 
     rhm_core::orchestrator::delete_api_endpoint("web-state-summary-ep")
         .expect("remove loopback test endpoint");
+}
+
+#[tokio::test]
+async fn web_control_enforces_orchestrator_allowlist_and_remote_control_lock() {
+    struct RemoteControlRestore(bool);
+    impl Drop for RemoteControlRestore {
+        fn drop(&mut self) {
+            let mut rt = node_tools::node_state()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.remote_control = self.0;
+        }
+    }
+
+    let _start_guard = START_NODE_TEST_LOCK.lock().await;
+    let _orch_guard = OrchestratorEnabledGuard::acquire();
+    let prev_remote_control = {
+        let mut rt = node_tools::node_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = rt.remote_control;
+        rt.remote_control = true;
+        prev
+    };
+    let _rc_restore = RemoteControlRestore(prev_remote_control);
+
+    let dir = TestDir::new();
+    let state = test_state(dir.path());
+
+    // Nonexistent ops removed from allowlist must be 403 Forbidden from Web.
+    for dead_op in ["cancel_run", "clear_runs", "get_run", "worktree_list"] {
+        let resp = dispatch_control_action(
+            &state,
+            json!({ "action": "orchestrator", "op": dead_op }),
+            ControlOrigin::Web,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "nonexistent op '{dead_op}' must be forbidden from Web"
+        );
+    }
+
+    // `subaction` fallback is removed: omitting `op` defaults to `status` (does not toggle enabled).
+    let before_enabled = rhm_core::orchestrator::is_enabled();
+    let resp = dispatch_control_action(
+        &state,
+        json!({
+            "action": "orchestrator",
+            "subaction": "set_enabled",
+            "enabled": !before_enabled
+        }),
+        ControlOrigin::Web,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        rhm_core::orchestrator::is_enabled(),
+        before_enabled,
+        "subaction must not trigger set_enabled when op is omitted"
+    );
+
+    // Valid ops in the corrected allowlist work when remote_control is true.
+    for ok_op in ["status", "list", "tasks", "clear_finished_runs"] {
+        let resp = dispatch_control_action(
+            &state,
+            json!({ "action": "orchestrator", "op": ok_op }),
+            ControlOrigin::Web,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "op '{ok_op}' should succeed when remote_control=true"
+        );
+    }
+
+    // Disable remote_control: Web mutating ops + language/clear_logs/check_update must be 403.
+    {
+        let mut rt = node_tools::node_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rt.remote_control = false;
+    }
+
+    for blocked_op in [
+        "set_enabled",
+        "scan",
+        "update_settings",
+        "set_settings",
+        "update_harness",
+        "cancel",
+        "clear_finished",
+        "clear_finished_runs",
+        "mark_runs_seen",
+        "worktree_cleanup",
+    ] {
+        let resp = dispatch_control_action(
+            &state,
+            json!({ "action": "orchestrator", "op": blocked_op }),
+            ControlOrigin::Web,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "mutating orchestrator op '{blocked_op}' must be 403 when remote_control=false"
+        );
+    }
+
+    // Read-only orchestrator ops stay allowed from Web even when remote_control=false.
+    for readonly_op in ["status", "get", "list", "tasks", "list_runs"] {
+        let resp = dispatch_control_action(
+            &state,
+            json!({ "action": "orchestrator", "op": readonly_op }),
+            ControlOrigin::Web,
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "read-only op '{readonly_op}' should stay allowed when remote_control=false"
+        );
+    }
+    // `worktree_diff` passes the gate and hits parameter validation (400, not 403).
+    let diff_resp = dispatch_control_action(
+        &state,
+        json!({ "action": "orchestrator", "op": "worktree_diff" }),
+        ControlOrigin::Web,
+    )
+    .await;
+    assert_eq!(diff_resp.status(), StatusCode::BAD_REQUEST);
+
+    for blocked_action in [
+        json!({ "action": "language", "language": "ru" }),
+        json!({ "action": "clear_logs" }),
+        json!({ "action": "check_update" }),
+    ] {
+        let resp =
+            dispatch_control_action(&state, blocked_action.clone(), ControlOrigin::Web).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Web action {blocked_action} must be 403 when remote_control=false"
+        );
+    }
+
+    // Local loopback control still succeeds even when remote_control=false.
+    let local_lang = dispatch_control_action(
+        &state,
+        json!({ "action": "language", "language": "en" }),
+        ControlOrigin::Local,
+    )
+    .await;
+    assert_eq!(local_lang.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn worktree_cleanup_is_blocked_in_read_only_mode() {
+    let dir = TestDir::new();
+    let state = AppState::new(
+        NodePolicy {
+            workspace: dir.path().to_path_buf(),
+            read_only: true,
+            ..NodePolicy::default()
+        },
+        None,
+        true,
+    );
+    let err = handle_local_orchestrator_control(
+        &state,
+        &json!({ "action": "orchestrator", "op": "worktree_cleanup", "prune_orphans": true }),
+    )
+    .await
+    .expect_err("worktree_cleanup must fail in read-only mode");
+    assert!(
+        err.contains("read-only"),
+        "expected read-only error, got: {err}"
+    );
 }

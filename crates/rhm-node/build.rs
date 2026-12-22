@@ -181,6 +181,9 @@ fn main() {
             .env("GOOS", go_os(&target_os))
             .env("GOARCH", go_arch(&target_arch))
             .env("CGO_ENABLED", "1");
+        if target_os == "macos" && env::var_os("MACOSX_DEPLOYMENT_TARGET").is_none() {
+            cmd.env("MACOSX_DEPLOYMENT_TARGET", "11.0");
+        }
 
         let status = cmd
             .args([

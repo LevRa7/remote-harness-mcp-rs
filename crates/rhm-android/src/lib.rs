@@ -5,6 +5,7 @@
 //! installed into the process-wide `rhm-core` device registry.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rhm_core::device_bridge::{
@@ -202,13 +203,65 @@ impl DeviceBridge for KotlinDeviceBridgeAdapter {
     }
 }
 
-fn make_event_callback(listener: Box<dyn AndroidEventListener>) -> EventCallback {
-    let listener: Arc<dyn AndroidEventListener> = Arc::from(listener);
-    Arc::new(move |event: NodeEvent| {
-        if let Some(android_event) = try_into_android_event(event) {
-            listener.on_event(android_event);
+/// Buffers lifecycle events emitted while `start_node` is still initializing
+/// so `NodeHandle` is stored in `RhmAndroidRuntime::handle` before any listener
+/// sees `AndroidNodeEvent::Listening`.
+struct BufferedEventForwarder {
+    listener: Arc<dyn AndroidEventListener>,
+    ready: AtomicBool,
+    pending: Mutex<Option<Vec<AndroidNodeEvent>>>,
+}
+
+impl BufferedEventForwarder {
+    fn new(listener: Box<dyn AndroidEventListener>) -> Arc<Self> {
+        Arc::new(Self {
+            listener: Arc::from(listener),
+            ready: AtomicBool::new(false),
+            pending: Mutex::new(Some(Vec::new())),
+        })
+    }
+
+    fn emit(&self, event: NodeEvent) {
+        let Some(android_event) = try_into_android_event(event) else {
+            return;
+        };
+        if self.ready.load(Ordering::Acquire) {
+            self.listener.on_event(android_event);
+            return;
         }
-    })
+        let mut guard = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(queue) = guard.as_mut() {
+            queue.push(android_event);
+        } else {
+            drop(guard);
+            self.listener.on_event(android_event);
+        }
+    }
+
+    fn flush(&self) {
+        loop {
+            let batch = {
+                let mut guard = self
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match guard.as_mut() {
+                    Some(queue) if !queue.is_empty() => std::mem::take(queue),
+                    _ => {
+                        *guard = None;
+                        self.ready.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            };
+            for event in batch {
+                self.listener.on_event(event);
+            }
+        }
+    }
 }
 
 fn lock_handle(handle: &Mutex<Option<NodeHandle>>) -> MutexGuard<'_, Option<NodeHandle>> {
@@ -268,7 +321,11 @@ impl RhmAndroidRuntime {
             register_device_bridge(Arc::new(KotlinDeviceBridgeAdapter(bridge)));
         }
 
-        let callback = listener.map(make_event_callback);
+        let forwarder = listener.map(BufferedEventForwarder::new);
+        let callback: Option<EventCallback> = forwarder.as_ref().map(|fwd| {
+            let fwd = Arc::clone(fwd);
+            Arc::new(move |event: NodeEvent| fwd.emit(event)) as EventCallback
+        });
         let node_config = NodeConfig {
             host: config.host,
             port: config.port,
@@ -292,6 +349,9 @@ impl RhmAndroidRuntime {
             Ok(node) => {
                 let addr = node.local_addr().to_string();
                 *lock_handle(&self.handle) = Some(node);
+                if let Some(ref fwd) = forwarder {
+                    fwd.flush();
+                }
                 tracing::info!(%addr, "rhm-node started from Android");
                 Ok(addr)
             }
@@ -410,6 +470,76 @@ mod tests {
 
         runtime.stop().expect("stop running node");
         assert!(!runtime.is_running());
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn listening_event_is_deferred_until_handle_is_stored() {
+        use std::sync::Weak;
+
+        struct ProbeListener {
+            runtime: Weak<RhmAndroidRuntime>,
+            events: Mutex<Vec<(String, bool)>>,
+        }
+
+        impl AndroidEventListener for ProbeListener {
+            fn on_event(&self, event: AndroidNodeEvent) {
+                let running = self
+                    .runtime
+                    .upgrade()
+                    .map(|rt| rt.is_running())
+                    .unwrap_or(false);
+                let label = match event {
+                    AndroidNodeEvent::Listening { .. } => "Listening",
+                    AndroidNodeEvent::Stopped => "Stopped",
+                    _ => "Other",
+                };
+                self.events
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((label.to_string(), running));
+            }
+        }
+
+        let runtime = RhmAndroidRuntime::new().expect("create runtime");
+        let temp_dir =
+            std::env::temp_dir().join(format!("rhm-android-listener-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let token_file = temp_dir.join("token");
+
+        let probe = Arc::new(ProbeListener {
+            runtime: Arc::downgrade(&runtime),
+            events: Mutex::new(Vec::new()),
+        });
+
+        struct ArcListener(Arc<ProbeListener>);
+        impl AndroidEventListener for ArcListener {
+            fn on_event(&self, event: AndroidNodeEvent) {
+                self.0.on_event(event);
+            }
+        }
+
+        runtime
+            .start(
+                test_config(token_file),
+                Some(Box::new(ArcListener(Arc::clone(&probe)))),
+                None,
+            )
+            .expect("start node");
+
+        let events = probe
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert!(
+            events
+                .iter()
+                .any(|(name, running)| name == "Listening" && *running),
+            "expected Listening event with is_running() == true, got: {events:?}"
+        );
+
+        runtime.stop().expect("stop running node");
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

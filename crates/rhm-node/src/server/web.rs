@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
@@ -25,7 +26,7 @@ use super::auth::{
 use super::local_control::{dispatch_control_action, ControlOrigin};
 use super::{
     lock_lang, lock_policy, lock_public_url, lock_recent_logs, lock_sessions,
-    public_base_from_headers, AppState, WEB_SESSION_COOKIE_NAME,
+    public_base_from_request, AppState, WEB_SESSION_COOKIE_NAME,
 };
 
 /// Content-Security-Policy for the built-in Web UI. The page renders inline
@@ -71,7 +72,13 @@ pub(super) fn web_app_response_with_peer(
     auto_open_connect: bool,
     peer_addr: Option<SocketAddr>,
 ) -> Response {
-    let public_base = public_base_from_headers(headers, state.bound_port.load(Ordering::Relaxed));
+    let public_base = public_base_from_request(
+        headers,
+        peer_addr,
+        state.trust_tailscale_headers,
+        state.trust_cf_headers,
+        state.bound_port.load(Ordering::Relaxed),
+    );
     let lang = lock_lang(&state.landing_lang).clone();
     let server_name = lock_policy(&state.policy).server_name.clone();
     let two_factor_enabled = state.password_store.is_enabled();
@@ -304,11 +311,10 @@ pub(super) fn health_payload(state: &AppState) -> Value {
     let language = lock_lang(&state.landing_lang).clone();
 
     let orch_summary = rhm_core::orchestrator::health_summary();
-    let orch_snap = rhm_core::orchestrator::snapshot();
     let orchestrator_enabled = orch_summary
         .get("enabled")
         .and_then(Value::as_bool)
-        .unwrap_or(orch_snap.enabled);
+        .unwrap_or(false);
     let orchestrator_harnesses = orch_summary
         .get("cli_harnesses_enabled")
         .and_then(Value::as_u64)
@@ -321,37 +327,15 @@ pub(super) fn health_payload(state: &AppState) -> Value {
         .get("active_runs")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let cli_models: usize = orch_snap
-        .cli_harnesses
-        .iter()
-        .filter(|h| h.enabled && h.detected)
-        .map(|h| {
-            if !h.allowed_models.is_empty() {
-                h.allowed_models.len()
-            } else if h.default_model.is_some() {
-                1
-            } else {
-                0
-            }
-        })
-        .sum();
-    let api_models: usize = orch_snap
-        .api_endpoints
-        .iter()
-        .filter(|e| e.enabled)
-        .map(|e| {
-            if !e.allowed_models.is_empty() {
-                e.allowed_models.len()
-            } else if !e.discovered_models.is_empty() {
-                e.discovered_models.len()
-            } else if e.default_model.is_some() {
-                1
-            } else {
-                0
-            }
-        })
-        .sum();
-    let orchestrator_models = (cli_models + api_models) as u64;
+    let cli_models = orch_summary
+        .get("cli_models")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let api_models = orch_summary
+        .get("api_models")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let orchestrator_models = cli_models + api_models;
 
     let bound_port = state.bound_port.load(Ordering::Relaxed);
     let requested_port = state.requested_port.load(Ordering::Relaxed);
@@ -755,14 +739,8 @@ pub(super) async fn web_state(
     uri: Uri,
     extensions: Extensions,
 ) -> Response {
-    if let Err(resp) = authenticate_web_request(
-        &state,
-        &headers,
-        uri.query(),
-        peer_addr_from_extensions(&extensions),
-    )
-    .await
-    {
+    let peer_addr = peer_addr_from_extensions(&extensions);
+    if let Err(resp) = authenticate_web_request(&state, &headers, uri.query(), peer_addr).await {
         return resp;
     }
 
@@ -797,7 +775,13 @@ pub(super) async fn web_state(
     let bound_port = state.bound_port.load(Ordering::Relaxed);
     let requested_port = state.requested_port.load(Ordering::Relaxed);
     let port_drifted = requested_port != 0 && bound_port != 0 && bound_port != requested_port;
-    let public_url = public_base_from_headers(&headers, bound_port);
+    let public_url = public_base_from_request(
+        &headers,
+        peer_addr,
+        state.trust_tailscale_headers,
+        state.trust_cf_headers,
+        bound_port,
+    );
     let mcp_url = format!("{public_url}/mcp");
     let effective_token = state.token.as_deref().filter(|_| !state.no_auth);
     let mcp_endpoint = rhm_core::qr::build_mcp_endpoint_url(&public_url, effective_token);
@@ -824,37 +808,83 @@ pub(super) async fn web_state(
 
     (
         StatusCode::OK,
-        Json(json!({
-            "server_name": server_name,
-            "version": env!("CARGO_PKG_VERSION"),
-            "port": (bound_port != 0).then_some(bound_port),
-            "bound_port": (bound_port != 0).then_some(bound_port),
-            "requested_port": (requested_port != 0).then_some(requested_port),
-            "port_drifted": port_drifted,
-            "paused": paused,
-            "read_only": read_only,
-            "workspace": workspace,
-            "remote_control": remote_control,
-            "sandbox_enabled": sandbox_enabled,
-            "sandbox_network": sandbox_network,
-            "no_auth": state.no_auth,
-            "two_factor_enabled": state.password_store.is_enabled(),
-            "active_sse_sessions": active_sse_sessions,
-            "tool_calls": tool_calls,
-            "public_url": public_url,
-            "mcp_url": mcp_url,
-            "mcp_endpoint": mcp_endpoint,
-            "client_config_json": client_config_json,
-            "qr_svg": qr_svg,
-            "token": state.token.as_deref(),
-            "language": language,
-            "orchestrator": orchestrator,
-            "recent_runs": recent_runs,
-            "recent_logs": recent_logs,
-            "update": rhm_core::updater::live_update_snapshot(),
-        })),
+        Json(WebStatePayload {
+            server_name,
+            version: env!("CARGO_PKG_VERSION"),
+            port: (bound_port != 0).then_some(bound_port),
+            bound_port: (bound_port != 0).then_some(bound_port),
+            requested_port: (requested_port != 0).then_some(requested_port),
+            port_drifted,
+            paused,
+            read_only,
+            workspace,
+            remote_control,
+            sandbox_enabled,
+            sandbox_network,
+            no_auth: state.no_auth,
+            two_factor_enabled: state.password_store.is_enabled(),
+            active_sse_sessions,
+            tool_calls,
+            public_url: public_url.clone(),
+            mcp_url,
+            mcp_endpoint,
+            client_config_json,
+            qr_svg,
+            token: state.token.as_deref(),
+            language,
+            orchestrator: SharedJsonValue(orchestrator),
+            recent_runs,
+            recent_logs,
+            tools_hub: rhm_core::tools_hub::build_snapshot(
+                &rhm_core::tools_hub::load_config(),
+                Some(&public_url),
+                &state.mcp_proxy.running_slugs(),
+                &state.mcp_proxy.errors_snapshot(),
+            ),
+            update: rhm_core::updater::live_update_snapshot(),
+        }),
     )
         .into_response()
+}
+
+struct SharedJsonValue(Arc<Value>);
+
+impl serde::Serialize for SharedJsonValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+#[derive(serde::Serialize)]
+struct WebStatePayload<'a, U: serde::Serialize> {
+    server_name: String,
+    version: &'static str,
+    port: Option<u16>,
+    bound_port: Option<u16>,
+    requested_port: Option<u16>,
+    port_drifted: bool,
+    paused: bool,
+    read_only: bool,
+    workspace: String,
+    remote_control: bool,
+    sandbox_enabled: bool,
+    sandbox_network: bool,
+    no_auth: bool,
+    two_factor_enabled: bool,
+    active_sse_sessions: usize,
+    tool_calls: u64,
+    public_url: String,
+    mcp_url: String,
+    mcp_endpoint: String,
+    client_config_json: String,
+    qr_svg: String,
+    token: Option<&'a str>,
+    language: String,
+    orchestrator: SharedJsonValue,
+    recent_runs: Vec<Value>,
+    recent_logs: Vec<Value>,
+    tools_hub: rhm_core::tools_hub::ToolsHubSnapshot,
+    update: U,
 }
 
 pub(super) async fn web_control(
@@ -877,19 +907,21 @@ pub(super) async fn web_control(
     dispatch_control_action(&state, args, ControlOrigin::Web).await
 }
 
-fn cached_orchestrator_snapshot_value() -> Value {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(u64, Value)>>> =
+fn cached_orchestrator_snapshot_value() -> Arc<Value> {
+    type SnapshotCache = std::sync::Mutex<Option<(u64, Arc<Value>)>>;
+    static CACHE: std::sync::OnceLock<SnapshotCache> =
         std::sync::OnceLock::new();
     let rev = rhm_core::orchestrator::state_revision();
     let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     if let Some((cached_rev, ref val)) = *guard {
         if cached_rev == rev {
-            return val.clone();
+            return Arc::clone(val);
         }
     }
-    let val = serde_json::to_value(rhm_core::orchestrator::snapshot()).unwrap_or(Value::Null);
-    *guard = Some((rev, val.clone()));
+    let val =
+        Arc::new(serde_json::to_value(rhm_core::orchestrator::snapshot()).unwrap_or(Value::Null));
+    *guard = Some((rev, Arc::clone(&val)));
     val
 }
 

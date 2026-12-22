@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::orchestrator::config::now_unix_ms;
 use crate::policy::{canonicalize_lossy, normalize_lexically, path_contains};
@@ -14,8 +15,6 @@ pub const DEFAULT_LEASE_TTL_SEC: u64 = 600;
 pub const MIN_LEASE_TTL_SEC: u64 = 30;
 pub const MAX_LEASE_TTL_SEC: u64 = 3600;
 pub const MAX_ACTIVE_LEASES: usize = 128;
-
-static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Short-lived scoped write lease issued to a native-model subagent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +25,8 @@ pub struct WriteLease {
     pub allow_shell: bool,
     pub created_at_unix_ms: u64,
     pub expires_at_unix_ms: u64,
+    #[serde(skip)]
+    expires_at_instant: Option<Instant>,
 }
 
 /// Thread-safe in-memory store for active [`WriteLease`] grants.
@@ -72,6 +73,25 @@ impl LeaseManager {
         ttl_sec: u64,
         now_ms: u64,
     ) -> Result<WriteLease, String> {
+        self.create_at_with_instant(
+            label,
+            scope_paths,
+            allow_shell,
+            ttl_sec,
+            now_ms,
+            Instant::now(),
+        )
+    }
+
+    pub(crate) fn create_at_with_instant(
+        &self,
+        label: impl Into<String>,
+        scope_paths: Vec<String>,
+        allow_shell: bool,
+        ttl_sec: u64,
+        now_ms: u64,
+        now_instant: Instant,
+    ) -> Result<WriteLease, String> {
         let raw_label = label.into();
         let cleaned_label = {
             let trimmed = raw_label.trim();
@@ -93,16 +113,17 @@ impl LeaseManager {
 
         let ttl_clamped = ttl_sec.clamp(MIN_LEASE_TTL_SEC, MAX_LEASE_TTL_SEC);
         let expires_at_unix_ms = now_ms.saturating_add(ttl_clamped.saturating_mul(1000));
+        let expires_at_instant = now_instant.checked_add(Duration::from_secs(ttl_clamped));
 
         let mut map = self.lock_leases();
-        prune_expired_locked(&mut map, now_ms);
+        prune_expired_locked(&mut map, now_ms, now_instant);
         if map.len() >= MAX_ACTIVE_LEASES {
             return Err(format!(
                 "maximum active write leases ({MAX_ACTIVE_LEASES}) reached; revoke or wait for existing leases to expire"
             ));
         }
 
-        let lease_id = next_lease_id(&map, now_ms);
+        let lease_id = next_lease_id(&map);
         let lease = WriteLease {
             lease_id: lease_id.clone(),
             label: cleaned_label,
@@ -110,6 +131,7 @@ impl LeaseManager {
             allow_shell,
             created_at_unix_ms: now_ms,
             expires_at_unix_ms,
+            expires_at_instant,
         };
         map.insert(lease_id, lease.clone());
         Ok(lease)
@@ -121,8 +143,16 @@ impl LeaseManager {
     }
 
     pub(crate) fn list_at(&self, now_ms: u64) -> Vec<WriteLease> {
+        self.list_at_with_instant(now_ms, Instant::now())
+    }
+
+    pub(crate) fn list_at_with_instant(
+        &self,
+        now_ms: u64,
+        now_instant: Instant,
+    ) -> Vec<WriteLease> {
         let mut map = self.lock_leases();
-        prune_expired_locked(&mut map, now_ms);
+        prune_expired_locked(&mut map, now_ms, now_instant);
         let mut out: Vec<WriteLease> = map.values().cloned().collect();
         out.sort_by(|a, b| {
             a.created_at_unix_ms
@@ -140,7 +170,7 @@ impl LeaseManager {
     pub(crate) fn revoke_at(&self, lease_id: &str, now_ms: u64) -> Option<WriteLease> {
         let trimmed = lease_id.trim();
         let mut map = self.lock_leases();
-        prune_expired_locked(&mut map, now_ms);
+        prune_expired_locked(&mut map, now_ms, Instant::now());
         if trimmed.is_empty() {
             return None;
         }
@@ -154,7 +184,7 @@ impl LeaseManager {
 
     pub(crate) fn revoke_all_at(&self, now_ms: u64) -> usize {
         let mut map = self.lock_leases();
-        prune_expired_locked(&mut map, now_ms);
+        prune_expired_locked(&mut map, now_ms, Instant::now());
         let count = map.len();
         map.clear();
         count
@@ -166,8 +196,12 @@ impl LeaseManager {
     }
 
     pub(crate) fn active_count_at(&self, now_ms: u64) -> usize {
+        self.active_count_at_with_instant(now_ms, Instant::now())
+    }
+
+    pub(crate) fn active_count_at_with_instant(&self, now_ms: u64, now_instant: Instant) -> usize {
         let mut map = self.lock_leases();
-        prune_expired_locked(&mut map, now_ms);
+        prune_expired_locked(&mut map, now_ms, now_instant);
         map.len()
     }
 
@@ -190,6 +224,25 @@ impl LeaseManager {
         workspace: &Path,
         now_ms: u64,
     ) -> Result<WriteLease, String> {
+        self.validate_at_with_instant(
+            lease_id,
+            target_paths,
+            is_shell,
+            workspace,
+            now_ms,
+            Instant::now(),
+        )
+    }
+
+    pub(crate) fn validate_at_with_instant(
+        &self,
+        lease_id: &str,
+        target_paths: &[PathBuf],
+        is_shell: bool,
+        workspace: &Path,
+        now_ms: u64,
+        now_instant: Instant,
+    ) -> Result<WriteLease, String> {
         let trimmed = lease_id.trim();
         if trimmed.is_empty() {
             return Err("lease_id is required".to_string());
@@ -197,7 +250,7 @@ impl LeaseManager {
 
         let lease = {
             let mut map = self.lock_leases();
-            prune_expired_locked(&mut map, now_ms);
+            prune_expired_locked(&mut map, now_ms, now_instant);
             map.get(trimmed)
                 .cloned()
                 .ok_or_else(|| format!("invalid or expired write lease '{trimmed}'"))?
@@ -244,17 +297,18 @@ impl LeaseManager {
     }
 }
 
-fn prune_expired_locked(map: &mut BTreeMap<String, WriteLease>, now_ms: u64) {
-    map.retain(|_, lease| lease.expires_at_unix_ms > now_ms);
+fn prune_expired_locked(map: &mut BTreeMap<String, WriteLease>, now_ms: u64, now_instant: Instant) {
+    map.retain(|_, lease| {
+        lease.expires_at_unix_ms > now_ms
+            && lease
+                .expires_at_instant
+                .is_none_or(|exp| now_instant < exp)
+    });
 }
 
-fn next_lease_id(existing: &BTreeMap<String, WriteLease>, now_ms: u64) -> String {
+fn next_lease_id(existing: &BTreeMap<String, WriteLease>) -> String {
     loop {
-        let seq = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mixed =
-            (now_ms ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (std::process::id() as u64))
-                & 0x00FF_FFFF;
-        let candidate = format!("lease-{mixed:06x}");
+        let candidate = format!("lease-{}", Uuid::new_v4().simple());
         if !existing.contains_key(&candidate) {
             return candidate;
         }
@@ -302,13 +356,16 @@ mod tests {
     }
 
     #[test]
-    fn create_clamps_ttl_and_generates_short_readable_ids() {
+    fn create_clamps_ttl_and_generates_csprng_lease_ids() {
         let mgr = LeaseManager::new();
         let short = mgr
             .create_at("worker-a", vec!["src".to_string()], false, 5, 1_000)
             .unwrap();
         assert!(short.lease_id.starts_with("lease-"));
-        assert_eq!(short.lease_id.len(), "lease-".len() + 6);
+        assert_eq!(short.lease_id.len(), "lease-".len() + 32);
+        assert!(short.lease_id["lease-".len()..]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit()));
         assert_eq!(short.expires_at_unix_ms, 1_000 + MIN_LEASE_TTL_SEC * 1000);
 
         let long = mgr.create_at("  ", vec![], true, 99_999, 2_000).unwrap();
@@ -588,5 +645,50 @@ mod tests {
             .unwrap();
         assert_eq!(mgr.active_count_at(31_000), 1);
         assert!(mgr.revoke_at(&renewed.lease_id, 31_000).is_some());
+    }
+
+    #[test]
+    fn monotonic_expiry_prevents_wall_clock_rollback_and_skips_serde() {
+        let dir = TempDir::new("mono");
+        let mgr = LeaseManager::new();
+        let t0_instant = Instant::now();
+        let lease = mgr
+            .create_at_with_instant("clock-test", vec![], false, 30, 100_000, t0_instant)
+            .unwrap();
+
+        // JSON serialization omits the internal monotonic instant while preserving expires_at_unix_ms.
+        let json_val = serde_json::to_value(&lease).unwrap();
+        assert_eq!(json_val["expires_at_unix_ms"], 130_000);
+        assert!(json_val.get("expires_at_instant").is_none());
+
+        // Before monotonic expiry (e.g. +29s), lease is valid.
+        assert!(mgr
+            .validate_at_with_instant(
+                &lease.lease_id,
+                &[dir.path.join("a.txt")],
+                false,
+                &dir.path,
+                129_000,
+                t0_instant + Duration::from_secs(29),
+            )
+            .is_ok());
+
+        // Even if the system wall clock rolls backward (50_000 < 130_000),
+        // monotonic expiry at +30s invalidates and prunes the lease.
+        let err = mgr
+            .validate_at_with_instant(
+                &lease.lease_id,
+                &[dir.path.join("a.txt")],
+                false,
+                &dir.path,
+                50_000,
+                t0_instant + Duration::from_secs(30),
+            )
+            .unwrap_err();
+        assert!(err.contains("invalid or expired"));
+        assert_eq!(
+            mgr.active_count_at_with_instant(50_000, t0_instant + Duration::from_secs(30)),
+            0
+        );
     }
 }

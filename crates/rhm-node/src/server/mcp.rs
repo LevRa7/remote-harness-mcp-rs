@@ -59,12 +59,13 @@ pub(super) fn remote_tool_arguments(params: &Value) -> Value {
 }
 
 fn cached_tools_list_payload() -> Value {
-    type ToolsListCache = Mutex<Option<((u64, u64), Value)>>;
+    type ToolsListCache = Mutex<Option<((u64, u64, u64), Value)>>;
     static CACHED_TOOLS_LIST: std::sync::OnceLock<ToolsListCache> = std::sync::OnceLock::new();
     let cache = CACHED_TOOLS_LIST.get_or_init(|| Mutex::new(None));
     let rev = (
         rhm_core::orchestrator::state_revision(),
         rhm_core::device_bridge::revision(),
+        rhm_core::tools_hub::state_revision(),
     );
     let mut guard = cache
         .lock()
@@ -145,6 +146,100 @@ fn finish_tool_call(
     JsonRpcResponse::ok(id, mcp_call_tool_result_for(name, result))
 }
 
+/// Start tracking a tool invocation forwarded outside the main `/mcp` dispatch
+/// loop (e.g. a standalone `/mcp/<slug>` proxy call). Increments `tool_calls`,
+/// allocates a shared `call_id`, and emits `NodeEvent::ToolCallStarted`.
+pub(super) fn begin_external_tool_call(
+    state: &AppState,
+    name: &str,
+    arguments: &Value,
+) -> (u64, String, String, Instant) {
+    state.tool_calls.fetch_add(1, Ordering::Relaxed);
+    let call_id = next_tool_call_id();
+    let args_summary = summarize_tool_args(arguments);
+    let args_full = format_tool_args_full(arguments);
+    if state.on_event.is_some() {
+        emit_event(
+            state.on_event.as_ref(),
+            NodeEvent::ToolCallStarted {
+                call_id,
+                tool: name.to_string(),
+                args_summary: redact_secret_patterns(&args_summary),
+                args_full: args_full.clone(),
+            },
+        );
+    }
+    (call_id, args_summary, args_full, Instant::now())
+}
+
+/// Record a completed external/proxied tool invocation into `recent_logs`,
+/// `tracing`, and `NodeEvent::ToolCall` so it appears in `rhm logs`, Desktop
+/// Logs, and Web Dashboard Logs identically to native `/mcp` calls.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_external_tool_call(
+    state: &AppState,
+    call_id: u64,
+    name: &str,
+    args_summary: String,
+    args_full: String,
+    started: Instant,
+    result: Result<Value, String>,
+    source: &str,
+) {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let (ok, result_summary) = summarize_tool_result(name, &result);
+    let result_full = format_tool_result_full(&result);
+    let args_summary = redact_secret_patterns(&args_summary);
+    let result_summary = redact_secret_patterns(&result_summary);
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    {
+        let mut logs = lock_recent_logs(&state.recent_logs);
+        while logs.len() >= MAX_RECENT_LOGS {
+            logs.pop_front();
+        }
+        logs.push_back(json!({
+            "call_id": call_id,
+            "tool": name,
+            "source": source,
+            "args_summary": &args_summary,
+            "args_full": &args_full,
+            "result_summary": &result_summary,
+            "result_full": &result_full,
+            "ok": ok,
+            "elapsed_ms": elapsed_ms,
+            "ts_ms": ts_ms,
+        }));
+    }
+    tracing::info!(
+        call_id,
+        tool = %name,
+        source = %source,
+        args = %args_summary,
+        ok,
+        elapsed_ms,
+        result = %result_summary,
+        "mcp tools/call"
+    );
+    if state.on_event.is_some() {
+        emit_event(
+            state.on_event.as_ref(),
+            NodeEvent::ToolCall {
+                call_id,
+                tool: name.to_string(),
+                args_summary,
+                args_full,
+                result_summary,
+                result_full,
+                ok,
+                elapsed_ms,
+            },
+        );
+    }
+}
+
 pub(super) fn dispatch_rpc(
     state: &AppState,
     request: JsonRpcRequest,
@@ -169,7 +264,18 @@ pub(super) fn dispatch_rpc(
             let session = ensure_session(state, requested_session);
             let policy = lock_policy(&state.policy).clone();
             let server_name = policy.server_name.clone();
-            let instructions = rhm_core::orchestrator::build_initialize_instructions(&policy);
+            let mut instruction_parts = Vec::new();
+            if let Some(orch_instr) = rhm_core::orchestrator::build_initialize_instructions(&policy) {
+                instruction_parts.push(orch_instr);
+            }
+            if let Some(hub_instr) = rhm_core::tools_hub::build_tools_hub_instructions() {
+                instruction_parts.push(hub_instr);
+            }
+            let instructions = if instruction_parts.is_empty() {
+                None
+            } else {
+                Some(instruction_parts.join("\n\n"))
+            };
             session_id = Some(session);
             let mut result = json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -528,11 +634,960 @@ impl Drop for WaitProgressGuard {
     }
 }
 
+async fn dispatch_local_mcp_meta_or_namespaced(
+    state: &AppState,
+    name: &str,
+    arguments: &Value,
+) -> Option<Result<Value, String>> {
+    use rhm_core::tools_hub;
+
+    let find_enabled = |query: &str| -> Result<tools_hub::LocalMcpServer, String> {
+        let q = query.trim();
+        let cfg = tools_hub::load_config();
+        let srv = tools_hub::effective_mcp_servers(&cfg)
+            .into_iter()
+            .find(|s| s.id.eq_ignore_ascii_case(q) || s.name.eq_ignore_ascii_case(q))
+            .ok_or_else(|| format!("local MCP server '{q}' not found"))?;
+        if !srv.enabled {
+            return Err(format!("local MCP server '{}' is disabled", srv.id));
+        }
+        Ok(srv)
+    };
+
+    if name == "list_local_mcps" {
+        let public_base = {
+            let pub_url = state
+                .public_url
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            pub_url.unwrap_or_else(|| {
+                let port = state.bound_port.load(Ordering::Relaxed);
+                format!("http://127.0.0.1:{port}")
+            })
+        };
+        let cfg = tools_hub::load_config();
+        let snap = tools_hub::build_snapshot(
+            &cfg,
+            Some(&public_base),
+            &state.mcp_proxy.running_slugs(),
+            &state.mcp_proxy.errors_snapshot(),
+        );
+        let servers: Vec<Value> = snap
+            .mcp_servers
+            .into_iter()
+            .filter(|s| s.enabled)
+            .map(|s| {
+                json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "transport": s.transport,
+                    "status": s.status,
+                    "tool_prefix": super::mcp_proxy::namespaced_tool_name(&s.id, ""),
+                    "endpoint_url": s.endpoint_url,
+                    "last_error": s.last_error,
+                })
+            })
+            .collect();
+        return Some(Ok(json!({
+            "count": servers.len(),
+            "mcp_servers": servers,
+        })));
+    }
+
+    if name == "list_mcp_tools" {
+        let server_q = match arguments.get("server").and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => return Some(Err("missing required parameter 'server'".to_string())),
+        };
+        let refresh = arguments
+            .get("refresh")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let srv = match find_enabled(server_q) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let res = state
+            .mcp_proxy
+            .list_server_tools(&srv, refresh)
+            .await
+            .map(|tools| {
+                json!({
+                    "server": srv.id,
+                    "name": srv.name,
+                    "count": tools.len(),
+                    "tools": tools,
+                })
+            });
+        return Some(res);
+    }
+
+    if name == "call_mcp_tool" {
+        let server_q = match arguments.get("server").and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => return Some(Err("missing required parameter 'server'".to_string())),
+        };
+        let tool_name = match arguments.get("tool").and_then(Value::as_str) {
+            Some(t) if !t.trim().is_empty() => t,
+            _ => return Some(Err("missing required parameter 'tool'".to_string())),
+        };
+        let forwarded_args = arguments
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let srv = match find_enabled(server_q) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        return Some(
+            state
+                .mcp_proxy
+                .call_server_tool(&srv, tool_name, forwarded_args)
+                .await,
+        );
+    }
+
+    if name == "manage_local_mcp" {
+        return Some(handle_manage_local_mcp(state, arguments).await);
+    }
+
+    if name == "manage_skills" {
+        return Some(handle_manage_skills(state, arguments).await);
+    }
+
+    if name == "manage_harness_imports" {
+        return Some(handle_manage_harness_imports(state, arguments).await);
+    }
+
+    if let Some((slug, remote_tool)) = super::mcp_proxy::parse_namespaced_tool_name(name) {
+        let srv = match find_enabled(&slug) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut forwarded = arguments.clone();
+        if let Some(obj) = forwarded.as_object_mut() {
+            obj.remove("_origin");
+        }
+        return Some(
+            state
+                .mcp_proxy
+                .call_server_tool(&srv, &remote_tool, forwarded)
+                .await,
+        );
+    }
+
+    None
+}
+
+async fn handle_manage_harness_imports(
+    state: &AppState,
+    arguments: &Value,
+) -> Result<Value, String> {
+    use rhm_core::tools_hub;
+
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    match action.as_str() {
+        "list" => {
+            let cfg = tools_hub::load_config();
+            let harnesses = tools_hub::build_harness_import_summaries(&cfg);
+            let installed_count = harnesses.iter().filter(|h| h.installed).count();
+            let enabled_count = harnesses.iter().filter(|h| h.import_enabled).count();
+            Ok(json!({
+                "installed_count": installed_count,
+                "enabled_count": enabled_count,
+                "harnesses": harnesses,
+            }))
+        }
+        "toggle" => {
+            require_tools_hub_writable(state)?;
+            let harness = arguments
+                .get("harness")
+                .or_else(|| arguments.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing required parameter 'harness'".to_string())?;
+            let enabled = arguments
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "missing required parameter 'enabled'".to_string())?;
+            let summary = tools_hub::set_harness_import_enabled(harness, enabled)?;
+            if !enabled {
+                for m in &summary.mcp_servers {
+                    state.mcp_proxy.stop_server(&m.id).await;
+                }
+            }
+            state.notify_tools_list_changed();
+            Ok(json!({
+                "harness": summary,
+                "enabled": enabled,
+            }))
+        }
+        other => Err(format!(
+            "unsupported manage_harness_imports action '{other}'; expected 'list' or 'toggle'"
+        )),
+    }
+}
+
+fn require_tools_hub_writable(state: &AppState) -> Result<(), String> {
+    let paused = rhm_core::node_tools::node_state()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .paused;
+    if paused {
+        return Err("server is paused; tools/skills mutations are blocked".to_string());
+    }
+    if lock_policy(&state.policy).read_only {
+        return Err("server is in read-only mode; tools/skills mutations are blocked".to_string());
+    }
+    Ok(())
+}
+
+fn validate_http_url(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("'{label}' cannot be empty"));
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(format!("'{label}' must start with http:// or https://"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("'{label}' must not contain whitespace or control characters"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn slug_from_url(url: &str) -> String {
+    let clean = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/');
+    let last = clean.rsplit('/').next().unwrap_or("");
+    let stem = last
+        .strip_suffix(".git")
+        .or_else(|| last.strip_suffix(".md"))
+        .or_else(|| last.strip_suffix(".MD"))
+        .unwrap_or(last);
+    if stem.eq_ignore_ascii_case("SKILL") || stem.eq_ignore_ascii_case("README") {
+        let mut parts = clean.rsplit('/');
+        let _ = parts.next();
+        if let Some(parent) = parts.next() {
+            let s = rhm_core::tools_hub::sanitize_slug(parent);
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    rhm_core::tools_hub::sanitize_slug(stem)
+}
+
+async fn run_install_command(
+    program: &str,
+    args: &[&str],
+    cwd: &std::path::Path,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let mut cmd = if cfg!(windows) && matches!(program, "npm" | "npx" | "pnpm" | "yarn") {
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/C").arg(program).args(args);
+        c
+    } else {
+        let mut c = tokio::process::Command::new(program);
+        c.args(args);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| format!("command `{program}` timed out after {timeout_secs}s"))?
+        .map_err(|e| format!("failed to run `{program}`: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        Err(format!(
+            "`{program} {}` exited with {}: {}",
+            args.join(" "),
+            out.status,
+            detail.chars().take(400).collect::<String>()
+        ))
+    }
+}
+
+async fn handle_manage_local_mcp(state: &AppState, arguments: &Value) -> Result<Value, String> {
+    use rhm_core::tools_hub;
+    use std::collections::BTreeMap;
+
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    match action.as_str() {
+        "list" => {
+            let public_base = {
+                let pub_url = state
+                    .public_url
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                pub_url.unwrap_or_else(|| {
+                    let port = state.bound_port.load(Ordering::Relaxed);
+                    format!("http://127.0.0.1:{port}")
+                })
+            };
+            let cfg = tools_hub::load_config();
+            let snap = tools_hub::build_snapshot(
+                &cfg,
+                Some(&public_base),
+                &state.mcp_proxy.running_slugs(),
+                &state.mcp_proxy.errors_snapshot(),
+            );
+            let servers: Vec<Value> = snap
+                .mcp_servers
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "transport": s.transport,
+                        "enabled": s.enabled,
+                        "status": s.status,
+                        "tool_prefix": super::mcp_proxy::namespaced_tool_name(&s.id, ""),
+                        "endpoint_url": s.endpoint_url,
+                        "command": s.command,
+                        "args": s.args,
+                        "url": s.url,
+                        "last_error": s.last_error,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "count": servers.len(),
+                "mcp_servers": servers,
+            }))
+        }
+        "toggle" => {
+            require_tools_hub_writable(state)?;
+            let id = arguments
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing required parameter 'id'".to_string())?;
+            let enabled = arguments
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "missing required boolean parameter 'enabled'".to_string())?;
+            let updated = tools_hub::set_mcp_enabled(id, enabled)?;
+            if !enabled {
+                state.mcp_proxy.stop_server(&updated.id).await;
+            }
+            state.notify_tools_list_changed();
+            Ok(json!({
+                "ok": true,
+                "id": updated.id,
+                "name": updated.name,
+                "enabled": updated.enabled,
+            }))
+        }
+        "delete" => {
+            require_tools_hub_writable(state)?;
+            let id = arguments
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing required parameter 'id'".to_string())?;
+            tools_hub::delete_mcp_server(id)?;
+            state.mcp_proxy.stop_server(id).await;
+            state.notify_tools_list_changed();
+            Ok(json!({ "ok": true, "deleted": id }))
+        }
+        "install" | "upsert" => {
+            require_tools_hub_writable(state)?;
+
+            let mut install_notes: Vec<String> = Vec::new();
+            let mut detected: Option<tools_hub::LocalMcpServer> = None;
+
+            if let Some(repo_url_raw) = arguments
+                .get("repo_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let repo_url = validate_http_url(repo_url_raw, "repo_url")?;
+                let raw_slug = arguments
+                    .get("id")
+                    .or_else(|| arguments.get("name"))
+                    .and_then(Value::as_str)
+                    .map(tools_hub::sanitize_slug)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| slug_from_url(&repo_url));
+                if raw_slug.is_empty() {
+                    return Err("could not derive server slug from repo_url; pass 'id' or 'name'".to_string());
+                }
+                let base_dir = tools_hub::default_mcp_servers_dir();
+                std::fs::create_dir_all(&base_dir)
+                    .map_err(|e| format!("failed to create {}: {e}", base_dir.display()))?;
+                let repo_dir = base_dir.join(&raw_slug);
+                if repo_dir.join(".git").exists() {
+                    match run_install_command("git", &["pull", "--ff-only"], &repo_dir, 60).await {
+                        Ok(_) => install_notes.push(format!("updated existing repo at {}", repo_dir.display())),
+                        Err(e) => install_notes.push(format!("reused existing repo (pull skipped: {e})")),
+                    }
+                } else {
+                    if repo_dir.exists() {
+                        let _ = std::fs::remove_dir_all(&repo_dir);
+                    }
+                    let target_str = repo_dir.to_string_lossy().to_string();
+                    run_install_command(
+                        "git",
+                        &["clone", "--depth", "1", "--", &repo_url, &target_str],
+                        &base_dir,
+                        120,
+                    )
+                    .await?;
+                    install_notes.push(format!("cloned {repo_url} into {}", repo_dir.display()));
+                }
+
+                let work_dir = if let Some(sub) = arguments
+                    .get("subdir")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if sub.contains("..") || std::path::Path::new(sub).is_absolute() {
+                        return Err("invalid 'subdir' path".to_string());
+                    }
+                    repo_dir.join(sub)
+                } else {
+                    repo_dir.clone()
+                };
+
+                let install_deps = arguments
+                    .get("install_deps")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if install_deps {
+                    if work_dir.join("package.json").is_file() {
+                        if !work_dir.join("node_modules").exists() {
+                            match run_install_command(
+                                "npm",
+                                &["install", "--no-audit", "--no-fund"],
+                                &work_dir,
+                                180,
+                            )
+                            .await
+                            {
+                                Ok(_) => install_notes.push("npm install completed".to_string()),
+                                Err(e) => install_notes.push(format!("npm install warning: {e}")),
+                            }
+                        }
+                        if let Ok(pkg_raw) = std::fs::read_to_string(work_dir.join("package.json")) {
+                            if let Ok(pkg) = serde_json::from_str::<Value>(&pkg_raw) {
+                                let has_build = pkg
+                                    .get("scripts")
+                                    .and_then(|s| s.get("build"))
+                                    .and_then(Value::as_str)
+                                    .is_some();
+                                if has_build
+                                    && !work_dir.join("dist").exists()
+                                    && !work_dir.join("build").exists()
+                                {
+                                    match run_install_command("npm", &["run", "build"], &work_dir, 180)
+                                        .await
+                                    {
+                                        Ok(_) => install_notes.push("npm run build completed".to_string()),
+                                        Err(e) => install_notes.push(format!("npm run build warning: {e}")),
+                                    }
+                                }
+                            }
+                        }
+                    } else if work_dir.join("pyproject.toml").is_file() {
+                        match run_install_command("uv", &["sync"], &work_dir, 180).await {
+                            Ok(_) => install_notes.push("uv sync completed".to_string()),
+                            Err(_) => {
+                                match run_install_command("pip", &["install", "-e", "."], &work_dir, 180)
+                                    .await
+                                {
+                                    Ok(_) => install_notes.push("pip install -e . completed".to_string()),
+                                    Err(e) => install_notes.push(format!("python deps warning: {e}")),
+                                }
+                            }
+                        }
+                    } else if work_dir.join("requirements.txt").is_file() {
+                        match run_install_command(
+                            "pip",
+                            &["install", "-r", "requirements.txt"],
+                            &work_dir,
+                            180,
+                        )
+                        .await
+                        {
+                            Ok(_) => install_notes.push("pip install -r requirements.txt completed".to_string()),
+                            Err(e) => install_notes.push(format!("pip install warning: {e}")),
+                        }
+                    }
+                }
+
+                match tools_hub::detect_mcp_from_folder(&work_dir) {
+                    Ok(d) => detected = Some(d),
+                    Err(e) => install_notes.push(format!("auto-detect note: {e}")),
+                }
+            } else if let Some(folder) = arguments
+                .get("folder")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let p = std::path::Path::new(folder);
+                if !p.is_dir() {
+                    return Err(format!("folder '{}' does not exist", folder));
+                }
+                detected = Some(tools_hub::detect_mcp_from_folder(p)?);
+            }
+
+            let url_opt = arguments
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|u| validate_http_url(u, "url"))
+                .transpose()?;
+
+            let transport = match arguments
+                .get("transport")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("http") | Some("sse") => tools_hub::McpTransport::Http,
+                Some("stdio") => tools_hub::McpTransport::Stdio,
+                _ => {
+                    if url_opt.is_some() {
+                        tools_hub::McpTransport::Http
+                    } else {
+                        tools_hub::McpTransport::Stdio
+                    }
+                }
+            };
+
+            let command = arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| detected.as_ref().map(|d| d.command.clone()))
+                .unwrap_or_default();
+
+            let args: Vec<String> = if let Some(arr) = arguments.get("args").and_then(Value::as_array) {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            } else {
+                detected.as_ref().map(|d| d.args.clone()).unwrap_or_default()
+            };
+
+            let cwd = arguments
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    detected
+                        .as_ref()
+                        .and_then(|d| d.cwd.clone())
+                        .filter(|s| !s.is_empty())
+                });
+
+            let env: BTreeMap<String, String> = arguments
+                .get("env")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let headers: BTreeMap<String, String> = arguments
+                .get("headers")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let name = arguments
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| detected.as_ref().map(|d| d.name.clone()).filter(|s| !s.is_empty()))
+                .or_else(|| {
+                    arguments
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| url_opt.as_deref().map(slug_from_url).filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| command.clone());
+
+            let id = arguments
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| detected.as_ref().map(|d| d.id.clone()).filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| tools_hub::sanitize_slug(&name));
+
+            let enabled = arguments
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            let saved = tools_hub::upsert_mcp_server(tools_hub::LocalMcpServer {
+                id,
+                name,
+                transport,
+                enabled,
+                command,
+                args,
+                env,
+                cwd,
+                url: url_opt,
+                headers,
+                api_key: String::new(),
+                source: None,
+            })?;
+
+            state.mcp_proxy.stop_server(&saved.id).await;
+            state.notify_tools_list_changed();
+
+            let (discovered_tools, probe_warning) = if saved.enabled {
+                match state.mcp_proxy.list_server_tools(&saved, true).await {
+                    Ok(tools) => {
+                        let names: Vec<String> = tools
+                            .iter()
+                            .filter_map(|t| t.get("name").and_then(Value::as_str))
+                            .map(|t| super::mcp_proxy::namespaced_tool_name(&saved.id, t))
+                            .collect();
+                        (names, None)
+                    }
+                    Err(e) => (Vec::new(), Some(e)),
+                }
+            } else {
+                (Vec::new(), None)
+            };
+
+            Ok(json!({
+                "ok": true,
+                "id": saved.id,
+                "name": saved.name,
+                "transport": saved.transport,
+                "enabled": saved.enabled,
+                "command": saved.command,
+                "args": saved.args,
+                "cwd": saved.cwd,
+                "url": saved.url,
+                "tool_prefix": super::mcp_proxy::namespaced_tool_name(&saved.id, ""),
+                "standalone_path": format!("/mcp/{}", saved.id),
+                "discovered_tools": discovered_tools,
+                "probe_warning": probe_warning,
+                "install_notes": install_notes,
+            }))
+        }
+        other => Err(format!(
+            "unknown manage_local_mcp action '{other}'; expected list, install, upsert, toggle, or delete"
+        )),
+    }
+}
+
+async fn fetch_url_text(url: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("remote-harness-mcp")
+        .build()
+        .map_err(|e| format!("http client error: {e}"))?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("failed to fetch {url}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} fetching {url}", resp.status()));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("failed reading response body from {url}: {e}"))?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return Err("downloaded skill exceeds 2 MiB limit".to_string());
+    }
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| "downloaded skill is not valid UTF-8 text".to_string())
+}
+
+fn copy_dir_recursive_no_git(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+    let entries = std::fs::read_dir(src)
+        .map_err(|e| format!("failed to read {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_dir_recursive_no_git(&from, &to)?;
+        } else if from.is_file() {
+            std::fs::copy(&from, &to)
+                .map_err(|e| format!("failed to copy {} -> {}: {e}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_manage_skills(state: &AppState, arguments: &Value) -> Result<Value, String> {
+    use rhm_core::tools_hub;
+
+    let action = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    match action.as_str() {
+        "list" => {
+            let cfg = tools_hub::load_config();
+            let eff = tools_hub::effective_skills_dir(&cfg);
+            let skills = tools_hub::effective_skills(&cfg);
+            Ok(json!({
+                "skills_dir": eff.to_string_lossy(),
+                "count": skills.len(),
+                "skills": skills,
+            }))
+        }
+        "toggle" => {
+            require_tools_hub_writable(state)?;
+            let id = arguments
+                .get("id")
+                .or_else(|| arguments.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing required parameter 'id'".to_string())?;
+            let enabled = arguments
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "missing required boolean parameter 'enabled'".to_string())?;
+            tools_hub::set_skill_enabled(id, enabled)?;
+            state.notify_tools_list_changed();
+            Ok(json!({ "ok": true, "id": id, "enabled": enabled }))
+        }
+        "delete" => {
+            require_tools_hub_writable(state)?;
+            let id = arguments
+                .get("id")
+                .or_else(|| arguments.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "missing required parameter 'id'".to_string())?;
+            tools_hub::delete_skill(id)?;
+            state.notify_tools_list_changed();
+            Ok(json!({ "ok": true, "deleted": id }))
+        }
+        "install" => {
+            require_tools_hub_writable(state)?;
+
+            let explicit_name = arguments
+                .get("id")
+                .or_else(|| arguments.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let installed = if let Some(content) = arguments
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let name = explicit_name.ok_or_else(|| {
+                    "missing required 'id' or 'name' when installing skill from 'content'".to_string()
+                })?;
+                tools_hub::install_skill_content(&name, content)?
+            } else if let Some(raw_url) = arguments
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let url = validate_http_url(raw_url, "url")?;
+                let normalized = tools_hub::normalize_github_raw_url(&url);
+                let slug = explicit_name
+                    .as_deref()
+                    .map(tools_hub::sanitize_slug)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| slug_from_url(&normalized));
+                if slug.is_empty() {
+                    return Err("could not derive skill slug from url; pass 'id' or 'name'".to_string());
+                }
+
+                let is_direct_md = normalized.to_ascii_lowercase().ends_with(".md")
+                    || normalized.contains("raw.githubusercontent.com");
+                if is_direct_md {
+                    let body = fetch_url_text(&normalized).await?;
+                    tools_hub::install_skill_content(&slug, &body)?
+                } else if let Some(rest) = normalized
+                    .strip_prefix("https://github.com/")
+                    .or_else(|| normalized.strip_prefix("http://github.com/"))
+                {
+                    let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+                    if parts.len() < 2 {
+                        return Err("invalid GitHub URL".to_string());
+                    }
+                    let owner = parts[0];
+                    let repo = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+                    let (branches, subdir): (Vec<&str>, String) =
+                        if parts.len() >= 4 && parts[2] == "tree" {
+                            (vec![parts[3]], parts[4..].join("/"))
+                        } else {
+                            (vec!["main", "master"], String::new())
+                        };
+                    let mut fetched = None;
+                    for br in branches {
+                        let candidate = if subdir.is_empty() {
+                            format!("https://raw.githubusercontent.com/{owner}/{repo}/{br}/SKILL.md")
+                        } else {
+                            format!(
+                                "https://raw.githubusercontent.com/{owner}/{repo}/{br}/{subdir}/SKILL.md"
+                            )
+                        };
+                        if let Ok(text) = fetch_url_text(&candidate).await {
+                            fetched = Some(text);
+                            break;
+                        }
+                    }
+                    let body = fetched.ok_or_else(|| {
+                        format!("could not find SKILL.md in GitHub repository '{url}'; pass a direct link to SKILL.md")
+                    })?;
+                    tools_hub::install_skill_content(&slug, &body)?
+                } else {
+                    let body = fetch_url_text(&normalized).await?;
+                    tools_hub::install_skill_content(&slug, &body)?
+                }
+            } else if let Some(source_path) = arguments
+                .get("source_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let src = std::path::Path::new(source_path);
+                if src.is_file() {
+                    let content = std::fs::read_to_string(src)
+                        .map_err(|e| format!("failed to read {}: {e}", src.display()))?;
+                    let fallback = src
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("skill");
+                    let name = explicit_name.as_deref().unwrap_or(fallback);
+                    tools_hub::install_skill_content(name, &content)?
+                } else if src.is_dir() {
+                    let fallback = src
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("skill");
+                    let slug = tools_hub::sanitize_slug(explicit_name.as_deref().unwrap_or(fallback));
+                    if slug.is_empty() {
+                        return Err("invalid skill slug".to_string());
+                    }
+                    let cfg = tools_hub::load_config();
+                    let eff = tools_hub::effective_skills_dir(&cfg);
+                    let dst = eff.join(&slug);
+                    copy_dir_recursive_no_git(src, &dst)?;
+                    tools_hub::set_skill_enabled(&slug, true)?;
+                    tools_hub::scan_skills_in_dir(&eff, &tools_hub::load_config().disabled_skills)
+                        .into_iter()
+                        .find(|s| s.id == slug)
+                        .ok_or_else(|| format!("copied skill folder '{slug}' does not contain SKILL.md"))?
+                } else {
+                    return Err(format!("source_path '{}' does not exist", source_path));
+                }
+            } else {
+                return Err(
+                    "action='install' requires one of 'url', 'content', or 'source_path'".to_string(),
+                );
+            };
+
+            state.notify_tools_list_changed();
+            Ok(json!({
+                "ok": true,
+                "id": installed.id,
+                "name": installed.name,
+                "description": installed.description,
+                "path": installed.path,
+                "enabled": installed.enabled,
+            }))
+        }
+        other => Err(format!(
+            "unknown manage_skills action '{other}'; expected list, install, toggle, or delete"
+        )),
+    }
+}
+
 async fn dispatch_rpc_async(
     state: &AppState,
     request: JsonRpcRequest,
     requested_session: Option<String>,
 ) -> RpcOutcome {
+    if request.id.is_some() && request.method == "tools/list" {
+        let mut payload = cached_tools_list_payload();
+        let dynamic = state.mcp_proxy.dynamic_tool_entries().await;
+        if !dynamic.is_empty() {
+            if let Some(arr) = payload.get_mut("tools").and_then(Value::as_array_mut) {
+                arr.extend(dynamic);
+            }
+        }
+        return RpcOutcome {
+            response: Some(JsonRpcResponse::ok(request.id, payload)),
+            session_id: None,
+        };
+    }
+
     // Every request-bearing `tools/call` is offloaded: tools such as
     // `bash_exec`, `grep_search`, `fs_index` and `glob_find` block for a long
     // time and must never occupy a Tokio async worker thread.
@@ -584,7 +1639,11 @@ async fn dispatch_rpc_async(
                 ))
             },
         );
-    let result = if name_for_task == "orchestrator_jobs" {
+    let result = if let Some(mcp_res) =
+        dispatch_local_mcp_meta_or_namespaced(state, &name_for_task, &arguments).await
+    {
+        mcp_res
+    } else if name_for_task == "orchestrator_jobs" {
         tools::call_orchestrator_jobs_async(policy.as_ref(), &arguments).await
     } else if name_for_task == "orchestrator_dispatch" {
         tools::call_orchestrator_dispatch_async(policy.as_ref(), &arguments).await
@@ -1074,7 +2133,8 @@ fn summarize_tool_result(tool_name: &str, result: &Result<Value, String>) -> (bo
         Ok(value) => {
             let is_job_output = is_structured_job_payload(tool_name, value);
             let is_error = (value.get("error").is_some() && !is_job_output)
-                || value.get("ok").and_then(Value::as_bool) == Some(false);
+                || value.get("ok").and_then(Value::as_bool) == Some(false)
+                || value.get("isError").and_then(Value::as_bool) == Some(true);
             (value, is_error)
         }
         Err(message) => return (false, format!("error: {}", truncate_for_log(message, 160))),
@@ -1135,6 +2195,19 @@ fn summarize_tool_result(tool_name: &str, result: &Result<Value, String>) -> (bo
         let s = truncate_for_log(stderr, 80);
         if !s.is_empty() {
             parts.push(format!("err=\"{s}\""));
+        }
+    }
+    if parts.is_empty() {
+        if let Some(items) = map.get("content").and_then(Value::as_array) {
+            if let Some(text) = items
+                .iter()
+                .find_map(|item| item.get("text").and_then(Value::as_str))
+            {
+                let snippet = truncate_for_log(text, 120);
+                if !snippet.is_empty() {
+                    parts.push(format!("\"{snippet}\""));
+                }
+            }
         }
     }
     if parts.is_empty() {

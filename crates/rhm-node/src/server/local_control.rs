@@ -659,6 +659,9 @@ pub(super) async fn handle_local_orchestrator_control(
             }
         }
         "worktree_cleanup" => {
+            if lock_policy(&state.policy).read_only {
+                return Err("worktree cleanup is blocked in read-only mode".to_string());
+            }
             let job_id = parse_opt_str_field(args, "job_id")?
                 .or(parse_opt_str_field(args, "run_id")?)
                 .map(|s| s.trim().to_string())
@@ -768,6 +771,275 @@ fn web_forbidden_response(msg: &str) -> Response {
         .into_response()
 }
 
+fn remote_control_enabled() -> bool {
+    node_tools::node_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remote_control
+}
+
+
+async fn handle_tools_hub_control(
+    state: &AppState,
+    args: &Value,
+    origin: ControlOrigin,
+) -> Result<Value, String> {
+    use rhm_core::tools_hub::{self, LocalMcpServer, McpTransport};
+
+    let op = args
+        .get("op")
+        .and_then(Value::as_str)
+        .unwrap_or("status")
+        .trim()
+        .to_ascii_lowercase();
+
+    let public_base = {
+        let pub_url = state
+            .public_url
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        pub_url.unwrap_or_else(|| {
+            let port = state.bound_port.load(std::sync::atomic::Ordering::Relaxed);
+            format!("http://127.0.0.1:{port}")
+        })
+    };
+
+    let make_snap = || {
+        let cfg = tools_hub::load_config();
+        tools_hub::build_snapshot(
+            &cfg,
+            Some(&public_base),
+            &state.mcp_proxy.running_slugs(),
+            &state.mcp_proxy.errors_snapshot(),
+        )
+    };
+
+    if origin == ControlOrigin::Web {
+        let is_read_only = matches!(op.as_str(), "status" | "get" | "qr");
+        let allowed_web_mut = matches!(
+            op.as_str(),
+            "toggle_mcp" | "toggle_skill" | "toggle_harness_import"
+        );
+        if !is_read_only && !allowed_web_mut {
+            return Err("privileged tools_hub mutation requires local loopback control".to_string());
+        }
+        if allowed_web_mut && !remote_control_enabled() {
+            return Err("remote_control_disabled: tools_hub mutations are blocked while remote control is disabled".to_string());
+        }
+    }
+
+    match op.as_str() {
+        "status" | "get" => Ok(json!({ "snapshot": make_snap() })),
+        "qr" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required parameter 'id'".to_string())?;
+            let cfg = tools_hub::load_config();
+            let srv = tools_hub::effective_mcp_servers(&cfg)
+                .into_iter()
+                .find(|s| s.id == id)
+                .ok_or_else(|| format!("local MCP server '{id}' not found"))?;
+            let endpoint_url = format!("{}/mcp/{}", public_base.trim_end_matches('/'), srv.id);
+            let token_opt = (!srv.api_key.trim().is_empty()).then_some(srv.api_key.as_str());
+            let full_url = match token_opt {
+                Some(tok) => format!("{endpoint_url}?token={tok}"),
+                None => endpoint_url.clone(),
+            };
+            let client_json =
+                rhm_core::qr::build_client_config_json(&srv.id, &endpoint_url, token_opt);
+            let url_svg = rhm_core::qr::render_qr_svg(&full_url).unwrap_or_default();
+            let json_svg = rhm_core::qr::render_qr_svg(&client_json).unwrap_or_default();
+            Ok(json!({
+                "id": srv.id,
+                "name": srv.name,
+                "url": full_url,
+                "endpoint_url": endpoint_url,
+                "json": client_json,
+                "url_svg": url_svg,
+                "json_svg": json_svg,
+            }))
+        }
+        "upsert_mcp" => {
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let transport = match args
+                .get("transport")
+                .and_then(Value::as_str)
+                .unwrap_or("stdio")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "http" | "sse" => McpTransport::Http,
+                _ => McpTransport::Stdio,
+            };
+            let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let command = args
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let args_vec: Vec<String> = args
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env: std::collections::BTreeMap<String, String> = args
+                .get("env")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let headers: std::collections::BTreeMap<String, String> = args
+                .get("headers")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cwd = args
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+
+            let saved = tools_hub::upsert_mcp_server(LocalMcpServer {
+                id,
+                name,
+                transport,
+                enabled,
+                command,
+                args: args_vec,
+                env,
+                cwd,
+                url,
+                headers,
+                api_key: String::new(),
+                source: None,
+            })?;
+            state.mcp_proxy.stop_server(&saved.id).await;
+            state.notify_tools_list_changed();
+            Ok(json!({ "server": saved, "snapshot": make_snap() }))
+        }
+        "toggle_mcp" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required parameter 'id'".to_string())?;
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "missing required parameter 'enabled'".to_string())?;
+            let updated = tools_hub::set_mcp_enabled(id, enabled)?;
+            if !enabled {
+                state.mcp_proxy.stop_server(id).await;
+            }
+            state.notify_tools_list_changed();
+            Ok(json!({ "server": updated, "snapshot": make_snap() }))
+        }
+        "regenerate_mcp_key" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required parameter 'id'".to_string())?;
+            let updated = tools_hub::regenerate_mcp_api_key(id)?;
+            Ok(json!({ "server": updated, "snapshot": make_snap() }))
+        }
+        "detect_mcp_folder" => {
+            let dir = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required parameter 'path'".to_string())?;
+            let detected = tools_hub::detect_mcp_from_folder(std::path::Path::new(dir))?;
+            Ok(json!({ "server": detected }))
+        }
+        "delete_mcp" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required parameter 'id'".to_string())?;
+            state.mcp_proxy.stop_server(id).await;
+            tools_hub::delete_mcp_server(id)?;
+            state.notify_tools_list_changed();
+            Ok(json!({ "deleted": id, "snapshot": make_snap() }))
+        }
+        "set_skills_dir" => {
+            let dir = args
+                .get("path")
+                .or_else(|| args.get("dir"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let eff = tools_hub::set_skills_dir(dir)?;
+            state.notify_tools_list_changed();
+            Ok(json!({ "skills_dir": eff.to_string_lossy(), "snapshot": make_snap() }))
+        }
+        "toggle_skill" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required parameter 'id'".to_string())?;
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "missing required parameter 'enabled'".to_string())?;
+            tools_hub::set_skill_enabled(id, enabled)?;
+            state.notify_tools_list_changed();
+            Ok(json!({ "id": id, "enabled": enabled, "snapshot": make_snap() }))
+        }
+        "toggle_harness_import" => {
+            let harness = args
+                .get("harness")
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required parameter 'harness'".to_string())?;
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "missing required parameter 'enabled'".to_string())?;
+            let summary = tools_hub::set_harness_import_enabled(harness, enabled)?;
+            if !enabled {
+                for m in &summary.mcp_servers {
+                    state.mcp_proxy.stop_server(&m.id).await;
+                }
+            }
+            state.notify_tools_list_changed();
+            Ok(json!({ "harness": summary, "snapshot": make_snap() }))
+        }
+        "delete_skill" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required parameter 'id'".to_string())?;
+            tools_hub::delete_skill(id)?;
+            state.notify_tools_list_changed();
+            Ok(json!({ "deleted": id, "snapshot": make_snap() }))
+        }
+        other => Err(format!("unknown tools_hub op '{other}'")),
+    }
+}
+
 pub(super) async fn dispatch_control_action(
     state: &AppState,
     mut args: Value,
@@ -778,24 +1050,28 @@ pub(super) async fn dispatch_control_action(
             if origin == ControlOrigin::Web {
                 let op = args
                     .get("op")
-                    .or_else(|| args.get("subaction"))
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
+                    .unwrap_or("status")
+                    .trim()
+                    .to_ascii_lowercase();
                 let allowed_op = matches!(
-                    op,
-                    "get"
+                    op.as_str(),
+                    "status"
+                        | "get"
+                        | "list"
+                        | "tasks"
+                        | "list_runs"
                         | "scan"
                         | "set_enabled"
                         | "update_settings"
-                        | "list_runs"
-                        | "get_run"
-                        | "cancel_run"
-                        | "clear_runs"
-                        | "worktree_list"
+                        | "set_settings"
+                        | "update_harness"
+                        | "cancel"
+                        | "clear_finished"
+                        | "clear_finished_runs"
+                        | "mark_runs_seen"
                         | "worktree_diff"
                         | "worktree_cleanup"
-                        | "update_harness"
                 );
                 let update_harness_fields_ok = if op == "update_harness" {
                     args.as_object().is_some_and(|obj| {
@@ -804,7 +1080,6 @@ pub(super) async fn dispatch_control_action(
                                 k.as_str(),
                                 "action"
                                     | "op"
-                                    | "subaction"
                                     | "id"
                                     | "enabled"
                                     | "default_model"
@@ -824,10 +1099,34 @@ pub(super) async fn dispatch_control_action(
                         "privileged orchestrator mutation requires local loopback control",
                     );
                 }
+                let is_read_only_op = matches!(
+                    op.as_str(),
+                    "status" | "get" | "list" | "tasks" | "list_runs" | "worktree_diff"
+                );
+                if !is_read_only_op && !remote_control_enabled() {
+                    return web_forbidden_response(
+                        "remote_control_disabled: orchestrator mutations are blocked while remote control is disabled",
+                    );
+                }
             }
             match handle_local_orchestrator_control(state, &args).await {
                 Ok(val) => {
                     (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response()
+                }
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                )
+                    .into_response(),
+            }
+        }
+        Some("tools_hub") => {
+            match handle_tools_hub_control(state, &args, origin).await {
+                Ok(val) => {
+                    (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response()
+                }
+                Err(err) if err.contains("requires local loopback") || err.contains("remote_control_disabled") => {
+                    web_forbidden_response(&err)
                 }
                 Err(err) => (
                     StatusCode::BAD_REQUEST,
@@ -861,6 +1160,11 @@ pub(super) async fn dispatch_control_action(
             }
         }
         Some("language") => {
+            if origin == ControlOrigin::Web && !remote_control_enabled() {
+                return web_forbidden_response(
+                    "remote_control_disabled: changing language is blocked while remote control is disabled",
+                );
+            }
             let lang = args
                 .get("language")
                 .or_else(|| args.get("lang"))
@@ -875,6 +1179,11 @@ pub(super) async fn dispatch_control_action(
                 .into_response()
         }
         Some("clear_logs") => {
+            if origin == ControlOrigin::Web && !remote_control_enabled() {
+                return web_forbidden_response(
+                    "remote_control_disabled: clearing logs is blocked while remote control is disabled",
+                );
+            }
             lock_recent_logs(&state.recent_logs).clear();
             (
                 StatusCode::OK,
@@ -925,6 +1234,11 @@ pub(super) async fn dispatch_control_action(
             }
         }
         Some("check_update") => {
+            if origin == ControlOrigin::Web && !remote_control_enabled() {
+                return web_forbidden_response(
+                    "remote_control_disabled: update checks are blocked while remote control is disabled",
+                );
+            }
             let snap = rhm_core::updater::trigger_update_check();
             (StatusCode::OK, Json(json!({ "ok": true, "update": snap }))).into_response()
         }

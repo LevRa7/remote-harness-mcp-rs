@@ -896,6 +896,14 @@ impl OrchestratorRuntime {
             0
         };
 
+        let sandbox_state = crate::node_tools::active_sandbox_state();
+        let sandbox_enabled = sandbox_state.as_ref().is_some_and(|s| s.enabled);
+        let sandbox_root = sandbox_state.as_ref().filter(|s| s.enabled).map(|s| {
+            s.workspace
+                .clone()
+                .unwrap_or_else(|| policy.workspace.clone())
+        });
+
         let task_specs = parse_dispatch_tasks(args, policy, &default_cwd, &cfg)?;
         let batch_id = if task_specs.len() > 1 {
             Some(RunManager::new_batch_id())
@@ -908,6 +916,9 @@ impl OrchestratorRuntime {
         for spec in task_specs {
             if spec.worktree && (policy.read_only || spec.read_only) {
                 return Err("worktree=true is not allowed in read_only mode".to_string());
+            }
+            if spec.worktree && sandbox_enabled {
+                worktree::check_worktree_sandbox(&spec.cwd, sandbox_root.as_deref())?;
             }
             let target = resolve_dispatch_target(&cfg, policy, &spec)?;
             resolved_tasks.push((spec, target));
@@ -950,7 +961,14 @@ impl OrchestratorRuntime {
                 server_name: policy.server_name.clone(),
             };
 
-            self.spawn_run_worker(entry, target, spec, run_policy);
+            self.spawn_run_worker(
+                entry,
+                target,
+                spec,
+                run_policy,
+                sandbox_enabled,
+                sandbox_root.clone(),
+            );
         }
 
         if wait_ms == 0 {
@@ -1007,6 +1025,8 @@ impl OrchestratorRuntime {
         target: ResolvedTarget,
         spec: DispatchTaskSpec,
         mut run_policy: NodePolicy,
+        sandbox_enabled: bool,
+        sandbox_root: Option<PathBuf>,
     ) {
         let manager = Arc::clone(&self.run_manager);
         thread::spawn(move || {
@@ -1027,8 +1047,13 @@ impl OrchestratorRuntime {
 
             let mut effective_cwd = spec.cwd.clone();
             let worktree_handle = if spec.worktree {
-                match worktree::create_worktree(&spec.cwd, &entry.run_id, spec.base_ref.as_deref())
-                {
+                match worktree::create_worktree_with_sandbox(
+                    &spec.cwd,
+                    &entry.run_id,
+                    spec.base_ref.as_deref(),
+                    sandbox_enabled,
+                    sandbox_root.as_deref(),
+                ) {
                     Ok(handle) => {
                         entry.set_worktree_info(
                             handle.worktree_root.to_string_lossy().into_owned(),
@@ -1036,8 +1061,10 @@ impl OrchestratorRuntime {
                         );
                         effective_cwd = handle.effective_cwd.clone();
                         run_policy.workspace = handle.effective_cwd.clone();
-                        run_policy =
-                            run_policy.with_extra_sandbox_root(handle.worktree_root.clone());
+                        if !sandbox_enabled {
+                            run_policy =
+                                run_policy.with_extra_sandbox_root(handle.worktree_root.clone());
+                        }
                         if !run_policy
                             .write_roots
                             .iter()
@@ -2045,6 +2072,23 @@ fn validate_cli_target(
     task_read_only: bool,
     requested_model: Option<&str>,
 ) -> Result<ResolvedTarget, String> {
+    let sandbox = crate::node_tools::active_sandbox_state();
+    validate_cli_target_with_sandbox(
+        harness,
+        policy,
+        task_read_only,
+        requested_model,
+        sandbox.as_ref(),
+    )
+}
+
+fn validate_cli_target_with_sandbox(
+    harness: &CliHarnessConfig,
+    policy: &NodePolicy,
+    task_read_only: bool,
+    requested_model: Option<&str>,
+    sandbox: Option<&crate::node_tools::SandboxState>,
+) -> Result<ResolvedTarget, String> {
     if !harness.enabled {
         return Err(format!("CLI harness '{}' is disabled", harness.id));
     }
@@ -2078,8 +2122,20 @@ fn validate_cli_target(
             harness.id
         ));
     }
+    let sandbox_enabled = sandbox.is_some_and(|s| s.enabled);
+    let non_containerized_sandbox = sandbox.is_some_and(|s| s.enabled && s.container.is_empty());
     let effective_read_only = policy.read_only || task_read_only;
-    if !effective_read_only {
+    if non_containerized_sandbox {
+        if !policy.read_only {
+            ensure_shell_allowed(policy)?;
+        }
+        return Err(
+            "sandbox_shell_blocked: shell execution is disabled while workspace \
+sandbox is active without a container runtime"
+                .to_string(),
+        );
+    }
+    if !effective_read_only || (sandbox_enabled && !policy.read_only) {
         ensure_shell_allowed(policy)?;
     }
     let model = harness.check_model_allowed(requested_model)?;
@@ -4517,5 +4573,147 @@ command = "second-bin"
         assert_eq!(revoked_all["ok"], true);
         assert_eq!(revoked_all["revoked_count"], 1);
         assert_eq!(revoked_all["active_leases"], 0);
+    }
+
+    #[test]
+    fn non_containerized_sandbox_blocks_cli_target_even_with_task_read_only() {
+        let dir = TempDir::new("sandbox-cli-ro");
+        let rw_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+        let ro_policy = NodePolicy {
+            workspace: dir.path.clone(),
+            read_only: true,
+            allow_shell: true,
+            ..NodePolicy::default()
+        };
+
+        let non_containerized = crate::node_tools::SandboxState {
+            enabled: true,
+            workspace: Some(dir.path.clone()),
+            runtime: "workspace-guard".to_string(),
+            container: String::new(),
+            network: false,
+        };
+        let containerized = crate::node_tools::SandboxState {
+            enabled: true,
+            workspace: Some(dir.path.clone()),
+            runtime: "docker".to_string(),
+            container: "rhm-sandbox".to_string(),
+            network: false,
+        };
+
+        for kind in [CliHarnessKind::Dsh, CliHarnessKind::Codex] {
+            let harness = sample_cli_harness("test-cli", kind);
+            let err_task_ro = validate_cli_target_with_sandbox(
+                &harness,
+                &rw_policy,
+                true,
+                None,
+                Some(&non_containerized),
+            )
+            .err()
+            .expect("task read_only=true must not bypass non-containerized sandbox");
+            assert!(
+                err_task_ro.contains("sandbox_shell_blocked"),
+                "unexpected error: {err_task_ro}"
+            );
+
+            let err_srv_ro = validate_cli_target_with_sandbox(
+                &harness,
+                &ro_policy,
+                false,
+                None,
+                Some(&non_containerized),
+            )
+            .err()
+            .expect("server read_only must not bypass non-containerized sandbox");
+            assert!(
+                err_srv_ro.contains("sandbox_shell_blocked"),
+                "unexpected error: {err_srv_ro}"
+            );
+
+            // Containerized sandbox permits read-only sandbox harnesses.
+            assert!(validate_cli_target_with_sandbox(
+                &harness,
+                &rw_policy,
+                true,
+                None,
+                Some(&containerized),
+            )
+            .is_ok());
+            assert!(validate_cli_target_with_sandbox(
+                &harness,
+                &ro_policy,
+                false,
+                None,
+                Some(&containerized),
+            )
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn dispatch_with_active_sandbox_refuses_worktree_outside_workspace() {
+        let dir = TempDir::new("sandbox-dispatch-wt");
+        let repo = dir.path.join("ws-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "init"])
+            .status()
+            .expect("git init");
+        assert!(status.success());
+
+        let rt = OrchestratorRuntime::with_config_path(dir.path.join("orchestrator.json"));
+        rt.set_enabled(true).unwrap();
+
+        let policy_lock = std::sync::Mutex::new(NodePolicy {
+            workspace: repo.clone(),
+            read_only: false,
+            allow_shell: true,
+            ..NodePolicy::default()
+        });
+
+        struct SandboxOffGuard<'a>(&'a std::sync::Mutex<NodePolicy>);
+        impl Drop for SandboxOffGuard<'_> {
+            fn drop(&mut self) {
+                let _ = crate::node_tools::node_control(
+                    self.0,
+                    &json!({ "action": "sandbox", "enabled": false, "_origin": "local" }),
+                );
+            }
+        }
+
+        crate::node_tools::node_control(
+            &policy_lock,
+            &json!({
+                "action": "sandbox",
+                "enabled": true,
+                "workspace": repo.to_string_lossy(),
+                "_origin": "local"
+            }),
+        )
+        .expect("enable sandbox");
+        let _guard = SandboxOffGuard(&policy_lock);
+
+        let policy = policy_lock.lock().unwrap().clone();
+        let err = rt
+            .handle_dispatch(
+                &policy,
+                &json!({
+                    "prompt": "edit file",
+                    "worktree": true,
+                    "wait": false
+                }),
+            )
+            .expect_err("dispatch with worktree=true outside sandbox workspace must fail");
+        assert!(err.contains("sandbox:"), "unexpected error: {err}");
+        assert!(
+            !dir.path.join(".rhm-worktrees").exists(),
+            "refused dispatch must not create .rhm-worktrees outside workspace"
+        );
     }
 }

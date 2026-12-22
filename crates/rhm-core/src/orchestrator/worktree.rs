@@ -57,18 +57,21 @@ pub fn create_worktree(
     run_id: &str,
     base_ref: Option<&str>,
 ) -> Result<WorktreeHandle, String> {
+    let sandbox = crate::node_tools::active_sandbox_state();
+    let sandbox_enabled = sandbox.as_ref().is_some_and(|s| s.enabled);
+    let sandbox_root = sandbox
+        .as_ref()
+        .filter(|s| s.enabled)
+        .and_then(|s| s.workspace.as_deref());
+    create_worktree_with_sandbox(cwd, run_id, base_ref, sandbox_enabled, sandbox_root)
+}
+
+fn resolve_repo_root_for_worktree(cwd: &Path) -> Result<PathBuf, String> {
     if !cwd.exists() {
         return Err(format!(
             "working directory does not exist: {}",
             cwd.display()
         ));
-    }
-
-    let safe_run_id = sanitize_identifier(run_id, MAX_IDENT_LEN)
-        .ok_or_else(|| "run_id must contain at least one valid identifier character".to_string())?;
-
-    if let Some(r) = base_ref {
-        validate_base_ref(r)?;
     }
 
     let repo_root_stdout = run_git([
@@ -91,9 +94,74 @@ pub fn create_worktree(
             cwd.display()
         ));
     }
-    let repo_root = normalize_git_path(repo_root_trimmed);
+    Ok(normalize_git_path(repo_root_trimmed))
+}
 
+fn ensure_worktree_within_sandbox(
+    worktree_path: &Path,
+    sandbox_enabled: bool,
+    sandbox_root: Option<&Path>,
+) -> Result<(), String> {
+    if !sandbox_enabled {
+        return Ok(());
+    }
+    let Some(ws_root) = sandbox_root else {
+        return Err(
+            "sandbox: refusing to create worktree while workspace sandbox is enabled without a workspace root"
+                .to_string(),
+        );
+    };
+    let canon_ws = crate::policy::canonicalize_lossy(ws_root);
+    let canon_wt = crate::policy::canonicalize_lossy(worktree_path);
+    if !crate::policy::path_contains(&canon_ws, &canon_wt) {
+        return Err(format!(
+            "sandbox: refusing to create worktree outside workspace root {}: {}",
+            canon_ws.display(),
+            canon_wt.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that creating a worktree from `cwd` stays inside `sandbox_root`
+/// when workspace sandbox isolation is active.
+pub(crate) fn check_worktree_sandbox(
+    cwd: &Path,
+    sandbox_root: Option<&Path>,
+) -> Result<(), String> {
+    let repo_root = resolve_repo_root_for_worktree(cwd)?;
+    let worktrees_parent = repo_root
+        .parent()
+        .unwrap_or(&repo_root)
+        .join(WORKTREES_DIR_NAME);
+    ensure_worktree_within_sandbox(&worktrees_parent, true, sandbox_root)
+}
+
+pub(crate) fn create_worktree_with_sandbox(
+    cwd: &Path,
+    run_id: &str,
+    base_ref: Option<&str>,
+    sandbox_enabled: bool,
+    sandbox_root: Option<&Path>,
+) -> Result<WorktreeHandle, String> {
+    let safe_run_id = sanitize_identifier(run_id, MAX_IDENT_LEN)
+        .ok_or_else(|| "run_id must contain at least one valid identifier character".to_string())?;
+
+    if let Some(r) = base_ref {
+        validate_base_ref(r)?;
+    }
+
+    let repo_root = resolve_repo_root_for_worktree(cwd)?;
     let rel_subdir = compute_relative_subdir(cwd, &repo_root);
+
+    let repo_name = repo_name_for_root(&repo_root);
+    let worktrees_parent = repo_root
+        .parent()
+        .unwrap_or(&repo_root)
+        .join(WORKTREES_DIR_NAME);
+    let worktree_root = worktrees_parent.join(format!("{repo_name}-{safe_run_id}"));
+
+    ensure_worktree_within_sandbox(&worktree_root, sandbox_enabled, sandbox_root)?;
 
     let target_ref = base_ref.unwrap_or("HEAD");
     let commit_spec = format!("{target_ref}^{{commit}}");
@@ -114,11 +182,6 @@ pub fn create_worktree(
         ));
     }
 
-    let repo_name = repo_name_for_root(&repo_root);
-    let worktrees_parent = repo_root
-        .parent()
-        .unwrap_or(&repo_root)
-        .join(WORKTREES_DIR_NAME);
     fs::create_dir_all(&worktrees_parent).map_err(|e| {
         format!(
             "failed to create worktrees directory {}: {e}",
@@ -126,7 +189,6 @@ pub fn create_worktree(
         )
     })?;
 
-    let worktree_root = worktrees_parent.join(format!("{repo_name}-{safe_run_id}"));
     let branch = format!("{WORKTREE_BRANCH_PREFIX}{safe_run_id}");
 
     run_git([
@@ -978,5 +1040,91 @@ mod tests {
             Some(&active.branch),
         )
         .expect("cleanup active worktree");
+    }
+
+    #[test]
+    fn sandbox_refuses_worktree_outside_workspace_root_but_allows_subrepo_inside_workspace() {
+        let guard = TempDirGuard::new("sandbox-wt");
+        let repo = guard.init_repo("ws-repo");
+
+        // When the repository root IS the sandbox workspace, the sibling `.rhm-worktrees/`
+        // directory would live outside the workspace root and must be refused without
+        // creating any directory on disk.
+        let err = create_worktree_with_sandbox(&repo, "run-escape", None, true, Some(&repo))
+            .expect_err("sibling worktree outside sandbox workspace must be refused");
+        assert!(err.contains("sandbox:"), "unexpected error: {err}");
+        assert!(
+            !guard.root.join(WORKTREES_DIR_NAME).exists(),
+            "refused worktree must not create .rhm-worktrees outside workspace"
+        );
+
+        // Enabled sandbox without a workspace root must also refuse.
+        let err_no_root = create_worktree_with_sandbox(&repo, "run-no-root", None, true, None)
+            .expect_err("sandbox without workspace root must refuse worktree");
+        assert!(
+            err_no_root.contains("sandbox:"),
+            "unexpected error: {err_no_root}"
+        );
+
+        // When the git repository is a nested sub-repo inside the sandbox workspace root,
+        // its sibling `.rhm-worktrees/` directory remains inside the workspace and is allowed.
+        let nested_ws = guard.root.join("sandbox-ws");
+        fs::create_dir_all(&nested_ws).expect("create outer workspace");
+        let sub_repo = nested_ws.join("sub-repo");
+        fs::create_dir_all(&sub_repo).expect("create sub repo");
+        run_git([OsStr::new("-C"), sub_repo.as_os_str(), OsStr::new("init")]).expect("git init");
+        run_git([
+            OsStr::new("-C"),
+            sub_repo.as_os_str(),
+            OsStr::new("config"),
+            OsStr::new("user.email"),
+            OsStr::new("test@example.com"),
+        ])
+        .expect("git config email");
+        run_git([
+            OsStr::new("-C"),
+            sub_repo.as_os_str(),
+            OsStr::new("config"),
+            OsStr::new("user.name"),
+            OsStr::new("Test User"),
+        ])
+        .expect("git config name");
+        fs::write(sub_repo.join("README.md"), "sub\n").expect("write sub readme");
+        run_git([
+            OsStr::new("-C"),
+            sub_repo.as_os_str(),
+            OsStr::new("add"),
+            OsStr::new("."),
+        ])
+        .expect("git add");
+        run_git([
+            OsStr::new("-C"),
+            sub_repo.as_os_str(),
+            OsStr::new("commit"),
+            OsStr::new("-m"),
+            OsStr::new("init"),
+        ])
+        .expect("git commit");
+
+        let handle =
+            create_worktree_with_sandbox(&sub_repo, "run-inside", None, true, Some(&nested_ws))
+                .expect("worktree inside sandbox workspace should succeed");
+        assert!(
+            handle.worktree_root.starts_with(
+                crate::policy::canonicalize_lossy(&nested_ws)
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+            ) || crate::policy::path_contains(
+                &crate::policy::canonicalize_lossy(&nested_ws),
+                &crate::policy::canonicalize_lossy(&handle.worktree_root),
+            )
+        );
+
+        remove_worktree(
+            &handle.repo_root,
+            &handle.worktree_root,
+            Some(&handle.branch),
+        )
+        .expect("cleanup nested worktree");
     }
 }

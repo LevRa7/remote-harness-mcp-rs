@@ -25,9 +25,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
-      RHM_GDRIVE_CLIENT_ID: ${{ secrets.RHM_GDRIVE_CLIENT_ID }}
-      RHM_GDRIVE_CLIENT_SECRET: ${{ secrets.RHM_GDRIVE_CLIENT_SECRET }}
-      RHM_REQUIRE_GDRIVE_OAUTH: ${{ github.repository_owner == 'LevRa7' && '1' || '0' }}
+      RHM_GDRIVE_OAUTH_PROXY_URL: ${{ vars.RHM_GDRIVE_OAUTH_PROXY_URL }}
     strategy:
       fail-fast: false
       matrix:

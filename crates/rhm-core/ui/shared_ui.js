@@ -4,6 +4,7 @@
   let _rhmQrMode = 'url';
   let _rhmLastInlineQrSvg = null;
   let _rhmLastModalQrSvg = null;
+  let _rhmCustomQrTarget = null;
   let _rhmActiveConnectClient = 'gemini';
 
   function _rhmT(key) {
@@ -77,14 +78,39 @@
   window.renderToken = renderToken;
 
   function renderQrModal() {
-    const s = _rhmNormalizeMcpState();
-    if (!s) return;
+    const titleEl = document.getElementById('qrModalTitle');
     const svgBox = document.getElementById('modalQrSvg');
     const payloadBox = document.getElementById('modalPayload');
     const modeSwitch = document.getElementById('qrModeSwitch');
     const btnUrl = document.getElementById('qrModeUrl');
     const btnJson = document.getElementById('qrModeJson');
-    const hasJsonQr = Boolean(s.qrJsonSvg);
+
+    let qrUrlSvg = '';
+    let qrJsonSvg = '';
+    let mcpEndpoint = '';
+    let clientConfigJson = '';
+    let modalTitle = _rhmT('qrModalTitle');
+
+    if (_rhmCustomQrTarget) {
+      qrUrlSvg = _rhmCustomQrTarget.url_svg || '';
+      qrJsonSvg = _rhmCustomQrTarget.json_svg || '';
+      mcpEndpoint = _rhmCustomQrTarget.url || _rhmCustomQrTarget.endpoint_url || '';
+      clientConfigJson = _rhmCustomQrTarget.json || '';
+      modalTitle = (_rhmCustomQrTarget.name || _rhmCustomQrTarget.id || 'MCP') + ' — QR';
+    } else {
+      const s = _rhmNormalizeMcpState();
+      if (!s) return;
+      qrUrlSvg = s.qrUrlSvg || '';
+      qrJsonSvg = s.qrJsonSvg || '';
+      mcpEndpoint = s.mcpEndpoint || '';
+      clientConfigJson = s.clientConfigJson || '';
+    }
+
+    if (titleEl && modalTitle && modalTitle !== 'qrModalTitle') {
+      titleEl.textContent = modalTitle;
+    }
+
+    const hasJsonQr = Boolean(qrJsonSvg);
     if (modeSwitch) {
       modeSwitch.classList.toggle('hidden', !hasJsonQr);
     }
@@ -94,13 +120,13 @@
     if (btnUrl) btnUrl.classList.toggle('active', _rhmQrMode === 'url');
     if (btnJson) btnJson.classList.toggle('active', _rhmQrMode === 'json');
 
-    const nextModalSvg = _rhmQrMode === 'url' ? (s.qrUrlSvg || '') : (s.qrJsonSvg || '');
+    const nextModalSvg = _rhmQrMode === 'url' ? qrUrlSvg : qrJsonSvg;
     if (svgBox && nextModalSvg !== _rhmLastModalQrSvg) {
       _rhmLastModalQrSvg = nextModalSvg;
       svgBox.innerHTML = nextModalSvg;
     }
     if (payloadBox) {
-      payloadBox.textContent = _rhmQrMode === 'url' ? (s.mcpEndpoint || '') : (s.clientConfigJson || '');
+      payloadBox.textContent = _rhmQrMode === 'url' ? mcpEndpoint : clientConfigJson;
     }
   }
   window.renderQrModal = renderQrModal;
@@ -190,12 +216,27 @@
   function openQrModal() {
     const modal = document.getElementById('qrModal');
     if (!modal) return;
+    _rhmCustomQrTarget = null;
+    _rhmLastModalQrSvg = null;
     modal.classList.remove('hidden');
     renderQrModal();
   }
   window.openQrModal = openQrModal;
 
+  function openQrModalFor(target) {
+    const modal = document.getElementById('qrModal');
+    if (!modal || !target) return;
+    _rhmCustomQrTarget = target;
+    _rhmQrMode = 'url';
+    _rhmLastModalQrSvg = null;
+    modal.classList.remove('hidden');
+    renderQrModal();
+  }
+  window.openQrModalFor = openQrModalFor;
+
   function closeQrModal() {
+    _rhmCustomQrTarget = null;
+    _rhmLastModalQrSvg = null;
     const modal = document.getElementById('qrModal');
     if (modal) modal.classList.add('hidden');
   }
@@ -208,6 +249,14 @@
   window.setQrMode = setQrMode;
 
   function copyModalPayload() {
+    if (_rhmCustomQrTarget) {
+      if (_rhmQrMode === 'url') {
+        _rhmCopy(_rhmT('labelMcpUrl'), _rhmCustomQrTarget.url || _rhmCustomQrTarget.endpoint_url || '');
+      } else {
+        _rhmCopy(_rhmT('labelClientJsonShort'), _rhmCustomQrTarget.json || '');
+      }
+      return;
+    }
     const s = _rhmNormalizeMcpState();
     if (!s) return;
     if (_rhmQrMode === 'url') {
@@ -632,3 +681,626 @@
     }
   }
   window.refreshUpdateBarLanguage = refreshUpdateBarLanguage;
+
+
+  // === Tools Hub (Local MCP Servers + Skills) ===
+  var _toolsHubSnap = null;
+  var _toolsHubEditingId = null;
+  var _toolsHubSlugTouched = false;
+  var _toolsHubIsDesktop = false;
+  var _toolsHubRevealedKeys = {};
+
+  function _escHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function _slugify(raw) {
+    return String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+  }
+
+  function _toolsDispatch(op, payload) {
+    if (typeof window.__rhmToolsHubAction === 'function') {
+      window.__rhmToolsHubAction(op, payload || {});
+    }
+  }
+
+  function _maskKey(key) {
+    var s = String(key || '');
+    if (!s) return '(not generated)';
+    if (s.length <= 14) return '••••••••';
+    return s.slice(0, 10) + '••••••••••••' + s.slice(-4);
+  }
+
+  function renderToolsHub(snap, tunnelLabel, isDesktop) {
+    _toolsHubIsDesktop = !!isDesktop;
+    _toolsHubSnap = snap || {
+      skills_dir: '',
+      default_skills_dir: '',
+      is_default_skills_dir: true,
+      skills_dir_exists: false,
+      skills: [],
+      mcp_servers: [],
+      enabled_mcp_count: 0,
+      enabled_skill_count: 0
+    };
+
+    var badge = document.getElementById('toolsTabBadge');
+    if (badge) {
+      var total = (_toolsHubSnap.enabled_mcp_count || 0) + (_toolsHubSnap.enabled_skill_count || 0);
+      badge.textContent = String(total);
+    }
+
+    var tunnelPill = document.getElementById('toolsTunnelPill');
+    if (tunnelPill && tunnelLabel) tunnelPill.textContent = tunnelLabel;
+
+    var addMcpBtn = document.getElementById('btnAddLocalMcp');
+    if (addMcpBtn) addMcpBtn.style.display = isDesktop ? '' : 'none';
+    var pickBtn = document.getElementById('btnPickSkillsDir');
+    if (pickBtn) pickBtn.style.display = isDesktop ? '' : 'none';
+    var saveSkillsBtn = document.getElementById('btnSaveSkillsDir');
+    if (saveSkillsBtn) saveSkillsBtn.style.display = isDesktop ? '' : 'none';
+    var resetSkillsBtn = document.getElementById('btnResetSkillsDir');
+    if (resetSkillsBtn) resetSkillsBtn.style.display = isDesktop ? '' : 'none';
+    var openBtn = document.getElementById('btnOpenSkillsDir');
+    if (openBtn) openBtn.style.display = isDesktop ? '' : 'none';
+    var detectBtn = document.getElementById('btnDetectMcpFolder');
+    if (detectBtn) detectBtn.style.display = isDesktop ? '' : 'none';
+    var skillsDirRow = document.querySelector('#toolsSkillsCard .tools-dir-row');
+    if (skillsDirRow) skillsDirRow.style.display = isDesktop ? '' : 'none';
+
+    var dirInput = document.getElementById('toolsSkillsDirInput');
+    if (dirInput && document.activeElement !== dirInput) {
+      dirInput.value = _toolsHubSnap.skills_dir || _toolsHubSnap.default_skills_dir || '';
+    }
+
+    var skillsCount = document.getElementById('toolsSkillsCountPill');
+    if (skillsCount) {
+      var sk = _toolsHubSnap.skills || [];
+      skillsCount.textContent = (_toolsHubSnap.enabled_skill_count || 0) + '/' + sk.length;
+    }
+
+    var harnessList = document.getElementById('toolsHarnessImportList');
+    var harnessCountPill = document.getElementById('toolsHarnessCountPill');
+    var harnesses = _toolsHubSnap.harness_imports || [];
+    if (harnessCountPill) {
+      var installedN = harnesses.filter(function (h) { return h.installed; }).length;
+      var activeN = harnesses.filter(function (h) { return h.import_enabled; }).length;
+      harnessCountPill.textContent = activeN + '/' + installedN + ' active';
+    }
+    if (harnessList) {
+      if (harnesses.length === 0) {
+        harnessList.innerHTML = '<div class="tools-empty">No external harnesses detected on this host.</div>';
+      } else {
+        window._toolsHubExpandedHarnesses = window._toolsHubExpandedHarnesses || {};
+        harnessList.innerHTML = harnesses.map(function (h) {
+          var safeHid = _escHtml(h.id);
+          var expanded = !!window._toolsHubExpandedHarnesses[h.id];
+          var totalItems = (h.mcp_count || 0) + (h.skill_count || 0);
+          var statusPill = h.installed
+            ? (h.import_enabled
+                ? '<span class="pill pill-ok">Imported</span>'
+                : '<span class="pill pill-warn">Detected</span>')
+            : '<span class="pill pill-muted">Not found</span>';
+          var countsPill = '<span class="pill pill-muted mono">' + (h.mcp_count || 0) + ' MCP · ' + (h.skill_count || 0) + ' Skills</span>';
+          var expandBtn = totalItems > 0 || (h.config_paths && h.config_paths.length)
+            ? '<button type="button" class="btn btn-sm" onclick="toggleHarnessDetails(\'' + safeHid + '\')">' + (expanded ? '▾ Hide' : '▸ Inspect') + '</button>'
+            : '';
+          var detailsHtml = '';
+          if (expanded) {
+            var mcpPreviewHtml = (h.mcp_servers && h.mcp_servers.length)
+              ? '<div class="harness-preview-group"><div class="harness-preview-label">MCP Servers (' + h.mcp_servers.length + ')</div>' +
+                h.mcp_servers.map(function (m) {
+                  var safeMid = _escHtml(m.id);
+                  var itemToggle = h.import_enabled
+                    ? '<label class="tools-switch tools-switch-sm" title="Enable / Disable"><input type="checkbox" ' + (m.enabled ? 'checked' : '') + ' onchange="toggleLocalMcp(\'' + safeMid + '\', this.checked)"><span class="tools-slider"></span></label>'
+                    : '';
+                  return '<div class="harness-preview-item">' +
+                    '<div class="harness-preview-main">' +
+                      '<span class="harness-preview-name">' + _escHtml(m.name) + '</span>' +
+                      '<span class="pill pill-muted mono">' + _escHtml(String(m.transport || 'stdio').toUpperCase()) + '</span>' +
+                      '<span class="harness-preview-meta mono">' + _escHtml(m.detail || '') + '</span>' +
+                    '</div>' +
+                    itemToggle +
+                  '</div>';
+                }).join('') + '</div>'
+              : '<div class="harness-preview-empty">No MCP servers configured in this harness.</div>';
+
+            var skillPreviewHtml = (h.skills && h.skills.length)
+              ? '<div class="harness-preview-group"><div class="harness-preview-label">Skills (' + h.skills.length + ')</div>' +
+                h.skills.map(function (skItem) {
+                  var safeSid = _escHtml(skItem.id);
+                  var itemToggle = h.import_enabled
+                    ? '<label class="tools-switch tools-switch-sm" title="Enable / Disable"><input type="checkbox" ' + (skItem.enabled ? 'checked' : '') + ' onchange="toggleSkillItem(\'' + safeSid + '\', this.checked)"><span class="tools-slider"></span></label>'
+                    : '';
+                  return '<div class="harness-preview-item">' +
+                    '<div class="harness-preview-main">' +
+                      '<span class="harness-preview-name">' + _escHtml(skItem.name) + '</span>' +
+                      (skItem.description ? '<span class="harness-preview-meta">' + _escHtml(skItem.description) + '</span>' : '') +
+                    '</div>' +
+                    itemToggle +
+                  '</div>';
+                }).join('') + '</div>'
+              : '<div class="harness-preview-empty">No skills found in this harness.</div>';
+
+            var pathsMeta = [];
+            if (h.config_paths && h.config_paths.length) pathsMeta.push('Config: ' + h.config_paths.join(', '));
+            if (h.skills_dirs && h.skills_dirs.length) pathsMeta.push('Skills: ' + h.skills_dirs.join(', '));
+            var pathsHtml = pathsMeta.length
+              ? '<div class="harness-preview-paths mono">' + _escHtml(pathsMeta.join('  |  ')) + '</div>'
+              : '';
+
+            detailsHtml = '<div class="harness-import-details">' + mcpPreviewHtml + skillPreviewHtml + pathsHtml + '</div>';
+          }
+
+          return '<div class="tools-item harness-import-row ' + (h.installed ? '' : 'is-disabled') + '">' +
+            '<div class="tools-item-top">' +
+              '<div class="tools-item-head">' +
+                '<span class="tools-item-name">' + _escHtml(h.name) + '</span>' +
+                statusPill +
+                countsPill +
+              '</div>' +
+              '<div class="tools-item-controls">' +
+                expandBtn +
+                '<label class="tools-switch" title="Import MCPs & Skills from ' + _escHtml(h.name) + '">' +
+                  '<input type="checkbox" ' + (h.import_enabled ? 'checked' : '') + ' ' + (!h.installed && !h.import_enabled ? 'disabled' : '') + ' onchange="toggleHarnessImport(\'' + safeHid + '\', this.checked)">' +
+                  '<span class="tools-slider"></span>' +
+                '</label>' +
+              '</div>' +
+            '</div>' +
+            detailsHtml +
+          '</div>';
+        }).join('');
+      }
+    }
+
+    var mcpList = document.getElementById('toolsMcpList');
+    if (mcpList) {
+      var servers = _toolsHubSnap.mcp_servers || [];
+      if (servers.length === 0) {
+        var emptyMcpText = isDesktop
+          ? (_rhmT('toolsMcpEmpty') || 'No local MCP servers yet. Click "+ Add MCP" to expose a local stdio or HTTP MCP server over your active tunnel.')
+          : (_rhmT('toolsMcpEmptyWeb') || 'No local MCP servers configured. Add them from the desktop app.');
+        mcpList.innerHTML = '<div class="tools-empty">' + _escHtml(emptyMcpText) + '</div>';
+      } else {
+        mcpList.innerHTML = servers.map(function (srv) {
+          var statusClass = srv.status === 'running' ? 'pill-ok' : (srv.status === 'error' ? 'pill-err' : (srv.status === 'disabled' ? 'pill-muted' : 'pill-warn'));
+          var statusText = srv.status === 'running' ? 'Running' : (srv.status === 'error' ? 'Error' : (srv.status === 'disabled' ? 'OFF' : 'Ready'));
+          var meta = srv.transport === 'http'
+            ? ('HTTP → ' + (srv.url || ''))
+            : ('CMD → ' + (srv.command || '') + (srv.args && srv.args.length ? ' ' + srv.args.join(' ') : ''));
+          var errHtml = srv.last_error ? ('<div class="tools-item-err">' + _escHtml(srv.last_error) + '</div>') : '';
+          var safeId = _escHtml(srv.id);
+          var revealed = !!_toolsHubRevealedKeys[srv.id];
+          var shownKey = revealed ? (srv.api_key || '') : _maskKey(srv.api_key);
+          var isImported = !!srv.source;
+          var sourceBadgeHtml = srv.source_label
+            ? '<span class="pill pill-source">' + _escHtml(srv.source_label) + '</span>'
+            : '';
+          var editDelHtml = (isDesktop && !isImported)
+            ? ('<button type="button" class="btn btn-sm" onclick="openLocalMcpModal(\'' + safeId + '\')">Edit</button>' +
+               '<button type="button" class="btn btn-sm btn-danger" onclick="deleteLocalMcp(\'' + safeId + '\')">✕</button>')
+            : '';
+          var regenHtml = isDesktop
+            ? '<button type="button" class="btn btn-sm" onclick="regenLocalMcpKey(\'' + safeId + '\')" title="Regenerate API Key">↻</button>'
+            : '';
+          return '<div class="tools-item ' + (srv.enabled ? '' : 'is-disabled') + '">' +
+            '<div class="tools-item-top">' +
+              '<div class="tools-item-head">' +
+                '<span class="tools-item-name">' + _escHtml(srv.name) + '</span>' +
+                sourceBadgeHtml +
+                '<span class="pill pill-muted mono">' + _escHtml(srv.transport.toUpperCase()) + '</span>' +
+                '<span class="pill ' + statusClass + '">' + statusText + '</span>' +
+              '</div>' +
+              '<div class="tools-item-controls">' +
+                '<label class="tools-switch" title="Enable / Disable"><input type="checkbox" ' + (srv.enabled ? 'checked' : '') + ' onchange="toggleLocalMcp(\'' + safeId + '\', this.checked)"><span class="tools-slider"></span></label>' +
+                editDelHtml +
+              '</div>' +
+            '</div>' +
+            '<div class="tools-endpoint-row">' +
+              '<span class="tools-endpoint-url mono" title="' + _escHtml(srv.endpoint_url) + '?token=...">' + _escHtml(srv.endpoint_url + (srv.api_key ? '?token=' + (revealed ? srv.api_key : _maskKey(srv.api_key)) : '')) + '</span>' +
+              '<button type="button" class="btn btn-sm" onclick="copyLocalMcpEndpoint(\'' + safeId + '\')">Copy</button>' +
+              '<button type="button" class="btn btn-sm" onclick="copyLocalMcpConfig(\'' + safeId + '\')" title="Copy client JSON config">JSON</button>' +
+              '<button type="button" class="btn btn-sm" onclick="openLocalMcpQr(\'' + safeId + '\')" title="Standalone QR code">QR</button>' +
+            '</div>' +
+            '<div class="tools-key-row">' +
+              '<span class="tools-key-label">API Key</span>' +
+              '<span class="tools-key-val mono">' + _escHtml(shownKey) + '</span>' +
+              '<button type="button" class="btn btn-sm" onclick="toggleRevealMcpKey(\'' + safeId + '\')">' + (revealed ? 'Hide' : 'Show') + '</button>' +
+              '<button type="button" class="btn btn-sm" onclick="copyLocalMcpKey(\'' + safeId + '\')">Copy</button>' +
+              regenHtml +
+            '</div>' +
+            '<div class="tools-item-meta mono">' + _escHtml(meta) + '</div>' +
+            errHtml +
+          '</div>';
+        }).join('');
+      }
+    }
+
+    var skillsList = document.getElementById('toolsSkillsList');
+    if (skillsList) {
+      var skills = _toolsHubSnap.skills || [];
+      if (skills.length === 0) {
+        var emptySkillsText = isDesktop
+          ? (_rhmT('toolsSkillsEmpty') || 'No skills found in this folder yet. Drop a <name>/SKILL.md folder or <name>.md file to add one.')
+          : (_rhmT('toolsSkillsEmptyWeb') || 'No skills found. Configure the skills folder in the desktop app.');
+        skillsList.innerHTML = '<div class="tools-empty">' + _escHtml(emptySkillsText) + '</div>';
+      } else {
+        skillsList.innerHTML = skills.map(function (sk) {
+          var safeId = _escHtml(sk.id);
+          var kind = sk.is_dir ? 'DIR' : 'MD';
+          var sourceBadgeHtml = sk.source_label
+            ? '<span class="pill pill-source">' + _escHtml(sk.source_label) + '</span>'
+            : '';
+          var delSkillHtml = (isDesktop && !sk.source)
+            ? '<button type="button" class="btn btn-sm btn-danger" onclick="deleteSkillItem(\'' + safeId + '\')">✕</button>'
+            : '';
+          return '<div class="tools-item ' + (sk.enabled ? '' : 'is-disabled') + '">' +
+            '<div class="tools-item-top">' +
+              '<div class="tools-item-head">' +
+                '<span class="tools-item-name">' + _escHtml(sk.name) + '</span>' +
+                sourceBadgeHtml +
+                '<span class="pill pill-muted mono">' + kind + '</span>' +
+              '</div>' +
+              '<div class="tools-item-controls">' +
+                '<label class="tools-switch" title="Enable / Disable"><input type="checkbox" ' + (sk.enabled ? 'checked' : '') + ' onchange="toggleSkillItem(\'' + safeId + '\', this.checked)"><span class="tools-slider"></span></label>' +
+                delSkillHtml +
+              '</div>' +
+            '</div>' +
+            (sk.description ? '<div class="tools-item-meta">' + _escHtml(sk.description) + '</div>' : '') +
+          '</div>';
+        }).join('');
+      }
+    }
+  }
+  window.renderToolsHub = renderToolsHub;
+
+  function _findMcpSrv(id) {
+    if (!_toolsHubSnap || !_toolsHubSnap.mcp_servers) return null;
+    return _toolsHubSnap.mcp_servers.find(function (s) { return s.id === id; }) || null;
+  }
+
+  function copyLocalMcpEndpoint(id) {
+    var srv = _findMcpSrv(id);
+    if (!srv) return;
+    var full = srv.api_key ? (srv.endpoint_url + '?token=' + encodeURIComponent(srv.api_key)) : srv.endpoint_url;
+    _rhmCopy('MCP Endpoint', full);
+  }
+  window.copyLocalMcpEndpoint = copyLocalMcpEndpoint;
+
+  function copyLocalMcpKey(id) {
+    var srv = _findMcpSrv(id);
+    if (srv && srv.api_key) _rhmCopy('API Key', srv.api_key);
+  }
+  window.copyLocalMcpKey = copyLocalMcpKey;
+
+  function copyLocalMcpConfig(id) {
+    var srv = _findMcpSrv(id);
+    if (!srv) return;
+    var cfg = { mcpServers: {} };
+    cfg.mcpServers[srv.id] = {
+      url: srv.endpoint_url,
+      headers: { Authorization: 'Bearer ' + (srv.api_key || '') }
+    };
+    _rhmCopy('MCP Config JSON', JSON.stringify(cfg, null, 2));
+  }
+  window.copyLocalMcpConfig = copyLocalMcpConfig;
+
+  function openLocalMcpQr(id) {
+    _toolsDispatch('qr', { id: id });
+  }
+  window.openLocalMcpQr = openLocalMcpQr;
+
+  function toggleRevealMcpKey(id) {
+    _toolsHubRevealedKeys[id] = !_toolsHubRevealedKeys[id];
+    var tunnelPill = document.getElementById('toolsTunnelPill');
+    renderToolsHub(_toolsHubSnap, tunnelPill ? tunnelPill.textContent : '', _toolsHubIsDesktop);
+  }
+  window.toggleRevealMcpKey = toggleRevealMcpKey;
+
+  function regenLocalMcpKey(id) {
+    if (!_toolsHubIsDesktop) return;
+    if (!confirm('Regenerate API key for "' + id + '"? Existing clients using the old key will need to update.')) return;
+    _toolsDispatch('regenerate_mcp_key', { id: id });
+  }
+  window.regenLocalMcpKey = regenLocalMcpKey;
+
+  function toggleLocalMcp(id, enabled) { _toolsDispatch('toggle_mcp', { id: id, enabled: !!enabled }); }
+  window.toggleLocalMcp = toggleLocalMcp;
+
+  function toggleHarnessImport(harness, enabled) {
+    _toolsDispatch('toggle_harness_import', { harness: harness, enabled: !!enabled });
+  }
+  window.toggleHarnessImport = toggleHarnessImport;
+
+  function toggleHarnessDetails(harnessId) {
+    window._toolsHubExpandedHarnesses = window._toolsHubExpandedHarnesses || {};
+    window._toolsHubExpandedHarnesses[harnessId] = !window._toolsHubExpandedHarnesses[harnessId];
+    var tunnelPill = document.getElementById('toolsTunnelPill');
+    renderToolsHub(_toolsHubSnap, tunnelPill ? tunnelPill.textContent : '', _toolsHubIsDesktop);
+  }
+  window.toggleHarnessDetails = toggleHarnessDetails;
+
+  function deleteLocalMcp(id) {
+    if (!_toolsHubIsDesktop) return;
+    if (!confirm('Delete local MCP server "' + id + '"?')) return;
+    _toolsDispatch('delete_mcp', { id: id });
+  }
+  window.deleteLocalMcp = deleteLocalMcp;
+
+  function toggleSkillItem(id, enabled) { _toolsDispatch('toggle_skill', { id: id, enabled: !!enabled }); }
+  window.toggleSkillItem = toggleSkillItem;
+
+  function deleteSkillItem(id) {
+    if (!_toolsHubIsDesktop) return;
+    if (!confirm('Delete skill "' + id + '" from disk?')) return;
+    _toolsDispatch('delete_skill', { id: id });
+  }
+  window.deleteSkillItem = deleteSkillItem;
+
+  function onSaveSkillsDir() {
+    if (!_toolsHubIsDesktop) return;
+    var el = document.getElementById('toolsSkillsDirInput');
+    var val = el ? el.value.trim() : '';
+    _toolsDispatch('set_skills_dir', { path: val || null });
+  }
+  window.onSaveSkillsDir = onSaveSkillsDir;
+
+  function onResetSkillsDir() {
+    if (!_toolsHubIsDesktop) return;
+    _toolsDispatch('set_skills_dir', { path: null });
+  }
+  window.onResetSkillsDir = onResetSkillsDir;
+
+  function onPickSkillsDir() { _toolsDispatch('pick_skills_dir', {}); }
+  window.onPickSkillsDir = onPickSkillsDir;
+
+  function onOpenSkillsDir() { _toolsDispatch('open_skills_dir', {}); }
+  window.onOpenSkillsDir = onOpenSkillsDir;
+
+  function onPickMcpFolder() { _toolsDispatch('pick_mcp_folder', {}); }
+  window.onPickMcpFolder = onPickMcpFolder;
+
+  function toggleMcpJsonPaste() {
+    var box = document.getElementById('mcpJsonPasteBox');
+    if (box) box.classList.toggle('hidden');
+  }
+  window.toggleMcpJsonPaste = toggleMcpJsonPaste;
+
+  function _fillMcpFormFields(srv) {
+    if (!srv) return;
+    document.getElementById('mcpFieldName').value = srv.name || srv.id || '';
+    var slugEl = document.getElementById('mcpFieldSlug');
+    if (!slugEl.readOnly) {
+      slugEl.value = srv.id || _slugify(srv.name || '');
+    }
+    var tr = (srv.transport === 'http' || (!srv.command && srv.url)) ? 'http' : 'stdio';
+    document.getElementById('mcpFieldTransport').value = tr;
+    document.getElementById('mcpFieldCommand').value = srv.command || '';
+    document.getElementById('mcpFieldArgs').value = Array.isArray(srv.args)
+      ? srv.args.map(function (a) { return /\s/.test(a) ? ('"' + a + '"') : a; }).join(' ')
+      : '';
+    document.getElementById('mcpFieldCwd').value = srv.cwd || '';
+    document.getElementById('mcpFieldEnv').value = srv.env
+      ? Object.keys(srv.env).map(function (k) { return k + '=' + srv.env[k]; }).join('\n')
+      : '';
+    document.getElementById('mcpFieldUrl').value = srv.url || '';
+    document.getElementById('mcpFieldHeaders').value = srv.headers
+      ? Object.keys(srv.headers).map(function (k) { return k + ': ' + srv.headers[k]; }).join('\n')
+      : '';
+    onMcpTransportChange();
+  }
+  window.__rhmFillMcpModal = function (detected) {
+    var modal = document.getElementById('localMcpModal');
+    if (modal && modal.classList.contains('hidden')) openLocalMcpModal(null);
+    _fillMcpFormFields(detected);
+  };
+
+  function applyMcpJsonPaste() {
+    var raw = (document.getElementById('mcpJsonInput') || {}).value || '';
+    var errEl = document.getElementById('mcpModalError');
+    if (errEl) { errEl.textContent = ''; errEl.classList.add('hidden'); }
+    var parsed;
+    try {
+      parsed = JSON.parse(raw.trim());
+    } catch (e) {
+      if (errEl) { errEl.textContent = 'Invalid JSON: ' + e.message; errEl.classList.remove('hidden'); }
+      return;
+    }
+
+    var entries = [];
+    var map = parsed && (parsed.mcpServers || parsed.servers);
+    if (map && typeof map === 'object' && !Array.isArray(map)) {
+      Object.keys(map).forEach(function (key) {
+        var cfg = map[key];
+        if (cfg && typeof cfg === 'object') {
+          entries.push({
+            id: _slugify(key),
+            name: key,
+            transport: cfg.url && !cfg.command ? 'http' : 'stdio',
+            enabled: true,
+            command: cfg.command || '',
+            args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
+            env: cfg.env && typeof cfg.env === 'object' ? cfg.env : {},
+            cwd: cfg.cwd || null,
+            url: cfg.url || null,
+            headers: cfg.headers && typeof cfg.headers === 'object' ? cfg.headers : {}
+          });
+        }
+      });
+    } else if (parsed && typeof parsed === 'object' && (parsed.command || parsed.url)) {
+      entries.push({
+        id: _slugify(parsed.id || parsed.name || 'mcp-server'),
+        name: parsed.name || parsed.id || 'MCP Server',
+        transport: parsed.url && !parsed.command ? 'http' : 'stdio',
+        enabled: true,
+        command: parsed.command || '',
+        args: Array.isArray(parsed.args) ? parsed.args.map(String) : [],
+        env: parsed.env && typeof parsed.env === 'object' ? parsed.env : {},
+        cwd: parsed.cwd || null,
+        url: parsed.url || null,
+        headers: parsed.headers && typeof parsed.headers === 'object' ? parsed.headers : {}
+      });
+    }
+
+    if (entries.length === 0) {
+      if (errEl) { errEl.textContent = 'No mcpServers entries found in JSON.'; errEl.classList.remove('hidden'); }
+      return;
+    }
+
+    if (entries.length === 1) {
+      _fillMcpFormFields(entries[0]);
+      var box = document.getElementById('mcpJsonPasteBox');
+      if (box) box.classList.add('hidden');
+      _rhmToast('Parsed "' + entries[0].name + '" — click Save to create endpoint');
+    } else {
+      entries.forEach(function (srv) { _toolsDispatch('upsert_mcp', srv); });
+      closeLocalMcpModal();
+      _rhmToast('Imported ' + entries.length + ' MCP servers');
+    }
+  }
+  window.applyMcpJsonPaste = applyMcpJsonPaste;
+
+  function onMcpNameInput() {
+    if (_toolsHubEditingId || _toolsHubSlugTouched) return;
+    var nameEl = document.getElementById('mcpFieldName');
+    var slugEl = document.getElementById('mcpFieldSlug');
+    if (nameEl && slugEl) slugEl.value = _slugify(nameEl.value);
+  }
+  window.onMcpNameInput = onMcpNameInput;
+
+  function onMcpTransportChange() {
+    var tr = (document.getElementById('mcpFieldTransport') || {}).value || 'stdio';
+    var stdioEl = document.getElementById('mcpStdioFields');
+    var httpEl = document.getElementById('mcpHttpFields');
+    if (stdioEl) stdioEl.classList.toggle('hidden', tr !== 'stdio');
+    if (httpEl) httpEl.classList.toggle('hidden', tr !== 'http');
+  }
+  window.onMcpTransportChange = onMcpTransportChange;
+
+  function openLocalMcpModal(editId) {
+    var modal = document.getElementById('localMcpModal');
+    if (!modal) return;
+    _toolsHubEditingId = editId || null;
+    _toolsHubSlugTouched = !!editId;
+    var existing = editId ? _findMcpSrv(editId) : null;
+    var titleEl = document.getElementById('localMcpModalTitle');
+    if (titleEl) titleEl.textContent = existing ? 'Edit Local MCP Server' : (_rhmT('toolsModalAddTitle') || 'Add Local MCP Server');
+    var errEl = document.getElementById('mcpModalError');
+    if (errEl) { errEl.textContent = ''; errEl.classList.add('hidden'); }
+    var box = document.getElementById('mcpJsonPasteBox');
+    if (box) box.classList.add('hidden');
+    var jIn = document.getElementById('mcpJsonInput');
+    if (jIn) jIn.value = '';
+    var detectBtn = document.getElementById('btnDetectMcpFolder');
+    if (detectBtn) detectBtn.style.display = _toolsHubIsDesktop ? '' : 'none';
+
+    var slugEl = document.getElementById('mcpFieldSlug');
+    slugEl.readOnly = !!existing;
+    slugEl.oninput = function () { _toolsHubSlugTouched = true; };
+
+    if (existing) {
+      _fillMcpFormFields(existing);
+    } else {
+      document.getElementById('mcpFieldName').value = '';
+      slugEl.value = '';
+      document.getElementById('mcpFieldTransport').value = 'stdio';
+      document.getElementById('mcpFieldCommand').value = '';
+      document.getElementById('mcpFieldArgs').value = '';
+      document.getElementById('mcpFieldCwd').value = '';
+      document.getElementById('mcpFieldEnv').value = '';
+      document.getElementById('mcpFieldUrl').value = '';
+      document.getElementById('mcpFieldHeaders').value = '';
+      onMcpTransportChange();
+    }
+    modal.classList.remove('hidden');
+  }
+  window.openLocalMcpModal = openLocalMcpModal;
+
+  function closeLocalMcpModal() {
+    var modal = document.getElementById('localMcpModal');
+    if (modal) modal.classList.add('hidden');
+  }
+  window.closeLocalMcpModal = closeLocalMcpModal;
+
+  function _parseKvLines(raw, sep) {
+    var out = {};
+    String(raw || '').split(/\r?\n/).forEach(function (line) {
+      var idx = line.indexOf(sep);
+      if (idx > 0) {
+        var k = line.slice(0, idx).trim();
+        var v = line.slice(idx + 1).trim();
+        if (k) out[k] = v;
+      }
+    });
+    return out;
+  }
+
+  function _splitArgs(raw) {
+    var out = [];
+    var cur = '';
+    var quote = null;
+    var s = String(raw || '').trim();
+    for (var i = 0; i < s.length; i++) {
+      var ch = s[i];
+      if (quote) {
+        if (ch === quote) quote = null;
+        else cur += ch;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (/\s/.test(ch)) {
+        if (cur) { out.push(cur); cur = ''; }
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+
+  function saveLocalMcpModal() {
+    var name = document.getElementById('mcpFieldName').value.trim();
+    var id = document.getElementById('mcpFieldSlug').value.trim() || _slugify(name);
+    var transport = document.getElementById('mcpFieldTransport').value;
+    var errEl = document.getElementById('mcpModalError');
+
+    if (!name) {
+      errEl.textContent = 'Name is required.';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    var payload = { id: id, name: name, transport: transport, enabled: true };
+    if (transport === 'http') {
+      var url = document.getElementById('mcpFieldUrl').value.trim();
+      if (!url) {
+        errEl.textContent = 'Local URL is required for HTTP transport.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      payload.url = url;
+      payload.headers = _parseKvLines(document.getElementById('mcpFieldHeaders').value, ':');
+    } else {
+      var cmd = document.getElementById('mcpFieldCommand').value.trim();
+      if (!cmd) {
+        errEl.textContent = 'Command is required for Stdio transport.';
+        errEl.classList.remove('hidden');
+        return;
+      }
+      payload.command = cmd;
+      payload.args = _splitArgs(document.getElementById('mcpFieldArgs').value);
+      var cwd = document.getElementById('mcpFieldCwd').value.trim();
+      if (cwd) payload.cwd = cwd;
+      payload.env = _parseKvLines(document.getElementById('mcpFieldEnv').value, '=');
+    }
+    _toolsDispatch('upsert_mcp', payload);
+    closeLocalMcpModal();
+  }
+  window.saveLocalMcpModal = saveLocalMcpModal;

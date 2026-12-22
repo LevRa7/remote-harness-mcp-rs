@@ -119,6 +119,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Remote Harness MCP uses the local network for Tailscale Funnel connectivity and local MCP server discovery.</string>
     <key>NSQuitAlwaysKeepsWindows</key>
     <false/>
 </dict>
@@ -126,7 +128,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 PLIST
 
 # Ad-hoc sign the app bundle so macOS Gatekeeper / TCC permissions stay consistent
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+codesign --force --sign - "$APP_DIR/Contents/MacOS/rhm-node" >/dev/null 2>&1 || true
+codesign --force --sign - "$APP_DIR/Contents/MacOS/rhm-desktop" >/dev/null 2>&1 || true
+codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || true
 
 # Copy standalone CLI binaries for direct release / self-updater consumption
 if [[ -n "$X64_DIR" && -f "$X64_DIR/rhm-node" ]]; then
@@ -224,6 +228,8 @@ cat > "$INSTALLER_APP/Contents/Info.plist" <<PLIST
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Remote Harness MCP uses the local network for Tailscale Funnel connectivity and local MCP server discovery.</string>
     <key>NSQuitAlwaysKeepsWindows</key>
     <false/>
 </dict>

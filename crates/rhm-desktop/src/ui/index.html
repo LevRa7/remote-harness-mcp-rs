@@ -23,6 +23,9 @@ __SHARED_CSS__
         <button class="nav-tab" data-tab="orchestrator" onclick="switchTab('orchestrator')">
           <span data-i18n="tabOrchestrator">Orchestrator</span> <span id="orchTabBadge" class="tab-badge">OFF</span>
         </button>
+        <button class="nav-tab" data-tab="tools" onclick="switchTab('tools')">
+          <span data-i18n="tabTools">Tools</span> <span id="toolsTabBadge" class="tab-badge">0</span>
+        </button>
         <button class="nav-tab" data-tab="logs" onclick="switchTab('logs')">
           <span data-i18n="tabLogs">Logs</span> <span id="logCountBadge" class="tab-badge">0</span>
         </button>
@@ -141,6 +144,14 @@ __SHARED_CSS__
               <span class="slider"></span>
             </label>
           </div>
+
+          <div id="tailscaleAccountRow" class="toggle-row hidden">
+            <div>
+              <div class="toggle-title" data-i18n="tsAccountTitle">Tailscale Account</div>
+              <div class="toggle-sub" data-i18n="tsAccountSub">Sign out to switch account or re-authorize Funnel</div>
+            </div>
+            <button id="btnTailscaleLogout" type="button" class="btn btn-outlined btn-sm" data-i18n="tsLogoutBtn" onclick="logoutTailscale()">Sign out</button>
+          </div>
         </div>
 
         <!-- 3. Access & Security Settings Card -->
@@ -215,6 +226,7 @@ __SHARED_CSS__
               <div id="tsStep2Actions" class="ts-step-actions hidden">
                 <button id="tsStep2OpenBtn" type="button" class="btn btn-primary btn-sm" data-i18n="tailscaleHttpsBtn" onclick="openTailscaleAuth()">Enable HTTPS in Tailscale</button>
                 <button type="button" class="btn btn-outlined btn-sm" data-i18n="copyLink" onclick="copyTailscaleAuthUrl()">Copy Link</button>
+                <button type="button" class="btn btn-outlined btn-sm" data-i18n="tsLogoutBtn" onclick="logoutTailscale()">Sign out</button>
               </div>
             </div>
           </div>
@@ -246,6 +258,11 @@ __MCP_CARD_HTML__
 __ORCHESTRATOR_HTML__
     </section>
 
+    <!-- 4b. Tools Hub View -->
+    <section id="view-tools" class="view">
+__TOOLS_HTML__
+    </section>
+
     <!-- 5. Live Logs View -->
     <section id="view-logs" class="view">
 __LOGS_HTML__
@@ -268,7 +285,35 @@ __CUSTOM_CLI_MODAL_HTML__
     en: {
       tabNode: 'Node',
       tabOrchestrator: 'Orchestrator',
+      tabTools: 'Tools',
       tabLogs: 'Logs',
+      toolsHarnessImportsTitle: 'IMPORT FROM HARNESSES',
+      toolsHarnessImportsHint: 'One-click import of MCP servers and skills from installed AI harnesses (OpenCode, Codex, Antigravity, Claude Code, DeepSeek Harness, Hermes). Toggle a harness ON to expose its tools below, or expand it to inspect what is inside.',
+      toolsMcpTitle: 'LOCAL MCP SERVERS',
+      toolsAddMcp: '+ Add MCP',
+      toolsMcpHint: 'Local MCP servers added here are automatically exposed at /mcp/<slug> through your active tunnel (Tailscale Funnel, Cloudflare, or Localhost) using this node\'s auth token.',
+      toolsMcpEmpty: 'No local MCP servers yet. Click "+ Add MCP" to expose a local stdio or HTTP MCP server over your active tunnel.',
+      toolsSkillsTitle: 'SKILLS',
+      toolsOpenFolder: 'Open Folder',
+      toolsResetDefault: 'Default',
+      toolsSkillsHint: 'Drop any <skill-name>/SKILL.md folder or <name>.md file into this directory — it appears in the list automatically.',
+      toolsSkillsEmpty: 'No skills found in this folder yet. Drop a <name>/SKILL.md folder or <name>.md file to add one.',
+      toolsModalAddTitle: 'Add Local MCP Server',
+      toolsDetectFolder: '📁 Auto-detect Folder',
+      toolsPasteJson: '{ } Paste JSON',
+      toolsPasteJsonHint: 'Paste mcpServers JSON from GitHub README — 1 server fills the form, multiple import all.',
+      toolsApplyJson: 'Parse / Import',
+      toolsFieldName: 'Name',
+      toolsFieldSlug: 'Endpoint Slug (/mcp/...)',
+      toolsFieldTransport: 'Transport',
+      toolsFieldCommand: 'Command',
+      toolsFieldArgs: 'Arguments (space-separated)',
+      toolsFieldCwd: 'Working Directory (optional)',
+      toolsFieldEnv: 'Environment Variables (KEY=VALUE per line, optional)',
+      toolsFieldUrl: 'Local MCP Endpoint URL',
+      toolsFieldHeaders: 'Headers (Header: Value per line, optional)',
+      btnSave: 'Save',
+      btnCancel: 'Cancel',
       btnQuit: 'Quit',
       btnQuitTitle: 'Quit Remote Harness',
       status_online: 'ONLINE',
@@ -454,6 +499,10 @@ __CUSTOM_CLI_MODAL_HTML__
       onboardCfDesc: 'Instant temporary HTTPS URL, no account required.',
       onboardLocalhost: 'Localhost only',
       tsSetupTitle: 'Tailscale Funnel Setup',
+      tsAccountTitle: 'Tailscale Account',
+      tsAccountSub: 'Sign out to switch account or re-authorize Funnel',
+      tsLogoutBtn: 'Sign out',
+      tsLogoutConfirm: 'Sign out of Tailscale? Local Tailscale session state will be cleared and you will need to authorize again.',
       tsStep1Title: 'Sign in to Tailscale',
       tsStep1Desc: 'Approve this device in the Tailscale page that opens automatically in your browser.',
       tsStep1Done: 'Signed in to Tailscale.',
@@ -500,7 +549,35 @@ __CUSTOM_CLI_MODAL_HTML__
     ru: {
       tabNode: 'Узел',
       tabOrchestrator: 'Оркестратор',
+      tabTools: 'Инструменты',
       tabLogs: 'Логи',
+      toolsHarnessImportsTitle: 'ИМПОРТ ИЗ ХАРНЕСОВ',
+      toolsHarnessImportsHint: 'Быстрый импорт MCP-серверов и скиллов из установленных харнесов (OpenCode, Codex, Antigravity, Claude Code, DeepSeek Harness, Hermes) в один клик. Включите переключатель харнеса, чтобы добавить его инструменты в список ниже, или раскройте для просмотра.',
+      toolsMcpTitle: 'ЛОКАЛЬНЫЕ MCP СЕРВЕРЫ',
+      toolsAddMcp: '+ Добавить MCP',
+      toolsMcpHint: 'Добавленные локальные MCP-серверы автоматически публикуются по пути /mcp/<slug> через активный туннель (Tailscale Funnel, Cloudflare или Localhost) с защитой токеном узла.',
+      toolsMcpEmpty: 'Локальных MCP-серверов пока нет. Нажми «+ Добавить MCP», чтобы поднять эндпоинт через активный туннель.',
+      toolsSkillsTitle: 'СКИЛЛЫ (SKILLS)',
+      toolsOpenFolder: 'Открыть папку',
+      toolsResetDefault: 'По умолчанию',
+      toolsSkillsHint: 'Положи в эту папку директорию <имя>/SKILL.md или файл <имя>.md — скилл сразу появится в списке.',
+      toolsSkillsEmpty: 'В этой папке пока нет скиллов. Закинь <имя>/SKILL.md или <имя>.md, и он появится автоматически.',
+      toolsModalAddTitle: 'Добавить локальный MCP-сервер',
+      toolsDetectFolder: '📁 Выбрать папку (авто)',
+      toolsPasteJson: '{ } Вставить JSON',
+      toolsPasteJsonHint: 'Вставь JSON mcpServers из GitHub README — 1 сервер заполнит поля, несколько импортируются сразу.',
+      toolsApplyJson: 'Распознать / Импорт',
+      toolsFieldName: 'Название',
+      toolsFieldSlug: 'Slug эндпоинта (/mcp/...)',
+      toolsFieldTransport: 'Транспорт',
+      toolsFieldCommand: 'Команда',
+      toolsFieldArgs: 'Аргументы (через пробел)',
+      toolsFieldCwd: 'Рабочая папка (опционально)',
+      toolsFieldEnv: 'Переменные окружения (KEY=VALUE построчно)',
+      toolsFieldUrl: 'Локальный URL MCP-сервера',
+      toolsFieldHeaders: 'Заголовки (Header: Value построчно)',
+      btnSave: 'Сохранить',
+      btnCancel: 'Отмена',
       btnQuit: 'Выход',
       btnQuitTitle: 'Выйти из Remote Harness',
       status_online: 'ОНЛАЙН',
@@ -686,6 +763,10 @@ __CUSTOM_CLI_MODAL_HTML__
       onboardCfDesc: 'Мгновенный временный HTTPS-адрес, аккаунт не требуется.',
       onboardLocalhost: 'Только Localhost',
       tsSetupTitle: 'Настройка Tailscale Funnel',
+      tsAccountTitle: 'Аккаунт Tailscale',
+      tsAccountSub: 'Выйдите, чтобы сменить аккаунт или заново авторизовать Funnel',
+      tsLogoutBtn: 'Выйти',
+      tsLogoutConfirm: 'Выйти из Tailscale? Локальная сессия Tailscale будет очищена, и потребуется повторная авторизация.',
       tsStep1Title: 'Войдите в Tailscale',
       tsStep1Desc: 'Подтвердите это устройство на странице Tailscale, которая открылась в браузере.',
       tsStep1Done: 'Вход в Tailscale выполнен.',
@@ -849,6 +930,7 @@ __CUSTOM_CLI_MODAL_HTML__
     });
     document.getElementById('view-dashboard').classList.toggle('active', tab === 'dashboard');
     document.getElementById('view-orchestrator').classList.toggle('active', tab === 'orchestrator');
+    document.getElementById('view-tools').classList.toggle('active', tab === 'tools');
     document.getElementById('view-logs').classList.toggle('active', tab === 'logs');
     if (tab === 'logs') {
       const list = document.getElementById('logsList');
@@ -1030,6 +1112,11 @@ __CUSTOM_CLI_MODAL_HTML__
     if (state && state.tailscale_auth_url) {
       copyWithFeedback(t('labelAuthLink'), state.tailscale_auth_url);
     }
+  }
+
+  function logoutTailscale() {
+    if (!confirm(t('tsLogoutConfirm'))) return;
+    send({ cmd: 'tailscale_logout' });
   }
 
 __SHARED_UI_JS__
@@ -3146,6 +3233,10 @@ __SHARED_UI_JS__
 
     const noAuthRow = document.getElementById('noAuthRow');
     noAuthRow.classList.toggle('hidden', next.tunnel_mode !== 'cloudflare');
+    const tsAccountRow = document.getElementById('tailscaleAccountRow');
+    if (tsAccountRow) {
+      tsAccountRow.classList.toggle('hidden', next.tunnel_mode !== 'tailscale_funnel');
+    }
     const chkNoAuth = document.getElementById('chkNoAuth');
     chkNoAuth.checked = !!next.no_auth;
     chkNoAuth.disabled = isRunning;
@@ -3236,7 +3327,42 @@ __SHARED_UI_JS__
 
     // Orchestrator
     renderOrchestrator(next);
+    const tunnelLabel = next.tunnel_mode === 'tailscale_funnel'
+      ? 'Tailscale Funnel'
+      : (next.tunnel_mode === 'cloudflare' ? 'Cloudflare' : 'Localhost');
+    if (typeof window.renderToolsHub === 'function') {
+      window.renderToolsHub(next.tools_hub, tunnelLabel, true);
+    }
   }
+
+  window.__rhmToolsHubAction = function(op, payload) {
+    const p = payload || {};
+    if (op === 'upsert_mcp') {
+      send(Object.assign({ cmd: 'tools_upsert_mcp' }, p));
+    } else if (op === 'toggle_mcp') {
+      send({ cmd: 'tools_toggle_mcp', id: p.id, enabled: !!p.enabled });
+    } else if (op === 'delete_mcp') {
+      send({ cmd: 'tools_delete_mcp', id: p.id });
+    } else if (op === 'regenerate_mcp_key') {
+      send({ cmd: 'tools_regenerate_mcp_key', id: p.id });
+    } else if (op === 'qr') {
+      send({ cmd: 'tools_mcp_qr', id: p.id });
+    } else if (op === 'pick_mcp_folder') {
+      send({ cmd: 'tools_pick_mcp_folder' });
+    } else if (op === 'set_skills_dir') {
+      send({ cmd: 'tools_set_skills_dir', path: p.path || null });
+    } else if (op === 'pick_skills_dir') {
+      send({ cmd: 'tools_pick_skills_dir' });
+    } else if (op === 'open_skills_dir') {
+      send({ cmd: 'tools_open_skills_dir' });
+    } else if (op === 'toggle_skill') {
+      send({ cmd: 'tools_toggle_skill', id: p.id, enabled: !!p.enabled });
+    } else if (op === 'toggle_harness_import') {
+      send({ cmd: 'tools_toggle_harness_import', harness: p.harness, enabled: !!p.enabled });
+    } else if (op === 'delete_skill') {
+      send({ cmd: 'tools_delete_skill', id: p.id });
+    }
+  };
 
   window.__rhmUpdateState = function(next) {
     state = next;

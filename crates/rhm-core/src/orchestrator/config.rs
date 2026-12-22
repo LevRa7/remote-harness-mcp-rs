@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::policy::default_config_dir;
 
@@ -595,20 +596,19 @@ pub fn save_config_to(path: &Path, cfg: &OrchestratorConfig) -> Result<(), Strin
     let payload = serde_json::to_string_pretty(&normalized)
         .map_err(|err| format!("failed to serialize orchestrator config: {err}"))?;
 
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("orchestrator.json");
-    let temp_path =
-        path.with_file_name(format!(".{file_name}.tmp.{}.{unique}", std::process::id()));
+    let temp_path = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
 
     write_private_file(&temp_path, payload.as_bytes())?;
 
-    if let Err(err) = fs::rename(&temp_path, path) {
+    if let Err(err) = replace_file_atomically(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
         return Err(format!(
             "failed to atomically replace {}: {err}",
@@ -618,43 +618,59 @@ pub fn save_config_to(path: &Path, cfg: &OrchestratorConfig) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(windows)]
+fn replace_file_atomically(temp_path: &Path, path: &Path) -> std::io::Result<()> {
+    match fs::rename(temp_path, path) {
+        Ok(()) => Ok(()),
+        // `std::fs::rename` normally passes `MOVEFILE_REPLACE_EXISTING`, but
+        // some filesystems/AV filters still reject replacing an existing
+        // destination. Drop it and retry once; the temp file is intact.
+        Err(first_err) if path.exists() => match fs::remove_file(path) {
+            Ok(()) => fs::rename(temp_path, path),
+            Err(_) => Err(first_err),
+        },
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomically(temp_path: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(temp_path, path)
+}
+
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|err| format!("failed to open temp config {}: {err}", path.display()))?;
-        file.write_all(bytes)
-            .map_err(|err| format!("failed to write temp config {}: {err}", path.display()))?;
-        file.sync_all()
-            .map_err(|err| format!("failed to sync temp config {}: {err}", path.display()))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|err| format!("failed to chmod temp config {}: {err}", path.display()))?;
-        Ok(())
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        use std::io::Write;
 
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(path)
-            .map_err(|err| format!("failed to open temp config {}: {err}", path.display()))?;
-        file.write_all(bytes)
-            .map_err(|err| format!("failed to write temp config {}: {err}", path.display()))?;
-        file.sync_all()
-            .map_err(|err| format!("failed to sync temp config {}: {err}", path.display()))?;
+    let mut file = options
+        .open(path)
+        .map_err(|err| format!("failed to open temp config {}: {err}", path.display()))?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(format!(
+            "failed to write temp config {}: {err}",
+            path.display()
+        ));
     }
+    Ok(())
 }
 
 /// Validate an API endpoint base URL.
@@ -732,6 +748,8 @@ pub fn validate_endpoint_url(raw: &str) -> Result<String, String> {
 ///
 /// Blocked IPv6: unique-local (`fc00::/7`), link-local (`fe80::/10`),
 /// deprecated site-local (`fec0::/10`), multicast (`ff00::/8`), unspecified,
+/// NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), discard (`100::/64`),
+/// documentation (`2001:db8::/32`), Teredo (`2001::/32`), 6to4 (`2002::/16`),
 /// and IPv4-mapped/compatible addresses that resolve to a blocked IPv4 target.
 pub fn is_ssrf_blocked_ip(ip: IpAddr) -> bool {
     match ip {
@@ -776,7 +794,27 @@ fn is_ssrf_blocked_v6(ip: Ipv6Addr) -> bool {
     let link_local = (segments[0] & 0xffc0) == 0xfe80;
     let site_local = (segments[0] & 0xffc0) == 0xfec0;
     let multicast = (segments[0] & 0xff00) == 0xff00;
-    unique_local || link_local || site_local || multicast
+    let nat64_well_known = segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0;
+    let nat64_local = segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001;
+    let discard = segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0;
+    let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+    let teredo = segments[0] == 0x2001 && segments[1] == 0x0000;
+    let six_to_four = segments[0] == 0x2002;
+    unique_local
+        || link_local
+        || site_local
+        || multicast
+        || nat64_well_known
+        || nat64_local
+        || discard
+        || documentation
+        || teredo
+        || six_to_four
 }
 
 /// Validate a set of already-resolved IPs for `host`, rejecting the request if
@@ -897,13 +935,16 @@ fn split_host_port(authority: &str) -> Result<(&str, Option<&str>), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::net::IpAddr;
     use std::path::{Path, PathBuf};
 
+    use uuid::Uuid;
+
     use super::{
-        default_harnesses_dir, is_ssrf_blocked_ip, resolve_and_validate_endpoint,
-        validate_endpoint_url, validate_resolved_ips, AgentRole, CliHarnessConfig, CliHarnessKind,
-        EnforcementMode, HarnessSource, OrchestratorConfig,
+        default_harnesses_dir, is_ssrf_blocked_ip, load_config_from, resolve_and_validate_endpoint,
+        save_config_to, validate_endpoint_url, validate_resolved_ips, AgentRole, CliHarnessConfig,
+        CliHarnessKind, EnforcementMode, HarnessSource, OrchestratorConfig,
     };
 
     #[test]
@@ -1039,6 +1080,12 @@ mod tests {
             "::",
             "::ffff:169.254.169.254",
             "::ffff:10.0.0.1",
+            "64:ff9b::169.254.169.254", // NAT64 well-known (64:ff9b::/96)
+            "64:ff9b:1::10.0.0.1",      // NAT64 local-use (64:ff9b:1::/48)
+            "100::1",                   // discard (100::/64)
+            "2001:db8::1",              // documentation (2001:db8::/32)
+            "2001::1",                  // Teredo (2001::/32)
+            "2002:a00:1::1",            // 6to4 (2002::/16)
         ] {
             let ip: IpAddr = raw.parse().unwrap();
             assert!(is_ssrf_blocked_ip(ip), "{raw} must be blocked");
@@ -1051,6 +1098,7 @@ mod tests {
             "8.8.8.8",
             "1.1.1.1",
             "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
         ] {
             let ip: IpAddr = raw.parse().unwrap();
             assert!(!is_ssrf_blocked_ip(ip), "{raw} must remain allowed");
@@ -1166,5 +1214,40 @@ mod tests {
         let mut over_cfg: OrchestratorConfig = serde_json::from_str(over_json).unwrap();
         over_cfg.normalize();
         assert_eq!(over_cfg.idle_timeout_sec, 86_400);
+    }
+
+    #[test]
+    fn save_config_to_replaces_existing_file_and_cleans_up_temp_files_on_failure() {
+        let dir = std::env::temp_dir().join(format!("rhm-cfg-save-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("orchestrator.json");
+
+        let cfg1 = OrchestratorConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        save_config_to(&cfg_path, &cfg1).unwrap();
+        assert!(!load_config_from(&cfg_path).unwrap().enabled);
+
+        let cfg2 = OrchestratorConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        save_config_to(&cfg_path, &cfg2).unwrap();
+        assert!(load_config_from(&cfg_path).unwrap().enabled);
+
+        // Renaming a file over a directory fails on all platforms; temp file must be cleaned up.
+        let target_dir = dir.join("not-a-file");
+        fs::create_dir_all(&target_dir).unwrap();
+        assert!(save_config_to(&target_dir, &cfg2).is_err());
+
+        let leftover_temps = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(leftover_temps, 0, "failed save must clean up temp files");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

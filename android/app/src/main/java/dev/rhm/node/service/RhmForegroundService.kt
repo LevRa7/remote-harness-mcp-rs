@@ -32,6 +32,7 @@ class RhmForegroundService : Service() {
     private var observerJob: Job? = null
     private var isInForeground = false
     private var hasStartedEngine = false
+    private var hasObservedActiveState = false
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -49,6 +50,7 @@ class RhmForegroundService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 hasStartedEngine = false
+                hasObservedActiveState = false
                 RhmEngineBridge.stop()
                 stopSelfCleanly()
                 return START_NOT_STICKY
@@ -68,7 +70,11 @@ class RhmForegroundService : Service() {
             else -> {
                 acquireLocks()
                 hasStartedEngine = true
+                hasObservedActiveState = false
                 RhmEngineBridge.start(applicationContext)
+                if (RhmEngineBridge.state.value.status != NodeStatus.STOPPED) {
+                    hasObservedActiveState = true
+                }
                 observeNodeState()
                 updateNotification()
                 return START_STICKY
@@ -117,8 +123,11 @@ class RhmForegroundService : Service() {
                 if (isInForeground) {
                     updateNotification()
                 }
-                if (hasStartedEngine && state.status == NodeStatus.STOPPED) {
+                if (state.status != NodeStatus.STOPPED) {
+                    hasObservedActiveState = true
+                } else if (hasStartedEngine && hasObservedActiveState) {
                     hasStartedEngine = false
+                    hasObservedActiveState = false
                     stopSelfCleanly()
                 }
             }

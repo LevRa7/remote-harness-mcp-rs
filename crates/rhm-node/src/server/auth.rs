@@ -494,6 +494,43 @@ pub(super) async fn verify_token_and_optional_2fa(
     }
 }
 
+
+fn extract_endpoint_api_key(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    strict_header_auth: bool,
+) -> Option<String> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if let Some(token) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+        {
+            let t = token.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    if let Some(key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        let t = key.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if !strict_header_auth {
+        if let Some(q) = query {
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if matches!(k, "token" | "api_key") && !v.trim().is_empty() {
+                        return Some(v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(super) async fn auth_middleware(
     State(state): State<AppState>,
     request: Request,
@@ -507,9 +544,25 @@ pub(super) async fn auth_middleware(
         return next.run(request).await;
     }
 
+    // Per-endpoint scoped API key for user-added local MCP servers (`/mcp/{slug}`).
+    if let Some(slug) = path
+        .strip_prefix("/mcp/")
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+    {
+        if let Some(candidate) = extract_endpoint_api_key(
+            request.headers(),
+            request.uri().query(),
+            state.strict_header_auth,
+        ) {
+            if rhm_core::tools_hub::verify_mcp_api_key(slug, &candidate) {
+                return next.run(request).await;
+            }
+        }
+    }
+
     let peer_addr = peer_addr_from_extensions(request.extensions());
     let enforce_2fa =
-        state.password_store.is_enabled() && matches!(path, "/mcp" | "/sse" | "/messages");
+        state.password_store.is_enabled() && (matches!(path, "/mcp" | "/sse" | "/messages") || path.starts_with("/mcp/"));
     match verify_token_and_optional_2fa(
         &state,
         request.headers(),

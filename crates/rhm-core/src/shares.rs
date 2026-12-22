@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -40,14 +40,93 @@ const DRIVE_UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files
 const DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 const DRIVE_FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const TRANSFER_FOLDER_NAME: &str = "_remote_harness_transfer";
+const MAX_GDRIVE_OAUTH_POLL_THREADS: usize = 2;
 
-// Optional compile-time OAuth 2.0 client for "TVs and Limited Input devices"
-// (non-sensitive drive.file scope only), injected via RHM_GDRIVE_CLIENT_ID /
-// RHM_GDRIVE_CLIENT_SECRET at build time (CI secrets or local env).
-// Users can override at runtime via RHM_GDRIVE_CLIENT_ID / RHM_GDRIVE_CLIENT_SECRET
-// or by placing their own gdrive_client.json in the node's config directory.
-const BUILTIN_GDRIVE_CLIENT_ID: Option<&str> = option_env!("RHM_GDRIVE_CLIENT_ID");
-const BUILTIN_GDRIVE_CLIENT_SECRET: Option<&str> = option_env!("RHM_GDRIVE_CLIENT_SECRET");
+static GDRIVE_OAUTH_POLL_GENERATION: AtomicU64 = AtomicU64::new(0);
+static GDRIVE_OAUTH_POLL_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct PollThreadGuard<'a>(&'a AtomicUsize);
+
+impl Drop for PollThreadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_poll_slot(active: &AtomicUsize, max: usize) -> Option<PollThreadGuard<'_>> {
+    let mut current = active.load(Ordering::Acquire);
+    loop {
+        if current >= max {
+            return None;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(PollThreadGuard(active)),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+// Optional compile-time public OAuth token-exchange proxy URL (never an OAuth
+// client secret). Public open-source releases must never embed Google OAuth
+// client secrets in binaries. Users can configure either a stateless OAuth
+// proxy via RHM_GDRIVE_OAUTH_PROXY_URL (or gdrive_client.json) or their own
+// BYOK credentials via RHM_GDRIVE_CLIENT_ID / RHM_GDRIVE_CLIENT_SECRET or
+// gdrive_client.json in the node's config directory.
+const BUILTIN_GDRIVE_OAUTH_PROXY_URL: Option<&str> = option_env!("RHM_GDRIVE_OAUTH_PROXY_URL");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GDriveAuthConfig {
+    Direct {
+        client_id: String,
+        client_secret: String,
+    },
+    Proxy {
+        base_url: String,
+    },
+}
+
+impl GDriveAuthConfig {
+    fn device_code_url(&self) -> String {
+        match self {
+            Self::Direct { .. } => DEVICE_CODE_URL.to_string(),
+            Self::Proxy { base_url } => format!("{base_url}/device/code"),
+        }
+    }
+
+    fn token_url(&self) -> String {
+        match self {
+            Self::Direct { .. } => TOKEN_URL.to_string(),
+            Self::Proxy { base_url } => format!("{base_url}/token"),
+        }
+    }
+}
+
+fn normalize_oauth_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("RHM_GDRIVE_OAUTH_PROXY_URL must not be empty".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_https = lower.starts_with("https://");
+    let is_loopback_http = lower.starts_with("http://127.0.0.1:")
+        || lower == "http://127.0.0.1"
+        || lower.starts_with("http://localhost:")
+        || lower == "http://localhost"
+        || lower.starts_with("http://[::1]:")
+        || lower == "http://[::1]";
+    if !is_https && !is_loopback_http {
+        return Err(
+            "RHM_GDRIVE_OAUTH_PROXY_URL must use https:// (or http://127.0.0.1 / http://localhost for local testing)"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
 
 pub static SHARE_REGISTRY: OnceLock<Mutex<ShareRegistry>> = OnceLock::new();
 static PUBLIC_BASE_URL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -276,13 +355,24 @@ pub fn share_tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "share_gdrive",
             description: "Upload files to Google Drive (OAuth Device Flow, drive.file scope), \
-                          delete temporary transfers, clean up old transfers, or log out.",
+                          share explicit Drive links, delete temporary transfers, clean up old \
+                          transfers, or log out. \
+                          Account workflow: if you are running in a Google-authenticated client \
+                          (e.g. Gemini), first look up your own Google email (e.g. \
+                          profile:get_self_profile) and pass it in account='<email>' on every \
+                          share_gdrive call so each account uses its own isolated token file \
+                          (gdrive_token_<email>.json) and uploads directly to your own Drive; if \
+                          that account has no token yet, share_gdrive returns status='auth_required' \
+                          so the user can authorize it once. If you have no Google account (non-Google \
+                          MCP client) and the user did not specifically ask for Google Drive, use \
+                          share_file or serve_dir instead. Use action='share' with anyone_with_link=true \
+                          when the user explicitly requests a shareable Google Drive link.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["upload", "delete", "cleanup", "logout"]
+                        "enum": ["upload", "share", "delete", "cleanup", "logout"]
                     },
                     "path": { "type": "string" },
                     "paths": {
@@ -299,6 +389,18 @@ pub fn share_tool_definitions() -> Vec<ToolDefinition> {
                     "file_ids": {
                         "type": "array",
                         "items": { "type": "string" }
+                    },
+                    "account": {
+                        "type": "string",
+                        "description": "Google account email selecting an isolated per-account OAuth token (gdrive_token_<email>.json). Pass your own Google email to keep accounts isolated."
+                    },
+                    "share_with_email": {
+                        "type": "string",
+                        "description": "Google account email to grant reader access (no notification email) on the transfer folder (and file_id if provided)."
+                    },
+                    "anyone_with_link": {
+                        "type": "boolean",
+                        "description": "If true, grant anyone-with-the-link reader access on uploaded file(s) or specified file_id(s) and return direct_download_url."
                     },
                     "max_age_hours": { "type": "number" }
                 },
@@ -1516,14 +1618,24 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
         .and_then(Value::as_str)
         .map(|value| value.trim().to_ascii_lowercase())
         .unwrap_or_else(|| "upload".to_string());
+    let account = match args
+        .get("account")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(validate_gdrive_email(raw)?),
+        None => None,
+    };
 
     match action.as_str() {
         "cleanup" | "logout" => {
-            if !gdrive_token_path().is_file() {
+            if !gdrive_token_path_for(account.as_deref()).is_file() {
                 return Ok(json!({
                     "ok": true,
                     "status": "not_authenticated",
                     "action": action.clone(),
+                    "account": account,
                     "cleaned": 0,
                     "deleted_count": 0,
                     "revoked_remotely": false,
@@ -1532,7 +1644,7 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
                 }));
             }
             if action == "logout" {
-                return gdrive_logout();
+                return gdrive_logout(account.as_deref());
             }
             let max_age_hours = args
                 .get("max_age_hours")
@@ -1544,8 +1656,9 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .unwrap_or(TRANSFER_FOLDER_NAME);
-            cleanup_gdrive_transfers(max_age_hours, folder_name)
+            cleanup_gdrive_transfers(max_age_hours, folder_name, account.as_deref())
         }
+        "share" => share_gdrive_access(args, account.as_deref()),
         "delete" => {
             let file_id = args
                 .get("file_id")
@@ -1554,16 +1667,20 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
                 .filter(|value| !value.is_empty())
                 .map(str::to_string);
             let file_ids = string_array(args.get("file_ids"))?;
-            delete_gdrive_files(file_id.as_deref(), &file_ids)
+            delete_gdrive_files(file_id.as_deref(), &file_ids, account.as_deref())
         }
-        "upload" => upload_gdrive(policy, args),
+        "upload" => upload_gdrive(policy, args, account.as_deref()),
         other => Err(format!(
-            "Unknown action '{other}'. Use 'upload', 'delete', 'cleanup', or 'logout'."
+            "Unknown action '{other}'. Use 'upload', 'share', 'delete', 'cleanup', or 'logout'."
         )),
     }
 }
 
-fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+fn upload_gdrive(
+    policy: &NodePolicy,
+    args: &Value,
+    account: Option<&str>,
+) -> Result<Value, String> {
     let path = args
         .get("path")
         .and_then(Value::as_str)
@@ -1584,6 +1701,16 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         .filter(|value| !value.is_empty())
         .unwrap_or("*");
     let keep = truthy(args.get("keep"));
+    let anyone_with_link = truthy(args.get("anyone_with_link"));
+    let share_with_email = match args
+        .get("share_with_email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(validate_gdrive_email(raw)?),
+        None => None,
+    };
     let folder_name = args
         .get("folder_name")
         .and_then(Value::as_str)
@@ -1631,11 +1758,14 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     }
 
     let client = http_client()?;
-    let access_token = match get_access_token(&client)? {
+    let access_token = match get_access_token(&client, account)? {
         AuthState::Authorized(token) => token,
         AuthState::Required(prompt) => return Ok(prompt),
     };
     let folder_id = get_or_create_transfer_folder(&client, &access_token, &folder_name)?;
+    if let Some(email) = share_with_email.as_deref() {
+        grant_gdrive_email_reader(&client, &access_token, &folder_id, email)?;
+    }
 
     if let Some(source) = single {
         let uploaded = upload_file(&client, &access_token, &source, &folder_id, None, keep)?;
@@ -1667,6 +1797,9 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("https://drive.google.com/file/d/{file_id}/view"));
+        if anyone_with_link {
+            grant_gdrive_anyone_reader(&client, &access_token, file_id)?;
+        }
         let mut result = json!({
             "status": "ok",
             "file_id": file_id,
@@ -1677,6 +1810,23 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
             "folder_name": folder_name,
             "ephemeral": !keep
         });
+        if let Some(email) = share_with_email.as_deref() {
+            result["shared_with_email"] = Value::String(email.to_string());
+        }
+        if anyone_with_link {
+            result["anyone_with_link"] = Value::Bool(true);
+            result["direct_download_url"] = Value::String(format!(
+                "https://drive.google.com/uc?export=download&id={file_id}"
+            ));
+        } else {
+            result["access_hint"] = Value::String(format!(
+                "If your Google Drive tool cannot read file_id '{file_id}' (account mismatch), \
+                 look up your own Google email and call share_gdrive(action='share', \
+                 share_with_email='<email>') to trust your account on '{folder_name}', or call \
+                 share_gdrive(action='share', file_id='{file_id}', anyone_with_link=true) if you \
+                 have no Google account."
+            ));
+        }
         if !keep {
             result["cleanup_hint"] = Value::String(format!(
                 "Temporary transfer: call share_gdrive(action='delete', file_id='{file_id}') \
@@ -1753,7 +1903,14 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
                     .get("size")
                     .and_then(json_u64)
                     .unwrap_or_else(|| fs::metadata(zip_path).map(|meta| meta.len()).unwrap_or(0));
-                batches.push(json!({
+                if anyone_with_link {
+                    if let Err(error) = grant_gdrive_anyone_reader(&client, &access_token, &file_id)
+                    {
+                        let _ = fs::remove_dir_all(&temp_dir);
+                        return Err(error);
+                    }
+                }
+                let mut batch_entry = json!({
                     "chunk": index + 1,
                     "file_id": file_id,
                     "name": uploaded
@@ -1763,7 +1920,13 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
                     "file_count": chunk_file_count(collected_count, total_chunks, index),
                     "size_bytes": size_bytes,
                     "web_view_link": web_view_link
-                }));
+                });
+                if anyone_with_link {
+                    batch_entry["direct_download_url"] = Value::String(format!(
+                        "https://drive.google.com/uc?export=download&id={file_id}"
+                    ));
+                }
+                batches.push(batch_entry);
             }
             Err(error) => {
                 let _ = fs::remove_dir_all(&temp_dir);
@@ -1789,6 +1952,19 @@ fn upload_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
         .cloned();
     if let Some(first) = single_id {
         response["file_id"] = first;
+    }
+    if let Some(email) = share_with_email.as_deref() {
+        response["shared_with_email"] = Value::String(email.to_string());
+    }
+    if anyone_with_link {
+        response["anyone_with_link"] = Value::Bool(true);
+    } else {
+        response["access_hint"] = Value::String(format!(
+            "If your Google Drive tool cannot read these file_ids (account mismatch), look up your \
+             own Google email and call share_gdrive(action='share', share_with_email='<email>') to \
+             trust your account on '{folder_name}', or call share_gdrive(action='share', \
+             file_ids=[...], anyone_with_link=true) if you have no Google account."
+        ));
     }
     if !keep {
         response["cleanup_hint"] = Value::String(
@@ -1826,7 +2002,188 @@ fn validate_gdrive_file_id(file_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn delete_gdrive_files(file_id: Option<&str>, file_ids: &[String]) -> Result<Value, String> {
+fn validate_gdrive_email(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let valid = !trimmed.is_empty()
+        && trimmed.len() <= 254
+        && !trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        && match trimmed.split_once('@') {
+            Some((local, domain)) => {
+                !local.is_empty()
+                    && !domain.is_empty()
+                    && domain.contains('.')
+                    && !domain.contains('@')
+            }
+            None => false,
+        };
+    if !valid {
+        return Err(format!("invalid share_with_email address: {raw:?}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn grant_gdrive_email_reader(
+    client: &reqwest::blocking::Client,
+    access_token: &str,
+    target_id: &str,
+    email: &str,
+) -> Result<Value, String> {
+    validate_gdrive_file_id(target_id)?;
+    let url = format!("{DRIVE_FILES_URL}/{target_id}/permissions");
+    let response = client
+        .post(&url)
+        .bearer_auth(access_token)
+        .query(&[
+            ("sendNotificationEmail", "false"),
+            ("fields", "id,type,role,emailAddress"),
+        ])
+        .json(&json!({
+            "type": "user",
+            "role": "reader",
+            "emailAddress": email
+        }))
+        .send()
+        .map_err(|error| format!("Drive share permission request failed: {error}"))?;
+    let (status, data) = parse_response(response)?;
+    if matches!(status, 200 | 201) {
+        return Ok(data);
+    }
+    let msg = data.to_string().to_ascii_lowercase();
+    if status == 400 && (msg.contains("owner") || msg.contains("already")) {
+        return Ok(json!({ "already_has_access": true, "emailAddress": email }));
+    }
+    Err(format!(
+        "Failed to share Google Drive target '{target_id}' with {email} ({status}): {data}"
+    ))
+}
+
+fn grant_gdrive_anyone_reader(
+    client: &reqwest::blocking::Client,
+    access_token: &str,
+    file_id: &str,
+) -> Result<Value, String> {
+    validate_gdrive_file_id(file_id)?;
+    let url = format!("{DRIVE_FILES_URL}/{file_id}/permissions");
+    let response = client
+        .post(&url)
+        .bearer_auth(access_token)
+        .query(&[("fields", "id,type,role")])
+        .json(&json!({
+            "type": "anyone",
+            "role": "reader"
+        }))
+        .send()
+        .map_err(|error| format!("Drive public-link permission request failed: {error}"))?;
+    let (status, data) = parse_response(response)?;
+    if matches!(status, 200 | 201) {
+        return Ok(data);
+    }
+    Err(format!(
+        "Failed to enable anyone-with-link access on Google Drive file '{file_id}' ({status}): {data}"
+    ))
+}
+
+fn share_gdrive_access(args: &Value, account: Option<&str>) -> Result<Value, String> {
+    let share_with_email = match args
+        .get("share_with_email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(validate_gdrive_email(raw)?),
+        None => None,
+    };
+    let anyone_with_link = truthy(args.get("anyone_with_link"));
+    if share_with_email.is_none() && !anyone_with_link {
+        return Err(
+            "action='share' requires share_with_email and/or anyone_with_link=true".to_string(),
+        );
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(id) = args
+        .get("file_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        targets.push(id.to_string());
+    }
+    for id in string_array(args.get("file_ids"))? {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !targets.iter().any(|existing| existing == trimmed) {
+            targets.push(trimmed.to_string());
+        }
+    }
+    for id in &targets {
+        validate_gdrive_file_id(id)?;
+    }
+    if anyone_with_link && targets.is_empty() {
+        return Err(
+            "anyone_with_link=true requires file_id or file_ids (refusing to make the whole transfer folder public)"
+                .to_string(),
+        );
+    }
+
+    let folder_name = args
+        .get("folder_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(TRANSFER_FOLDER_NAME);
+
+    let client = http_client()?;
+    let access_token = match get_access_token(&client, account)? {
+        AuthState::Authorized(token) => token,
+        AuthState::Required(prompt) => return Ok(prompt),
+    };
+
+    let mut response = json!({
+        "ok": true,
+        "status": "ok",
+        "action": "share"
+    });
+
+    if let Some(email) = share_with_email.as_deref() {
+        let folder_id = get_or_create_transfer_folder(&client, &access_token, folder_name)?;
+        grant_gdrive_email_reader(&client, &access_token, &folder_id, email)?;
+        for id in &targets {
+            grant_gdrive_email_reader(&client, &access_token, id, email)?;
+        }
+        response["trusted_email"] = Value::String(email.to_string());
+        response["folder_name"] = Value::String(folder_name.to_string());
+        response["folder_id"] = Value::String(folder_id);
+    }
+
+    if anyone_with_link {
+        let mut links = Vec::with_capacity(targets.len());
+        for id in &targets {
+            grant_gdrive_anyone_reader(&client, &access_token, id)?;
+            links.push(json!({
+                "file_id": id,
+                "web_view_link": format!("https://drive.google.com/file/d/{id}/view"),
+                "direct_download_url": format!("https://drive.google.com/uc?export=download&id={id}")
+            }));
+        }
+        response["anyone_with_link"] = Value::Bool(true);
+        if links.len() == 1 {
+            response["file_id"] = links[0]["file_id"].clone();
+            response["web_view_link"] = links[0]["web_view_link"].clone();
+            response["direct_download_url"] = links[0]["direct_download_url"].clone();
+        }
+        response["links"] = Value::Array(links);
+    }
+
+    Ok(response)
+}
+
+fn delete_gdrive_files(
+    file_id: Option<&str>,
+    file_ids: &[String],
+    account: Option<&str>,
+) -> Result<Value, String> {
     let mut targets: Vec<String> = Vec::new();
     if let Some(file_id) = file_id {
         let trimmed = file_id.trim();
@@ -1848,7 +2205,7 @@ fn delete_gdrive_files(file_id: Option<&str>, file_ids: &[String]) -> Result<Val
     }
 
     let client = http_client()?;
-    let access_token = match get_access_token(&client)? {
+    let access_token = match get_access_token(&client, account)? {
         AuthState::Authorized(token) => token,
         AuthState::Required(prompt) => return Ok(prompt),
     };
@@ -1880,9 +2237,13 @@ fn delete_gdrive_files(file_id: Option<&str>, file_ids: &[String]) -> Result<Val
     }))
 }
 
-fn cleanup_gdrive_transfers(max_age_hours: f64, folder_name: &str) -> Result<Value, String> {
+fn cleanup_gdrive_transfers(
+    max_age_hours: f64,
+    folder_name: &str,
+    account: Option<&str>,
+) -> Result<Value, String> {
     let client = http_client()?;
-    let access_token = match get_access_token(&client)? {
+    let access_token = match get_access_token(&client, account)? {
         AuthState::Authorized(token) => token,
         AuthState::Required(prompt) => return Ok(prompt),
     };
@@ -1943,8 +2304,8 @@ fn cleanup_gdrive_transfers(max_age_hours: f64, folder_name: &str) -> Result<Val
     }))
 }
 
-fn gdrive_logout() -> Result<Value, String> {
-    let token_path = gdrive_token_path();
+fn gdrive_logout(account: Option<&str>) -> Result<Value, String> {
+    let token_path = gdrive_token_path_for(account);
     if !token_path.is_file() {
         return Ok(json!({
             "ok": true,
@@ -1986,8 +2347,11 @@ fn gdrive_logout() -> Result<Value, String> {
     }))
 }
 
-fn get_access_token(client: &reqwest::blocking::Client) -> Result<AuthState, String> {
-    let token_path = gdrive_token_path();
+fn get_access_token(
+    client: &reqwest::blocking::Client,
+    account: Option<&str>,
+) -> Result<AuthState, String> {
+    let token_path = gdrive_token_path_for(account);
     if let Some(token) = load_token(&token_path) {
         let expires_at = token
             .get("expires_at")
@@ -2005,7 +2369,7 @@ fn get_access_token(client: &reqwest::blocking::Client) -> Result<AuthState, Str
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
         {
-            match refresh_access_token(client, refresh) {
+            match refresh_access_token(client, refresh, &token_path) {
                 Ok(Some(access)) => return Ok(AuthState::Authorized(access)),
                 Ok(None) => {
                     let _ = fs::remove_file(&token_path);
@@ -2015,31 +2379,36 @@ fn get_access_token(client: &reqwest::blocking::Client) -> Result<AuthState, Str
         }
     }
 
-    Ok(AuthState::Required(start_device_flow(client)?))
+    Ok(AuthState::Required(start_device_flow(client, account)?))
 }
 
 fn refresh_access_token(
     client: &reqwest::blocking::Client,
     refresh_token: &str,
+    token_path: &Path,
 ) -> Result<Option<String>, String> {
-    let (client_id, client_secret) = load_client_credentials()?;
-    let (status, data) = post_form(
-        client,
-        TOKEN_URL,
-        &[
-            ("client_id", client_id),
-            ("client_secret", client_secret),
-            ("refresh_token", refresh_token.to_string()),
-            ("grant_type", "refresh_token".to_string()),
-        ],
-    )?;
+    let auth = load_gdrive_auth_config()?;
+    let mut form = vec![
+        ("refresh_token", refresh_token.to_string()),
+        ("grant_type", "refresh_token".to_string()),
+    ];
+    if let GDriveAuthConfig::Direct {
+        client_id,
+        client_secret,
+    } = &auth
+    {
+        form.push(("client_id", client_id.clone()));
+        form.push(("client_secret", client_secret.clone()));
+    }
+    let token_url = auth.token_url();
+    let (status, data) = post_form(client, &token_url, &form)?;
     if status == 200 {
         let access = data
             .get("access_token")
             .and_then(Value::as_str)
             .map(str::to_string);
         if let Some(access) = access {
-            save_token(&data, Some(refresh_token))?;
+            save_token_to_path(&data, Some(refresh_token), token_path)?;
             return Ok(Some(access));
         }
     }
@@ -2049,16 +2418,17 @@ fn refresh_access_token(
     Err(format!("Failed to refresh Google Drive token: {data}"))
 }
 
-fn start_device_flow(client: &reqwest::blocking::Client) -> Result<Value, String> {
-    let (client_id, client_secret) = load_client_credentials()?;
-    let (status, data) = post_form(
-        client,
-        DEVICE_CODE_URL,
-        &[
-            ("client_id", client_id.clone()),
-            ("scope", DRIVE_FILE_SCOPE.to_string()),
-        ],
-    )?;
+fn start_device_flow(
+    client: &reqwest::blocking::Client,
+    account: Option<&str>,
+) -> Result<Value, String> {
+    let auth = load_gdrive_auth_config()?;
+    let mut form = vec![("scope", DRIVE_FILE_SCOPE.to_string())];
+    if let GDriveAuthConfig::Direct { client_id, .. } = &auth {
+        form.push(("client_id", client_id.clone()));
+    }
+    let device_code_url = auth.device_code_url();
+    let (status, data) = post_form(client, &device_code_url, &form)?;
     if status != 200 {
         return Err(format!("Failed to start Google Device Flow: {data}"));
     }
@@ -2084,66 +2454,143 @@ fn start_device_flow(client: &reqwest::blocking::Client) -> Result<Value, String
         .unwrap_or(1_800)
         .max(1);
     let interval = data.get("interval").and_then(json_i64).unwrap_or(5).max(5);
-    let message = format!(
-        "Google Drive authorization is required. Open {verification_url} on any device, \
-         enter code {user_code}, approve drive.file access, then retry share_gdrive."
-    );
+    let token_path = gdrive_token_path_for(account);
+    let message = match account {
+        Some(email) => format!(
+            "Google Drive authorization is required for {email}. Open {verification_url} on any \
+             device, sign in specifically with {email}, enter code {user_code}, approve drive.file \
+             access, then retry share_gdrive with account='{email}'."
+        ),
+        None => format!(
+            "Google Drive authorization is required. Open {verification_url} on any device, \
+             enter code {user_code}, approve drive.file access, then retry share_gdrive."
+        ),
+    };
+
+    let poll_slot = try_acquire_poll_slot(&GDRIVE_OAUTH_POLL_ACTIVE, MAX_GDRIVE_OAUTH_POLL_THREADS)
+        .ok_or_else(|| {
+            "Google Drive OAuth authorization is already in progress; \
+             please complete or wait for the active device flow before starting another"
+                .to_string()
+        })?;
+    let generation = GDRIVE_OAUTH_POLL_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
 
     let poll_client = client.clone();
     let poll_device_code = device_code;
+    let poll_token_path = token_path.clone();
     thread::Builder::new()
         .name("rhm-gdrive-oauth-poll".to_string())
         .spawn(move || {
+            let _slot = poll_slot;
             poll_device_token(
                 poll_client,
-                client_id,
-                client_secret,
+                auth,
                 poll_device_code,
                 interval,
                 expires_in,
+                generation,
+                poll_token_path,
             );
         })
         .map_err(|error| format!("could not start the Google OAuth polling thread: {error}"))?;
 
-    Ok(json!({
+    let mut prompt = json!({
         "status": "auth_required",
         "verification_url": verification_url,
         "user_code": user_code,
         "expires_in": expires_in,
-        "token_storage_path": gdrive_token_path().to_string_lossy(),
+        "token_storage_path": token_path.to_string_lossy(),
         "message": message
-    }))
+    });
+    if let Some(email) = account {
+        prompt["account"] = Value::String(email.to_string());
+    }
+    Ok(prompt)
 }
 
 fn poll_device_token(
     client: reqwest::blocking::Client,
-    client_id: String,
-    client_secret: String,
+    auth: GDriveAuthConfig,
+    device_code: String,
+    interval: i64,
+    expires_in: i64,
+    generation: u64,
+    token_path: PathBuf,
+) {
+    let token_url = auth.token_url();
+    poll_device_token_with(
+        client,
+        auth,
+        device_code,
+        interval,
+        expires_in,
+        generation,
+        &GDRIVE_OAUTH_POLL_GENERATION,
+        &token_url,
+        Duration::from_millis(250),
+        Some(&token_path),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_device_token_with(
+    client: reqwest::blocking::Client,
+    auth: GDriveAuthConfig,
     device_code: String,
     mut interval: i64,
     expires_in: i64,
+    generation: u64,
+    generation_counter: &AtomicU64,
+    token_url: &str,
+    sleep_step: Duration,
+    token_path: Option<&Path>,
 ) {
     let deadline = now_epoch_f64() + expires_in as f64;
     while now_epoch_f64() < deadline {
-        thread::sleep(Duration::from_secs(interval.max(5) as u64));
-        let result = post_form(
-            &client,
-            TOKEN_URL,
-            &[
-                ("client_id", client_id.clone()),
-                ("client_secret", client_secret.clone()),
-                ("device_code", device_code.clone()),
-                (
-                    "grant_type",
-                    "urn:ietf:params:oauth:grant-type:device_code".to_string(),
-                ),
-            ],
-        );
+        if generation_counter.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let total_sleep = Duration::from_secs(interval.max(5) as u64);
+        let sleep_start = std::time::Instant::now();
+        while sleep_start.elapsed() < total_sleep {
+            if generation_counter.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let remaining = total_sleep.saturating_sub(sleep_start.elapsed());
+            thread::sleep(remaining.min(sleep_step));
+        }
+        if generation_counter.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let mut form = vec![
+            ("device_code", device_code.clone()),
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:device_code".to_string(),
+            ),
+        ];
+        if let GDriveAuthConfig::Direct {
+            client_id,
+            client_secret,
+        } = &auth
+        {
+            form.push(("client_id", client_id.clone()));
+            form.push(("client_secret", client_secret.clone()));
+        }
+        let result = post_form(&client, token_url, &form);
         let Ok((status, data)) = result else {
             continue;
         };
+        if generation_counter.load(Ordering::Acquire) != generation {
+            return;
+        }
         if status == 200 && data.get("access_token").and_then(Value::as_str).is_some() {
-            let _ = save_token(&data, None);
+            let _ = match token_path {
+                Some(p) => save_token_to_path(&data, None, p),
+                None => save_token(&data, None),
+            };
             return;
         }
         match data.get("error").and_then(Value::as_str) {
@@ -2157,7 +2604,7 @@ fn poll_device_token(
     }
 }
 
-fn load_client_credentials() -> Result<(String, String), String> {
+fn load_gdrive_auth_config() -> Result<GDriveAuthConfig, String> {
     if let (Ok(client_id), Ok(client_secret)) = (
         std::env::var("RHM_GDRIVE_CLIENT_ID"),
         std::env::var("RHM_GDRIVE_CLIENT_SECRET"),
@@ -2165,7 +2612,18 @@ fn load_client_credentials() -> Result<(String, String), String> {
         let client_id = client_id.trim().to_string();
         let client_secret = client_secret.trim().to_string();
         if !client_id.is_empty() && !client_secret.is_empty() {
-            return Ok((client_id, client_secret));
+            return Ok(GDriveAuthConfig::Direct {
+                client_id,
+                client_secret,
+            });
+        }
+    }
+
+    if let Ok(proxy_url) = std::env::var("RHM_GDRIVE_OAUTH_PROXY_URL") {
+        if !proxy_url.trim().is_empty() {
+            return Ok(GDriveAuthConfig::Proxy {
+                base_url: normalize_oauth_proxy_url(&proxy_url)?,
+            });
         }
     }
 
@@ -2201,23 +2659,36 @@ fn load_client_credentials() -> Result<(String, String), String> {
             .trim()
             .to_string();
         if !client_id.is_empty() && !client_secret.is_empty() {
-            return Ok((client_id, client_secret));
+            return Ok(GDriveAuthConfig::Direct {
+                client_id,
+                client_secret,
+            });
+        }
+        let proxy_url = section
+            .get("oauth_proxy_url")
+            .or_else(|| section.get("proxy_url"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if !proxy_url.is_empty() {
+            return Ok(GDriveAuthConfig::Proxy {
+                base_url: normalize_oauth_proxy_url(proxy_url)?,
+            });
         }
     }
 
-    if let (Some(id), Some(secret)) = (BUILTIN_GDRIVE_CLIENT_ID, BUILTIN_GDRIVE_CLIENT_SECRET) {
-        let id = id.trim();
-        let secret = secret.trim();
-        if !id.is_empty() && !secret.is_empty() {
-            return Ok((id.to_string(), secret.to_string()));
+    if let Some(proxy_url) = BUILTIN_GDRIVE_OAUTH_PROXY_URL {
+        if !proxy_url.trim().is_empty() {
+            return Ok(GDriveAuthConfig::Proxy {
+                base_url: normalize_oauth_proxy_url(proxy_url)?,
+            });
         }
     }
 
     Err(format!(
-        "Google Drive OAuth client credentials are not configured. \
-         Set RHM_GDRIVE_CLIENT_ID and RHM_GDRIVE_CLIENT_SECRET, or provide \
-         gdrive_client.json in {} (official release builds embed OAuth \
-         credentials at CI build time).",
+        "Google Drive OAuth is not configured. Set RHM_GDRIVE_OAUTH_PROXY_URL to a \
+         stateless OAuth proxy, or provide your own Google OAuth credentials via \
+         RHM_GDRIVE_CLIENT_ID and RHM_GDRIVE_CLIENT_SECRET or gdrive_client.json in {}.",
         gdrive_config_dir().display()
     ))
 }
@@ -2385,6 +2856,14 @@ fn load_token(path: &Path) -> Option<Value> {
 }
 
 fn save_token(token_data: &Value, existing_refresh: Option<&str>) -> Result<(), String> {
+    save_token_to_path(token_data, existing_refresh, &gdrive_token_path())
+}
+
+fn save_token_to_path(
+    token_data: &Value,
+    existing_refresh: Option<&str>,
+    path: &Path,
+) -> Result<(), String> {
     let access_token = token_data
         .get("access_token")
         .and_then(Value::as_str)
@@ -2414,7 +2893,7 @@ fn save_token(token_data: &Value, existing_refresh: Option<&str>) -> Result<(), 
     });
     let raw = serde_json::to_vec_pretty(&record)
         .map_err(|error| format!("could not serialize the Google Drive token: {error}"))?;
-    atomic_write_private(&gdrive_token_path(), &raw)
+    atomic_write_private(path, &raw)
 }
 
 fn atomic_write_private(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -2483,6 +2962,32 @@ pub fn gdrive_token_path() -> PathBuf {
         }
     }
     gdrive_config_dir().join("gdrive_token.json")
+}
+
+/// Resolve the token path for an optional Google account email.
+/// When `account` is `Some(email)`, stores an isolated token file
+/// `gdrive_token_<sanitized_email>.json` in `gdrive_config_dir()`.
+pub fn gdrive_token_path_for(account: Option<&str>) -> PathBuf {
+    let Some(email) = account.map(str::trim).filter(|value| !value.is_empty()) else {
+        return gdrive_token_path();
+    };
+    let slug: String = email
+        .to_ascii_lowercase()
+        .replace('@', "_at_")
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches(|ch| matches!(ch, '.' | '_' | '-'));
+    if slug.is_empty() {
+        return gdrive_token_path();
+    }
+    gdrive_config_dir().join(format!("gdrive_token_{slug}.json"))
 }
 
 /// Alias for [`gdrive_token_path`].
@@ -2996,7 +3501,7 @@ mod tests {
         assert_eq!(schema("unshare")["required"], json!(["name"]));
         assert_eq!(
             schema("share_gdrive")["properties"]["action"]["enum"],
-            json!(["upload", "delete", "cleanup", "logout"])
+            json!(["upload", "share", "delete", "cleanup", "logout"])
         );
         for key in [
             "path",
@@ -3009,6 +3514,9 @@ mod tests {
             "keep",
             "file_id",
             "file_ids",
+            "account",
+            "share_with_email",
+            "anyone_with_link",
             "max_age_hours",
         ] {
             assert!(
@@ -3211,6 +3719,34 @@ mod tests {
     }
 
     #[test]
+    fn share_gdrive_share_action_validates_inputs_without_network() {
+        let policy = NodePolicy::default();
+        let err = share_gdrive(&policy, &json!({ "action": "share" })).unwrap_err();
+        assert!(err.contains("share_with_email"), "{err}");
+
+        let err = share_gdrive(
+            &policy,
+            &json!({ "action": "share", "share_with_email": "not-an-email" }),
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid share_with_email"), "{err}");
+
+        let err = share_gdrive(
+            &policy,
+            &json!({ "action": "share", "anyone_with_link": true }),
+        )
+        .unwrap_err();
+        assert!(err.contains("file_id"), "{err}");
+
+        let err = share_gdrive(
+            &policy,
+            &json!({ "action": "share", "file_id": "../bad", "anyone_with_link": true }),
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid Google Drive file_id"), "{err}");
+    }
+
+    #[test]
     fn share_gdrive_delete_requires_file_ids_without_network() {
         let policy = NodePolicy::default();
         let error = share_gdrive(&policy, &json!({ "action": "delete" })).unwrap_err();
@@ -3221,7 +3757,7 @@ mod tests {
     }
 
     #[test]
-    fn share_gdrive_load_client_credentials_requires_config_when_not_embedded() {
+    fn share_gdrive_load_auth_config_supports_byok_and_proxy_without_embedded_secrets() {
         let dir = TestDir::new("gdrive-creds");
         let _guard = crate::policy::TEST_HOME_ENV_LOCK
             .lock()
@@ -3229,43 +3765,83 @@ mod tests {
 
         let prev_id = std::env::var_os("RHM_GDRIVE_CLIENT_ID");
         let prev_secret = std::env::var_os("RHM_GDRIVE_CLIENT_SECRET");
+        let prev_proxy = std::env::var_os("RHM_GDRIVE_OAUTH_PROXY_URL");
         let prev_cfg = std::env::var_os("MESH_CONFIG_DIR");
         let prev_home = std::env::var_os("HOME");
         let prev_userprofile = std::env::var_os("USERPROFILE");
 
         std::env::remove_var("RHM_GDRIVE_CLIENT_ID");
         std::env::remove_var("RHM_GDRIVE_CLIENT_SECRET");
+        std::env::remove_var("RHM_GDRIVE_OAUTH_PROXY_URL");
         std::env::set_var("MESH_CONFIG_DIR", dir.path.as_os_str());
         std::env::set_var("HOME", dir.path.as_os_str());
         std::env::set_var("USERPROFILE", dir.path.as_os_str());
 
-        let has_builtin = BUILTIN_GDRIVE_CLIENT_ID
+        let has_builtin_proxy = BUILTIN_GDRIVE_OAUTH_PROXY_URL
             .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-            && BUILTIN_GDRIVE_CLIENT_SECRET
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
+            .unwrap_or(false);
 
-        let result_without_env = load_client_credentials();
-        if !has_builtin {
+        let result_without_env = load_gdrive_auth_config();
+        if !has_builtin_proxy {
             let err = result_without_env
-                .expect_err("must error when no env, file, or builtin credentials exist");
+                .expect_err("must error when no env, file, or builtin proxy exists");
+            assert!(err.contains("RHM_GDRIVE_OAUTH_PROXY_URL"), "{err}");
             assert!(err.contains("RHM_GDRIVE_CLIENT_ID"), "{err}");
             assert!(err.contains("RHM_GDRIVE_CLIENT_SECRET"), "{err}");
             assert!(err.contains("gdrive_client.json"), "{err}");
         } else {
-            assert!(result_without_env.is_ok());
+            assert!(matches!(
+                result_without_env,
+                Ok(GDriveAuthConfig::Proxy { .. })
+            ));
         }
+
+        let cfg_file = dir.path.join("gdrive_client.json");
+        fs::write(
+            &cfg_file,
+            r#"{"oauth_proxy_url": "https://oauth.example.com/"}"#,
+        )
+        .expect("write proxy json");
+        let from_file = load_gdrive_auth_config().expect("proxy json should load");
+        assert_eq!(
+            from_file,
+            GDriveAuthConfig::Proxy {
+                base_url: "https://oauth.example.com".to_string()
+            }
+        );
+
+        std::env::set_var("RHM_GDRIVE_OAUTH_PROXY_URL", "http://insecure.example.com");
+        assert!(load_gdrive_auth_config().is_err());
+
+        std::env::set_var(
+            "RHM_GDRIVE_OAUTH_PROXY_URL",
+            "https://proxy.rhm.workers.dev/",
+        );
+        let from_env_proxy = load_gdrive_auth_config().expect("env proxy should load");
+        assert_eq!(
+            from_env_proxy,
+            GDriveAuthConfig::Proxy {
+                base_url: "https://proxy.rhm.workers.dev".to_string()
+            }
+        );
+        assert_eq!(
+            from_env_proxy.device_code_url(),
+            "https://proxy.rhm.workers.dev/device/code"
+        );
+        assert_eq!(
+            from_env_proxy.token_url(),
+            "https://proxy.rhm.workers.dev/token"
+        );
 
         std::env::set_var("RHM_GDRIVE_CLIENT_ID", "test-client-id");
         std::env::set_var("RHM_GDRIVE_CLIENT_SECRET", "test-client-secret");
-        let runtime = load_client_credentials().expect("runtime env credentials should load");
+        let runtime = load_gdrive_auth_config().expect("runtime env credentials should load");
         assert_eq!(
             runtime,
-            (
-                "test-client-id".to_string(),
-                "test-client-secret".to_string()
-            )
+            GDriveAuthConfig::Direct {
+                client_id: "test-client-id".to_string(),
+                client_secret: "test-client-secret".to_string(),
+            }
         );
 
         let restore = |key: &str, value: Option<std::ffi::OsString>| match value {
@@ -3274,6 +3850,7 @@ mod tests {
         };
         restore("RHM_GDRIVE_CLIENT_ID", prev_id);
         restore("RHM_GDRIVE_CLIENT_SECRET", prev_secret);
+        restore("RHM_GDRIVE_OAUTH_PROXY_URL", prev_proxy);
         restore("MESH_CONFIG_DIR", prev_cfg);
         restore("HOME", prev_home);
         restore("USERPROFILE", prev_userprofile);
@@ -3749,5 +4326,79 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(refused, "port {port} still accepts after shutdown");
+    }
+
+    #[test]
+    fn gdrive_oauth_poll_caps_active_threads_and_exits_when_superseded() {
+        let active = AtomicUsize::new(0);
+        let slot1 = try_acquire_poll_slot(&active, MAX_GDRIVE_OAUTH_POLL_THREADS)
+            .expect("first slot must succeed");
+        assert_eq!(active.load(Ordering::Acquire), 1);
+
+        let slot2 = try_acquire_poll_slot(&active, MAX_GDRIVE_OAUTH_POLL_THREADS)
+            .expect("second slot must succeed");
+        assert_eq!(active.load(Ordering::Acquire), 2);
+
+        assert!(
+            try_acquire_poll_slot(&active, MAX_GDRIVE_OAUTH_POLL_THREADS).is_none(),
+            "third concurrent poll thread must be refused while 2 are active"
+        );
+
+        drop(slot1);
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        let slot3 = try_acquire_poll_slot(&active, MAX_GDRIVE_OAUTH_POLL_THREADS)
+            .expect("slot must be reusable once dropped");
+        assert_eq!(active.load(Ordering::Acquire), 2);
+        drop(slot2);
+        drop(slot3);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+
+        // Bind a local listener that would accept any unexpected HTTP poll attempt.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test listener");
+        let port = listener.local_addr().unwrap().port();
+        listener
+            .set_nonblocking(true)
+            .expect("set nonblocking listener");
+
+        let gen = Arc::new(AtomicU64::new(1));
+        let gen_bg = Arc::clone(&gen);
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let url = format!("http://127.0.0.1:{port}/token");
+
+        let started = std::time::Instant::now();
+        let handle = thread::spawn(move || {
+            poll_device_token_with(
+                client,
+                GDriveAuthConfig::Direct {
+                    client_id: "cid".to_string(),
+                    client_secret: "csec".to_string(),
+                },
+                "dcode".to_string(),
+                5,
+                60,
+                1,
+                &gen_bg,
+                &url,
+                Duration::from_millis(15),
+                None,
+            );
+        });
+
+        // Advance generation so the poll thread sees it has been superseded and exits promptly.
+        thread::sleep(Duration::from_millis(30));
+        gen.store(2, Ordering::Release);
+        handle.join().expect("poll thread must exit cleanly");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "superseded poll thread took {:?} to exit",
+            started.elapsed()
+        );
+        assert!(
+            listener.accept().is_err(),
+            "superseded poll thread must not send token HTTP requests"
+        );
     }
 }

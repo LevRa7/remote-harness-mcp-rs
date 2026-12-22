@@ -6,6 +6,7 @@ pub const SHARED_UI_JS: &str = include_str!("../ui/shared_ui.js");
 pub const ORCHESTRATOR_HTML: &str = include_str!("../ui/orchestrator.html");
 pub const CUSTOM_CLI_MODAL_HTML: &str = include_str!("../ui/custom_cli_modal.html");
 pub const LOGS_HTML: &str = include_str!("../ui/logs.html");
+pub const TOOLS_HTML: &str = include_str!("../ui/tools.html");
 pub const MCP_CARD_HTML: &str = include_str!("../ui/mcp_card.html");
 pub const CONNECT_MODAL_HTML: &str = include_str!("../ui/connect_modal.html");
 pub const QR_MODAL_HTML: &str = include_str!("../ui/qr_modal.html");
@@ -23,6 +24,7 @@ pub fn inject_shared_ui(template: &str) -> String {
         .replace("__ORCHESTRATOR_HTML__", ORCHESTRATOR_HTML)
         .replace("__CUSTOM_CLI_MODAL_HTML__", CUSTOM_CLI_MODAL_HTML)
         .replace("__LOGS_HTML__", LOGS_HTML)
+        .replace("__TOOLS_HTML__", TOOLS_HTML)
         .replace("__MCP_CARD_HTML__", MCP_CARD_HTML)
         .replace("__CONNECT_MODAL_HTML__", CONNECT_MODAL_HTML)
         .replace("__QR_MODAL_HTML__", QR_MODAL_HTML)
@@ -39,7 +41,7 @@ mod tests {
         let tpl = "<!doctype html><html><head><style>\n__SHARED_CSS__\n</style></head>\
             <body><section id=\"node\">__MCP_CARD_HTML__</section>\
             <section id=\"orch\">__ORCHESTRATOR_HTML__</section>\
-            <section id=\"logs\">__LOGS_HTML__</section>\
+            <section id=\"logs\">__LOGS_HTML__</section><section id=\"tools\">__TOOLS_HTML__</section>\
             __UPDATE_BAR_HTML__\
             __CONNECT_MODAL_HTML__\
             __QR_MODAL_HTML__\
@@ -51,6 +53,7 @@ mod tests {
             "__ORCHESTRATOR_HTML__",
             "__CUSTOM_CLI_MODAL_HTML__",
             "__LOGS_HTML__",
+            "__TOOLS_HTML__",
             "__MCP_CARD_HTML__",
             "__CONNECT_MODAL_HTML__",
             "__QR_MODAL_HTML__",

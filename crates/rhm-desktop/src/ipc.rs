@@ -145,6 +145,59 @@ pub enum UiCommand {
         job_id: String,
     },
     OrchestratorClearWorktreeDiff,
+    ToolsUpsertMcp {
+        #[serde(default)]
+        id: String,
+        name: String,
+        #[serde(default)]
+        transport: String,
+        #[serde(default = "default_true_ipc")]
+        enabled: bool,
+        #[serde(default)]
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        headers: std::collections::BTreeMap<String, String>,
+    },
+    ToolsToggleMcp {
+        id: String,
+        enabled: bool,
+    },
+    ToolsDeleteMcp {
+        id: String,
+    },
+    ToolsRegenerateMcpKey {
+        id: String,
+    },
+    ToolsMcpQr {
+        id: String,
+    },
+    TailscaleLogout,
+    ToolsPickMcpFolder,
+    ToolsSetSkillsDir {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    ToolsPickSkillsDir,
+    ToolsOpenSkillsDir,
+    ToolsToggleSkill {
+        id: String,
+        enabled: bool,
+    },
+    ToolsToggleHarnessImport {
+        harness: String,
+        enabled: bool,
+    },
+    ToolsDeleteSkill {
+        id: String,
+    },
     StartUpdate,
     RestartToUpdate,
     CheckUpdate,
@@ -392,5 +445,19 @@ mod tests {
             parse_command(r#"{"cmd":"check_update"}"#).unwrap(),
             UiCommand::CheckUpdate
         );
+        assert_eq!(
+            parse_command(r#"{"cmd":"tools_mcp_qr","id":"tg-local"}"#).unwrap(),
+            UiCommand::ToolsMcpQr {
+                id: "tg-local".to_string()
+            }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"tailscale_logout"}"#).unwrap(),
+            UiCommand::TailscaleLogout
+        );
     }
+}
+
+fn default_true_ipc() -> bool {
+    true
 }
