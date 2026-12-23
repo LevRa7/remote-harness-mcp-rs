@@ -6,6 +6,7 @@ pub mod fs_index;
 pub mod fs_search;
 pub mod fs_tools;
 pub mod git_tools;
+pub mod gui_agent;
 pub mod harness_import;
 pub mod media;
 pub mod node_tools;

@@ -833,6 +833,7 @@ pub(super) async fn web_state(
             token: state.token.as_deref(),
             language,
             orchestrator: SharedJsonValue(orchestrator),
+            gui_agent: rhm_core::gui_agent::ui_payload(),
             recent_runs,
             recent_logs,
             tools_hub: rhm_core::tools_hub::build_snapshot(
@@ -881,6 +882,7 @@ struct WebStatePayload<'a, U: serde::Serialize> {
     token: Option<&'a str>,
     language: String,
     orchestrator: SharedJsonValue,
+    gui_agent: rhm_core::gui_agent::GuiAgentUiPayload,
     recent_runs: Vec<Value>,
     recent_logs: Vec<Value>,
     tools_hub: rhm_core::tools_hub::ToolsHubSnapshot,
