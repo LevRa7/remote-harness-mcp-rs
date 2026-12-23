@@ -189,12 +189,13 @@ fn get_engine() -> Result<&'static Mutex<NeuralEngine>, String> {
         }
 
         let mut provider: &'static str = "cpu";
+        let use_dml = std::env::var("RHM_NEURAL_DIRECTML").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         let yolo = {
             #[cfg(windows)]
-            let try_dml = Session::builder(&env)
+            let try_dml = if use_dml { Session::builder(&env)
                 .and_then(|b| Ok(b.with_execution_providers([ort::ep::DirectML::default().build()])?))
-                .and_then(|mut b| b.commit_from_file(&yolo_path));
+                .and_then(|mut b| b.commit_from_file(&yolo_path)) } else { Err(ort::Error::new("directml disabled by default")) };
             #[cfg(not(windows))]
             let try_dml: Result<Session, ort::Error> = Err(ort::Error::new("no directml"));
 
