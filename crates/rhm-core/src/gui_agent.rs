@@ -834,7 +834,7 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
         .arg("--port")
         .arg(port.to_string())
         .arg("-ngl")
-        .arg(cfg.local.gpu_layers.to_string())
+        .arg(cfg.local.gpu_layers.to_string()).arg("-c").arg("4096").arg("-np").arg("1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
