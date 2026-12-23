@@ -1304,6 +1304,15 @@ impl NodeController {
                 self.notify_changed();
                 CommandOutcome::Handled
             }
+            UiCommand::SetTheme { theme } => {
+                if theme.is_object() {
+                    let mut cfg = lock(&self.config);
+                    cfg.theme = Some(theme);
+                    self.persist_config(&cfg);
+                    self.notify_changed();
+                }
+                CommandOutcome::Handled
+            }
             UiCommand::RegenerateToken => {
                 let fresh = {
                     let mut cfg = lock(&self.config);
@@ -2135,6 +2144,7 @@ impl NodeController {
             qr_json_svg,
             client_config_json,
             language: normalize_language(&cfg.language),
+            theme: cfg.theme.clone(),
             logs,
             orchestrator: orchestrator_snap,
             orchestrator_scanning: view.orchestrator_scanning,

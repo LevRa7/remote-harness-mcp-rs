@@ -122,6 +122,8 @@ pub struct DesktopConfig {
     pub onboarding_completed: bool,
     #[serde(default = "default_language")]
     pub language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<serde_json::Value>,
 }
 
 impl Default for DesktopConfig {
@@ -147,6 +149,7 @@ impl Default for DesktopConfig {
             auto_start: true,
             onboarding_completed: false,
             language: default_language(),
+            theme: None,
         }
     }
 }
@@ -326,6 +329,7 @@ mod tests {
             auto_start: false,
             onboarding_completed: true,
             language: "ru".to_string(),
+            theme: Some(serde_json::json!({"mode": "light", "preset": "arctic"})),
         };
 
         original.save_to(&path).expect("save config");

@@ -3286,16 +3286,37 @@
 /* === Tools Hub (Local MCP Servers + Skills) === */
 .tools-hub-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
   gap: 16px;
-  align-items: start;
+  align-items: stretch;
+  width: 100%;
+  min-width: 0;
 }
 .tools-card {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  height: 100%;
+  min-width: 0;
+}
+.tools-card > .card-header {
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .tools-card-wide {
+  grid-column: 1 / -1;
+  height: auto;
+}
+#toolsMcpList.tools-list,
+#toolsSkillsList.tools-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+  gap: 10px;
+  align-content: start;
+  flex: 1 1 auto;
+}
+#toolsMcpList .tools-empty,
+#toolsSkillsList .tools-empty {
   grid-column: 1 / -1;
 }
 .harness-import-list {

@@ -107,6 +107,8 @@ pub struct DesktopStateSnapshot {
     pub qr_json_svg: String,
     pub client_config_json: String,
     pub language: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<serde_json::Value>,
     pub logs: Vec<LogEntry>,
     pub orchestrator: SanitizedOrchestratorSnapshot,
     pub gui_agent: rhm_core::gui_agent::GuiAgentUiPayload,

@@ -512,6 +512,7 @@ __CUSTOM_CLI_MODAL_HTML__
       toolsFieldEnv: 'Environment Variables (KEY=VALUE per line, optional)',
       toolsFieldUrl: 'Local MCP Endpoint URL',
       toolsFieldHeaders: 'Headers (Header: Value per line, optional)',
+      btnBrowse: 'Browse',
       btnSave: 'Save',
       btnCancel: 'Cancel',
       btnQuit: 'Quit',
@@ -825,6 +826,7 @@ __CUSTOM_CLI_MODAL_HTML__
       toolsFieldEnv: 'Переменные окружения (KEY=VALUE построчно)',
       toolsFieldUrl: 'Локальный URL MCP-сервера',
       toolsFieldHeaders: 'Заголовки (Header: Value построчно)',
+      btnBrowse: 'Обзор',
       btnSave: 'Сохранить',
       btnCancel: 'Отмена',
       btnQuit: 'Выход',
@@ -3909,11 +3911,24 @@ __SHARED_UI_JS__
     }
   };
 
+  let lastAppliedThemeKey = '';
+  window.__rhmPersistTheme = function(cfg) {
+    try { lastAppliedThemeKey = JSON.stringify(cfg); } catch (_) {}
+    send({ cmd: 'set_theme', theme: cfg });
+  };
+
   window.__rhmUpdateState = function(next) {
     state = next;
     const nextLang = next.language || 'en';
     if (nextLang !== lastAppliedLanguage) {
       applyLanguage(nextLang);
+    }
+    if (next.theme && typeof next.theme === 'object' && typeof window.__rhmApplyPersistedTheme === 'function') {
+      const nextThemeKey = JSON.stringify(next.theme);
+      if (nextThemeKey !== lastAppliedThemeKey) {
+        lastAppliedThemeKey = nextThemeKey;
+        window.__rhmApplyPersistedTheme(next.theme);
+      }
     }
     renderDynamicState(next);
   };

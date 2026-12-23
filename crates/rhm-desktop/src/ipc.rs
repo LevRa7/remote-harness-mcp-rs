@@ -48,6 +48,10 @@ pub enum UiCommand {
     SetLanguage {
         language: String,
     },
+    #[serde(rename = "set_theme")]
+    SetTheme {
+        theme: serde_json::Value,
+    },
     RegenerateToken,
     CopyText {
         label: String,

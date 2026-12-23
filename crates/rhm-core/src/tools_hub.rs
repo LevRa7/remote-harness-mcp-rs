@@ -391,16 +391,40 @@ fn parse_skill_metadata(fallback_id: &str, content: &str) -> (String, String) {
     )
 }
 
+/// Maximum directory recursion depth when scanning for nested category skill folders
+/// (e.g., Hermes' `<skills>/<category>/<skill>/SKILL.md`).
+const MAX_SKILL_SCAN_DEPTH: usize = 4;
+
 /// Live-scan `dir` for skills:
 /// - `<dir>/<name>/SKILL.md` (directory skill)
-/// - `<dir>/<name>.md` (single-file markdown skill)
+/// - `<dir>/<category>/.../<name>/SKILL.md` (nested category directory skill, e.g. Hermes)
+/// - `<dir>/<name>.md` (single-file markdown skill at the top level)
 pub fn scan_skills_in_dir(dir: &Path, disabled: &BTreeSet<String>) -> Vec<SkillEntry> {
     let mut out = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut prefix = Vec::new();
+    scan_skills_recursive(dir, 0, &mut prefix, disabled, &mut seen_ids, &mut out);
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+fn scan_skills_recursive(
+    dir: &Path,
+    depth: usize,
+    prefix: &mut Vec<String>,
+    disabled: &BTreeSet<String>,
+    seen_ids: &mut BTreeSet<String>,
+    out: &mut Vec<SkillEntry>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
-        return out;
+        return;
     };
 
-    for entry in entries.flatten() {
+    // Sort entries for deterministic ID assignment when two categories contain the same skill folder name.
+    let mut sorted: Vec<_> = entries.flatten().collect();
+    sorted.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
+
+    for entry in sorted {
         let path = entry.path();
         let file_name = entry.file_name().to_string_lossy().to_string();
         if file_name.starts_with('.') {
@@ -418,7 +442,19 @@ pub fn scan_skills_in_dir(dir: &Path, disabled: &BTreeSet<String>) -> Vec<SkillE
                 None
             };
             if let Some(md_path) = target {
-                let id = file_name;
+                let id = if seen_ids.insert(file_name.clone()) {
+                    file_name
+                } else {
+                    let qualified = if prefix.is_empty() {
+                        file_name.clone()
+                    } else {
+                        format!("{}-{}", prefix.join("-"), file_name)
+                    };
+                    if !seen_ids.insert(qualified.clone()) {
+                        continue;
+                    }
+                    qualified
+                };
                 let content = fs::read_to_string(&md_path).unwrap_or_default();
                 let size_bytes = fs::metadata(&md_path).map(|m| m.len()).unwrap_or(0);
                 let (name, description) = parse_skill_metadata(&id, &content);
@@ -434,8 +470,15 @@ pub fn scan_skills_in_dir(dir: &Path, disabled: &BTreeSet<String>) -> Vec<SkillE
                     source: None,
                     source_label: None,
                 });
+            } else if depth < MAX_SKILL_SCAN_DEPTH {
+                // Category or grouping folder (e.g., Hermes' `skills/software-development/github/SKILL.md`).
+                // Do not recurse into skill directories themselves so `references/`, `scripts/`, etc. are ignored.
+                prefix.push(file_name);
+                scan_skills_recursive(&path, depth + 1, prefix, disabled, seen_ids, out);
+                prefix.pop();
             }
-        } else if path.is_file()
+        } else if depth == 0
+            && path.is_file()
             && path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -443,6 +486,9 @@ pub fn scan_skills_in_dir(dir: &Path, disabled: &BTreeSet<String>) -> Vec<SkillE
         {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 let id = stem.to_string();
+                if !seen_ids.insert(id.clone()) {
+                    continue;
+                }
                 let content = fs::read_to_string(&path).unwrap_or_default();
                 let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                 let (name, description) = parse_skill_metadata(&id, &content);
@@ -461,9 +507,6 @@ pub fn scan_skills_in_dir(dir: &Path, disabled: &BTreeSet<String>) -> Vec<SkillE
             }
         }
     }
-
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    out
 }
 
 /// Resolve all effective MCP servers: user-configured native servers plus
@@ -1726,6 +1769,61 @@ mod tests {
         let cfg3 = load_config_from(&cfg_path);
         let list3 = scan_skills_in_dir(&effective_skills_dir(&cfg3), &cfg3.disabled_skills);
         assert_eq!(list3.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skills_nested_category_discovery_ignores_category_docs_and_references() {
+        let root = temp_dir("rhm_tools_hub_nested_skills");
+        let skills_dir = root.join("hermes_skills");
+
+        // Category 1 with DESCRIPTION.md and nested skill with references/
+        fs::create_dir_all(skills_dir.join("software-development/github/references")).unwrap();
+        fs::write(
+            skills_dir.join("software-development/DESCRIPTION.md"),
+            "# Software Development\nCategory description, not a skill.\n",
+        )
+        .unwrap();
+        fs::write(
+            skills_dir.join("software-development/github/SKILL.md"),
+            "---\nname: github\ndescription: \"GitHub via gh CLI\"\n---\n# GitHub\n",
+        )
+        .unwrap();
+        fs::write(
+            skills_dir.join("software-development/github/references/auth.md"),
+            "# Auth Reference\nNot a standalone skill.\n",
+        )
+        .unwrap();
+
+        // Category 2 with another nested skill + hidden dir that must be skipped
+        fs::create_dir_all(skills_dir.join("creative/manim-video")).unwrap();
+        fs::write(
+            skills_dir.join("creative/manim-video/SKILL.md"),
+            "---\nname: manim-video\ndescription: \"Math animations\"\n---\n# Manim\n",
+        )
+        .unwrap();
+        fs::create_dir_all(skills_dir.join(".hidden/secret-skill")).unwrap();
+        fs::write(
+            skills_dir.join(".hidden/secret-skill/SKILL.md"),
+            "---\nname: secret\n---\n",
+        )
+        .unwrap();
+
+        // Duplicate skill folder name in a second category gets disambiguated
+        fs::create_dir_all(skills_dir.join("web/github")).unwrap();
+        fs::write(
+            skills_dir.join("web/github/SKILL.md"),
+            "---\nname: Web GitHub\ndescription: \"Web variant\"\n---\n",
+        )
+        .unwrap();
+
+        let list = scan_skills_in_dir(&skills_dir, &BTreeSet::new());
+        let ids: Vec<&str> = list.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(list.len(), 3, "unexpected skills: {ids:?}");
+        assert!(ids.contains(&"github"));
+        assert!(ids.contains(&"manim-video"));
+        assert!(ids.contains(&"web-github"));
 
         let _ = fs::remove_dir_all(&root);
     }

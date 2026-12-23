@@ -1725,12 +1725,16 @@ pub fn ui_payload() -> GuiAgentUiPayload {
 fn select_llama_release_asset(assets: &[Value]) -> Option<(String, String)> {
     let patterns: &[&str] = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         &["bin-win-vulkan-x64.zip", "bin-win-avx2-x64.zip", "bin-win-cpu-x64.zip"]
+    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        &["bin-win-vulkan-arm64.zip", "bin-win-cpu-arm64.zip"]
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        &["bin-macos-arm64.zip"]
+        &["bin-macos-arm64.tar.gz", "bin-macos-arm64.zip"]
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        &["bin-macos-x64.zip"]
+        &["bin-macos-x64.tar.gz", "bin-macos-x64.zip"]
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        &["bin-ubuntu-vulkan-x64.zip", "bin-ubuntu-x64.zip"]
+        &["bin-ubuntu-vulkan-x64.tar.gz", "bin-ubuntu-x64.tar.gz", "bin-ubuntu-vulkan-x64.zip", "bin-ubuntu-x64.zip"]
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        &["bin-ubuntu-vulkan-arm64.tar.gz", "bin-ubuntu-arm64.tar.gz"]
     } else {
         &[]
     };
@@ -1771,19 +1775,18 @@ pub fn download_llama_server() -> Result<PathBuf, String> {
     }
     bump_revision();
 
-    let rel: Value = client
-        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
+    let rels: Vec<Value> = client
+        .get("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15")
         .send()
         .map_err(|e| format!("failed to query llama.cpp releases: {e}"))?
         .json()
-        .map_err(|e| format!("invalid llama.cpp release JSON: {e}"))?;
+        .map_err(|e| format!("invalid llama.cpp releases JSON: {e}"))?;
 
-    let assets = rel
-        .get("assets")
-        .and_then(Value::as_array)
-        .ok_or("llama.cpp release missing assets array")?;
-    let (asset_name, download_url) = select_llama_release_asset(assets)
-        .ok_or("no matching llama.cpp prebuilt archive found for this OS/arch")?;
+    let (asset_name, download_url) = rels
+        .iter()
+        .filter_map(|rel| rel.get("assets").and_then(Value::as_array))
+        .find_map(|assets| select_llama_release_asset(assets))
+        .ok_or("no matching llama.cpp prebuilt archive found in recent releases for this OS/arch")?;
 
     let dir = runtime_storage_dir();
     fs::create_dir_all(&dir)

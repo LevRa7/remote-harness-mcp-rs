@@ -1393,20 +1393,25 @@
     return 'dark';
   }
 
+  function _rhmSanitizeTheme(parsed) {
+    var cfg = Object.assign({}, _RHM_DEFAULT_THEME);
+    if (parsed && typeof parsed === 'object') {
+      if (['system', 'light', 'dark'].indexOf(parsed.mode) !== -1) cfg.mode = parsed.mode;
+      if (parsed.preset === 'custom' || _RHM_THEME_PRESETS[parsed.preset]) cfg.preset = parsed.preset;
+      var ca = _rhmNormHex(parsed.customAccent);
+      if (ca) cfg.customAccent = ca;
+      if (['neutral', 'tinted', 'contrast'].indexOf(parsed.surface) !== -1) cfg.surface = parsed.surface;
+      if (['sharp', 'balanced', 'soft'].indexOf(parsed.radius) !== -1) cfg.radius = parsed.radius;
+    }
+    return cfg;
+  }
+
   function _rhmLoadTheme() {
     var cfg = Object.assign({}, _RHM_DEFAULT_THEME);
     try {
       var raw = localStorage.getItem(_RHM_THEME_KEY);
       if (raw) {
-        var parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          if (['system', 'light', 'dark'].indexOf(parsed.mode) !== -1) cfg.mode = parsed.mode;
-          if (parsed.preset === 'custom' || _RHM_THEME_PRESETS[parsed.preset]) cfg.preset = parsed.preset;
-          var ca = _rhmNormHex(parsed.customAccent);
-          if (ca) cfg.customAccent = ca;
-          if (['neutral', 'tinted', 'contrast'].indexOf(parsed.surface) !== -1) cfg.surface = parsed.surface;
-          if (['sharp', 'balanced', 'soft'].indexOf(parsed.radius) !== -1) cfg.radius = parsed.radius;
-        }
+        cfg = _rhmSanitizeTheme(JSON.parse(raw));
       }
     } catch (_) {}
     _rhmThemeState = cfg;
@@ -1416,7 +1421,17 @@
   function _rhmSaveTheme(cfg) {
     _rhmThemeState = cfg;
     try { localStorage.setItem(_RHM_THEME_KEY, JSON.stringify(cfg)); } catch (_) {}
+    if (typeof window.__rhmPersistTheme === 'function') {
+      try { window.__rhmPersistTheme(cfg); } catch (_) {}
+    }
   }
+
+  window.__rhmApplyPersistedTheme = function (raw) {
+    var cfg = _rhmSanitizeTheme(raw);
+    _rhmThemeState = cfg;
+    try { localStorage.setItem(_RHM_THEME_KEY, JSON.stringify(cfg)); } catch (_) {}
+    applyRhmTheme(cfg);
+  };
 
   function _rhmSyncQuickThemeIcon(resolvedMode) {
     var btn = document.getElementById('btnQuickTheme');
