@@ -1140,13 +1140,33 @@ fn extract_json_object(text: &str) -> Option<&str> {
     }
 }
 
+fn json_param<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
+    val.get(key).or_else(|| {
+        for container in [
+            "action parameters",
+            "action_parameters",
+            "parameters",
+            "params",
+            "args",
+        ] {
+            if let Some(v) = val.get(container).and_then(|c| c.get(key)) {
+                return Some(v);
+            }
+        }
+        None
+    })
+}
+
+fn json_i64(val: &Value, key: &str) -> Option<i64> {
+    json_param(val, key).and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+}
+
 fn parse_json_step(val: &Value, screen_w: i64, screen_h: i64) -> Result<ParsedModelStep, String> {
     let thought = val
         .get("thought")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
-    let norm = val
-        .get("coord_space")
+    let norm = json_param(val, "coord_space")
         .and_then(Value::as_str)
         .is_some_and(|s| s.eq_ignore_ascii_case("normalized_1000"));
     let action_name = val
@@ -1157,16 +1177,9 @@ fn parse_json_step(val: &Value, screen_w: i64, screen_h: i64) -> Result<ParsedMo
 
     let action = match action_name.as_str() {
         "click" | "left_click" | "double_click" | "right_click" => {
-            let x = val
-                .get("x")
-                .and_then(Value::as_i64)
-                .ok_or("click missing 'x'")?;
-            let y = val
-                .get("y")
-                .and_then(Value::as_i64)
-                .ok_or("click missing 'y'")?;
-            let button = val
-                .get("button")
+            let x = json_i64(val, "x").ok_or("click missing 'x'")?;
+            let y = json_i64(val, "y").ok_or("click missing 'y'")?;
+            let button = json_param(val, "button")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| {
@@ -1176,10 +1189,8 @@ fn parse_json_step(val: &Value, screen_w: i64, screen_h: i64) -> Result<ParsedMo
                         "left".to_string()
                     }
                 });
-            let count = val
-                .get("count")
-                .and_then(Value::as_u64)
-                .map(|c| c as u32)
+            let count = json_i64(val, "count")
+                .map(|c| c.max(1) as u32)
                 .unwrap_or(if action_name == "double_click" { 2 } else { 1 });
             ParsedGuiAction::Click {
                 x: scale_coord(x, screen_w, norm),
@@ -1189,24 +1200,18 @@ fn parse_json_step(val: &Value, screen_w: i64, screen_h: i64) -> Result<ParsedMo
             }
         }
         "move" => {
-            let x = val.get("x").and_then(Value::as_i64).ok_or("move missing x")?;
-            let y = val.get("y").and_then(Value::as_i64).ok_or("move missing y")?;
+            let x = json_i64(val, "x").ok_or("move missing x")?;
+            let y = json_i64(val, "y").ok_or("move missing y")?;
             ParsedGuiAction::Move {
                 x: scale_coord(x, screen_w, norm),
                 y: scale_coord(y, screen_h, norm),
             }
         }
         "drag" => {
-            let x = val.get("x").and_then(Value::as_i64).ok_or("drag missing x")?;
-            let y = val.get("y").and_then(Value::as_i64).ok_or("drag missing y")?;
-            let to_x = val
-                .get("to_x")
-                .and_then(Value::as_i64)
-                .ok_or("drag missing to_x")?;
-            let to_y = val
-                .get("to_y")
-                .and_then(Value::as_i64)
-                .ok_or("drag missing to_y")?;
+            let x = json_i64(val, "x").ok_or("drag missing x")?;
+            let y = json_i64(val, "y").ok_or("drag missing y")?;
+            let to_x = json_i64(val, "to_x").ok_or("drag missing to_x")?;
+            let to_y = json_i64(val, "to_y").ok_or("drag missing to_y")?;
             ParsedGuiAction::Drag {
                 x: scale_coord(x, screen_w, norm),
                 y: scale_coord(y, screen_h, norm),
@@ -1215,21 +1220,23 @@ fn parse_json_step(val: &Value, screen_w: i64, screen_h: i64) -> Result<ParsedMo
             }
         }
         "type_text" | "type" => {
-            let text = val
-                .get("text")
-                .or_else(|| val.get("content"))
+            let text = json_param(val, "text")
+                .or_else(|| json_param(val, "content"))
                 .and_then(Value::as_str)
                 .ok_or("type_text missing text")?
                 .to_string();
             ParsedGuiAction::TypeText { text }
         }
         "key_press" | "hotkey" => {
-            let keys = if let Some(arr) = val.get("keys").and_then(Value::as_array) {
+            let keys = if let Some(arr) = json_param(val, "keys").and_then(Value::as_array) {
                 arr.iter()
                     .filter_map(Value::as_str)
                     .map(ToOwned::to_owned)
                     .collect()
-            } else if let Some(k) = val.get("key").and_then(Value::as_str) {
+            } else if let Some(k) = json_param(val, "key")
+                .or_else(|| json_param(val, "keys"))
+                .and_then(Value::as_str)
+            {
                 k.split(['+', ' '])
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1241,46 +1248,36 @@ fn parse_json_step(val: &Value, screen_w: i64, screen_h: i64) -> Result<ParsedMo
             ParsedGuiAction::KeyPress { keys }
         }
         "scroll" => {
-            let x = val
-                .get("x")
-                .and_then(Value::as_i64)
-                .map(|v| scale_coord(v, screen_w, norm));
-            let y = val
-                .get("y")
-                .and_then(Value::as_i64)
-                .map(|v| scale_coord(v, screen_h, norm));
-            let delta_y = val.get("delta_y").and_then(Value::as_i64).unwrap_or(-3);
+            let x = json_i64(val, "x").map(|v| scale_coord(v, screen_w, norm));
+            let y = json_i64(val, "y").map(|v| scale_coord(v, screen_h, norm));
+            let delta_y = json_i64(val, "delta_y").unwrap_or(-3);
             ParsedGuiAction::Scroll { x, y, delta_y }
         }
         "wait" => {
-            let ms = val.get("ms").and_then(Value::as_u64).unwrap_or(500).min(5000);
+            let ms = json_i64(val, "ms").unwrap_or(500).clamp(50, 5000) as u64;
             ParsedGuiAction::Wait { ms }
         }
         "sequence" => {
-            let steps = val
-                .get("steps")
+            let steps = json_param(val, "steps")
                 .and_then(Value::as_array)
                 .ok_or("sequence missing 'steps'")?
                 .clone();
             ParsedGuiAction::Sequence { steps }
         }
         "done" | "finished" => {
-            let summary = val
-                .get("summary")
-                .or_else(|| val.get("content"))
+            let summary = json_param(val, "summary")
+                .or_else(|| json_param(val, "content"))
                 .and_then(Value::as_str)
                 .unwrap_or("Goal completed")
                 .to_string();
             ParsedGuiAction::Done { summary }
         }
         "needs_confirmation" => {
-            let reason = val
-                .get("reason")
+            let reason = json_param(val, "reason")
                 .and_then(Value::as_str)
                 .unwrap_or("Destructive action requires confirmation")
                 .to_string();
-            let proposed = val
-                .get("proposed_action")
+            let proposed = json_param(val, "proposed_action")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
@@ -1735,7 +1732,11 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
 
     let system_prompt = format!(
         "You are a fast desktop GUI automation agent. Screen size is {width}x{height}. \
-         Respond ONLY with a single JSON object with keys: thought, action, and action parameters. \
+         Respond ONLY with a single flat JSON object (no nested 'action parameters'). Examples: \
+         {{\"thought\":\"...\",\"action\":\"click\",\"x\":500,\"y\":300,\"coord_space\":\"normalized_1000\"}} or \
+         {{\"thought\":\"...\",\"action\":\"key_press\",\"keys\":[\"ctrl\",\"h\"]}} or \
+         {{\"thought\":\"...\",\"action\":\"type_text\",\"text\":\"hello\"}} or \
+         {{\"thought\":\"...\",\"action\":\"done\",\"summary\":\"...\"}}. \
          Allowed actions: click(x,y,button?,count?), move(x,y), drag(x,y,to_x,to_y), \
          type_text(text), key_press(keys), scroll(x?,y?,delta_y), wait(ms), sequence(steps), \
          done(summary), needs_confirmation(reason,proposed_action). \
