@@ -676,18 +676,102 @@ pub fn runtime_status_snapshot() -> RuntimeStatusSnapshot {
     }
 }
 
-pub fn stop_local_runtime() -> Result<(), String> {
-    let mut rt = runtime_lock()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if let Some(mut child) = rt.child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+fn start_lock() -> &'static Mutex<()> {
+    static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    START_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn llama_pid_path() -> PathBuf {
+    runtime_storage_dir().join("llama_server.pid")
+}
+
+fn read_llama_pid_file() -> Option<(u32, u16, String)> {
+    let raw = fs::read_to_string(llama_pid_path()).ok()?;
+    let mut lines = raw.lines();
+    let pid: u32 = lines.next()?.trim().parse().ok()?;
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let model_key = lines.next().unwrap_or("").trim().to_string();
+    Some((pid, port, model_key))
+}
+
+fn write_llama_pid_file(pid: u32, port: u16, model_key: &str) {
+    let path = llama_pid_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
     }
-    rt.loaded_model = None;
-    rt.port = None;
-    rt.state = "idle".to_string();
-    rt.message = Some("Local runtime stopped".to_string());
+    let _ = fs::write(path, format!("{pid}\n{port}\n{model_key}\n"));
+}
+
+fn terminate_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn terminate_stray_llama_servers() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/IM", "llama-server.exe", "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("pkill")
+            .args(["-9", "-x", "llama-server"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn stop_local_runtime() -> Result<(), String> {
+    let tracked_pid = {
+        let mut rt = runtime_lock()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let pid = rt.child.as_ref().map(Child::id);
+        if let Some(mut child) = rt.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        rt.loaded_model = None;
+        rt.port = None;
+        rt.state = "idle".to_string();
+        rt.message = Some("Local runtime stopped".to_string());
+        pid
+    };
+    if let Some((file_pid, _, _)) = read_llama_pid_file() {
+        if Some(file_pid) != tracked_pid {
+            terminate_pid(file_pid);
+        }
+    }
+    let _ = fs::remove_file(llama_pid_path());
     bump_revision();
     Ok(())
 }
@@ -793,9 +877,13 @@ pub fn download_hf_file(repo_id: &str, filename: &str, dest_dir: &Path) -> Resul
 
 /// Ensure the local `llama-server` process is running for `cfg.local`.
 pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, String> {
+    let _start_guard = start_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let port = cfg.local.llama_port;
     let model_key = format!("{}/{}", cfg.local.repo_id, cfg.local.gguf_file);
     let base_url = format!("http://127.0.0.1:{port}/v1");
+    let health_url = format!("http://127.0.0.1:{port}/health");
 
     {
         let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -806,6 +894,32 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
             {
                 rt.last_used_unix_sec = now_unix_sec();
                 return Ok(base_url);
+            }
+        }
+    }
+
+    let health_client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| format!("http client init failed: {e}"))?;
+
+    // Check whether an existing managed llama-server (from a previous session) is
+    // already healthy on this port for the exact same model; if so, reuse it rather
+    // than spawning a duplicate process.
+    if let Some((_pid, file_port, file_model)) = read_llama_pid_file() {
+        if file_port == port && file_model == model_key {
+            if let Ok(resp) = health_client.get(&health_url).send() {
+                if resp.status().is_success() {
+                    let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+                    rt.port = Some(port);
+                    rt.loaded_model = Some(model_key);
+                    rt.state = "ready".to_string();
+                    rt.last_used_unix_sec = now_unix_sec();
+                    rt.message = Some("Ready (reused existing llama-server)".to_string());
+                    bump_revision();
+                    spawn_idle_unload_watcher(cfg.local.idle_unload_sec);
+                    return Ok(base_url);
+                }
             }
         }
     }
@@ -851,9 +965,25 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
     }
 
     let _ = stop_local_runtime();
+    // If a stray unmanaged llama-server is still holding the port, terminate it
+    // before spawning so two llama-server instances can never coexist.
+    if health_client.get(&health_url).send().is_ok() {
+        terminate_stray_llama_servers();
+        thread::sleep(Duration::from_millis(400));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
     let child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch llama-server ({}): {e}", binary.display()))?;
+    let child_pid = child.id();
+    write_llama_pid_file(child_pid, port, &model_key);
 
     {
         let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -866,15 +996,10 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
     }
     bump_revision();
 
-    // Poll /health up to 30 seconds for model load.
-    let health_url = format!("http://127.0.0.1:{port}/health");
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| format!("http client init failed: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // Poll /health up to 60 seconds for model load.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
-        if let Ok(resp) = client.get(&health_url).send() {
+        if let Ok(resp) = health_client.get(&health_url).send() {
             if resp.status().is_success() {
                 let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
                 rt.state = "ready".to_string();
@@ -890,7 +1015,7 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
 
     let _ = stop_local_runtime();
     Err(format!(
-        "llama-server did not become healthy on 127.0.0.1:{port} within 30s"
+        "llama-server did not become healthy on 127.0.0.1:{port} within 60s"
     ))
 }
 
@@ -1379,7 +1504,7 @@ pub fn call_vision_model(
     image_b64_jpeg: &str,
 ) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(180))
         .build()
         .map_err(|e| format!("vision HTTP client error: {e}"))?;
 
@@ -1429,7 +1554,7 @@ pub fn call_vision_model(
 fn capture_frame_jpeg(policy: &NodePolicy) -> Result<(String, i64, i64), String> {
     let cap = media::screen_capture(
         policy,
-        &json!({ "format": "jpeg", "max_side": 1280, "quality": 75 }),
+        &json!({ "format": "jpeg", "max_side": 960, "quality": 75 }),
     )?;
     if cap.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(format!("screen_capture failed: {cap}"));

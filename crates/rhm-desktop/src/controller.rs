@@ -487,6 +487,7 @@ impl NodeController {
 
     /// Synchronous shutdown used when the desktop application exits.
     pub fn shutdown_blocking(&self) {
+        let _ = rhm_core::gui_agent::stop_local_runtime();
         if let Some(handle) = lock(&self.handle).take() {
             let _ = self.rt.block_on(handle.shutdown());
         }
