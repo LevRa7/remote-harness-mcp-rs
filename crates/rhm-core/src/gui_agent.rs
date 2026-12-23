@@ -1793,9 +1793,13 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
         .unwrap_or(cfg.confirm_destructive);
     let window_hint = args.get("window").and_then(Value::as_str);
 
-    // Tier-0 (UIA) + Tier-1 (Native OS OCR + semantic/fuzzy matcher) fast path for 'locate':
-    // resolves visible UI controls and text in ~100-350ms without waking up or waiting on the VLM.
-    if mode == "locate" {
+    // Tier-0 (UIA) + Tier-1 (Native OS OCR + semantic/fuzzy matcher) fast path for 'locate'
+    // and straightforward single-click 'act' goals: resolves visible UI controls and text in
+    // ~150-300ms without waking up or waiting on the VLM.
+    let allow_fast_act = mode == "act"
+        && crate::ocr_grounding::is_simple_click_goal(goal)
+        && !(confirm_destructive && crate::ocr_grounding::is_destructive_goal(goal));
+    if mode == "locate" || allow_fast_act {
         // Tier 0: UI Automation tree (exact query first, then semantic scoring across top elements).
         if let Ok(tree) = desktop_input::desktop_input(
             policy,
@@ -1830,6 +1834,24 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                     let x = el.get("x").and_then(Value::as_i64).unwrap_or(0);
                     let y = el.get("y").and_then(Value::as_i64).unwrap_or(0);
                     let name = el.get("name").and_then(Value::as_str).unwrap_or(goal);
+                    if allow_fast_act {
+                        let click_res = desktop_input::desktop_input(
+                            policy,
+                            &json!({ "action": "click", "x": x, "y": y, "button": "left", "count": 1 }),
+                        )?;
+                        return Ok(json!({
+                            "ok": true,
+                            "mode": "act",
+                            "status": "completed",
+                            "grounding_source": "uia_fast_path",
+                            "steps_taken": 1,
+                            "coordinates": { "x": x, "y": y },
+                            "matched_text": name,
+                            "confidence": (score * 100.0).round() / 100.0,
+                            "click_result": click_res,
+                            "summary": format!("Clicked UI Automation element '{name}' at ({x}, {y})"),
+                        }));
+                    }
                     return Ok(json!({
                         "ok": true,
                         "mode": "locate",
@@ -1844,8 +1866,28 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             }
         }
 
-        // Tier 1: Native OS OCR + fuzzy/semantic/bilingual/spatial matcher (~100-300ms, 0 VLM RAM).
+        // Tier 1: Native OS OCR + fuzzy/semantic/bilingual/spatial matcher (~150-300ms, 0 VLM RAM).
         if let Ok(Some(m)) = crate::ocr_grounding::locate_via_ocr(goal) {
+            if allow_fast_act {
+                let click_res = desktop_input::desktop_input(
+                    policy,
+                    &json!({ "action": "click", "x": m.x, "y": m.y, "button": "left", "count": 1 }),
+                )?;
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "act",
+                    "status": "completed",
+                    "grounding_source": "ocr_fast_path",
+                    "steps_taken": 1,
+                    "coordinates": { "x": m.x, "y": m.y },
+                    "matched_text": m.text,
+                    "confidence": (m.score * 100.0).round() / 100.0,
+                    "ocr_ms": m.ocr_ms,
+                    "screen": { "width": m.screen_w, "height": m.screen_h },
+                    "click_result": click_res,
+                    "summary": format!("Clicked OCR text '{}' at ({}, {}) in {}ms", m.text, m.x, m.y, m.ocr_ms),
+                }));
+            }
             return Ok(json!({
                 "ok": true,
                 "mode": "locate",

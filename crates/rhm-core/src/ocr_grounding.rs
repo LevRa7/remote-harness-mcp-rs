@@ -355,7 +355,27 @@ fn locate_via_windows_ocr(goal: &str) -> Result<Option<GroundingMatch>, String> 
         return Ok(None);
     }
 
-    let rgba = img.to_rgba8();
+    // Downscale high-DPI screens (e.g. 2520x1680) to max 1280px before OCR (~3x faster)
+    // and map detected bounding boxes back to native screen pixel coordinates.
+    const OCR_MAX_SIDE: u32 = 1280;
+    let max_dim = img.width().max(img.height());
+    let (ocr_img, scale_x, scale_y) = if max_dim > OCR_MAX_SIDE {
+        let ratio = OCR_MAX_SIDE as f64 / max_dim as f64;
+        let tw = ((img.width() as f64 * ratio).round() as u32).max(1);
+        let th = ((img.height() as f64 * ratio).round() as u32).max(1);
+        let resized = img.resize_exact(tw, th, image::imageops::FilterType::Triangle);
+        (
+            resized,
+            screen_w as f64 / tw as f64,
+            screen_h as f64 / th as f64,
+        )
+    } else {
+        (img, 1.0_f64, 1.0_f64)
+    };
+
+    let ocr_w = ocr_img.width() as i32;
+    let ocr_h = ocr_img.height() as i32;
+    let rgba = ocr_img.to_rgba8();
     let raw_bytes = rgba.as_raw();
 
     let writer = DataWriter::new().map_err(|e| format!("WinRT DataWriter::new failed: {e}"))?;
@@ -368,8 +388,8 @@ fn locate_via_windows_ocr(goal: &str) -> Result<Option<GroundingMatch>, String> 
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &buffer,
         BitmapPixelFormat::Rgba8,
-        screen_w as i32,
-        screen_h as i32,
+        ocr_w,
+        ocr_h,
     )
     .map_err(|e| format!("WinRT SoftwareBitmap::CreateCopyFromBuffer failed: {e}"))?;
 
@@ -404,8 +424,8 @@ fn locate_via_windows_ocr(goal: &str) -> Result<Option<GroundingMatch>, String> 
 
         let candidates = extract_ocr_candidates(&result);
         for cand in candidates {
-            let cx = cand.x + cand.width / 2;
-            let cy = cand.y + cand.height / 2;
+            let cx = (((cand.x as f64) + (cand.width as f64) * 0.5) * scale_x).round() as i64;
+            let cy = (((cand.y as f64) + (cand.height as f64) * 0.5) * scale_y).round() as i64;
             let score = score_grounding_candidate(goal, &cand.text, cx, cy, screen_w, screen_h);
             if score >= OCR_MATCH_THRESHOLD {
                 let replace = best_match
@@ -518,6 +538,38 @@ fn extract_ocr_candidates(result: &windows::Media::Ocr::OcrResult) -> Vec<OcrCan
         }
     }
     out
+}
+
+
+/// Returns true if an `act` goal is a straightforward single-target click/open request
+/// safe to satisfy via Tier-0 (UIA) or Tier-1 (OCR) without waking up a VLM.
+pub fn is_simple_click_goal(goal: &str) -> bool {
+    let lower = goal.to_lowercase();
+    let multi_or_non_click = [
+        " and ", " then ", " after ", " type ", " enter ", " write ", " scroll ", " drag ",
+        " wait ", " press ", " hotkey", " ctrl", " alt", " shift", " shortcut",
+        " и ", " затем ", " потом ", " после ", " введи", " напиши", " прокрут", " скролл",
+        " перетащ", " подожд", " проверь", " найди и ", " открой и ",
+    ];
+    if multi_or_non_click.iter().any(|k| lower.contains(k)) {
+        return false;
+    }
+    let click_verbs = [
+        "click", "tap", "open ", "select ", "press ", "go to ", "switch to ",
+        "нажми", "кликни", "клікни", "открой ", "выбери ", "перейди ",
+    ];
+    click_verbs.iter().any(|v| lower.contains(v))
+}
+
+/// Returns true if a goal mentions a potentially destructive action (requires VLM/confirmation).
+pub fn is_destructive_goal(goal: &str) -> bool {
+    let lower = goal.to_lowercase();
+    let danger = [
+        "delete", "remove", "erase", "format", "buy", "purchase", "pay", "checkout",
+        "submit", "send", "uninstall", "reset", "shutdown", "restart",
+        "удал", "сотр", "формат", "куп", "оплат", "отправ", "сброс", "выключ", "перезагруз",
+    ];
+    danger.iter().any(|d| lower.contains(d))
 }
 
 #[cfg(test)]
