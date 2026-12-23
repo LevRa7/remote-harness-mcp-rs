@@ -1219,6 +1219,32 @@ fn sanitize_malformed_json_coords(input: &str) -> String {
                 out.push(ch);
                 i += 1;
             }
+            c if obj_depth > 0 && array_depth == 0 && (c.is_ascii_alphabetic() || c == '_') => {
+                // Quote unquoted JSON keys like `y:105` -> `"y":105` produced by small VLMs.
+                let mut k = i;
+                while k < bytes.len()
+                    && ((bytes[k] as char).is_ascii_alphanumeric() || bytes[k] == b'_')
+                {
+                    k += 1;
+                }
+                let mut after = k;
+                while after < bytes.len() && (bytes[after] as char).is_ascii_whitespace() {
+                    after += 1;
+                }
+                let word = &input[i..k];
+                if after < bytes.len()
+                    && bytes[after] == b':'
+                    && !matches!(word, "true" | "false" | "null")
+                {
+                    out.push('"');
+                    out.push_str(word);
+                    out.push('"');
+                    i = k;
+                } else {
+                    out.push_str(word);
+                    i = k;
+                }
+            }
             _ => {
                 out.push(ch);
                 i += 1;
@@ -2600,6 +2626,19 @@ mod tests {
             std::env::remove_var("MESH_CONFIG_DIR");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_malformed_qwen_unquoted_key() {
+        let raw = r#"{"action":"left_click","x":392,y:105,"coord_space":"normalized_1000","thought":"Click Search Orders"}"#;
+        let step = parse_model_step(raw, 1920, 1280).expect("should quote bare key and parse");
+        match step.action {
+            ParsedGuiAction::Click { x, y, .. } => {
+                assert_eq!(x, scale_coord(392, 1920, true));
+                assert_eq!(y, scale_coord(105, 1280, true));
+            }
+            other => panic!("expected Click, got {other:?}"),
+        }
     }
 
     #[test]
