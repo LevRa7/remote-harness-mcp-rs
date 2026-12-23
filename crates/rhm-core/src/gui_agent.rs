@@ -276,6 +276,10 @@ pub struct GuiModelCatalogEntry {
     pub action_dialect: String,
     pub fit: HardwareFit,
     pub downloaded: bool,
+    #[serde(default)]
+    pub has_local_files: bool,
+    #[serde(default)]
+    pub local_size_mb: u64,
 }
 
 pub fn detect_hardware_profile() -> HardwareProfile {
@@ -384,8 +388,28 @@ pub fn curated_model_catalog(hw: &HardwareProfile) -> Vec<GuiModelCatalogEntry> 
         .map(
             |(id, name, repo, gguf, mmproj, quant, disk, ram, role, summary, dialect)| {
                 let model_dir = models_root.join(sanitize_path_segment(repo));
-                let downloaded = model_dir.join(gguf).is_file()
-                    && mmproj.is_none_or(|m| model_dir.join(m).is_file());
+                let gguf_path = model_dir.join(gguf);
+                let mmproj_path = mmproj.map(|m| model_dir.join(m));
+                let downloaded = gguf_path.is_file()
+                    && mmproj_path.as_ref().is_none_or(|p| p.is_file());
+                let mut local_bytes: u64 = 0;
+                for candidate in [
+                    Some(gguf_path.clone()),
+                    Some(model_dir.join(format!("{gguf}.part"))),
+                    mmproj_path.clone(),
+                    mmproj.map(|m| model_dir.join(format!("{m}.part"))),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Ok(meta) = fs::metadata(&candidate) {
+                        if meta.is_file() {
+                            local_bytes = local_bytes.saturating_add(meta.len());
+                        }
+                    }
+                }
+                let has_local_files = local_bytes > 0;
+                let local_size_mb = local_bytes / (1024 * 1024);
                 GuiModelCatalogEntry {
                     id: id.to_string(),
                     display_name: name.to_string(),
@@ -400,6 +424,8 @@ pub fn curated_model_catalog(hw: &HardwareProfile) -> Vec<GuiModelCatalogEntry> 
                     action_dialect: dialect.to_string(),
                     fit: estimate_fit(hw.total_ram_gb, ram),
                     downloaded,
+                    has_local_files,
+                    local_size_mb,
                 }
             },
         )
@@ -2085,6 +2111,95 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
         }
         "stop_runtime" => {
             stop_local_runtime()?;
+            serde_json::to_value(ui_payload())
+                .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
+        }
+        "delete_local_model" => {
+            let catalog_id = args
+                .get("catalog_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (repo_id, gguf_file, mmproj_file) = if let Some(cid) = catalog_id {
+                let hw = detect_hardware_profile();
+                let entry = curated_model_catalog(&hw)
+                    .into_iter()
+                    .find(|m| m.id == cid)
+                    .ok_or_else(|| format!("unknown catalog model '{cid}'"))?;
+                (entry.repo_id, entry.gguf_file, entry.mmproj_file)
+            } else {
+                let repo = args
+                    .get("repo_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let gguf = args
+                    .get("gguf_file")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mm = args
+                    .get("mmproj_file")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if repo.is_empty() || gguf.is_empty() {
+                    return Err("catalog_id or repo_id+gguf_file is required".to_string());
+                }
+                (repo, gguf, mm)
+            };
+
+            let mut cfg = load_config();
+            let was_active_model = cfg.backend == GuiAgentBackend::LocalHf
+                && cfg.local.repo_id == repo_id
+                && cfg.local.gguf_file == gguf_file;
+            if was_active_model {
+                let _ = stop_local_runtime();
+                cfg.enabled = false;
+                save_config(&cfg)?;
+            }
+
+            let model_dir = models_storage_dir().join(sanitize_path_segment(&repo_id));
+            let mut removed_bytes: u64 = 0;
+            for candidate in [
+                Some(model_dir.join(&gguf_file)),
+                Some(model_dir.join(format!("{gguf_file}.part"))),
+                mmproj_file.as_ref().map(|m| model_dir.join(m)),
+                mmproj_file.as_ref().map(|m| model_dir.join(format!("{m}.part"))),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Ok(meta) = fs::metadata(&candidate) {
+                    if meta.is_file() {
+                        removed_bytes = removed_bytes.saturating_add(meta.len());
+                        let _ = fs::remove_file(&candidate);
+                    }
+                }
+            }
+            if let Ok(mut rd) = fs::read_dir(&model_dir) {
+                if rd.next().is_none() {
+                    let _ = fs::remove_dir(&model_dir);
+                }
+            }
+            if was_active_model {
+                { let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+                    rt.state = "idle".to_string();
+                    rt.current_file = None;
+                    rt.bytes_downloaded = 0;
+                    rt.bytes_total = 0;
+                    rt.message = Some(format!(
+                        "Deleted local model ({:.1} MB freed)",
+                        removed_bytes as f64 / (1024.0 * 1024.0)
+                    ));
+                    bump_revision();
+                }
+            } else {
+                bump_revision();
+            }
             serde_json::to_value(ui_payload())
                 .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
         }

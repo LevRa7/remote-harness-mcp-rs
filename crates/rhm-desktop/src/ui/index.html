@@ -333,8 +333,9 @@ __TOOLS_HTML__
           </div>
 
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
-            <button id="btnGuiDownloadActivate" type="button" class="btn btn-primary" data-i18n="guiDownloadActivate" onclick="guiDownloadAndActivate()">Download &amp; Activate</button>
+            <button id="btnGuiDownloadActivate" type="button" class="btn btn-primary" onclick="guiDownloadAndActivate()">Download &amp; Activate</button>
             <button id="btnGuiStopRuntime" type="button" class="btn btn-outlined" data-i18n="guiStopRuntime" onclick="guiStopRuntime()" disabled>Stop / Unload Runtime</button>
+            <button id="btnGuiDeleteModel" type="button" class="btn btn-outlined" onclick="guiDeleteLocalModel()" disabled>Delete Model</button>
           </div>
 
           <div id="guiRuntimeBox" class="banner hidden" style="margin-top:12px;flex-direction:column;gap:6px;">
@@ -448,6 +449,10 @@ __CUSTOM_CLI_MODAL_HTML__
       guiCustomGguf: 'GGUF Filename',
       guiCustomMmproj: 'mmproj Filename (optional)',
       guiDownloadActivate: 'Download & Activate',
+      guiActivateModel: 'Activate Model',
+      guiActiveOnDemand: 'Active (On-Demand)',
+      guiActiveInRam: 'Active (In RAM)',
+      guiDeleteModel: 'Delete Model',
       guiStopRuntime: 'Stop / Unload Runtime',
       guiImportOrch: 'Import from Orchestrator API (optional)',
       guiApiBaseUrl: 'Base URL',
@@ -762,6 +767,10 @@ __CUSTOM_CLI_MODAL_HTML__
       guiCustomGguf: 'Имя файла GGUF',
       guiCustomMmproj: 'Имя файла mmproj (опционально)',
       guiDownloadActivate: 'Скачать и активировать',
+      guiActivateModel: 'Активировать модель',
+      guiActiveOnDemand: 'Активна (по требованию)',
+      guiActiveInRam: 'Активна (в RAM)',
+      guiDeleteModel: 'Удалить с диска',
       guiStopRuntime: 'Остановить и выгрузить из RAM',
       guiImportOrch: 'Импорт из API Оркестратора (опционально)',
       guiApiBaseUrl: 'Base URL',
@@ -3633,15 +3642,79 @@ __SHARED_UI_JS__
     const entry = (state.gui_agent.catalog || []).find(m => m.id === val);
     if (!entry) return;
     const dlTag = entry.downloaded
-      ? (currentLang === 'ru' ? 'Скачана локально' : 'Downloaded')
-      : (currentLang === 'ru' ? 'Не скачана' : 'Not downloaded');
+      ? (currentLang === 'ru' ? `Скачана (${entry.local_size_mb || Math.round(entry.disk_gb * 1024)} MB)` : `Downloaded (${entry.local_size_mb || Math.round(entry.disk_gb * 1024)} MB)`)
+      : (entry.has_local_files
+          ? (currentLang === 'ru' ? `Частично на диске (${entry.local_size_mb} MB)` : `Partial on disk (${entry.local_size_mb} MB)`)
+          : (currentLang === 'ru' ? 'Не скачана' : 'Not downloaded'));
     metaEl.textContent =
       `${entry.display_name} · ${entry.quant} · ${entry.disk_gb.toFixed(1)} GB disk · ~${entry.peak_ram_gb.toFixed(1)} GB RAM · ${guiFitLabel(entry.fit)} · ${dlTag}`;
     sumEl.textContent = `${entry.summary} (${entry.repo_id})`;
   }
 
+  function updateGuiLocalButtons() {
+    const sel = document.getElementById('guiCatalogSelect');
+    const btnDl = document.getElementById('btnGuiDownloadActivate');
+    const btnDel = document.getElementById('btnGuiDeleteModel');
+    if (!sel || !btnDl || !state || !state.gui_agent || !state.gui_agent.snapshot) return;
+    const snap = state.gui_agent.snapshot;
+    const rt = snap.runtime || {};
+    const isBusy = rt.state === 'downloading' || rt.state === 'downloading_runtime' || rt.state === 'starting';
+    const val = sel.value;
+    const isCustom = val === '__custom__';
+    const entry = !isCustom ? (state.gui_agent.catalog || []).find(m => m.id === val) : null;
+    const isSelectedActive = !!snap.active && snap.backend === 'local_hf' && (
+      (!isCustom && snap.local && snap.local.catalog_id === val) ||
+      (isCustom && snap.local && !snap.local.catalog_id && !!snap.local.repo_id)
+    );
+    const isDownloaded = !!(entry && entry.downloaded);
+    const hasLocalFiles = !!(entry && (entry.downloaded || entry.has_local_files));
+
+    if (isSelectedActive && (isDownloaded || isCustom)) {
+      btnDl.textContent = rt.running ? t('guiActiveInRam') : t('guiActiveOnDemand');
+      btnDl.className = 'btn btn-outlined';
+      btnDl.disabled = true;
+    } else if (isDownloaded) {
+      btnDl.textContent = t('guiActivateModel');
+      btnDl.className = 'btn btn-primary';
+      btnDl.disabled = isBusy;
+    } else {
+      btnDl.textContent = t('guiDownloadActivate');
+      btnDl.className = 'btn btn-primary';
+      btnDl.disabled = isBusy;
+    }
+
+    if (btnDel) {
+      const sizeStr = entry && entry.local_size_mb > 0
+        ? (entry.local_size_mb >= 1024 ? ` (${(entry.local_size_mb / 1024).toFixed(1)} GB)` : ` (${entry.local_size_mb} MB)`)
+        : '';
+      btnDel.textContent = t('guiDeleteModel') + sizeStr;
+      btnDel.disabled = isBusy || (!isCustom && !hasLocalFiles);
+    }
+  }
+
+  function guiDeleteLocalModel() {
+    const sel = document.getElementById('guiCatalogSelect');
+    if (!sel) return;
+    if (sel.value === '__custom__') {
+      const repo_id = (document.getElementById('guiCustomRepo').value || '').trim();
+      const gguf_file = (document.getElementById('guiCustomGguf').value || '').trim();
+      const mmproj_file = (document.getElementById('guiCustomMmproj').value || '').trim();
+      if (!repo_id || !gguf_file) return;
+      send({
+        cmd: 'gui_agent_action',
+        payload: { op: 'delete_local_model', repo_id, gguf_file, mmproj_file: mmproj_file || null }
+      });
+    } else {
+      send({
+        cmd: 'gui_agent_action',
+        payload: { op: 'delete_local_model', catalog_id: sel.value }
+      });
+    }
+  }
+
   function onGuiCatalogChange() {
     updateGuiModelDetails();
+    updateGuiLocalButtons();
   }
 
   function guiDownloadAndActivate() {
@@ -3772,8 +3845,14 @@ __SHARED_UI_JS__
     }
     const binBadge = document.getElementById('guiRuntimeBinaryBadge');
     if (binBadge) {
-      binBadge.textContent = rt.llama_server_found ? 'llama-server: ready' : 'llama-server: auto-download';
-      binBadge.className = 'brand-tag' + (rt.llama_server_found ? ' online' : '');
+      let binLabel = rt.llama_server_found ? 'llama-server: ready' : 'llama-server: auto-download';
+      if (rt.running) {
+        binLabel = currentLang === 'ru' ? 'llama-server: в RAM' : 'llama-server: loaded in RAM';
+      } else if (rt.llama_server_found && snap.active && snap.backend === 'local_hf') {
+        binLabel = currentLang === 'ru' ? 'llama-server: готов · idle (по требованию)' : 'llama-server: ready · idle (on-demand)';
+      }
+      binBadge.textContent = binLabel;
+      binBadge.className = 'brand-tag' + (rt.llama_server_found || rt.running ? ' online' : '');
     }
 
     const activeMode = guiSelectedModeOverride || snap.backend || 'local_hf';
@@ -3784,7 +3863,7 @@ __SHARED_UI_JS__
     document.getElementById('guiApiPanel').classList.toggle('hidden', isLocal);
 
     const sel = document.getElementById('guiCatalogSelect');
-    const sig = catalog.map(m => `${m.id}:${m.downloaded}:${m.fit}`).join('|') + '|' + currentLang;
+    const sig = catalog.map(m => `${m.id}:${m.downloaded}:${m.has_local_files}:${m.local_size_mb}:${m.fit}`).join('|') + '|' + currentLang;
     if (sel && sig !== guiCatalogSignature) {
       const prevVal = sel.value;
       guiCatalogSignature = sig;
@@ -3817,8 +3896,7 @@ __SHARED_UI_JS__
       mmEl.value = snap.local.mmproj_file;
     }
 
-    const btnDl = document.getElementById('btnGuiDownloadActivate');
-    if (btnDl) btnDl.disabled = isBusy;
+    updateGuiLocalButtons();
     const btnStop = document.getElementById('btnGuiStopRuntime');
     if (btnStop) btnStop.disabled = !rt.running;
 
