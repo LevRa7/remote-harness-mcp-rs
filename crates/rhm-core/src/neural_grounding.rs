@@ -414,7 +414,7 @@ pub fn locate_in_image(goal: &str, img: &DynamicImage) -> Result<Option<NeuralGr
     let clip_ms = t_clip.elapsed().as_millis() as u64;
 
     // CLIP ViT-B/32 cosine similarity for matching UI icons typically sits in 0.22..0.38.
-    if best_raw_sim < 0.20 {
+    if best_raw_sim < 0.27 {
         return Ok(None);
     }
 

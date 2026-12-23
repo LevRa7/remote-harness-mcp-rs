@@ -566,12 +566,30 @@ fn extract_ocr_candidates(result: &windows::Media::Ocr::OcrResult) -> Vec<OcrCan
 
 /// Returns true if an `act` goal is a straightforward single-target click/open request
 /// safe to satisfy via Tier-0 (UIA) or Tier-1 (OCR) without waking up a VLM.
+
+/// Strip leading imperative verbs ("открой ", "нажми ", "click ", etc.) so UIA `query`
+/// matches the actual control label (e.g. "открой Bluetooth" -> "Bluetooth").
+pub fn strip_leading_action_verb(goal: &str) -> &str {
+    let trimmed = goal.trim();
+    let lower = trimmed.to_lowercase();
+    for prefix in [
+        "открой ", "нажми на ", "нажми ", "кликни на ", "кликни ", "выбери ", "перейди в ",
+        "перейди ", "зайди в ", "зайди ", "проверь ", "click on ", "click ", "tap on ",
+        "tap ", "open ", "press ", "select ", "go to ", "switch to ",
+    ] {
+        if lower.starts_with(prefix) {
+            return trimmed[prefix.len()..].trim();
+        }
+    }
+    trimmed
+}
+
 pub fn is_simple_click_goal(goal: &str) -> bool {
     let lower = goal.to_lowercase();
     let multi_or_non_click = [
         " and ", " then ", " after ", " type ", " enter ", " write ", " scroll ", " drag ",
         " wait ", " press ", " hotkey", " ctrl", " alt", " shift", " shortcut",
-        " и ", " затем ", " потом ", " после ", " введи", " напиши", " прокрут", " скролл",
+        " и затем ", " и потом ", " и нажми ", " и кликни ", " и введи ", " затем ", " потом ", " после ", " введи", " напиши", " прокрут", " скролл",
         " перетащ", " подожд", " проверь", " найди и ", " открой и ",
     ];
     if multi_or_non_click.iter().any(|k| lower.contains(k)) {

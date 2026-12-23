@@ -1800,12 +1800,30 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
         && crate::ocr_grounding::is_simple_click_goal(goal)
         && !(confirm_destructive && crate::ocr_grounding::is_destructive_goal(goal));
     if mode == "locate" || allow_fast_act {
-        // Tier 0: UI Automation tree (exact query first, then semantic scoring across top elements).
-        if let Ok(tree) = desktop_input::desktop_input(
-            policy,
-            &json!({ "action": "get_tree", "window": window_hint, "query": goal, "max_items": 15 }),
-        ) {
-            if let Some(elems) = tree.get("elements").and_then(Value::as_array) {
+        // Tier 0: UI Automation tree (cleaned query first, then unfiltered semantic scoring).
+        let clean_query = crate::ocr_grounding::strip_leading_action_verb(goal);
+        let uia_elems: Vec<Value> = {
+            let mut found = desktop_input::desktop_input(
+                policy,
+                &json!({ "action": "get_tree", "window": window_hint, "query": clean_query, "max_items": 20 }),
+            )
+            .ok()
+            .and_then(|t| t.get("elements").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+            if found.is_empty() {
+                found = desktop_input::desktop_input(
+                    policy,
+                    &json!({ "action": "get_tree", "window": window_hint, "max_items": 60 }),
+                )
+                .ok()
+                .and_then(|t| t.get("elements").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            }
+            found
+        };
+        {
+            if !uia_elems.is_empty() {
+                let elems = &uia_elems;
                 let valid: Vec<&Value> = elems
                     .iter()
                     .filter(|e| {
