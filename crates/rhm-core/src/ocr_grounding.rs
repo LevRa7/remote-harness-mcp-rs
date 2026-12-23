@@ -33,13 +33,22 @@ const OCR_MATCH_THRESHOLD: f64 = 0.62;
 
 /// Try to locate a UI element by visible text using native OS OCR + fuzzy/semantic scoring.
 pub fn locate_via_ocr(goal: &str) -> Result<Option<GroundingMatch>, String> {
+    let img = crate::media::capture_primary_screen_image()?;
+    locate_via_ocr_in_image(goal, &img)
+}
+
+/// Same as `locate_via_ocr`, but reuses an already-captured screenshot to avoid duplicate capture overhead.
+pub fn locate_via_ocr_in_image(
+    goal: &str,
+    img: &image::DynamicImage,
+) -> Result<Option<GroundingMatch>, String> {
     #[cfg(windows)]
     {
-        locate_via_windows_ocr(goal)
+        locate_via_windows_ocr(goal, img)
     }
     #[cfg(not(windows))]
     {
-        let _ = goal;
+        let _ = (goal, img);
         Ok(None)
     }
 }
@@ -265,7 +274,7 @@ fn bilingual_synonyms(tok: &str) -> &'static [&'static str] {
         "cart" | "bag" => &["корзина", "корзину"],
         "войти" | "вход" | "логин" => &["login", "signin", "sign"],
         "login" | "signin" => &["войти", "вход"],
-        "настройки" | "настройка" | "параметры" => &["settings", "preferences", "options"],
+        "настройки" | "настройка" | "параметры" => &["settings", "preferences", "options", "параметры", "настройки"],
         "settings" => &["настройки", "параметры"],
         "история" | "историю" | "истории" => &["history"],
         "history" => &["история", "историю"],
@@ -291,6 +300,18 @@ fn bilingual_synonyms(tok: &str) -> &'static [&'static str] {
         "refresh" | "reload" | "update" => &["обновить", "обновление"],
         "мои" | "мой" => &["my"],
         "my" => &["мои", "мой"],
+        "блютуз" | "блютус" => &["bluetooth"],
+        "bluetooth" => &["блютуз", "блютус"],
+        "пуск" => &["start"],
+        "start" => &["пуск"],
+        "устройство" | "устройства" | "устройств" => &["device", "devices"],
+        "device" | "devices" => &["устройство", "устройства"],
+        "добавить" | "добавление" => &["add"],
+        "add" => &["добавить"],
+        "проверить" | "проверка" => &["check"],
+        "check" => &["проверить"],
+        "винда" | "винды" | "виндовс" => &["windows"],
+        "windows" => &["винда", "винды"],
         _ => &[],
     }
 }
@@ -340,7 +361,10 @@ fn levenshtein(a: &str, b: &str) -> usize {
 }
 
 #[cfg(windows)]
-fn locate_via_windows_ocr(goal: &str) -> Result<Option<GroundingMatch>, String> {
+fn locate_via_windows_ocr(
+    goal: &str,
+    img: &image::DynamicImage,
+) -> Result<Option<GroundingMatch>, String> {
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
@@ -348,7 +372,6 @@ fn locate_via_windows_ocr(goal: &str) -> Result<Option<GroundingMatch>, String> 
     use windows::core::HSTRING;
 
     let started = Instant::now();
-    let img = crate::media::capture_primary_screen_image()?;
     let screen_w = img.width() as i64;
     let screen_h = img.height() as i64;
     if screen_w <= 0 || screen_h <= 0 {
@@ -370,7 +393,7 @@ fn locate_via_windows_ocr(goal: &str) -> Result<Option<GroundingMatch>, String> 
             screen_h as f64 / th as f64,
         )
     } else {
-        (img, 1.0_f64, 1.0_f64)
+        (img.clone(), 1.0_f64, 1.0_f64)
     };
 
     let ocr_w = ocr_img.width() as i32;
@@ -556,7 +579,7 @@ pub fn is_simple_click_goal(goal: &str) -> bool {
     }
     let click_verbs = [
         "click", "tap", "open ", "select ", "press ", "go to ", "switch to ",
-        "нажми", "кликни", "клікни", "открой ", "выбери ", "перейди ",
+        "нажми", "кликни", "открой ", "выбери ", "перейди ", "зайди ", "проверь ",
     ];
     click_verbs.iter().any(|v| lower.contains(v))
 }

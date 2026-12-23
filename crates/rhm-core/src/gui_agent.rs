@@ -1866,8 +1866,12 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             }
         }
 
-        // Tier 1: Native OS OCR + fuzzy/semantic/bilingual/spatial matcher (~150-300ms, 0 VLM RAM).
-        if let Ok(Some(m)) = crate::ocr_grounding::locate_via_ocr(goal) {
+        // Capture ONE shared screenshot for Tier 1 (OCR) and Tier 1.5 (Neural YOLO+CLIP).
+        let shared_frame = crate::media::capture_primary_screen_image().ok();
+
+        // Tier 1: Native OS OCR + fuzzy/semantic/bilingual/spatial matcher (~150-350ms, 0 VLM RAM).
+        if let Some(ref frame) = shared_frame {
+          if let Ok(Some(m)) = crate::ocr_grounding::locate_via_ocr_in_image(goal, frame) {
             if allow_fast_act {
                 let click_res = desktop_input::desktop_input(
                     policy,
@@ -1900,11 +1904,10 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                 "screen": { "width": m.screen_w, "height": m.screen_h },
                 "thought": format!("Matched OCR text '{}' (score {:.2}) in {}ms", m.text, m.score, m.ocr_ms),
             }));
-        }
-
-        // Tier 1.5: Non-LLM neural grounding (OmniParser YOLOv8 icon_detect + CLIP ViT-B/32 ONNX)
-        // handles textless icons, avatars, and visual controls without waking up llama-server.
-        if let Ok(Some(nm)) = crate::neural_grounding::locate_via_neural_classifier(goal) {
+          }
+          // Tier 1.5: Non-LLM neural grounding (OmniParser YOLOv8 icon_detect + CLIP ViT-B/32 ONNX)
+          // handles textless icons, avatars, and visual controls without waking up llama-server.
+          if let Ok(Some(nm)) = crate::neural_grounding::locate_in_image(goal, frame) {
             if allow_fast_act {
                 let click_res = desktop_input::desktop_input(
                     policy,
@@ -1922,6 +1925,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                     "yolo_ms": nm.yolo_ms,
                     "clip_ms": nm.clip_ms,
                     "boxes_detected": nm.boxes_detected,
+                    "provider": nm.provider,
                     "screen": { "width": nm.screen_w, "height": nm.screen_h },
                     "click_result": click_res,
                     "summary": format!(
@@ -1942,11 +1946,13 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                 "clip_ms": nm.clip_ms,
                 "boxes_detected": nm.boxes_detected,
                 "screen": { "width": nm.screen_w, "height": nm.screen_h },
+                "provider": nm.provider,
                 "thought": format!(
-                    "Matched visual UI element via OmniParser+CLIP (score {:.3}, YOLO {}ms + CLIP {}ms, {} boxes)",
-                    nm.score, nm.yolo_ms, nm.clip_ms, nm.boxes_detected
+                    "Matched visual UI element via OmniParser+CLIP [{}] (score {:.3}, YOLO {}ms + CLIP {}ms, {} boxes)",
+                    nm.provider, nm.score, nm.yolo_ms, nm.clip_ms, nm.boxes_detected
                 ),
             }));
+          }
         }
     }
 

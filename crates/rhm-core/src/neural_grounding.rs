@@ -34,6 +34,7 @@ pub struct NeuralGroundingMatch {
     pub yolo_ms: u64,
     pub clip_ms: u64,
     pub boxes_detected: usize,
+    pub provider: &'static str,
     pub screen_w: i64,
     pub screen_h: i64,
 }
@@ -113,6 +114,7 @@ struct NeuralEngine {
     clip_vision: Session,
     clip_text: Session,
     tokenizer: ClipTokenizer,
+    provider: &'static str,
 }
 
 static ENGINE: OnceLock<Result<Mutex<NeuralEngine>, String>> = OnceLock::new();
@@ -186,19 +188,57 @@ fn get_engine() -> Result<&'static Mutex<NeuralEngine>, String> {
             }
         }
 
-        let yolo = Session::builder(&env)
-            .map_err(|e| format!("ort yolo builder: {e}"))?
-            .with_intra_threads(4)
-            .map_err(|e| format!("ort yolo threads: {e}"))?
-            .commit_from_file(&yolo_path)
-            .map_err(|e| format!("ort load icon_detect.onnx: {e}"))?;
+        let mut provider: &'static str = "cpu";
 
-        let clip_vision = Session::builder(&env)
-            .map_err(|e| format!("ort clip_vision builder: {e}"))?
-            .with_intra_threads(4)
-            .map_err(|e| format!("ort clip_vision threads: {e}"))?
-            .commit_from_file(&vision_path)
-            .map_err(|e| format!("ort load clip_vision_q8.onnx: {e}"))?;
+        let yolo = {
+            #[cfg(windows)]
+            let try_dml = Session::builder(&env)
+                .and_then(|b| Ok(b.with_execution_providers([ort::ep::DirectML::default().build()])?))
+                .and_then(|mut b| b.commit_from_file(&yolo_path));
+            #[cfg(not(windows))]
+            let try_dml: Result<Session, ort::Error> = Err(ort::Error::new("no directml"));
+
+            match try_dml {
+                Ok(s) => {
+                    provider = "directml";
+                    s
+                }
+                Err(_) => Session::builder(&env)
+                    .map_err(|e| format!("ort yolo builder: {e}"))?
+                    .with_intra_threads(4)
+                    .map_err(|e| format!("ort yolo threads: {e}"))?
+                    .commit_from_file(&yolo_path)
+                    .map_err(|e| format!("ort load icon_detect.onnx: {e}"))?,
+            }
+        };
+
+        let clip_vision = {
+            #[cfg(windows)]
+            let try_dml = if provider == "directml" {
+                Session::builder(&env)
+                    .and_then(|b| Ok(b.with_execution_providers([ort::ep::DirectML::default().build()])?))
+                    .and_then(|mut b| b.commit_from_file(&vision_path))
+            } else {
+                Err(ort::Error::new("skip dml"))
+            };
+            #[cfg(not(windows))]
+            let try_dml: Result<Session, ort::Error> = Err(ort::Error::new("no directml"));
+
+            match try_dml {
+                Ok(s) => s,
+                Err(_) => {
+                    if provider == "directml" {
+                        provider = "directml+cpu";
+                    }
+                    Session::builder(&env)
+                        .map_err(|e| format!("ort clip_vision builder: {e}"))?
+                        .with_intra_threads(4)
+                        .map_err(|e| format!("ort clip_vision threads: {e}"))?
+                        .commit_from_file(&vision_path)
+                        .map_err(|e| format!("ort load clip_vision_q8.onnx: {e}"))?
+                }
+            }
+        };
 
         let clip_text = Session::builder(&env)
             .map_err(|e| format!("ort clip_text builder: {e}"))?
@@ -214,6 +254,7 @@ fn get_engine() -> Result<&'static Mutex<NeuralEngine>, String> {
             clip_vision,
             clip_text,
             tokenizer,
+            provider,
         }))
     });
 
@@ -392,6 +433,7 @@ pub fn locate_in_image(goal: &str, img: &DynamicImage) -> Result<Option<NeuralGr
         yolo_ms,
         clip_ms,
         boxes_detected,
+        provider: engine.provider,
         screen_w,
         screen_h,
     }))
