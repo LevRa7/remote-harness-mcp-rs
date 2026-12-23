@@ -213,32 +213,146 @@
   }
   window.onRegenerateToken = onRegenerateToken;
 
+  let _rhmQrOriginEl = null;
+  let _rhmQrAnims = [];
+
+  function _rhmCancelQrAnims() {
+    while (_rhmQrAnims.length) {
+      try { _rhmQrAnims.pop().cancel(); } catch (_) {}
+    }
+  }
+
+  function _rhmReducedMotion() {
+    try {
+      return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function _rhmComputeQrFlip(dialogEl, originEl) {
+    if (!dialogEl) return null;
+    const dst = dialogEl.getBoundingClientRect();
+    if (!dst.width || !dst.height) return null;
+    if (originEl && document.body.contains(originEl)) {
+      const src = originEl.getBoundingClientRect();
+      if (src.width > 0 && src.height > 0) {
+        const dx = (src.left + src.width / 2) - (dst.left + dst.width / 2);
+        const dy = (src.top + src.height / 2) - (dst.top + dst.height / 2);
+        const sx = Math.max(0.16, Math.min(0.9, src.width / dst.width));
+        const sy = Math.max(0.16, Math.min(0.9, src.height / dst.height));
+        return { dx, dy, sx, sy };
+      }
+    }
+    return { dx: 0, dy: 28, sx: 0.84, sy: 0.84 };
+  }
+
+  function _rhmAnimateQrOpen(modal, originEl) {
+    const dialog = modal.querySelector('.modal');
+    if (!dialog || _rhmReducedMotion() || typeof dialog.animate !== 'function') return;
+    _rhmCancelQrAnims();
+    modal.style.pointerEvents = '';
+    const flip = _rhmComputeQrFlip(dialog, originEl);
+    if (!flip) return;
+    const bgAnim = modal.animate(
+      [{ opacity: 0 }, { opacity: 1 }],
+      { duration: 260, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'none' }
+    );
+    const cardAnim = dialog.animate(
+      [
+        {
+          opacity: 0.15,
+          transform: `translate3d(${flip.dx}px, ${flip.dy}px, 0) scale(${flip.sx}, ${flip.sy})`
+        },
+        {
+          offset: 0.68,
+          opacity: 1,
+          transform: `translate3d(${(flip.dx * -0.018).toFixed(1)}px, ${(flip.dy * -0.018).toFixed(1)}px, 0) scale(1.012, 1.012)`
+        },
+        {
+          opacity: 1,
+          transform: 'translate3d(0, 0, 0) scale(1, 1)'
+        }
+      ],
+      { duration: 360, easing: 'cubic-bezier(0.16, 1, 0.3, 1)', fill: 'none' }
+    );
+    _rhmQrAnims.push(bgAnim, cardAnim);
+  }
+
   function openQrModal() {
     const modal = document.getElementById('qrModal');
     if (!modal) return;
+    _rhmCancelQrAnims();
     _rhmCustomQrTarget = null;
     _rhmLastModalQrSvg = null;
+    _rhmQrOriginEl = document.getElementById('inlineQrBox');
+    modal.style.pointerEvents = '';
     modal.classList.remove('hidden');
     renderQrModal();
+    _rhmAnimateQrOpen(modal, _rhmQrOriginEl);
   }
   window.openQrModal = openQrModal;
 
   function openQrModalFor(target) {
     const modal = document.getElementById('qrModal');
     if (!modal || !target) return;
+    _rhmCancelQrAnims();
     _rhmCustomQrTarget = target;
     _rhmQrMode = 'url';
     _rhmLastModalQrSvg = null;
+    _rhmQrOriginEl = (document.activeElement && document.activeElement !== document.body)
+      ? document.activeElement
+      : document.getElementById('inlineQrBox');
+    modal.style.pointerEvents = '';
     modal.classList.remove('hidden');
     renderQrModal();
+    _rhmAnimateQrOpen(modal, _rhmQrOriginEl);
   }
   window.openQrModalFor = openQrModalFor;
 
   function closeQrModal() {
-    _rhmCustomQrTarget = null;
-    _rhmLastModalQrSvg = null;
     const modal = document.getElementById('qrModal');
-    if (modal) modal.classList.add('hidden');
+    if (!modal || modal.classList.contains('hidden')) {
+      _rhmCustomQrTarget = null;
+      _rhmLastModalQrSvg = null;
+      return;
+    }
+    const dialog = modal.querySelector('.modal');
+    if (!dialog || _rhmReducedMotion() || typeof dialog.animate !== 'function') {
+      _rhmCancelQrAnims();
+      _rhmCustomQrTarget = null;
+      _rhmLastModalQrSvg = null;
+      modal.classList.add('hidden');
+      return;
+    }
+    _rhmCancelQrAnims();
+    modal.style.pointerEvents = 'none';
+    const origin = (_rhmQrOriginEl && document.body.contains(_rhmQrOriginEl))
+      ? _rhmQrOriginEl
+      : document.getElementById('inlineQrBox');
+    const flip = _rhmComputeQrFlip(dialog, origin) || { dx: 0, dy: 28, sx: 0.84, sy: 0.84 };
+    const bgAnim = modal.animate(
+      [{ opacity: 1 }, { opacity: 0 }],
+      { duration: 240, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }
+    );
+    const cardAnim = dialog.animate(
+      [
+        { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1, 1)' },
+        {
+          opacity: 0,
+          transform: `translate3d(${flip.dx}px, ${flip.dy}px, 0) scale(${flip.sx}, ${flip.sy})`
+        }
+      ],
+      { duration: 260, easing: 'cubic-bezier(0.32, 0, 0.67, 0)', fill: 'forwards' }
+    );
+    _rhmQrAnims.push(bgAnim, cardAnim);
+    cardAnim.onfinish = function () {
+      _rhmCancelQrAnims();
+      _rhmCustomQrTarget = null;
+      _rhmLastModalQrSvg = null;
+      modal.classList.add('hidden');
+      modal.style.pointerEvents = '';
+    };
   }
   window.closeQrModal = closeQrModal;
 

@@ -1329,10 +1329,22 @@
     justify-content: center;
     cursor: pointer;
     box-shadow: var(--shadow-sm), 0 0 0 1px color-mix(in srgb, var(--primary) 10%, transparent);
-    transition: transform 0.16s var(--ease-out), box-shadow 0.16s var(--ease-out), border-color 0.16s var(--ease-out);
+    transition: background-color 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 220ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
-  .qr-box:hover {
+  .qr-box.qr-blurred {
+    background: color-mix(in srgb, var(--surface-variant) 78%, var(--bg));
+    border-color: var(--border);
+    box-shadow: none;
+  }
+
+  .qr-box:hover,
+  #inlineQrBox.qr-blurred:hover,
+  #inlineQrBox.qr-blurred:focus-visible {
+    background: var(--qr-bg);
     border-color: color-mix(in srgb, var(--primary) 68%, transparent);
     box-shadow: var(--shadow-md), 0 0 0 2px color-mix(in srgb, var(--primary) 18%, transparent);
   }
@@ -1343,6 +1355,28 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    transition: filter 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .qr-blurred .qr-svg-wrap {
+    filter: blur(13px) brightness(0.42) contrast(0.75) saturate(0.35);
+    opacity: 0.62;
+    transform: scale(1.06);
+  }
+
+  :root[data-theme="light"] .qr-blurred .qr-svg-wrap {
+    filter: blur(14px) contrast(0.6) saturate(0.35);
+    opacity: 0.42;
+    transform: scale(1.06);
+  }
+
+  #inlineQrBox.qr-blurred:hover .qr-svg-wrap,
+  #inlineQrBox.qr-blurred:focus-visible .qr-svg-wrap {
+    filter: none;
+    opacity: 1;
+    transform: scale(1);
   }
 
   .qr-svg-wrap svg {
@@ -1357,21 +1391,28 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 8px;
+    padding: 10px;
     pointer-events: none;
     z-index: 2;
-    background: color-mix(in srgb, var(--qr-bg) 92%, transparent);
+    background: color-mix(in srgb, var(--surface) 58%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     border-radius: calc(var(--radius-md) - 1px);
     opacity: 0;
     will-change: opacity;
-    transition: opacity 0.15s var(--ease-out);
+    transition: opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  :root[data-theme="light"] .qr-blur-overlay {
+    background: color-mix(in srgb, var(--surface) 60%, transparent);
   }
 
   .qr-blurred .qr-blur-overlay {
     opacity: 1;
   }
 
-  #inlineQrBox.qr-blurred:hover .qr-blur-overlay {
+  #inlineQrBox.qr-blurred:hover .qr-blur-overlay,
+  #inlineQrBox.qr-blurred:focus-visible .qr-blur-overlay {
     opacity: 0;
   }
 
@@ -1381,20 +1422,20 @@
     justify-content: center;
     gap: 5px;
     max-width: 100%;
-    padding: 6px 10px;
-    border-radius: var(--radius-md);
-    background: color-mix(in srgb, var(--surface-elevated) 94%, transparent);
+    padding: 6px 11px;
+    border-radius: calc(var(--radius-md) - 4px);
+    background: color-mix(in srgb, var(--surface-elevated) 82%, transparent);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
     color: var(--text);
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.01em;
     line-height: 1.25;
     text-align: center;
     white-space: normal;
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
     border: 1px solid var(--border-strong);
-    box-shadow: var(--shadow-md);
+    box-shadow: var(--shadow-sm);
   }
 
   .qr-eye-icon {
@@ -2787,17 +2828,34 @@
   }
 
   #qrModal .modal {
-    width: calc(min(500px, 72vmin) + 46px);
+    --qr-modal-size: clamp(220px, min(460px, 68vw, calc(100vh - 250px)), 460px);
+    width: calc(var(--qr-modal-size) + 46px);
     min-width: min(360px, calc(100vw - 32px));
     max-width: calc(100vw - 32px);
     max-height: calc(100vh - 32px);
   }
 
+  #qrModal .modal > * {
+    flex-shrink: 0;
+  }
+
+  #qrModal #qrModeSwitch {
+    width: 100%;
+    flex-shrink: 0;
+  }
+
+  #qrModal #qrModeSwitch .seg-btn {
+    min-height: 34px;
+    padding: 7px 14px;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+
   .modal-qr {
     position: relative;
     overflow: hidden;
-    width: min(500px, 72vmin);
-    height: min(500px, 72vmin);
+    width: var(--qr-modal-size, min(460px, 68vmin));
+    height: var(--qr-modal-size, min(460px, 68vmin));
     flex-shrink: 0;
     margin: 0 auto;
     background: var(--qr-bg);
@@ -4112,12 +4170,10 @@ a:focus-visible,
   animation: rhmMacModalIn 300ms cubic-bezier(0.18, 0.92, 0.24, 1) both;
 }
 
-#qrModal .modal {
-  animation: rhmMacQrZoomIn 320ms cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-
+#qrModal.modal-backdrop,
+#qrModal .modal,
 #qrModal .modal-qr {
-  animation: rhmMacQrCardIn 360ms cubic-bezier(0.16, 1, 0.3, 1) 40ms both;
+  animation: none;
 }
 
 .update-bar:not(.hidden) {
