@@ -1121,13 +1121,111 @@ pub fn scale_coord(raw: i64, screen_dim: i64, normalized_1000: bool) -> i64 {
 pub fn parse_model_step(raw: &str, screen_w: i64, screen_h: i64) -> Result<ParsedModelStep, String> {
     let trimmed = raw.trim();
     if let Some(json_str) = extract_json_object(trimmed) {
-        if let Ok(val) = serde_json::from_str::<Value>(json_str) {
+        let parsed = serde_json::from_str::<Value>(json_str).or_else(|_| {
+            let fixed = sanitize_malformed_json_coords(json_str);
+            serde_json::from_str::<Value>(&fixed)
+        });
+        if let Ok(val) = parsed {
             if let Ok(step) = parse_json_step(&val, screen_w, screen_h) {
                 return Ok(step);
             }
         }
     }
     parse_ui_tars_step(trimmed, screen_w, screen_h)
+}
+
+/// Repair hallucinated bare numbers inside JSON objects produced by small VLMs,
+/// e.g. `{"action":"click","x":392,109,"y":109}` -> `{"action":"click","x":392,"y":109}`.
+/// Preserves strings and JSON arrays untouched.
+fn sanitize_malformed_json_coords(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escape = false;
+    let mut array_depth: usize = 0;
+    let mut obj_depth: usize = 0;
+
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if in_string {
+            out.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+                i += 1;
+            }
+            '{' => {
+                obj_depth += 1;
+                out.push(ch);
+                i += 1;
+            }
+            '}' => {
+                obj_depth = obj_depth.saturating_sub(1);
+                out.push(ch);
+                i += 1;
+            }
+            '[' => {
+                array_depth += 1;
+                out.push(ch);
+                i += 1;
+            }
+            ']' => {
+                array_depth = array_depth.saturating_sub(1);
+                out.push(ch);
+                i += 1;
+            }
+            ',' if obj_depth > 0 && array_depth == 0 => {
+                let mut j = i + 1;
+                while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() {
+                    j += 1;
+                }
+                let starts_num = j < bytes.len()
+                    && ((bytes[j] as char).is_ascii_digit() || bytes[j] == b'-');
+                if starts_num {
+                    let mut k = j;
+                    if bytes[k] == b'-' {
+                        k += 1;
+                    }
+                    let digits_start = k;
+                    while k < bytes.len()
+                        && ((bytes[k] as char).is_ascii_digit() || bytes[k] == b'.')
+                    {
+                        k += 1;
+                    }
+                    let mut after = k;
+                    while after < bytes.len() && (bytes[after] as char).is_ascii_whitespace() {
+                        after += 1;
+                    }
+                    if k > digits_start
+                        && after < bytes.len()
+                        && (bytes[after] == b',' || bytes[after] == b'}')
+                    {
+                        i = k;
+                        continue;
+                    }
+                }
+                out.push(ch);
+                i += 1;
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 fn extract_json_object(text: &str) -> Option<&str> {
@@ -2502,6 +2600,19 @@ mod tests {
             std::env::remove_var("MESH_CONFIG_DIR");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_malformed_qwen_comma_coord() {
+        let raw = r#"{"action":"click","x":392,109,"y":109,"coord_space":"normalized_1000","thought":"Clicking Search Orders"}"#;
+        let step = parse_model_step(raw, 1920, 1280).expect("should sanitize and parse");
+        match step.action {
+            ParsedGuiAction::Click { x, y, .. } => {
+                assert_eq!(x, scale_coord(392, 1920, true));
+                assert_eq!(y, scale_coord(109, 1280, true));
+            }
+            other => panic!("expected Click, got {other:?}"),
+        }
     }
 
     #[test]
