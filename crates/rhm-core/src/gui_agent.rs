@@ -1901,6 +1901,53 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                 "thought": format!("Matched OCR text '{}' (score {:.2}) in {}ms", m.text, m.score, m.ocr_ms),
             }));
         }
+
+        // Tier 1.5: Non-LLM neural grounding (OmniParser YOLOv8 icon_detect + CLIP ViT-B/32 ONNX)
+        // handles textless icons, avatars, and visual controls without waking up llama-server.
+        if let Ok(Some(nm)) = crate::neural_grounding::locate_via_neural_classifier(goal) {
+            if allow_fast_act {
+                let click_res = desktop_input::desktop_input(
+                    policy,
+                    &json!({ "action": "click", "x": nm.x, "y": nm.y, "button": "left", "count": 1 }),
+                )?;
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "act",
+                    "status": "completed",
+                    "grounding_source": "neural_fast_path",
+                    "steps_taken": 1,
+                    "coordinates": { "x": nm.x, "y": nm.y },
+                    "bbox": { "width": nm.width, "height": nm.height },
+                    "confidence": (nm.score * 1000.0).round() / 1000.0,
+                    "yolo_ms": nm.yolo_ms,
+                    "clip_ms": nm.clip_ms,
+                    "boxes_detected": nm.boxes_detected,
+                    "screen": { "width": nm.screen_w, "height": nm.screen_h },
+                    "click_result": click_res,
+                    "summary": format!(
+                        "Clicked neural-grounded icon at ({}, {}) (CLIP {:.3}, YOLO {}ms + CLIP {}ms, {} boxes)",
+                        nm.x, nm.y, nm.score, nm.yolo_ms, nm.clip_ms, nm.boxes_detected
+                    ),
+                }));
+            }
+            return Ok(json!({
+                "ok": true,
+                "mode": "locate",
+                "status": "completed",
+                "grounding_source": "neural_fast_path",
+                "coordinates": { "x": nm.x, "y": nm.y },
+                "bbox": { "width": nm.width, "height": nm.height },
+                "confidence": (nm.score * 1000.0).round() / 1000.0,
+                "yolo_ms": nm.yolo_ms,
+                "clip_ms": nm.clip_ms,
+                "boxes_detected": nm.boxes_detected,
+                "screen": { "width": nm.screen_w, "height": nm.screen_h },
+                "thought": format!(
+                    "Matched visual UI element via OmniParser+CLIP (score {:.3}, YOLO {}ms + CLIP {}ms, {} boxes)",
+                    nm.score, nm.yolo_ms, nm.clip_ms, nm.boxes_detected
+                ),
+            }));
+        }
     }
 
     let VisionEndpoint {
