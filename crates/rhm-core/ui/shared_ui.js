@@ -1021,6 +1021,16 @@
   }
   window.toggleHarnessImport = toggleHarnessImport;
 
+  function refreshHarnessImports() {
+    var btn = document.getElementById('btnRefreshHarnessImports');
+    if (btn) {
+      btn.disabled = true;
+      setTimeout(function() { btn.disabled = false; }, 600);
+    }
+    _toolsDispatch('refresh_harnesses', {});
+  }
+  window.refreshHarnessImports = refreshHarnessImports;
+
   function toggleHarnessDetails(harnessId) {
     window._toolsHubExpandedHarnesses = window._toolsHubExpandedHarnesses || {};
     window._toolsHubExpandedHarnesses[harnessId] = !window._toolsHubExpandedHarnesses[harnessId];

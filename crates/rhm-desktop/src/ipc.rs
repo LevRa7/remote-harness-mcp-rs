@@ -195,6 +195,7 @@ pub enum UiCommand {
         harness: String,
         enabled: bool,
     },
+    ToolsRefreshHarnesses,
     ToolsDeleteSkill {
         id: String,
     },

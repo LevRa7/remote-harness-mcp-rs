@@ -1132,6 +1132,21 @@ impl NodeController {
                 self.notify_changed();
                 CommandOutcome::Handled
             }
+            UiCommand::ToolsRefreshHarnesses => {
+                let harnesses = rhm_core::harness_import::discover_all_harnesses();
+                let installed = harnesses.iter().filter(|h| h.installed).count();
+                let mcps: usize = harnesses.iter().map(|h| h.mcp_servers.len()).sum();
+                let skills: usize = harnesses.iter().map(|h| h.skills.len()).sum();
+                self.push_log(
+                    "TOOLS",
+                    format!("Refreshed harnesses: {installed} installed, {mcps} MCP, {skills} skills"),
+                );
+                self.push_orchestrator_toast(format!(
+                    "Harnesses refreshed: {installed} installed ({mcps} MCP, {skills} skills)"
+                ));
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
             UiCommand::ToolsDeleteSkill { id } => {
                 match rhm_core::tools_hub::delete_skill(&id) {
                     Ok(()) => {

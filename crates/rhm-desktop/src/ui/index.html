@@ -320,6 +320,7 @@ __CUSTOM_CLI_MODAL_HTML__
       themeSwitchToDark: 'Switch to Dark mode',
       themeSwitchToLight: 'Switch to Light mode',
       toolsHarnessImportsTitle: 'IMPORT FROM HARNESSES',
+      toolsRefreshHarnesses: 'Refresh',
       toolsHarnessImportsHint: 'One-click import of MCP servers and skills from installed AI harnesses (OpenCode, Codex, Antigravity, Claude Code, DeepSeek Harness, Hermes). Toggle a harness ON to expose its tools below, or expand it to inspect what is inside.',
       toolsMcpTitle: 'LOCAL MCP SERVERS',
       toolsAddMcp: '+ Add MCP',
@@ -606,6 +607,7 @@ __CUSTOM_CLI_MODAL_HTML__
       themeSwitchToDark: 'Переключить на тёмную тему',
       themeSwitchToLight: 'Переключить на светлую тему',
       toolsHarnessImportsTitle: 'ИМПОРТ ИЗ ХАРНЕСОВ',
+      toolsRefreshHarnesses: 'Обновить',
       toolsHarnessImportsHint: 'Быстрый импорт MCP-серверов и скиллов из установленных харнесов (OpenCode, Codex, Antigravity, Claude Code, DeepSeek Harness, Hermes) в один клик. Включите переключатель харнеса, чтобы добавить его инструменты в список ниже, или раскройте для просмотра.',
       toolsMcpTitle: 'ЛОКАЛЬНЫЕ MCP СЕРВЕРЫ',
       toolsAddMcp: '+ Добавить MCP',
@@ -3413,6 +3415,8 @@ __SHARED_UI_JS__
       send({ cmd: 'tools_toggle_skill', id: p.id, enabled: !!p.enabled });
     } else if (op === 'toggle_harness_import') {
       send({ cmd: 'tools_toggle_harness_import', harness: p.harness, enabled: !!p.enabled });
+    } else if (op === 'refresh_harnesses') {
+      send({ cmd: 'tools_refresh_harnesses' });
     } else if (op === 'delete_skill') {
       send({ cmd: 'tools_delete_skill', id: p.id });
     }
