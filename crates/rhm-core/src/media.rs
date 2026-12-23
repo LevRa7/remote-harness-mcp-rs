@@ -217,6 +217,22 @@ fn is_android_runtime() -> bool {
         || Path::new("/data/data/com.termux/files/usr").is_dir()
 }
 
+/// Capture the primary screen directly into an in-memory `DynamicImage` (no disk I/O).
+#[allow(dead_code)]
+pub(crate) fn capture_primary_screen_image() -> Result<DynamicImage, String> {
+    if !has_graphical_display() {
+        return Err("no graphical display available for screen capture".to_string());
+    }
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        capture_primary_screen()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Err("screen capture is not implemented on this platform".to_string())
+    }
+}
+
 /// `screen_capture` MCP tool implementation.
 pub fn screen_capture(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let started = Instant::now();

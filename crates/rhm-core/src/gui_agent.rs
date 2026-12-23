@@ -1793,12 +1793,13 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
         .unwrap_or(cfg.confirm_destructive);
     let window_hint = args.get("window").and_then(Value::as_str);
 
-    // UIA-first fast path for 'locate': resolves named UI controls in ~50-100ms
-    // without waking up or waiting on the VLM.
+    // Tier-0 (UIA) + Tier-1 (Native OS OCR + semantic/fuzzy matcher) fast path for 'locate':
+    // resolves visible UI controls and text in ~100-350ms without waking up or waiting on the VLM.
     if mode == "locate" {
+        // Tier 0: UI Automation tree (exact query first, then semantic scoring across top elements).
         if let Ok(tree) = desktop_input::desktop_input(
             policy,
-            &json!({ "action": "get_tree", "window": window_hint, "query": goal, "max_items": 10 }),
+            &json!({ "action": "get_tree", "window": window_hint, "query": goal, "max_items": 15 }),
         ) {
             if let Some(elems) = tree.get("elements").and_then(Value::as_array) {
                 let valid: Vec<&Value> = elems
@@ -1810,15 +1811,22 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                     })
                     .collect();
                 let picked = if valid.len() == 1 {
-                    Some(valid[0])
+                    Some((valid[0], 1.0_f64))
                 } else {
-                    valid.iter().copied().find(|e| {
-                        e.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| n.eq_ignore_ascii_case(goal.trim()))
-                    })
+                    valid
+                        .iter()
+                        .filter_map(|e| {
+                            let name = e.get("name").and_then(Value::as_str)?;
+                            let x = e.get("x").and_then(Value::as_i64)?;
+                            let y = e.get("y").and_then(Value::as_i64)?;
+                            let s = crate::ocr_grounding::score_grounding_candidate(
+                                goal, name, x, y, 0, 0,
+                            );
+                            (s >= 0.72).then_some((*e, s))
+                        })
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
                 };
-                if let Some(el) = picked {
+                if let Some((el, score)) = picked {
                     let x = el.get("x").and_then(Value::as_i64).unwrap_or(0);
                     let y = el.get("y").and_then(Value::as_i64).unwrap_or(0);
                     let name = el.get("name").and_then(Value::as_str).unwrap_or(goal);
@@ -1828,10 +1836,28 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                         "status": "completed",
                         "grounding_source": "uia_fast_path",
                         "coordinates": { "x": x, "y": y },
-                        "thought": format!("Matched UI Automation element '{name}'"),
+                        "matched_text": name,
+                        "confidence": (score * 100.0).round() / 100.0,
+                        "thought": format!("Matched UI Automation element '{name}' (score {score:.2})"),
                     }));
                 }
             }
+        }
+
+        // Tier 1: Native OS OCR + fuzzy/semantic/bilingual/spatial matcher (~100-300ms, 0 VLM RAM).
+        if let Ok(Some(m)) = crate::ocr_grounding::locate_via_ocr(goal) {
+            return Ok(json!({
+                "ok": true,
+                "mode": "locate",
+                "status": "completed",
+                "grounding_source": "ocr_fast_path",
+                "coordinates": { "x": m.x, "y": m.y },
+                "matched_text": m.text,
+                "confidence": (m.score * 100.0).round() / 100.0,
+                "ocr_ms": m.ocr_ms,
+                "screen": { "width": m.screen_w, "height": m.screen_h },
+                "thought": format!("Matched OCR text '{}' (score {:.2}) in {}ms", m.text, m.score, m.ocr_ms),
+            }));
         }
     }
 

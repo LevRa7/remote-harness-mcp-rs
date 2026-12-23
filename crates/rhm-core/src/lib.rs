@@ -10,6 +10,7 @@ pub mod gui_agent;
 pub mod harness_import;
 pub mod media;
 pub mod node_tools;
+pub mod ocr_grounding;
 pub mod orchestrator;
 pub mod policy;
 pub mod protocol;
