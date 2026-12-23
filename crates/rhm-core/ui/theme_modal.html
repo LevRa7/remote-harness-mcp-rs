@@ -1,0 +1,118 @@
+<!-- Appearance & Theme Studio Modal Dialog (Telegram-style themes) -->
+<div id="themeModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeThemeModal()">
+  <div class="modal theme-modal" role="dialog" aria-modal="true" aria-labelledby="themeModalTitle" onclick="event.stopPropagation()">
+    <div class="theme-modal-head">
+      <div>
+        <div id="themeModalTitle" class="modal-title" data-i18n="themeModalTitle">Appearance &amp; Themes</div>
+        <div class="theme-modal-sub" data-i18n="themeModalSub">Customize light/dark mode, color scheme, surface tint, and corners.</div>
+      </div>
+      <button type="button" class="btn btn-icon btn-sm" aria-label="Close" onclick="closeThemeModal()">✕</button>
+    </div>
+
+    <!-- Live Mini Preview (Telegram-style instant preview) -->
+    <div class="theme-preview-card" aria-hidden="true">
+      <div class="theme-preview-top">
+        <div class="theme-preview-meta">
+          <span class="status-pill online">ONLINE</span>
+          <span class="theme-preview-name">matebook16</span>
+        </div>
+        <div class="theme-preview-actions">
+          <span class="theme-preview-btn primary">Start</span>
+          <span class="theme-preview-btn tonal">Connect</span>
+        </div>
+      </div>
+      <div class="theme-preview-code">
+        <span>https://node.ts.net/mcp</span>
+        <span class="theme-preview-chip">24 calls</span>
+      </div>
+    </div>
+
+    <!-- 1. Base Mode: System / Light / Dark -->
+    <div class="theme-section">
+      <span class="field-label" data-i18n="themeModeLabel">Color Mode</span>
+      <div class="segmented" role="group" aria-label="Color Mode">
+        <button type="button" id="themeMode-system" class="seg-btn" onclick="setThemeMode('system')" data-i18n="themeModeSystem">System</button>
+        <button type="button" id="themeMode-light" class="seg-btn" onclick="setThemeMode('light')" data-i18n="themeModeLight">Light</button>
+        <button type="button" id="themeMode-dark" class="seg-btn" onclick="setThemeMode('dark')" data-i18n="themeModeDark">Dark</button>
+      </div>
+    </div>
+
+    <!-- 2. Telegram-style Color Scheme Presets -->
+    <div class="theme-section">
+      <div class="theme-section-row">
+        <span class="field-label" data-i18n="themePresetLabel">Color Scheme</span>
+        <span id="themeActivePresetName" class="theme-active-tag">Teal</span>
+      </div>
+      <div id="themePresetGrid" class="theme-preset-grid" role="radiogroup" aria-label="Color Scheme">
+        <button type="button" class="theme-swatch-btn" data-preset="teal" onclick="setThemePreset('teal')">
+          <span class="theme-swatch-dot" style="--sw-bg:#141C1C;--sw-accent:#14B8A6;"></span>
+          <span class="theme-swatch-name">Teal</span>
+        </button>
+        <button type="button" class="theme-swatch-btn" data-preset="arctic" onclick="setThemePreset('arctic')">
+          <span class="theme-swatch-dot" style="--sw-bg:#15202B;--sw-accent:#2481CC;"></span>
+          <span class="theme-swatch-name">Arctic</span>
+        </button>
+        <button type="button" class="theme-swatch-btn" data-preset="graphite" onclick="setThemePreset('graphite')">
+          <span class="theme-swatch-dot" style="--sw-bg:#18181B;--sw-accent:#71717A;"></span>
+          <span class="theme-swatch-name">Graphite</span>
+        </button>
+        <button type="button" class="theme-swatch-btn" data-preset="emerald" onclick="setThemePreset('emerald')">
+          <span class="theme-swatch-dot" style="--sw-bg:#111C18;--sw-accent:#10B981;"></span>
+          <span class="theme-swatch-name">Emerald</span>
+        </button>
+        <button type="button" class="theme-swatch-btn" data-preset="amber" onclick="setThemePreset('amber')">
+          <span class="theme-swatch-dot" style="--sw-bg:#1C1917;--sw-accent:#D97706;"></span>
+          <span class="theme-swatch-name">Amber</span>
+        </button>
+        <button type="button" class="theme-swatch-btn" data-preset="rose" onclick="setThemePreset('rose')">
+          <span class="theme-swatch-dot" style="--sw-bg:#1C1418;--sw-accent:#E11D48;"></span>
+          <span class="theme-swatch-name">Rose</span>
+        </button>
+        <button type="button" class="theme-swatch-btn" data-preset="violet" onclick="setThemePreset('violet')">
+          <span class="theme-swatch-dot" style="--sw-bg:#161624;--sw-accent:#6366F1;"></span>
+          <span class="theme-swatch-name">Violet</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 3. Custom Accent Color -->
+    <div class="theme-section">
+      <span class="field-label" data-i18n="themeCustomAccentLabel">Custom Accent</span>
+      <div class="theme-custom-row">
+        <label class="theme-color-picker-wrap" title="Pick custom accent color">
+          <input id="themeCustomColorInput" type="color" value="#14B8A6" oninput="setThemeCustomAccent(this.value)" aria-label="Custom accent color picker" />
+          <span id="themeCustomColorPreview" class="theme-color-chip"></span>
+        </label>
+        <input id="themeCustomHexInput" class="input input-mono theme-hex-input" type="text" maxlength="7" placeholder="#2481CC" onchange="setThemeCustomAccent(this.value)" aria-label="Custom accent hex code" />
+        <button type="button" class="btn btn-outlined btn-sm" onclick="copyThemeJson()" data-i18n="themeExportBtn">Export</button>
+        <button type="button" class="btn btn-outlined btn-sm" onclick="importThemeJson()" data-i18n="themeImportBtn">Import</button>
+      </div>
+    </div>
+
+    <!-- 4. Surface Tint & Corner Geometry -->
+    <div class="theme-grid-2">
+      <div class="theme-section">
+        <span class="field-label" data-i18n="themeSurfaceLabel">Surface Style</span>
+        <div class="segmented" role="group" aria-label="Surface Style">
+          <button type="button" id="themeSurface-neutral" class="seg-btn" onclick="setThemeSurface('neutral')" data-i18n="themeSurfaceNeutral">Neutral</button>
+          <button type="button" id="themeSurface-tinted" class="seg-btn" onclick="setThemeSurface('tinted')" data-i18n="themeSurfaceTinted">Tinted</button>
+          <button type="button" id="themeSurface-contrast" class="seg-btn" onclick="setThemeSurface('contrast')" data-i18n="themeSurfaceContrast">Contrast</button>
+        </div>
+      </div>
+
+      <div class="theme-section">
+        <span class="field-label" data-i18n="themeRadiusLabel">Corners</span>
+        <div class="segmented" role="group" aria-label="Corners">
+          <button type="button" id="themeRadius-sharp" class="seg-btn" onclick="setThemeRadius('sharp')" data-i18n="themeRadiusSharp">Sharp</button>
+          <button type="button" id="themeRadius-balanced" class="seg-btn" onclick="setThemeRadius('balanced')" data-i18n="themeRadiusBalanced">Balanced</button>
+          <button type="button" id="themeRadius-soft" class="seg-btn" onclick="setThemeRadius('soft')" data-i18n="themeRadiusSoft">Soft</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-actions theme-modal-footer">
+      <button type="button" class="btn btn-icon btn-sm" onclick="resetTheme()" data-i18n="themeResetBtn">Reset Default</button>
+      <button type="button" class="btn btn-primary btn-sm" onclick="closeThemeModal()" data-i18n="themeDoneBtn">Done</button>
+    </div>
+  </div>
+</div>

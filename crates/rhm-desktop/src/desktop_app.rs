@@ -1419,6 +1419,7 @@ mod tests {
             "__MCP_CARD_HTML__",
             "__CONNECT_MODAL_HTML__",
             "__QR_MODAL_HTML__",
+            "__THEME_MODAL_HTML__",
             "__UPDATE_BAR_HTML__",
             "__SHARED_UI_JS__",
             "__CONNECT_2FA_HIDDEN__",

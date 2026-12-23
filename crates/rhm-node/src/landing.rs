@@ -831,6 +831,14 @@ __SHARED_CSS__
 
     <div class="topbar-right">
       <button type="button" id="btnOpenConnect" class="btn btn-tonal" onclick="openConnectModal()" data-i18n="btnConnect">Connect</button>
+      <div class="theme-controls" role="group" aria-label="Appearance">
+        <button type="button" id="btnQuickTheme" class="theme-icon-btn" title="Switch Light / Dark mode" aria-label="Switch Light or Dark mode" onclick="toggleQuickTheme()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
+        <button type="button" id="btnOpenThemeModal" class="theme-icon-btn" data-i18n-title="themeModalTitle" title="Appearance &amp; Themes" aria-label="Appearance and Themes" onclick="openThemeModal()">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>
+        </button>
+      </div>
       <div class="lang-seg" role="group" aria-label="Language">
         <button type="button" class="lang-btn" data-lang="en" onclick="setLang('en')">EN</button>
         <button type="button" class="lang-btn" data-lang="ru" onclick="setLang('ru')">RU</button>
@@ -949,6 +957,9 @@ __CONNECT_MODAL_HTML__
 <!-- QR Code Modal Dialog -->
 __QR_MODAL_HTML__
 
+<!-- Appearance & Theme Studio Modal Dialog -->
+__THEME_MODAL_HTML__
+
 <!-- Custom CLI Modal Dialog -->
 __CUSTOM_CLI_MODAL_HTML__
 
@@ -974,6 +985,28 @@ __CUSTOM_CLI_MODAL_HTML__
       tabOrchestrator: "Orchestrator",
       tabTools: "Tools",
       tabLogs: "Logs",
+      themeModalTitle: "Appearance & Themes",
+      themeModalSub: "Customize light/dark mode, color scheme, surface tint, and corners.",
+      themeModeLabel: "Color Mode",
+      themeModeSystem: "System",
+      themeModeLight: "Light",
+      themeModeDark: "Dark",
+      themePresetLabel: "Color Scheme",
+      themeCustomAccentLabel: "Custom Accent",
+      themeExportBtn: "Export",
+      themeImportBtn: "Import",
+      themeSurfaceLabel: "Surface Style",
+      themeSurfaceNeutral: "Neutral",
+      themeSurfaceTinted: "Tinted",
+      themeSurfaceContrast: "Contrast",
+      themeRadiusLabel: "Corners",
+      themeRadiusSharp: "Sharp",
+      themeRadiusBalanced: "Balanced",
+      themeRadiusSoft: "Soft",
+      themeResetBtn: "Reset Default",
+      themeDoneBtn: "Done",
+      themeSwitchToDark: "Switch to Dark mode",
+      themeSwitchToLight: "Switch to Light mode",
       toolsHarnessImportsTitle: "IMPORT FROM HARNESSES",
       toolsHarnessImportsHint: "One-click import of MCP servers and skills from installed AI harnesses (OpenCode, Codex, Antigravity, Claude Code, DeepSeek Harness, Hermes). Toggle a harness ON to expose its tools below, or expand it to inspect what is inside.",
       toolsMcpTitle: "LOCAL MCP SERVERS",
@@ -1227,6 +1260,28 @@ __CUSTOM_CLI_MODAL_HTML__
       tabOrchestrator: "Оркестратор",
       tabTools: "Инструменты",
       tabLogs: "Логи",
+      themeModalTitle: "Оформление и темы",
+      themeModalSub: "Настройте светлую или тёмную тему, цветовую схему, оттенок фона и скругления.",
+      themeModeLabel: "Режим темы",
+      themeModeSystem: "Системная",
+      themeModeLight: "Светлая",
+      themeModeDark: "Тёмная",
+      themePresetLabel: "Цветовая схема",
+      themeCustomAccentLabel: "Свой акцент",
+      themeExportBtn: "Экспорт",
+      themeImportBtn: "Импорт",
+      themeSurfaceLabel: "Стиль поверхностей",
+      themeSurfaceNeutral: "Нейтральный",
+      themeSurfaceTinted: "С оттенком",
+      themeSurfaceContrast: "Контрастный",
+      themeRadiusLabel: "Скругления",
+      themeRadiusSharp: "Строгие",
+      themeRadiusBalanced: "Баланс",
+      themeRadiusSoft: "Мягкие",
+      themeResetBtn: "Сбросить",
+      themeDoneBtn: "Готово",
+      themeSwitchToDark: "Переключить на тёмную тему",
+      themeSwitchToLight: "Переключить на светлую тему",
       toolsHarnessImportsTitle: "ИМПОРТ ИЗ ХАРНЕСОВ",
       toolsHarnessImportsHint: "Быстрый импорт MCP-серверов и скиллов из установленных харнесов (OpenCode, Codex, Antigravity, Claude Code, DeepSeek Harness, Hermes) в один клик. Включите переключатель харнеса, чтобы добавить его инструменты в список ниже, или раскройте для просмотра.",
       toolsMcpTitle: "ЛОКАЛЬНЫЕ MCP СЕРВЕРЫ",
@@ -5822,6 +5877,7 @@ mod tests {
             "__MCP_CARD_HTML__",
             "__CONNECT_MODAL_HTML__",
             "__QR_MODAL_HTML__",
+            "__THEME_MODAL_HTML__",
             "__UPDATE_BAR_HTML__",
             "__SHARED_UI_JS__",
         ] {
