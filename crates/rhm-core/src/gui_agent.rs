@@ -948,7 +948,7 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
         .arg("--port")
         .arg(port.to_string())
         .arg("-ngl")
-        .arg(cfg.local.gpu_layers.to_string()).arg("-c").arg("4096").arg("-np").arg("1")
+        .arg(cfg.local.gpu_layers.to_string()).arg("-c").arg("4096").arg("-np").arg("1").arg("-fa").arg("on").arg("-ctk").arg("q8_0").arg("-ctv").arg("q8_0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1491,6 +1491,7 @@ fn resolve_vision_endpoint(cfg: &GuiAgentConfig) -> Result<VisionEndpoint, Strin
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn call_vision_model(
     url: &str,
     model: &str,
@@ -1499,6 +1500,7 @@ pub fn call_vision_model(
     system_prompt: &str,
     user_text: &str,
     image_b64_jpeg: &str,
+    max_tokens: u32,
 ) -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(180))
@@ -1508,7 +1510,7 @@ pub fn call_vision_model(
     let payload = json!({
         "model": model,
         "temperature": 0.0,
-        "max_tokens": 512,
+        "max_tokens": max_tokens,
         "messages": [
             { "role": "system", "content": system_prompt },
             {
@@ -1548,10 +1550,14 @@ pub fn call_vision_model(
         .ok_or_else(|| format!("vision API response missing choices[0].message.content: {body}"))
 }
 
-fn capture_frame_jpeg(policy: &NodePolicy) -> Result<(String, i64, i64), String> {
+fn capture_frame_jpeg(
+    policy: &NodePolicy,
+    max_side: u32,
+    quality: u32,
+) -> Result<(String, i64, i64), String> {
     let cap = media::screen_capture(
         policy,
-        &json!({ "format": "jpeg", "max_side": 960, "quality": 75 }),
+        &json!({ "format": "jpeg", "max_side": max_side, "quality": quality }),
     )?;
     if cap.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(format!("screen_capture failed: {cap}"));
@@ -1663,13 +1669,61 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
         .unwrap_or(cfg.confirm_destructive);
     let window_hint = args.get("window").and_then(Value::as_str);
 
+    // UIA-first fast path for 'locate': resolves named UI controls in ~50-100ms
+    // without waking up or waiting on the VLM.
+    if mode == "locate" {
+        if let Ok(tree) = desktop_input::desktop_input(
+            policy,
+            &json!({ "action": "get_tree", "window": window_hint, "query": goal, "max_items": 10 }),
+        ) {
+            if let Some(elems) = tree.get("elements").and_then(Value::as_array) {
+                let valid: Vec<&Value> = elems
+                    .iter()
+                    .filter(|e| {
+                        e.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                            && e.get("x").and_then(Value::as_i64).is_some_and(|x| x > 0)
+                            && e.get("y").and_then(Value::as_i64).is_some_and(|y| y > 0)
+                    })
+                    .collect();
+                let picked = if valid.len() == 1 {
+                    Some(valid[0])
+                } else {
+                    valid.iter().copied().find(|e| {
+                        e.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.eq_ignore_ascii_case(goal.trim()))
+                    })
+                };
+                if let Some(el) = picked {
+                    let x = el.get("x").and_then(Value::as_i64).unwrap_or(0);
+                    let y = el.get("y").and_then(Value::as_i64).unwrap_or(0);
+                    let name = el.get("name").and_then(Value::as_str).unwrap_or(goal);
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "locate",
+                        "status": "completed",
+                        "grounding_source": "uia_fast_path",
+                        "coordinates": { "x": x, "y": y },
+                        "thought": format!("Matched UI Automation element '{name}'"),
+                    }));
+                }
+            }
+        }
+    }
+
     let VisionEndpoint {
         url,
         model,
         api_key,
         extra_headers,
     } = resolve_vision_endpoint(&cfg)?;
-    let (b64, width, height) = capture_frame_jpeg(policy)?;
+
+    let (cap_side, cap_quality) = if mode == "observe" {
+        (960, 75)
+    } else {
+        (768, 65)
+    };
+    let (b64, width, height) = capture_frame_jpeg(policy, cap_side, cap_quality)?;
 
     if mode == "observe" {
         let content = call_vision_model(
@@ -1680,6 +1734,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             "You are a concise desktop screen observer. Describe what is visible and directly answer the user's question.",
             goal,
             &b64,
+            512,
         )?;
         return Ok(json!({
             "ok": true,
@@ -1700,6 +1755,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             sys,
             goal,
             &b64,
+            160,
         )?;
         let parsed = parse_model_step(&raw, width, height)?;
         let (x, y) = match parsed.action {
@@ -1715,6 +1771,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             "ok": true,
             "mode": "locate",
             "status": "completed",
+            "grounding_source": "vlm",
             "coordinates": { "x": x, "y": y },
             "thought": parsed.thought,
             "screen": { "width": width, "height": height },
@@ -1724,11 +1781,11 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
     // Full 'act' loop
     let uia_hint = desktop_input::desktop_input(
         policy,
-        &json!({ "action": "get_tree", "window": window_hint, "max_items": 40 }),
+        &json!({ "action": "get_tree", "window": window_hint, "max_items": 25 }),
     )
     .ok()
     .and_then(|v| serde_json::to_string(&v).ok())
-    .map(|s| s.chars().take(2000).collect::<String>());
+    .map(|s| s.chars().take(800).collect::<String>());
 
     let system_prompt = format!(
         "You are a fast desktop GUI automation agent. Screen size is {width}x{height}. \
@@ -1798,6 +1855,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             &system_prompt,
             &user_prompt,
             &current_frame.0,
+            160,
         )?;
         let parsed = parse_model_step(&raw, current_frame.1, current_frame.2)?;
 
@@ -1839,7 +1897,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
 
         if step_idx < max_steps {
             thread::sleep(Duration::from_millis(250));
-            current_frame = capture_frame_jpeg(policy)?;
+            current_frame = capture_frame_jpeg(policy, 768, 65)?;
         }
     }
 
