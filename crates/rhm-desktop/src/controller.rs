@@ -21,7 +21,7 @@ use crate::state::{
     DesktopStateSnapshot, DesktopSubagentRun, LogEntry, NodeStatus, WorktreeDiffPreview,
 };
 
-const MAX_LOGS: usize = 400;
+const MAX_LOGS: usize = 9999;
 /// Number of recent action summaries retained per run on each polling tick.
 /// The complete action history is fetched only for the expanded run.
 const DESKTOP_RUN_ACTIONS_TAIL: usize = 12;
@@ -58,6 +58,7 @@ pub enum CommandOutcome {
     Handled,
     PickWorkspace,
     PickSkillsDir,
+    PickGuiStorageDir,
     PickMcpFolder,
     OpenFolder { path: String },
     CopyText { label: String, text: String },
@@ -266,6 +267,7 @@ impl NodeController {
         running: bool,
         call_id: Option<u64>,
     ) {
+        crate::logging::log_controller_event(level, &message, details.as_deref());
         let entry = LogEntry {
             id: self.next_log_id.fetch_add(1, Ordering::Relaxed),
             timestamp: format_wall_clock(),
@@ -739,7 +741,9 @@ impl NodeController {
         let orch_rev = orchestrator::state_revision();
         let gui_rev = rhm_core::gui_agent::state_revision();
         let gui_busy = matches!(
-            rhm_core::gui_agent::runtime_status_snapshot().state.as_str(),
+            rhm_core::gui_agent::runtime_status_snapshot()
+                .state
+                .as_str(),
             "downloading_runtime" | "downloading_model" | "starting"
         );
         {
@@ -901,6 +905,7 @@ impl NodeController {
             }
             UiCommand::PickWorkspace => CommandOutcome::PickWorkspace,
             UiCommand::ToolsPickSkillsDir => CommandOutcome::PickSkillsDir,
+            UiCommand::GuiPickStorageDir => CommandOutcome::PickGuiStorageDir,
             UiCommand::ToolsPickMcpFolder => CommandOutcome::PickMcpFolder,
             UiCommand::ToolsRegenerateMcpKey { id } => {
                 match rhm_core::tools_hub::regenerate_mcp_api_key(&id) {
@@ -909,7 +914,10 @@ impl NodeController {
                         self.push_orchestrator_toast(format!("API key regenerated for '{id}'"));
                     }
                     Err(err) => {
-                        self.push_log("ERROR", format!("Regenerate API key for '{id}' failed: {err}"));
+                        self.push_log(
+                            "ERROR",
+                            format!("Regenerate API key for '{id}' failed: {err}"),
+                        );
                         self.push_orchestrator_toast(format!("Error: {err}"));
                     }
                 }
@@ -934,11 +942,7 @@ impl NodeController {
                         .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
                     (origin, port)
                 };
-                let endpoint_url = format!(
-                    "{}/mcp/{}",
-                    base_origin.trim_end_matches('/'),
-                    srv.id
-                );
+                let endpoint_url = format!("{}/mcp/{}", base_origin.trim_end_matches('/'), srv.id);
                 let full_url = if srv.api_key.is_empty() {
                     endpoint_url.clone()
                 } else {
@@ -998,7 +1002,10 @@ impl NodeController {
                             ctrl.push_orchestrator_toast(format!("Sign-out failed: {err}"));
                         }
                         Err(err) => {
-                            ctrl.push_log("ERROR", format!("Tailscale sign-out task failed: {err}"));
+                            ctrl.push_log(
+                                "ERROR",
+                                format!("Tailscale sign-out task failed: {err}"),
+                            );
                             ctrl.push_orchestrator_toast("Tailscale sign-out failed");
                         }
                     }
@@ -1007,7 +1014,8 @@ impl NodeController {
                 CommandOutcome::Handled
             }
             UiCommand::ToolsOpenSkillsDir => {
-                let eff = rhm_core::tools_hub::effective_skills_dir(&rhm_core::tools_hub::load_config());
+                let eff =
+                    rhm_core::tools_hub::effective_skills_dir(&rhm_core::tools_hub::load_config());
                 CommandOutcome::OpenFolder {
                     path: eff.to_string_lossy().into_owned(),
                 }
@@ -1024,7 +1032,9 @@ impl NodeController {
                 url,
                 headers,
             } => {
-                let tr = if transport.eq_ignore_ascii_case("http") || transport.eq_ignore_ascii_case("sse") {
+                let tr = if transport.eq_ignore_ascii_case("http")
+                    || transport.eq_ignore_ascii_case("sse")
+                {
                     rhm_core::tools_hub::McpTransport::Http
                 } else {
                     rhm_core::tools_hub::McpTransport::Stdio
@@ -1068,7 +1078,14 @@ impl NodeController {
                                 self.rt.block_on(h.stop_mcp_proxy(&slug));
                             }
                         }
-                        self.push_log("TOOLS", format!("MCP '{}' {}", id, if enabled { "enabled" } else { "disabled" }));
+                        self.push_log(
+                            "TOOLS",
+                            format!(
+                                "MCP '{}' {}",
+                                id,
+                                if enabled { "enabled" } else { "disabled" }
+                            ),
+                        );
                     }
                     Err(err) => {
                         self.push_log("ERROR", format!("Toggle MCP '{}' failed: {err}", id));
@@ -1140,7 +1157,10 @@ impl NodeController {
                         );
                     }
                     Err(err) => {
-                        self.push_log("ERROR", format!("Toggle harness import '{}' failed: {err}", harness));
+                        self.push_log(
+                            "ERROR",
+                            format!("Toggle harness import '{}' failed: {err}", harness),
+                        );
                         self.push_orchestrator_toast(format!("Error: {err}"));
                     }
                 }
@@ -1154,7 +1174,9 @@ impl NodeController {
                 let skills: usize = harnesses.iter().map(|h| h.skills.len()).sum();
                 self.push_log(
                     "TOOLS",
-                    format!("Refreshed harnesses: {installed} installed, {mcps} MCP, {skills} skills"),
+                    format!(
+                        "Refreshed harnesses: {installed} installed, {mcps} MCP, {skills} skills"
+                    ),
                 );
                 self.push_orchestrator_toast(format!(
                     "Harnesses refreshed: {installed} installed ({mcps} MCP, {skills} skills)"
@@ -2008,6 +2030,11 @@ impl NodeController {
                 std::thread::spawn(move || {
                     match rhm_core::gui_agent::handle_control_action(&payload) {
                         Ok(_) => {
+                            if !matches!(op.as_str(), "status" | "test_api") {
+                                if let Some(handle) = lock(&ctrl.handle).as_ref() {
+                                    handle.notify_tools_list_changed();
+                                }
+                            }
                             ctrl.push_log("GUI", format!("GUI Agent action '{op}' succeeded"));
                             if op == "test_api" {
                                 ctrl.push_orchestrator_toast("GUI Agent API connection OK");
@@ -2015,6 +2042,8 @@ impl NodeController {
                                 ctrl.push_orchestrator_toast("GUI Agent API saved & activated");
                             } else if op == "download_and_activate_local" {
                                 ctrl.push_orchestrator_toast("Downloading GUI Agent model...");
+                            } else if op == "set_backend" {
+                                ctrl.push_orchestrator_toast("GUI Agent backend updated");
                             }
                         }
                         Err(err) => {
@@ -2920,5 +2949,15 @@ mod tests {
         assert_eq!(actions[0]["result_full"], "src/lib.rs:1\nsrc/main.rs:2");
         assert_eq!(json["actions_total"], 30);
         assert_eq!(json["actions_tail"][0]["tool_name"], "grep_search");
+    }
+
+    #[test]
+    fn gui_pick_storage_dir_returns_picker_outcome() {
+        let (ctrl, dir) = test_controller("gui-pick-storage");
+        assert_eq!(
+            ctrl.handle_command(UiCommand::GuiPickStorageDir),
+            CommandOutcome::PickGuiStorageDir
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

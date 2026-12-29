@@ -289,7 +289,7 @@ __TOOLS_HTML__
             <span class="slider"></span>
           </label>
         </div>
-        <div class="toggle-sub" data-i18n="guiSubtitle">Let AI clients inspect and operate the desktop via a local Hugging Face vision model or an external OpenAI-compatible Vision API. The gui_agent MCP tool activates automatically once configured and enabled.</div>
+        <div class="toggle-sub" data-i18n="guiSubtitle">Let AI clients inspect and operate the desktop via Fast Native (0 RAM) mode, a local Hugging Face vision model, or an external OpenAI-compatible Vision API. The gui_agent MCP tool activates automatically once configured and enabled.</div>
         <div id="guiHardwareBar" class="code-box" style="margin-top:12px;justify-content:space-between;flex-wrap:wrap;gap:8px;">
           <span id="guiHardwareText" class="code-text">Detecting hardware…</span>
           <span id="guiRuntimeBinaryBadge" class="brand-tag">llama-server: checking</span>
@@ -300,13 +300,34 @@ __TOOLS_HTML__
         <div class="card-title-row">
           <span class="card-title" data-i18n="guiBackendTitle">Model Backend</span>
           <div class="segmented" role="group" aria-label="GUI Agent Backend">
-            <button id="guiModeLocal" type="button" class="seg-btn active" data-i18n="guiModeLocal" onclick="setGuiPanelMode('local_hf')">Local (Hugging Face)</button>
-            <button id="guiModeApi" type="button" class="seg-btn" data-i18n="guiModeApi" onclick="setGuiPanelMode('api')">API (OpenAI-compatible)</button>
+            <button id="guiModeFastNative" type="button" class="seg-btn active" data-i18n="guiModeFastNative" onclick="setGuiPanelMode('fast_native')">Fast Native (0 RAM)</button>
+            <button id="guiModeApi" type="button" class="seg-btn" data-i18n="guiModeApi" onclick="setGuiPanelMode('api')">Cloud API</button>
+            <button id="guiModeLocal" type="button" class="seg-btn" data-i18n="guiModeLocal" onclick="setGuiPanelMode('local_hf')">Local GGUF</button>
+          </div>
+        </div>
+
+        <!-- Fast Native Panel (0 MB VLM RAM) -->
+        <div id="guiFastNativePanel" style="margin-top:12px;">
+          <div class="banner" style="display:flex;flex-direction:column;gap:6px;">
+            <div style="font-weight:600;" data-i18n="guiFastNativeTitle">Zero-RAM Deterministic Mode (UIA + OS OCR)</div>
+            <div class="toggle-sub" data-i18n="guiFastNativeDesc">0 MB VLM RAM, 0 GB model disk, &lt;50 ms native Windows UI Automation + WinRT OCR. Never spawns llama-server. For visual-only targets, escalates cleanly to the outer multimodal MCP client.</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+            <button id="btnGuiActivateFastNative" type="button" class="btn btn-primary" data-i18n="guiActivateFastNative" onclick="guiActivateFastNative()">Activate Fast Native</button>
           </div>
         </div>
 
         <!-- Local Hugging Face Panel -->
-        <div id="guiLocalPanel" style="margin-top:12px;">
+        <div id="guiLocalPanel" class="hidden" style="margin-top:12px;">
+          <div class="field-group" style="margin-bottom:10px;">
+            <label class="field-label" data-i18n="guiStorageDirLabel">Models &amp; Runtime Storage Folder</label>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <input id="guiStorageDirInput" class="input input-mono" type="text" style="flex:1;min-width:200px;" readonly data-i18n-placeholder="guiStorageDirPlaceholder" placeholder="Default config directory" />
+              <span id="guiStorageSourceBadge" class="brand-tag">default</span>
+              <button id="btnGuiPickStorageDir" type="button" class="btn btn-outlined btn-sm" data-i18n="guiChooseFolder" onclick="guiPickStorageDir()">Choose Folder...</button>
+              <button id="btnGuiResetStorageDir" type="button" class="btn btn-outlined btn-sm" data-i18n="guiResetStorage" onclick="guiResetStorageDir()">Reset</button>
+            </div>
+          </div>
           <div class="field-group">
             <label class="field-label" for="guiCatalogSelect" data-i18n="guiModelSelectLabel">Select Hugging Face Vision Model</label>
             <select id="guiCatalogSelect" class="input" onchange="onGuiCatalogChange()"></select>
@@ -368,7 +389,7 @@ __TOOLS_HTML__
           </div>
           <div class="field-group" style="margin-top:8px;">
             <label class="field-label" for="guiApiModel" data-i18n="guiApiModel">Vision Model ID</label>
-            <input id="guiApiModel" class="input input-mono" type="text" placeholder="gpt-4o / qwen2.5-vl-72b-instruct / ui-tars-1.5-7b" />
+            <input id="guiApiModel" class="input input-mono" type="text" placeholder="qwen3-vl-32b-instruct / gpt-4o / claude-sonnet-4" />
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
             <button id="btnGuiTestApi" type="button" class="btn btn-outlined" data-i18n="guiTestApi" onclick="guiTestApi()">Test Connection</button>
@@ -389,8 +410,22 @@ __TOOLS_HTML__
           </div>
           <div class="field-group">
             <label class="field-label" for="guiIdleUnload" data-i18n="guiIdleUnload">Idle RAM Unload (sec, 0 = never)</label>
-            <input id="guiIdleUnload" class="input" type="number" min="0" max="86400" value="300" />
+            <input id="guiIdleUnload" class="input" type="number" min="0" max="86400" value="180" />
           </div>
+          <div class="field-group">
+            <label class="field-label" for="guiContextSize" data-i18n="guiContextSize">Local Context Size (1024-8192)</label>
+            <input id="guiContextSize" class="input" type="number" min="1024" max="8192" step="512" value="4096" />
+          </div>
+        </div>
+        <div class="toggle-row" style="margin-top:10px;">
+          <div>
+            <div class="toggle-title" data-i18n="guiNoMmprojOffload">Keep vision encoder on CPU (--no-mmproj-offload)</div>
+            <div class="toggle-sub" data-i18n="guiNoMmprojOffloadSub">Workaround for AMD Vulkan iGPU coordinate/numerical drift on local GGUF mmproj</div>
+          </div>
+          <label class="switch">
+            <input id="chkGuiNoMmprojOffload" type="checkbox" />
+            <span class="slider"></span>
+          </label>
         </div>
         <div class="toggle-row" style="margin-top:10px;">
           <div>
@@ -440,8 +475,17 @@ __CUSTOM_CLI_MODAL_HTML__
       tabTools: 'Tools',
       tabGuiAgent: 'GUI Agent',
       guiTitle: 'GUI Agent (Visual Computer Control)',
-      guiSubtitle: 'Let AI clients inspect and operate the desktop via a local Hugging Face vision model or an external OpenAI-compatible Vision API. The gui_agent MCP tool activates automatically once configured and enabled.',
+      guiSubtitle: 'Let AI clients inspect and operate the desktop via Fast Native (0 RAM) mode, a local Hugging Face vision model, or an external OpenAI-compatible Vision API. The gui_agent MCP tool activates automatically once configured and enabled.',
       guiBackendTitle: 'Model Backend',
+      guiModeFastNative: 'Fast Native (0 RAM)',
+      guiFastNativeTitle: 'Zero-RAM Deterministic Mode (UIA + OS OCR)',
+      guiFastNativeDesc: '0 MB VLM RAM, 0 GB model disk, <50 ms native Windows UI Automation + WinRT OCR. Never spawns llama-server. For visual-only targets, escalates cleanly to the outer multimodal MCP client.',
+      guiActivateFastNative: 'Activate Fast Native',
+      guiFastNativeActive: 'Fast Native Active (0 MB RAM)',
+      guiStorageDirLabel: 'Models & Runtime Storage Folder',
+      guiStorageDirPlaceholder: 'Default config directory',
+      guiChooseFolder: 'Choose Folder...',
+      guiResetStorage: 'Reset',
       guiModeLocal: 'Local (Hugging Face)',
       guiModeApi: 'API (OpenAI-compatible)',
       guiModelSelectLabel: 'Select Hugging Face Vision Model',
@@ -464,10 +508,15 @@ __CUSTOM_CLI_MODAL_HTML__
       guiSaveSettings: 'Save Settings',
       guiMaxSteps: 'Default Max Steps (1–30)',
       guiIdleUnload: 'Idle RAM Unload (sec, 0 = never)',
+      guiContextSize: 'Local Context Size (1024-8192)',
+      guiNoMmprojOffload: 'Keep vision encoder on CPU (--no-mmproj-offload)',
+      guiNoMmprojOffloadSub: 'Workaround for AMD Vulkan iGPU coordinate/numerical drift on local GGUF mmproj',
       guiConfirmDestructive: 'Confirm destructive actions',
       guiConfirmDestructiveSub: 'Pause and ask confirmation before payments, deletes, sends, or password fields',
       guiKillSwitch: 'Physical mouse-move kill-switch',
       guiKillSwitchSub: 'Immediately abort a running GUI task if you move the mouse yourself',
+      argsLabel: 'Arguments',
+      resultLabel: 'Result',
       tabLogs: 'Logs',
       themeModalTitle: 'Appearance & Themes',
       themeModalSub: 'Customize light/dark mode, color scheme, surface tint, and corners.',
@@ -758,8 +807,17 @@ __CUSTOM_CLI_MODAL_HTML__
       tabTools: 'Инструменты',
       tabGuiAgent: 'GUI Агент',
       guiTitle: 'GUI Агент (Визуальное управление ПК)',
-      guiSubtitle: 'Позволяет AI-клиентам видеть экран и управлять мышью/клавиатурой через локальную Vision-модель с Hugging Face или внешний OpenAI-совместимый API. MCP-инструмент gui_agent включается автоматически после настройки.',
+      guiSubtitle: 'Позволяет AI-клиентам видеть экран и управлять мышью/клавиатурой через режим Fast Native (0 RAM), локальную Vision-модель с Hugging Face или внешний OpenAI-совместимый API. MCP-инструмент gui_agent включается автоматически после настройки.',
       guiBackendTitle: 'Бэкенд модели',
+      guiModeFastNative: 'Fast Native (0 RAM)',
+      guiFastNativeTitle: 'Детерминированный режим без RAM (UIA + OS OCR)',
+      guiFastNativeDesc: '0 МБ RAM на VLM, 0 ГБ на диске, <50 мс через нативный Windows UI Automation + WinRT OCR. Не запускает llama-server. Для чисто визуальных целей корректно передаёт управление внешнему мультимодальному MCP-клиенту.',
+      guiActivateFastNative: 'Активировать Fast Native',
+      guiFastNativeActive: 'Fast Native активен (0 МБ RAM)',
+      guiStorageDirLabel: 'Папка хранения моделей и рантайма',
+      guiStorageDirPlaceholder: 'Каталог конфигурации по умолчанию',
+      guiChooseFolder: 'Выбрать папку...',
+      guiResetStorage: 'Сбросить',
       guiModeLocal: 'Локально (Hugging Face)',
       guiModeApi: 'API (OpenAI-совместимый)',
       guiModelSelectLabel: 'Выберите Vision-модель с Hugging Face',
@@ -782,10 +840,15 @@ __CUSTOM_CLI_MODAL_HTML__
       guiSaveSettings: 'Сохранить настройки',
       guiMaxSteps: 'Макс. шагов по умолчанию (1–30)',
       guiIdleUnload: 'Выгрузка из RAM при простое (сек, 0 = нет)',
+      guiContextSize: 'Локальный размер контекста (1024-8192)',
+      guiNoMmprojOffload: 'Держать vision-энкодер на CPU (--no-mmproj-offload)',
+      guiNoMmprojOffloadSub: 'Обход дрейфа координат/вычислений AMD Vulkan iGPU для локальных GGUF mmproj',
       guiConfirmDestructive: 'Подтверждать опасные действия',
       guiConfirmDestructiveSub: 'Ставить на паузу перед оплатой, удалением, отправкой или вводом паролей',
       guiKillSwitch: 'Аварийная остановка движением мыши',
       guiKillSwitchSub: 'Мгновенно прерывать задачу GUI-агента, если вы сами двинули мышью',
+      argsLabel: 'Аргументы',
+      resultLabel: 'Результат',
       tabLogs: 'Логи',
       themeModalTitle: 'Оформление и темы',
       themeModalSub: 'Настройте светлую или тёмную тему, цветовую схему, оттенок фона и скругления.',
@@ -1154,6 +1217,10 @@ __CUSTOM_CLI_MODAL_HTML__
     document.querySelectorAll('[data-i18n-title]').forEach(el => {
       const key = el.getAttribute('data-i18n-title');
       if (key) el.setAttribute('title', t(key));
+    });
+    document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
+      const key = el.getAttribute('data-i18n-placeholder');
+      if (key) el.setAttribute('placeholder', t(key));
     });
     if (typeof renderConnectSteps === 'function') renderConnectSteps();
     if (typeof updateConnectModalContent === 'function') updateConnectModalContent();
@@ -3599,16 +3666,44 @@ __SHARED_UI_JS__
   }
 
   let guiSelectedModeOverride = null;
+  let guiLastServerBackend = null;
   let guiCatalogSignature = '';
   let guiSelectedOrchEpId = '';
 
+  function applyGuiPanelMode(mode) {
+    const isFast = mode === 'fast_native';
+    const isLocal = mode === 'local_hf';
+    const isApi = mode === 'api';
+    const btnFast = document.getElementById('guiModeFastNative');
+    const btnLocal = document.getElementById('guiModeLocal');
+    const btnApi = document.getElementById('guiModeApi');
+    if (btnFast) btnFast.classList.toggle('active', isFast);
+    if (btnLocal) btnLocal.classList.toggle('active', isLocal);
+    if (btnApi) btnApi.classList.toggle('active', isApi);
+    const pFast = document.getElementById('guiFastNativePanel');
+    const pLocal = document.getElementById('guiLocalPanel');
+    const pApi = document.getElementById('guiApiPanel');
+    if (pFast) pFast.classList.toggle('hidden', !isFast);
+    if (pLocal) pLocal.classList.toggle('hidden', !isLocal);
+    if (pApi) pApi.classList.toggle('hidden', !isApi);
+  }
+
   function setGuiPanelMode(mode) {
     guiSelectedModeOverride = mode;
-    const isLocal = mode === 'local_hf';
-    document.getElementById('guiModeLocal').classList.toggle('active', isLocal);
-    document.getElementById('guiModeApi').classList.toggle('active', !isLocal);
-    document.getElementById('guiLocalPanel').classList.toggle('hidden', !isLocal);
-    document.getElementById('guiApiPanel').classList.toggle('hidden', isLocal);
+    applyGuiPanelMode(mode);
+  }
+
+  function guiActivateFastNative() {
+    guiSelectedModeOverride = null;
+    send({ cmd: 'gui_agent_action', payload: { op: 'set_backend', backend: 'fast_native', activate: true } });
+  }
+
+  function guiPickStorageDir() {
+    send({ cmd: 'gui_pick_storage_dir' });
+  }
+
+  function guiResetStorageDir() {
+    send({ cmd: 'gui_agent_action', payload: { op: 'update_settings', storage_dir: '' } });
   }
 
   function toggleGuiEnabled(enabled) {
@@ -3658,7 +3753,7 @@ __SHARED_UI_JS__
     if (!sel || !btnDl || !state || !state.gui_agent || !state.gui_agent.snapshot) return;
     const snap = state.gui_agent.snapshot;
     const rt = snap.runtime || {};
-    const isBusy = rt.state === 'downloading' || rt.state === 'downloading_runtime' || rt.state === 'starting';
+    const isBusy = rt.state === 'downloading' || rt.state === 'downloading_runtime' || rt.state === 'downloading_model' || rt.state === 'starting';
     const val = sel.value;
     const isCustom = val === '__custom__';
     const entry = !isCustom ? (state.gui_agent.catalog || []).find(m => m.id === val) : null;
@@ -3728,11 +3823,13 @@ __SHARED_UI_JS__
         showToast(currentLang === 'ru' ? 'Укажите Repo ID и GGUF файл' : 'Enter Repo ID and GGUF filename');
         return;
       }
+      guiSelectedModeOverride = null;
       send({
         cmd: 'gui_agent_action',
         payload: { op: 'download_and_activate_local', repo_id, gguf_file, mmproj_file: mmproj_file || null }
       });
     } else {
+      guiSelectedModeOverride = null;
       send({
         cmd: 'gui_agent_action',
         payload: { op: 'download_and_activate_local', catalog_id: sel.value }
@@ -3773,6 +3870,7 @@ __SHARED_UI_JS__
       showToast(currentLang === 'ru' ? 'Укажите Base URL и Model ID' : 'Base URL and Model ID are required');
       return;
     }
+    guiSelectedModeOverride = null;
     send({
       cmd: 'gui_agent_action',
       payload: {
@@ -3789,17 +3887,21 @@ __SHARED_UI_JS__
 
   function guiSaveSettings() {
     const default_max_steps = parseInt(document.getElementById('guiMaxSteps').value || '12', 10);
-    const idle_unload_sec = parseInt(document.getElementById('guiIdleUnload').value || '300', 10);
+    const idle_unload_sec = parseInt(document.getElementById('guiIdleUnload').value || '180', 10);
+    const context_size = parseInt((document.getElementById('guiContextSize') || {}).value || '4096', 10);
     const confirm_destructive = !!document.getElementById('chkGuiConfirmDestructive').checked;
     const kill_switch_enabled = !!document.getElementById('chkGuiKillSwitch').checked;
+    const no_mmproj_offload = !!(document.getElementById('chkGuiNoMmprojOffload') || {}).checked;
     send({
       cmd: 'gui_agent_action',
       payload: {
         op: 'update_settings',
         default_max_steps: isNaN(default_max_steps) ? 12 : default_max_steps,
-        idle_unload_sec: isNaN(idle_unload_sec) ? 300 : idle_unload_sec,
+        idle_unload_sec: isNaN(idle_unload_sec) ? 180 : idle_unload_sec,
+        context_size: isNaN(context_size) ? 4096 : context_size,
         confirm_destructive,
-        kill_switch_enabled
+        kill_switch_enabled,
+        no_mmproj_offload
       }
     });
   }
@@ -3813,7 +3915,8 @@ __SHARED_UI_JS__
     const hw = snap.hardware || {};
 
     const tabBadge = document.getElementById('guiTabBadge');
-    const isBusy = rt.state === 'downloading' || rt.state === 'downloading_runtime' || rt.state === 'starting';
+    const isBusy = rt.state === 'downloading' || rt.state === 'downloading_runtime' || rt.state === 'downloading_model' || rt.state === 'starting';
+    const isBlocked = rt.state === 'guardrail_blocked';
     if (tabBadge) {
       tabBadge.textContent = isBusy ? '…' : (snap.active ? 'ON' : 'OFF');
       tabBadge.classList.toggle('online', !!snap.active);
@@ -3827,9 +3930,10 @@ __SHARED_UI_JS__
       let label = snap.active ? 'ACTIVE' : (snap.configured ? 'DISABLED' : 'NOT CONFIGURED');
       if (rt.running) label = 'RUNNING';
       else if (isBusy) label = rt.state.toUpperCase();
+      else if (isBlocked) label = 'BLOCKED';
       else if (rt.state === 'error') label = 'ERROR';
       statusBadge.textContent = label;
-      statusBadge.className = 'brand-tag' + (snap.active || rt.running ? ' online' : (isBusy ? ' warn' : ''));
+      statusBadge.className = 'brand-tag' + (rt.running ? ' online' : (isBlocked || rt.state === 'error' ? ' err' : (isBusy ? ' warn' : (snap.active ? ' online' : ''))));
     }
 
     const toolBadge = document.getElementById('guiToolBadge');
@@ -3840,9 +3944,25 @@ __SHARED_UI_JS__
 
     const hwText = document.getElementById('guiHardwareText');
     if (hwText) {
+      const commitFree = (hw.available_commit_gb ?? hw.available_ram_gb ?? 0).toFixed(1);
+      const sysDisk = (hw.system_drive_free_gb ?? hw.free_disk_gb ?? 0).toFixed(1);
       hwText.textContent =
-        `RAM: ${(hw.total_ram_gb || 0).toFixed(1)} GB (${(hw.available_ram_gb || 0).toFixed(1)} GB free) · Disk: ${(hw.free_disk_gb || 0).toFixed(1)} GB free · Compute: ${hw.recommended_compute || 'cpu'} · ${hw.os || ''}/${hw.arch || ''}`;
+        `RAM: ${(hw.total_ram_gb || 0).toFixed(1)} GB (${(hw.available_ram_gb || 0).toFixed(1)} GB free, Commit ${commitFree} GB free) | Storage Disk: ${(hw.free_disk_gb || 0).toFixed(1)} GB | System Drive: ${sysDisk} GB | ${hw.recommended_compute || 'cpu'}`;
     }
+    const storageInput = document.getElementById('guiStorageDirInput');
+    if (storageInput) {
+      storageInput.value = hw.storage_root || '';
+    }
+    const storageBadge = document.getElementById('guiStorageSourceBadge');
+    if (storageBadge) {
+      const src = hw.storage_source || 'default';
+      storageBadge.textContent = src === 'env' ? 'ENV (RHM_GUI_STORAGE_DIR)' : src;
+      storageBadge.className = 'brand-tag' + (src !== 'default' ? ' online' : '');
+    }
+    const btnPickStorage = document.getElementById('btnGuiPickStorageDir');
+    const btnResetStorage = document.getElementById('btnGuiResetStorageDir');
+    if (btnPickStorage) btnPickStorage.disabled = (hw.storage_source === 'env') || isBusy;
+    if (btnResetStorage) btnResetStorage.disabled = (hw.storage_source !== 'config') || isBusy;
     const binBadge = document.getElementById('guiRuntimeBinaryBadge');
     if (binBadge) {
       let binLabel = rt.llama_server_found ? 'llama-server: ready' : 'llama-server: auto-download';
@@ -3855,12 +3975,19 @@ __SHARED_UI_JS__
       binBadge.className = 'brand-tag' + (rt.llama_server_found || rt.running ? ' online' : '');
     }
 
-    const activeMode = guiSelectedModeOverride || snap.backend || 'local_hf';
-    const isLocal = activeMode === 'local_hf';
-    document.getElementById('guiModeLocal').classList.toggle('active', isLocal);
-    document.getElementById('guiModeApi').classList.toggle('active', !isLocal);
-    document.getElementById('guiLocalPanel').classList.toggle('hidden', !isLocal);
-    document.getElementById('guiApiPanel').classList.toggle('hidden', isLocal);
+    const serverBackend = snap.backend || null;
+    if (guiLastServerBackend !== null && serverBackend !== guiLastServerBackend) {
+      guiSelectedModeOverride = null;
+    }
+    guiLastServerBackend = serverBackend;
+    const activeMode = guiSelectedModeOverride || serverBackend || 'fast_native';
+    applyGuiPanelMode(activeMode);
+    const btnFastAct = document.getElementById('btnGuiActivateFastNative');
+    if (btnFastAct) {
+      const isFastActive = !!snap.active && snap.backend === 'fast_native';
+      btnFastAct.textContent = isFastActive ? t('guiFastNativeActive') : t('guiActivateFastNative');
+      btnFastAct.disabled = isFastActive;
+    }
 
     const sel = document.getElementById('guiCatalogSelect');
     const sig = catalog.map(m => `${m.id}:${m.downloaded}:${m.has_local_files}:${m.local_size_mb}:${m.fit}`).join('|') + '|' + currentLang;
@@ -3902,9 +4029,9 @@ __SHARED_UI_JS__
 
     const rtBox = document.getElementById('guiRuntimeBox');
     if (rtBox) {
-      const showRt = isBusy || rt.running || rt.state === 'error' || !!rt.message;
+      const showRt = isBusy || rt.running || rt.state === 'error' || isBlocked || !!rt.message;
       rtBox.classList.toggle('hidden', !showRt);
-      rtBox.classList.toggle('banner-error', rt.state === 'error');
+      rtBox.classList.toggle('banner-error', rt.state === 'error' || isBlocked);
       if (showRt) {
         const pct = Math.max(0, Math.min(100, rt.percent || (rt.running ? 100 : 0)));
         document.getElementById('guiRuntimeMsg').textContent = rt.message || (rt.running ? `Running ${rt.loaded_model || ''}` : rt.state);
@@ -3950,8 +4077,14 @@ __SHARED_UI_JS__
     }
     const idleEl = document.getElementById('guiIdleUnload');
     if (idleEl && document.activeElement !== idleEl && snap.local) {
-      idleEl.value = String(snap.local.idle_unload_sec ?? 300);
+      idleEl.value = String(snap.local.idle_unload_sec ?? 180);
     }
+    const ctxEl = document.getElementById('guiContextSize');
+    if (ctxEl && document.activeElement !== ctxEl && snap.local) {
+      ctxEl.value = String(snap.local.context_size ?? 4096);
+    }
+    const chkNoMmproj = document.getElementById('chkGuiNoMmprojOffload');
+    if (chkNoMmproj && snap.local) chkNoMmproj.checked = !!snap.local.no_mmproj_offload;
     const chkDestr = document.getElementById('chkGuiConfirmDestructive');
     if (chkDestr) chkDestr.checked = !!snap.confirm_destructive;
     const chkKill = document.getElementById('chkGuiKillSwitch');

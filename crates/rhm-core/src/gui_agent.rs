@@ -32,9 +32,14 @@ use crate::media;
 use crate::policy::NodePolicy;
 use crate::protocol::ToolDefinition;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_LLAMA_PORT: u16 = 18099;
-pub const DEFAULT_IDLE_UNLOAD_SEC: u64 = 300;
+pub const DEFAULT_IDLE_UNLOAD_SEC: u64 = 180;
+pub const DEFAULT_CONTEXT_SIZE: u32 = 4096;
+pub const MAX_CONTEXT_SIZE: u32 = 8192;
+pub const MIN_COMMIT_HEADROOM_GB: f64 = 1.5;
+pub const MIN_SYSTEM_DRIVE_FREE_GB: f64 = 2.0;
+pub const MIN_DOWNLOAD_HEADROOM_GB: f64 = 2.0;
 pub const DEFAULT_MAX_STEPS: u32 = 12;
 pub const MAX_STEPS_CAP: u32 = 30;
 const KILL_SWITCH_DRIFT_PX: i64 = 40;
@@ -47,6 +52,7 @@ const KILL_SWITCH_DRIFT_PX: i64 = 40;
 #[serde(rename_all = "snake_case")]
 pub enum GuiAgentBackend {
     #[default]
+    FastNative,
     LocalHf,
     Api,
 }
@@ -67,6 +73,12 @@ pub struct LocalHfConfig {
     pub gpu_layers: i32,
     #[serde(default = "default_idle_unload_sec")]
     pub idle_unload_sec: u64,
+    #[serde(default)]
+    pub storage_dir: Option<String>,
+    #[serde(default = "default_context_size")]
+    pub context_size: u32,
+    #[serde(default)]
+    pub no_mmproj_offload: bool,
 }
 
 fn default_llama_port() -> u16 {
@@ -77,6 +89,9 @@ fn default_gpu_layers() -> i32 {
 }
 fn default_idle_unload_sec() -> u64 {
     DEFAULT_IDLE_UNLOAD_SEC
+}
+fn default_context_size() -> u32 {
+    DEFAULT_CONTEXT_SIZE
 }
 
 impl Default for LocalHfConfig {
@@ -89,6 +104,9 @@ impl Default for LocalHfConfig {
             llama_port: DEFAULT_LLAMA_PORT,
             gpu_layers: 99,
             idle_unload_sec: DEFAULT_IDLE_UNLOAD_SEC,
+            storage_dir: None,
+            context_size: DEFAULT_CONTEXT_SIZE,
+            no_mmproj_offload: false,
         }
     }
 }
@@ -164,7 +182,7 @@ impl Default for GuiAgentConfig {
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             enabled: false,
-            backend: GuiAgentBackend::LocalHf,
+            backend: GuiAgentBackend::FastNative,
             local: LocalHfConfig::default(),
             api: ApiBackendConfig::default(),
             default_max_steps: DEFAULT_MAX_STEPS,
@@ -182,6 +200,11 @@ impl GuiAgentConfig {
         if self.local.llama_port == 0 {
             self.local.llama_port = DEFAULT_LLAMA_PORT;
         }
+        if self.local.context_size == 0 {
+            self.local.context_size = DEFAULT_CONTEXT_SIZE;
+        } else {
+            self.local.context_size = self.local.context_size.clamp(1024, MAX_CONTEXT_SIZE);
+        }
         self.default_max_steps = self.default_max_steps.clamp(1, MAX_STEPS_CAP);
         self.api.base_url = self.api.base_url.trim().trim_end_matches('/').to_string();
         self.api.model = self.api.model.trim().to_string();
@@ -195,10 +218,19 @@ impl GuiAgentConfig {
                 *mm = trimmed;
             }
         }
+        if let Some(ref mut dir) = self.local.storage_dir {
+            let trimmed = dir.trim().to_string();
+            if trimmed.is_empty() {
+                self.local.storage_dir = None;
+            } else {
+                *dir = trimmed;
+            }
+        }
     }
 
     pub fn is_configured(&self) -> bool {
         match self.backend {
+            GuiAgentBackend::FastNative => true,
             GuiAgentBackend::Api => {
                 !self.api.base_url.trim().is_empty() && !self.api.model.trim().is_empty()
             }
@@ -255,7 +287,17 @@ pub enum HardwareFit {
 pub struct HardwareProfile {
     pub total_ram_gb: f64,
     pub available_ram_gb: f64,
+    #[serde(default)]
+    pub available_commit_gb: f64,
+    #[serde(default)]
+    pub total_commit_gb: f64,
     pub free_disk_gb: f64,
+    #[serde(default)]
+    pub system_drive_free_gb: f64,
+    #[serde(default)]
+    pub storage_root: String,
+    #[serde(default)]
+    pub storage_source: String,
     pub os: String,
     pub arch: String,
     pub recommended_compute: String,
@@ -282,21 +324,163 @@ pub struct GuiModelCatalogEntry {
     pub local_size_mb: u64,
 }
 
+#[cfg(windows)]
+mod win_guardrails {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct PerformanceInformation {
+        cb: u32,
+        commit_total: usize,
+        commit_limit: usize,
+        commit_peak: usize,
+        physical_total: usize,
+        physical_available: usize,
+        system_cache: usize,
+        kernel_total: usize,
+        kernel_paged: usize,
+        kernel_nonpaged: usize,
+        page_size: usize,
+        handle_count: u32,
+        process_count: u32,
+        thread_count: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32GetPerformanceInfo(
+            p_performance_information: *mut PerformanceInformation,
+            cb: u32,
+        ) -> i32;
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    /// Query system-wide `(avail_phys_bytes, avail_commit_bytes, total_commit_bytes)`.
+    pub(super) fn query_system_memory() -> Option<(u64, u64, u64)> {
+        let mut info = PerformanceInformation {
+            cb: std::mem::size_of::<PerformanceInformation>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { K32GetPerformanceInfo(&mut info, info.cb) };
+        if ok == 0 || info.page_size == 0 {
+            return None;
+        }
+        let ps = info.page_size as u64;
+        let avail_phys = (info.physical_available as u64).saturating_mul(ps);
+        let commit_limit = (info.commit_limit as u64).saturating_mul(ps);
+        let commit_total = (info.commit_total as u64).saturating_mul(ps);
+        let avail_commit = commit_limit.saturating_sub(commit_total);
+        Some((avail_phys, avail_commit, commit_limit))
+    }
+
+    /// Query free bytes available to the caller for `path` (walking up to nearest existing ancestor).
+    pub(super) fn free_disk_bytes_for_path(path: &Path) -> Option<u64> {
+        let mut cur = path;
+        while !cur.exists() {
+            match cur.parent() {
+                Some(p) if !p.as_os_str().is_empty() => cur = p,
+                _ => break,
+            }
+        }
+        let target: &OsStr = cur.as_os_str();
+        if target.is_empty() {
+            return None;
+        }
+        let wide: Vec<u16> = target.encode_wide().chain(std::iter::once(0)).collect();
+        let mut avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut free: u64 = 0;
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok == 0 {
+            None
+        } else {
+            Some(avail)
+        }
+    }
+}
+
+fn free_disk_gb_for_path(path: &Path, disks: &Disks) -> f64 {
+    #[cfg(windows)]
+    {
+        if let Some(bytes) = win_guardrails::free_disk_bytes_for_path(path) {
+            return round1(bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+        }
+        // If the path explicitly targets a drive/prefix (e.g. Z:\models) that does not
+        // exist or is unmounted, return 0.0 instead of falling back to C: (disks.first()).
+        if matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) {
+            return 0.0;
+        }
+    }
+    disks
+        .iter()
+        .filter(|d| path.starts_with(d.mount_point()))
+        .max_by_key(|d| d.mount_point().as_os_str().len())
+        .or_else(|| {
+            if matches!(
+                path.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ) {
+                None
+            } else {
+                disks.first()
+            }
+        })
+        .map(|d| round1(d.available_space() as f64 / (1024.0 * 1024.0 * 1024.0)))
+        .unwrap_or(0.0)
+}
+
+fn system_drive_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(drv) = std::env::var("SystemDrive") {
+            let trimmed = drv.trim().trim_end_matches('\\');
+            if !trimmed.is_empty() {
+                return PathBuf::from(format!("{trimmed}\\"));
+            }
+        }
+        PathBuf::from("C:\\")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/")
+    }
+}
+
 pub fn detect_hardware_profile() -> HardwareProfile {
     let mut sys = System::new();
     sys.refresh_memory();
     let total_ram_gb = round1(sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0));
-    let available_ram_gb = round1(sys.available_memory() as f64 / (1024.0 * 1024.0 * 1024.0));
+    let mut available_ram_gb = round1(sys.available_memory() as f64 / (1024.0 * 1024.0 * 1024.0));
+    let mut available_commit_gb = round1(
+        (sys.available_memory().saturating_add(sys.free_swap())) as f64
+            / (1024.0 * 1024.0 * 1024.0),
+    );
+    let mut total_commit_gb = round1(
+        (sys.total_memory().saturating_add(sys.total_swap())) as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
 
-    let models_dir = models_storage_dir();
+    #[cfg(windows)]
+    if let Some((avail_phys, avail_commit, total_commit)) = win_guardrails::query_system_memory() {
+        available_ram_gb = round1(avail_phys as f64 / (1024.0 * 1024.0 * 1024.0));
+        available_commit_gb = round1(avail_commit as f64 / (1024.0 * 1024.0 * 1024.0));
+        total_commit_gb = round1(total_commit as f64 / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    let (storage_root_path, storage_source) = effective_storage_root();
     let disks = Disks::new_with_refreshed_list();
-    let free_disk_gb = disks
-        .iter()
-        .filter(|d| models_dir.starts_with(d.mount_point()))
-        .max_by_key(|d| d.mount_point().as_os_str().len())
-        .or_else(|| disks.first())
-        .map(|d| round1(d.available_space() as f64 / (1024.0 * 1024.0 * 1024.0)))
-        .unwrap_or(0.0);
+    let free_disk_gb = free_disk_gb_for_path(&storage_root_path, &disks);
+    let system_drive_free_gb = free_disk_gb_for_path(&system_drive_root(), &disks);
 
     let recommended_compute = if cfg!(target_os = "macos") {
         "metal".to_string()
@@ -307,10 +491,80 @@ pub fn detect_hardware_profile() -> HardwareProfile {
     HardwareProfile {
         total_ram_gb,
         available_ram_gb,
+        available_commit_gb,
+        total_commit_gb,
         free_disk_gb,
+        system_drive_free_gb,
+        storage_root: storage_root_path.to_string_lossy().into_owned(),
+        storage_source: storage_source.to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         recommended_compute,
+    }
+}
+
+pub fn evaluate_download_guardrail(
+    free_storage_gb: f64,
+    required_disk_gb: f64,
+    storage_root: &str,
+) -> Result<(), String> {
+    let needed = required_disk_gb.max(0.5) + MIN_DOWNLOAD_HEADROOM_GB;
+    if free_storage_gb < needed {
+        return Err(format!(
+            "INSUFFICIENT_DISK_SPACE: storage path '{storage_root}' has {free_storage_gb:.1} GB free, \
+             but downloading this model needs at least {needed:.1} GB ({required_disk_gb:.1} GB model + \
+             {MIN_DOWNLOAD_HEADROOM_GB:.1} GB headroom). Choose a drive with more free space (e.g. D:\\rhm-models)."
+        ));
+    }
+    Ok(())
+}
+
+pub fn evaluate_spawn_guardrail(
+    avail_commit_gb: f64,
+    system_drive_free_gb: f64,
+    estimated_peak_ram_gb: f64,
+) -> Result<(), String> {
+    let required_commit = estimated_peak_ram_gb.max(2.0) + MIN_COMMIT_HEADROOM_GB;
+    if avail_commit_gb < required_commit {
+        return Err(format!(
+            "INSUFFICIENT_MEMORY_OR_DISK: available system commit memory is {avail_commit_gb:.1} GB, \
+             but launching local llama-server requires at least {required_commit:.1} GB \
+             ({estimated_peak_ram_gb:.1} GB model + {MIN_COMMIT_HEADROOM_GB:.1} GB headroom). \
+             Falling back to fast_native/api."
+        ));
+    }
+    if system_drive_free_gb < MIN_SYSTEM_DRIVE_FREE_GB {
+        return Err(format!(
+            "INSUFFICIENT_MEMORY_OR_DISK: system drive has only {system_drive_free_gb:.1} GB free \
+             (minimum {MIN_SYSTEM_DRIVE_FREE_GB:.1} GB required for pagefile headroom). \
+             Falling back to fast_native/api."
+        ));
+    }
+    Ok(())
+}
+
+fn estimated_peak_ram_for_config(cfg: &GuiAgentConfig, hw: &HardwareProfile) -> f64 {
+    if let Some(ref cid) = cfg.local.catalog_id {
+        if let Some(entry) = curated_model_catalog(hw).into_iter().find(|m| &m.id == cid) {
+            return entry.peak_ram_gb;
+        }
+    }
+    let model_dir = models_storage_dir().join(sanitize_path_segment(&cfg.local.repo_id));
+    let gguf_bytes = fs::metadata(model_dir.join(&cfg.local.gguf_file))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let mm_bytes = cfg
+        .local
+        .mmproj_file
+        .as_deref()
+        .and_then(|m| fs::metadata(model_dir.join(m)).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let total_gb = (gguf_bytes.saturating_add(mm_bytes)) as f64 / (1024.0 * 1024.0 * 1024.0);
+    if total_gb > 0.2 {
+        round1((total_gb * 1.35 + 1.2).max(3.0))
+    } else {
+        5.0
     }
 }
 
@@ -330,59 +584,71 @@ pub fn estimate_fit(total_ram_gb: f64, peak_ram_gb: f64) -> HardwareFit {
 pub fn curated_model_catalog(hw: &HardwareProfile) -> Vec<GuiModelCatalogEntry> {
     let raw = [
         (
-            "ui-tars-1.5-7b-q4km",
-            "UI-TARS 1.5 7B (Q4_K_M)",
-            "mradermacher/UI-TARS-1.5-7B-GGUF",
-            "UI-TARS-1.5-7B.Q4_K_M.gguf",
-            Some("UI-TARS-1.5-7B.mmproj-Q8_0.gguf"),
+            "qwen3-vl-4b-q4km",
+            "Qwen3-VL 4B Instruct (Q4_K_M - Primary 16 GB pick)",
+            "unsloth/Qwen3-VL-4B-Instruct-GGUF",
+            "Qwen3-VL-4B-Instruct-Q4_K_M.gguf",
+            Some("mmproj-F16.gguf"),
             "Q4_K_M",
-            5.0,
-            6.8,
+            3.8,
+            5.5,
             "full_gui_agent",
-            "Best all-round GUI agent & grounder (clicks, drags, hotkeys).",
-            "ui_tars",
-        ),
-        (
-            "ui-tars-1.5-7b-iq3xs",
-            "UI-TARS 1.5 7B (IQ3_XS — 16 GB RAM friendly)",
-            "Mungert/UI-TARS-1.5-7B-GGUF",
-            "UI-TARS-1.5-7B-iq3_xs.gguf",
-            Some("UI-TARS-1.5-7B-q8_0.mmproj"),
-            "IQ3_XS",
-            3.6,
-            5.0,
-            "full_gui_agent",
-            "Compact 3-bit quant tailored for 16 GB laptops with browser & IDE open.",
-            "ui_tars",
-        ),
-        (
-            "fara-7b-q4km",
-            "Fara 7B (Q4_K_M — safety-aware)",
-            "Mungert/Fara-7B-GGUF",
-            "Fara-7B-q4_k_m.gguf",
-            Some("Fara-7B-q8_0.mmproj"),
-            "Q4_K_M",
-            5.0,
-            6.8,
-            "full_gui_agent",
-            "Computer-use VLM with built-in critical-point pause behavior.",
+            "59.5% ScreenSpot-Pro. Best overall 16 GB RAM local GUI grounder & agent (Instruct > Thinking).",
             "json",
         ),
         (
-            "qwen2.5-vl-3b-q4km",
-            "Qwen2.5-VL 3B Instruct (Q4_K_M — Lightweight)",
-            "ggml-org/Qwen2.5-VL-3B-Instruct-GGUF",
-            "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf",
-            Some("mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf"),
+            "holo2-4b-q4km",
+            "Holo2 4B (Q4_K_M - Pure Grounder, Apache-2.0)",
+            "Hcompany/Holo2-4B-GGUF",
+            "Holo2-4B-Q4_K_M.gguf",
+            Some("mmproj-Holo2-4B-Q8_0.gguf"),
             "Q4_K_M",
-            2.6,
-            3.8,
+            3.7,
+            5.5,
             "fast_grounding",
-            "Fast, low-RAM vision model for lightweight laptops and CPU-only hosts.",
+            "57.2% ScreenSpot-Pro (#4 open). Purpose-built high-precision UI grounder for 16 GB hosts.",
+            "json",
+        ),
+        (
+            "qwen3-vl-2b-q4km",
+            "Qwen3-VL 2B Instruct (Q4_K_M - Ultra-Light)",
+            "unsloth/Qwen3-VL-2B-Instruct-GGUF",
+            "Qwen3-VL-2B-Instruct-Q4_K_M.gguf",
+            Some("mmproj-F16.gguf"),
+            "Q4_K_M",
+            2.5,
+            4.0,
+            "fast_grounding",
+            "Ultra-lightweight local vision fallback for tight RAM laptops and CPU-only hosts.",
+            "json",
+        ),
+        (
+            "holo2-8b-q4km",
+            "Holo2 8B (Q4_K_M - 24-32 GB RAM)",
+            "Hcompany/Holo2-8B-GGUF",
+            "Holo2-8B-Q4_K_M.gguf",
+            Some("mmproj-Holo2-8B-Q8_0.gguf"),
+            "Q4_K_M",
+            6.2,
+            9.0,
+            "fast_grounding",
+            "58.9% ScreenSpot-Pro (#3 open). High-accuracy UI grounding for 24-32 GB RAM workstations.",
+            "json",
+        ),
+        (
+            "fara1.5-9b-q4km",
+            "Microsoft Fara1.5 9B (Q4_K_M - 24-32 GB RAM)",
+            "microsoft/Fara1.5-9B-GGUF",
+            "Fara1.5-9B-Q4_K_M.gguf",
+            Some("mmproj-Fara1.5-9B-Q8_0.gguf"),
+            "Q4_K_M",
+            6.5,
+            9.5,
+            "full_gui_agent",
+            "86.6% WebVoyager with built-in critical-point safety pauses. Recommended for 24-32 GB RAM.",
             "json",
         ),
     ];
-
     let models_root = models_storage_dir();
     raw.into_iter()
         .map(
@@ -390,8 +656,8 @@ pub fn curated_model_catalog(hw: &HardwareProfile) -> Vec<GuiModelCatalogEntry> 
                 let model_dir = models_root.join(sanitize_path_segment(repo));
                 let gguf_path = model_dir.join(gguf);
                 let mmproj_path = mmproj.map(|m| model_dir.join(m));
-                let downloaded = gguf_path.is_file()
-                    && mmproj_path.as_ref().is_none_or(|p| p.is_file());
+                let downloaded =
+                    gguf_path.is_file() && mmproj_path.as_ref().is_none_or(|p| p.is_file());
                 let mut local_bytes: u64 = 0;
                 for candidate in [
                     Some(gguf_path.clone()),
@@ -464,12 +730,38 @@ pub fn config_path() -> PathBuf {
     config_dir().join("gui_agent.json")
 }
 
+/// Resolve the active root directory for large GUI Agent assets (`models/` and `runtimes/`).
+///
+/// Precedence:
+/// 1. `RHM_GUI_STORAGE_DIR` environment variable (explicit override)
+/// 2. `local.storage_dir` in `gui_agent.json` (user-selected folder, e.g. `D:\rhm-models`)
+/// 3. Default `config_dir()` (`~/.config/remote-harness-mcp`)
+pub fn effective_storage_root() -> (PathBuf, &'static str) {
+    if let Ok(value) = std::env::var("RHM_GUI_STORAGE_DIR") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return (PathBuf::from(trimmed), "env");
+        }
+    }
+    let cfg = load_config();
+    if let Some(dir) = cfg
+        .local
+        .storage_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (PathBuf::from(dir), "config");
+    }
+    (config_dir(), "default")
+}
+
 pub fn models_storage_dir() -> PathBuf {
-    config_dir().join("models").join("gui-agent")
+    effective_storage_root().0.join("models").join("gui-agent")
 }
 
 pub fn runtime_storage_dir() -> PathBuf {
-    config_dir().join("runtimes").join("llama")
+    effective_storage_root().0.join("runtimes").join("llama")
 }
 
 fn home_dir() -> PathBuf {
@@ -524,8 +816,7 @@ pub fn save_config(cfg: &GuiAgentConfig) -> Result<(), String> {
     let body = serde_json::to_string_pretty(&normalized)
         .map_err(|e| format!("failed to serialize gui_agent config: {e}"))?;
     fs::write(&tmp, body).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path)
-        .map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
     bump_revision();
     Ok(())
 }
@@ -581,6 +872,10 @@ pub struct RuntimeStatusSnapshot {
 
 struct ManagedRuntime {
     child: Option<Child>,
+    pid: Option<u32>,
+    running: bool,
+    #[cfg(windows)]
+    job: Option<crate::shell_tools::WinJobObject>,
     port: Option<u16>,
     loaded_model: Option<String>,
     last_used_unix_sec: u64,
@@ -595,6 +890,10 @@ impl Default for ManagedRuntime {
     fn default() -> Self {
         Self {
             child: None,
+            pid: None,
+            running: false,
+            #[cfg(windows)]
+            job: None,
             port: None,
             loaded_model: None,
             last_used_unix_sec: 0,
@@ -642,20 +941,20 @@ pub fn find_llama_server_binary() -> Option<PathBuf> {
 }
 
 pub fn runtime_status_snapshot() -> RuntimeStatusSnapshot {
-    let mut rt = runtime_lock()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(ref mut child) = rt.child {
         if let Ok(Some(_)) = child.try_wait() {
             rt.child = None;
+            rt.pid = None;
+            rt.running = false;
             rt.loaded_model = None;
             if rt.state == "ready" {
                 rt.state = "idle".to_string();
             }
         }
     }
-    let running = rt.child.is_some();
-    let pid = rt.child.as_ref().map(Child::id);
+    let running = rt.running || rt.child.is_some();
+    let pid = rt.child.as_ref().map(Child::id).or(rt.pid);
     let percent = if rt.bytes_total > 0 {
         round1((rt.bytes_downloaded as f64 / rt.bytes_total as f64) * 100.0).min(100.0)
     } else {
@@ -751,23 +1050,32 @@ fn terminate_stray_llama_servers() {
 }
 
 pub fn stop_local_runtime() -> Result<(), String> {
-    let tracked_pid = {
-        let mut rt = runtime_lock()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let pid = rt.child.as_ref().map(Child::id);
+    let (child_pid, reused_pid) = {
+        let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let child_pid = rt.child.as_ref().map(Child::id);
+        let reused_pid = rt.pid.take();
+        #[cfg(windows)]
+        if let Some(job) = rt.job.take() {
+            let _ = job.terminate();
+        }
         if let Some(mut child) = rt.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
+        rt.running = false;
         rt.loaded_model = None;
         rt.port = None;
         rt.state = "idle".to_string();
         rt.message = Some("Local runtime stopped".to_string());
-        pid
+        (child_pid, reused_pid)
     };
+    if let Some(pid) = reused_pid {
+        if Some(pid) != child_pid {
+            terminate_pid(pid);
+        }
+    }
     if let Some((file_pid, _, _)) = read_llama_pid_file() {
-        if Some(file_pid) != tracked_pid {
+        if Some(file_pid) != child_pid && Some(file_pid) != reused_pid {
             terminate_pid(file_pid);
         }
     }
@@ -877,9 +1185,7 @@ pub fn download_hf_file(repo_id: &str, filename: &str, dest_dir: &Path) -> Resul
 
 /// Ensure the local `llama-server` process is running for `cfg.local`.
 pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, String> {
-    let _start_guard = start_lock()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _start_guard = start_lock().lock().unwrap_or_else(|p| p.into_inner());
     let port = cfg.local.llama_port;
     let model_key = format!("{}/{}", cfg.local.repo_id, cfg.local.gguf_file);
     let base_url = format!("http://127.0.0.1:{port}/v1");
@@ -906,11 +1212,13 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
     // Check whether an existing managed llama-server (from a previous session) is
     // already healthy on this port for the exact same model; if so, reuse it rather
     // than spawning a duplicate process.
-    if let Some((_pid, file_port, file_model)) = read_llama_pid_file() {
+    if let Some((file_pid, file_port, file_model)) = read_llama_pid_file() {
         if file_port == port && file_model == model_key {
             if let Ok(resp) = health_client.get(&health_url).send() {
                 if resp.status().is_success() {
                     let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+                    rt.pid = Some(file_pid);
+                    rt.running = true;
                     rt.port = Some(port);
                     rt.loaded_model = Some(model_key);
                     rt.state = "ready".to_string();
@@ -940,6 +1248,32 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
         ));
     }
 
+    let _ = stop_local_runtime();
+    // If a stray unmanaged llama-server is still holding the port, terminate it
+    // before checking free commit memory so we measure accurately.
+    if health_client.get(&health_url).send().is_ok() {
+        terminate_stray_llama_servers();
+        thread::sleep(Duration::from_millis(400));
+    }
+
+    // Pre-flight system commit RAM & system-drive disk guardrail.
+    let hw = detect_hardware_profile();
+    let est_peak_ram = estimated_peak_ram_for_config(cfg, &hw);
+    if let Err(err) = evaluate_spawn_guardrail(
+        hw.available_commit_gb,
+        hw.system_drive_free_gb,
+        est_peak_ram,
+    ) {
+        {
+            let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+            rt.state = "guardrail_blocked".to_string();
+            rt.message = Some(err.clone());
+        }
+        bump_revision();
+        return Err(err);
+    }
+
+    let ctx_size = cfg.local.context_size.clamp(1024, MAX_CONTEXT_SIZE);
     let mut cmd = Command::new(&binary);
     cmd.arg("-m")
         .arg(&gguf_path)
@@ -948,7 +1282,17 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
         .arg("--port")
         .arg(port.to_string())
         .arg("-ngl")
-        .arg(cfg.local.gpu_layers.to_string()).arg("-c").arg("4096").arg("-np").arg("1").arg("-fa").arg("on").arg("-ctk").arg("q8_0").arg("-ctv").arg("q8_0")
+        .arg(cfg.local.gpu_layers.to_string())
+        .arg("-c")
+        .arg(ctx_size.to_string())
+        .arg("-np")
+        .arg("1")
+        .arg("-fa")
+        .arg("on")
+        .arg("-ctk")
+        .arg("q8_0")
+        .arg("-ctv")
+        .arg("q8_0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -962,14 +1306,9 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
             ));
         }
         cmd.arg("--mmproj").arg(&mm_path);
-    }
-
-    let _ = stop_local_runtime();
-    // If a stray unmanaged llama-server is still holding the port, terminate it
-    // before spawning so two llama-server instances can never coexist.
-    if health_client.get(&health_url).send().is_ok() {
-        terminate_stray_llama_servers();
-        thread::sleep(Duration::from_millis(400));
+        if cfg.local.no_mmproj_offload {
+            cmd.arg("--no-mmproj-offload");
+        }
     }
 
     #[cfg(windows)]
@@ -979,15 +1318,35 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = cmd
+    #[cfg(windows)]
+    let win_job = crate::shell_tools::WinJobObject::new()
+        .map_err(|e| format!("failed to create Windows Job Object for llama-server: {e}"))?;
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch llama-server ({}): {e}", binary.display()))?;
+
+    #[cfg(windows)]
+    if let Err(err) = win_job.assign_child(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!(
+            "failed to assign llama-server to Windows Job Object (kill-on-close): {err}"
+        ));
+    }
+
     let child_pid = child.id();
     write_llama_pid_file(child_pid, port, &model_key);
 
     {
         let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
         rt.child = Some(child);
+        rt.pid = Some(child_pid);
+        rt.running = true;
+        #[cfg(windows)]
+        {
+            rt.job = Some(win_job);
+        }
         rt.port = Some(port);
         rt.loaded_model = Some(model_key);
         rt.last_used_unix_sec = now_unix_sec();
@@ -1036,7 +1395,8 @@ fn spawn_idle_unload_watcher(idle_sec: u64) {
                 }
                 let should_stop = {
                     let rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
-                    rt.child.is_some()
+                    rt.running
+                        && (rt.child.is_some() || rt.pid.is_some())
                         && now_unix_sec().saturating_sub(rt.last_used_unix_sec) >= timeout
                 };
                 if should_stop {
@@ -1118,7 +1478,11 @@ pub fn scale_coord(raw: i64, screen_dim: i64, normalized_1000: bool) -> i64 {
 /// Parse a VLM response into a structured [`ParsedModelStep`].
 /// Supports both JSON objects (optionally fenced in ```json) and UI-TARS syntax
 /// (`Thought: ...\nAction: click(start_box='(x,y)')`).
-pub fn parse_model_step(raw: &str, screen_w: i64, screen_h: i64) -> Result<ParsedModelStep, String> {
+pub fn parse_model_step(
+    raw: &str,
+    screen_w: i64,
+    screen_h: i64,
+) -> Result<ParsedModelStep, String> {
     let trimmed = raw.trim();
     if let Some(json_str) = extract_json_object(trimmed) {
         let parsed = serde_json::from_str::<Value>(json_str).or_else(|_| {
@@ -1191,8 +1555,8 @@ fn sanitize_malformed_json_coords(input: &str) -> String {
                 while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() {
                     j += 1;
                 }
-                let starts_num = j < bytes.len()
-                    && ((bytes[j] as char).is_ascii_digit() || bytes[j] == b'-');
+                let starts_num =
+                    j < bytes.len() && ((bytes[j] as char).is_ascii_digit() || bytes[j] == b'-');
                 if starts_num {
                     let mut k = j;
                     if bytes[k] == b'-' {
@@ -1416,11 +1780,7 @@ fn parse_json_step(val: &Value, screen_w: i64, screen_h: i64) -> Result<ParsedMo
     Ok(ParsedModelStep { thought, action })
 }
 
-fn parse_ui_tars_step(
-    raw: &str,
-    screen_w: i64,
-    screen_h: i64,
-) -> Result<ParsedModelStep, String> {
+fn parse_ui_tars_step(raw: &str, screen_w: i64, screen_h: i64) -> Result<ParsedModelStep, String> {
     let mut thought = None;
     let mut action_line = raw;
     for line in raw.lines() {
@@ -1542,19 +1902,119 @@ fn extract_quoted_arg(line: &str, key: &str) -> Option<String> {
 pub fn gui_agent_tool_definitions() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: "gui_agent",
-        description: "Delegate a visual desktop GUI task to the fast local/API vision grounding agent. Captures the screen, locates UI elements, and executes mouse/keyboard actions locally in a tight loop with user mouse-move kill-switch.",
+        description: "Delegate a visual desktop GUI task to the fast desktop grounding agent. Runs in fast_native (0 MB RAM UIA + WinRT OCR) by default and escalates unresolved visual targets with status='needs_vision_from_planner', or uses a configured local/API vision model. Supports mode='plan' for speculative multi-step local execution with fast post-condition verification and user mouse-move kill-switch.",
         input_schema: json!({
             "type": "object",
             "properties": {
                 "goal": {
                     "type": "string",
-                    "description": "Natural-language visual task or target element description."
+                    "description": "Natural-language visual task or target element description. Required for mode='act', 'locate', and 'observe'; optional when mode='plan'."
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["act", "locate", "observe"],
+                    "enum": ["act", "locate", "observe", "plan"],
                     "default": "act",
-                    "description": "'act' runs the full local loop, 'locate' returns coordinates without clicking, 'observe' summarizes current screen state."
+                    "description": "'act' runs the full local loop, 'locate' returns coordinates without clicking, 'observe' summarizes current screen state (or returns a live UIA snapshot + needs_vision_from_planner in fast_native), 'plan' executes a speculative multi-step plan with fast local post-condition verification and returns 'needs_replan' on mismatch."
+                },
+                "steps": {
+                    "type": "array",
+                    "description": "Ordered semantic steps for mode='plan' (actions: focus_or_launch, click, key_press, type_text, wait; optional expect_window / expect_uia / expect_ocr post-conditions).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "description": "Step action: 'focus_or_launch', 'focus_window', 'launch', 'click', 'key_press', 'type_text', or 'wait'."
+                            },
+                            "query": {
+                                "type": "string",
+                                "description": "Target UI element text/label for 'click'."
+                            },
+                            "goal": {
+                                "type": "string",
+                                "description": "Alternative natural-language target description for 'click'."
+                            },
+                            "control_type": {
+                                "type": "string",
+                                "description": "Optional UIA control type filter (e.g. 'Button', 'Edit', 'TabItem')."
+                            },
+                            "button": {
+                                "type": "string",
+                                "description": "Mouse button for 'click' ('left', 'right', 'middle'; default 'left')."
+                            },
+                            "count": {
+                                "type": "integer",
+                                "description": "Click count (1..=3; default 1)."
+                            },
+                            "allow_ocr": {
+                                "type": "boolean",
+                                "description": "Allow Tier-1 OCR fallback if UIA does not match (default true)."
+                            },
+                            "allow_neural": {
+                                "type": "boolean",
+                                "description": "Allow Tier-1.5 neural icon grounding fallback (default false)."
+                            },
+                            "keys": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Key combination for 'key_press' (e.g. ['ctrl', 'l'])."
+                            },
+                            "text": {
+                                "type": "string",
+                                "description": "Text to type for 'type_text'."
+                            },
+                            "ms": {
+                                "type": "integer",
+                                "description": "Sleep duration in milliseconds for 'wait' (capped at 10000)."
+                            },
+                            "timeout_ms": {
+                                "type": "integer",
+                                "description": "Max milliseconds to wait for target/window (default 3000, max 15000)."
+                            },
+                            "verify_timeout_ms": {
+                                "type": "integer",
+                                "description": "Max milliseconds to poll post-conditions (default 3500, max 15000)."
+                            },
+                            "window": {
+                                "type": "string",
+                                "description": "Window title substring to focus or scope UIA lookups."
+                            },
+                            "process": {
+                                "type": "string",
+                                "description": "Process executable substring for 'focus_or_launch'."
+                            },
+                            "command": {
+                                "type": "string",
+                                "description": "Executable/command to launch if no matching window is open."
+                            },
+                            "args": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "Command-line arguments passed when launching 'command'."
+                            },
+                            "expect_window": {
+                                "type": "string",
+                                "description": "Post-condition: active window title must contain this substring."
+                            },
+                            "expect_uia": {
+                                "type": "string",
+                                "description": "Post-condition: UIA element matching this query must be visible."
+                            },
+                            "expect_ocr": {
+                                "type": "string",
+                                "description": "Post-condition: visible OCR text matching this query must appear."
+                            },
+                            "expect_text": {
+                                "type": "string",
+                                "description": "Post-condition: expected visible text after the step."
+                            },
+                            "expect_gone": {
+                                "type": "string",
+                                "description": "Post-condition: expected element/text to disappear after the step."
+                            }
+                        },
+                        "required": ["action"]
+                    }
                 },
                 "max_steps": {
                     "type": "integer",
@@ -1570,8 +2030,7 @@ pub fn gui_agent_tool_definitions() -> Vec<ToolDefinition> {
                     "type": "boolean",
                     "description": "Pause and return needs_confirmation before irreversible actions (default true)."
                 }
-            },
-            "required": ["goal"]
+            }
         }),
     }]
 }
@@ -1586,6 +2045,9 @@ struct VisionEndpoint {
 /// Resolve active OpenAI-compatible vision endpoint.
 fn resolve_vision_endpoint(cfg: &GuiAgentConfig) -> Result<VisionEndpoint, String> {
     match cfg.backend {
+        GuiAgentBackend::FastNative => Err(
+            "FAST_NATIVE_NO_VLM: GUI Agent is running in fast_native (0 MB RAM) mode; escalate visual grounding to the outer planner.".to_string(),
+        ),
         GuiAgentBackend::Api => {
             if cfg.api.base_url.trim().is_empty() || cfg.api.model.trim().is_empty() {
                 return Err("GUI Agent API backend is missing base_url or model".to_string());
@@ -1717,22 +2179,19 @@ fn execute_parsed_action(policy: &NodePolicy, action: &ParsedGuiAction) -> Resul
             policy,
             &json!({ "action": "click", "x": x, "y": y, "button": button, "count": count }),
         ),
-        ParsedGuiAction::Move { x, y } => desktop_input::desktop_input(
-            policy,
-            &json!({ "action": "move", "x": x, "y": y }),
-        ),
+        ParsedGuiAction::Move { x, y } => {
+            desktop_input::desktop_input(policy, &json!({ "action": "move", "x": x, "y": y }))
+        }
         ParsedGuiAction::Drag { x, y, to_x, to_y } => desktop_input::desktop_input(
             policy,
             &json!({ "action": "drag", "x": x, "y": y, "to_x": to_x, "to_y": to_y }),
         ),
-        ParsedGuiAction::TypeText { text } => desktop_input::desktop_input(
-            policy,
-            &json!({ "action": "type_text", "text": text }),
-        ),
-        ParsedGuiAction::KeyPress { keys } => desktop_input::desktop_input(
-            policy,
-            &json!({ "action": "key_press", "keys": keys }),
-        ),
+        ParsedGuiAction::TypeText { text } => {
+            desktop_input::desktop_input(policy, &json!({ "action": "type_text", "text": text }))
+        }
+        ParsedGuiAction::KeyPress { keys } => {
+            desktop_input::desktop_input(policy, &json!({ "action": "key_press", "keys": keys }))
+        }
         ParsedGuiAction::Scroll { x, y, delta_y } => {
             let mut payload = json!({ "action": "scroll", "delta_y": delta_y });
             if let (Some(cx), Some(cy)) = (x, y) {
@@ -1745,10 +2204,9 @@ fn execute_parsed_action(policy: &NodePolicy, action: &ParsedGuiAction) -> Resul
             thread::sleep(Duration::from_millis((*ms).min(5000)));
             Ok(json!({ "ok": true, "waited_ms": ms }))
         }
-        ParsedGuiAction::Sequence { steps } => desktop_input::desktop_input(
-            policy,
-            &json!({ "action": "sequence", "steps": steps }),
-        ),
+        ParsedGuiAction::Sequence { steps } => {
+            desktop_input::desktop_input(policy, &json!({ "action": "sequence", "steps": steps }))
+        }
         ParsedGuiAction::Done { .. } | ParsedGuiAction::NeedsConfirmation { .. } => {
             Ok(json!({ "ok": true }))
         }
@@ -1764,23 +2222,26 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
         );
     }
 
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("act")
+        .to_ascii_lowercase();
+    if !matches!(mode.as_str(), "act" | "locate" | "observe" | "plan") {
+        return Err(format!(
+            "invalid mode '{mode}'; expected 'act', 'locate', 'observe', or 'plan'"
+        ));
+    }
+    if mode == "plan" {
+        return crate::plan_runner::execute_plan(policy, args);
+    }
+
     let goal = args
         .get("goal")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("gui_agent requires a non-empty 'goal' string")?;
-
-    let mode = args
-        .get("mode")
-        .and_then(Value::as_str)
-        .unwrap_or("act")
-        .to_ascii_lowercase();
-    if !matches!(mode.as_str(), "act" | "locate" | "observe") {
-        return Err(format!(
-            "invalid mode '{mode}'; expected 'act', 'locate', or 'observe'"
-        ));
-    }
 
     let max_steps = args
         .get("max_steps")
@@ -1802,24 +2263,26 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
     if mode == "locate" || allow_fast_act {
         // Tier 0: UI Automation tree (cleaned query first, then unfiltered semantic scoring).
         let clean_query = crate::ocr_grounding::strip_leading_action_verb(goal);
-        let uia_elems: Vec<Value> = {
-            let mut found = desktop_input::desktop_input(
+        let (uia_elems, from_filtered_query): (Vec<Value>, bool) = {
+            let found = desktop_input::desktop_input(
                 policy,
                 &json!({ "action": "get_tree", "window": window_hint, "query": clean_query, "max_items": 20 }),
             )
             .ok()
             .and_then(|t| t.get("elements").and_then(Value::as_array).cloned())
             .unwrap_or_default();
-            if found.is_empty() {
-                found = desktop_input::desktop_input(
+            if !found.is_empty() {
+                (found, true)
+            } else {
+                let fallback = desktop_input::desktop_input(
                     policy,
                     &json!({ "action": "get_tree", "window": window_hint, "max_items": 60 }),
                 )
                 .ok()
                 .and_then(|t| t.get("elements").and_then(Value::as_array).cloned())
                 .unwrap_or_default();
+                (fallback, false)
             }
-            found
         };
         {
             if !uia_elems.is_empty() {
@@ -1828,11 +2291,15 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                     .iter()
                     .filter(|e| {
                         e.get("enabled").and_then(Value::as_bool).unwrap_or(true)
-                            && e.get("x").and_then(Value::as_i64).is_some_and(|x| x > 0)
-                            && e.get("y").and_then(Value::as_i64).is_some_and(|y| y > 0)
+                            && e.get("x").and_then(Value::as_i64).is_some()
+                            && e.get("y").and_then(Value::as_i64).is_some()
+                            && e.get("width").and_then(Value::as_i64).is_none_or(|w| w > 0)
+                            && e.get("height")
+                                .and_then(Value::as_i64)
+                                .is_none_or(|h| h > 0)
                     })
                     .collect();
-                let picked = if valid.len() == 1 {
+                let picked = if from_filtered_query && valid.len() == 1 {
                     Some((valid[0], 1.0_f64))
                 } else {
                     valid
@@ -1889,289 +2356,357 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
 
         // Tier 1: Native OS OCR + fuzzy/semantic/bilingual/spatial matcher (~150-350ms, 0 VLM RAM).
         if let Some(ref frame) = shared_frame {
-          if let Ok(Some(m)) = crate::ocr_grounding::locate_via_ocr_in_image(goal, frame) {
-            if allow_fast_act {
-                let click_res = desktop_input::desktop_input(
-                    policy,
-                    &json!({ "action": "click", "x": m.x, "y": m.y, "button": "left", "count": 1 }),
-                )?;
+            if let Ok(Some(m)) = crate::ocr_grounding::locate_via_ocr_in_image(goal, frame) {
+                if allow_fast_act {
+                    let click_res = desktop_input::desktop_input(
+                        policy,
+                        &json!({ "action": "click", "x": m.x, "y": m.y, "button": "left", "count": 1 }),
+                    )?;
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "act",
+                        "status": "completed",
+                        "grounding_source": "ocr_fast_path",
+                        "steps_taken": 1,
+                        "coordinates": { "x": m.x, "y": m.y },
+                        "matched_text": m.text,
+                        "confidence": (m.score * 100.0).round() / 100.0,
+                        "ocr_ms": m.ocr_ms,
+                        "screen": { "width": m.screen_w, "height": m.screen_h },
+                        "click_result": click_res,
+                        "summary": format!("Clicked OCR text '{}' at ({}, {}) in {}ms", m.text, m.x, m.y, m.ocr_ms),
+                    }));
+                }
                 return Ok(json!({
                     "ok": true,
-                    "mode": "act",
+                    "mode": "locate",
                     "status": "completed",
                     "grounding_source": "ocr_fast_path",
-                    "steps_taken": 1,
                     "coordinates": { "x": m.x, "y": m.y },
                     "matched_text": m.text,
                     "confidence": (m.score * 100.0).round() / 100.0,
                     "ocr_ms": m.ocr_ms,
                     "screen": { "width": m.screen_w, "height": m.screen_h },
-                    "click_result": click_res,
-                    "summary": format!("Clicked OCR text '{}' at ({}, {}) in {}ms", m.text, m.x, m.y, m.ocr_ms),
+                    "thought": format!("Matched OCR text '{}' (score {:.2}) in {}ms", m.text, m.score, m.ocr_ms),
                 }));
             }
-            return Ok(json!({
-                "ok": true,
-                "mode": "locate",
-                "status": "completed",
-                "grounding_source": "ocr_fast_path",
-                "coordinates": { "x": m.x, "y": m.y },
-                "matched_text": m.text,
-                "confidence": (m.score * 100.0).round() / 100.0,
-                "ocr_ms": m.ocr_ms,
-                "screen": { "width": m.screen_w, "height": m.screen_h },
-                "thought": format!("Matched OCR text '{}' (score {:.2}) in {}ms", m.text, m.score, m.ocr_ms),
-            }));
-          }
-          // Tier 1.5: Non-LLM neural grounding (OmniParser YOLOv8 icon_detect + CLIP ViT-B/32 ONNX)
-          // handles textless icons, avatars, and visual controls without waking up llama-server.
-          if let Ok(Some(nm)) = crate::neural_grounding::locate_in_image(goal, frame) {
-            if allow_fast_act {
-                let click_res = desktop_input::desktop_input(
-                    policy,
-                    &json!({ "action": "click", "x": nm.x, "y": nm.y, "button": "left", "count": 1 }),
-                )?;
-                return Ok(json!({
-                    "ok": true,
-                    "mode": "act",
-                    "status": "completed",
-                    "grounding_source": "neural_fast_path",
-                    "steps_taken": 1,
-                    "coordinates": { "x": nm.x, "y": nm.y },
-                    "bbox": { "width": nm.width, "height": nm.height },
-                    "confidence": (nm.score * 1000.0).round() / 1000.0,
-                    "yolo_ms": nm.yolo_ms,
-                    "clip_ms": nm.clip_ms,
-                    "boxes_detected": nm.boxes_detected,
-                    "provider": nm.provider,
-                    "screen": { "width": nm.screen_w, "height": nm.screen_h },
-                    "click_result": click_res,
-                    "summary": format!(
-                        "Clicked neural-grounded icon at ({}, {}) (CLIP {:.3}, YOLO {}ms + CLIP {}ms, {} boxes)",
-                        nm.x, nm.y, nm.score, nm.yolo_ms, nm.clip_ms, nm.boxes_detected
-                    ),
-                }));
+            // Tier 1.5: Non-LLM neural grounding (OmniParser YOLOv8 icon_detect + CLIP ViT-B/32 ONNX)
+            // handles textless icons, avatars, and visual controls without waking up llama-server.
+            // Skipped in fast_native mode to strictly preserve the 0 MB neural/VLM RAM guarantee.
+            if cfg.backend != GuiAgentBackend::FastNative {
+                if let Ok(Some(nm)) = crate::neural_grounding::locate_in_image(goal, frame) {
+                    if allow_fast_act {
+                        let click_res = desktop_input::desktop_input(
+                            policy,
+                            &json!({ "action": "click", "x": nm.x, "y": nm.y, "button": "left", "count": 1 }),
+                        )?;
+                        return Ok(json!({
+                            "ok": true,
+                            "mode": "act",
+                            "status": "completed",
+                            "grounding_source": "neural_fast_path",
+                            "steps_taken": 1,
+                            "coordinates": { "x": nm.x, "y": nm.y },
+                            "bbox": { "width": nm.width, "height": nm.height },
+                            "confidence": (nm.score * 1000.0).round() / 1000.0,
+                            "raw_sim": (nm.raw_sim * 1000.0).round() / 1000.0,
+                            "margin": (nm.margin * 1000.0).round() / 1000.0,
+                            "clip_prompt": nm.clip_prompt,
+                            "yolo_ms": nm.yolo_ms,
+                            "clip_ms": nm.clip_ms,
+                            "boxes_detected": nm.boxes_detected,
+                            "provider": nm.provider,
+                            "screen": { "width": nm.screen_w, "height": nm.screen_h },
+                            "click_result": click_res,
+                            "summary": format!(
+                                "Clicked neural-grounded icon at ({}, {}) (CLIP {:.3}, margin {:.3}, YOLO {}ms + CLIP {}ms, {} boxes)",
+                                nm.x, nm.y, nm.raw_sim, nm.margin, nm.yolo_ms, nm.clip_ms, nm.boxes_detected
+                            ),
+                        }));
+                    }
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "locate",
+                        "status": "completed",
+                        "grounding_source": "neural_fast_path",
+                        "coordinates": { "x": nm.x, "y": nm.y },
+                        "bbox": { "width": nm.width, "height": nm.height },
+                        "confidence": (nm.score * 1000.0).round() / 1000.0,
+                        "raw_sim": (nm.raw_sim * 1000.0).round() / 1000.0,
+                        "margin": (nm.margin * 1000.0).round() / 1000.0,
+                        "clip_prompt": nm.clip_prompt,
+                        "yolo_ms": nm.yolo_ms,
+                        "clip_ms": nm.clip_ms,
+                        "boxes_detected": nm.boxes_detected,
+                        "screen": { "width": nm.screen_w, "height": nm.screen_h },
+                        "provider": nm.provider,
+                        "thought": format!(
+                            "Matched visual UI element via OmniParser+CLIP [{}] (score {:.3}, YOLO {}ms + CLIP {}ms, {} boxes)",
+                            nm.provider, nm.score, nm.yolo_ms, nm.clip_ms, nm.boxes_detected
+                        ),
+                    }));
+                }
             }
-            return Ok(json!({
-                "ok": true,
-                "mode": "locate",
-                "status": "completed",
-                "grounding_source": "neural_fast_path",
-                "coordinates": { "x": nm.x, "y": nm.y },
-                "bbox": { "width": nm.width, "height": nm.height },
-                "confidence": (nm.score * 1000.0).round() / 1000.0,
-                "yolo_ms": nm.yolo_ms,
-                "clip_ms": nm.clip_ms,
-                "boxes_detected": nm.boxes_detected,
-                "screen": { "width": nm.screen_w, "height": nm.screen_h },
-                "provider": nm.provider,
-                "thought": format!(
-                    "Matched visual UI element via OmniParser+CLIP [{}] (score {:.3}, YOLO {}ms + CLIP {}ms, {} boxes)",
-                    nm.provider, nm.score, nm.yolo_ms, nm.clip_ms, nm.boxes_detected
-                ),
-            }));
-          }
         }
     }
 
+    let mut guardrail_api_fallback_warning: Option<String> = None;
+    let vision_endpoint = match resolve_vision_endpoint(&cfg) {
+        Ok(ep) => ep,
+        Err(err)
+            if cfg.backend == GuiAgentBackend::FastNative
+                || err.starts_with("FAST_NATIVE_NO_VLM:") =>
+        {
+            if mode == "observe" {
+                let uia_tree = desktop_input::desktop_input(
+                    policy,
+                    &json!({ "action": "get_tree", "window": window_hint, "max_items": 80 }),
+                )
+                .unwrap_or_else(|e| json!({ "ok": false, "error": e }));
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "observe",
+                    "status": "needs_vision_from_planner",
+                    "backend_used": "fast_native",
+                    "steps_taken": 0,
+                    "uia_tree": uia_tree,
+                    "summary": "Captured live UI Automation tree snapshot in fast_native (0 MB RAM) mode. For visual/image inspection, call screen_capture in the outer planner or configure Cloud API / Local GGUF.",
+                    "reason": err,
+                }));
+            }
+            return Ok(json!({
+                "ok": true,
+                "mode": mode,
+                "status": "needs_vision_from_planner",
+                "backend_used": "fast_native",
+                "steps_taken": 0,
+                "summary": "Deterministic Tier-0 UIA and Tier-1 OCR did not resolve the target in fast_native (0 MB RAM) mode. Call screen_capture and handle visual grounding in the outer planner, or configure Cloud API / Local GGUF.",
+                "reason": err,
+            }));
+        }
+        Err(err) if err.starts_with("INSUFFICIENT_MEMORY_OR_DISK:") => {
+            if !cfg.api.base_url.trim().is_empty() && !cfg.api.model.trim().is_empty() {
+                let mut api_fallback = cfg.clone();
+                api_fallback.backend = GuiAgentBackend::Api;
+                guardrail_api_fallback_warning = Some(err);
+                resolve_vision_endpoint(&api_fallback)?
+            } else {
+                return Ok(json!({
+                    "ok": true,
+                    "mode": mode,
+                    "status": "needs_vision_from_planner",
+                    "backend_used": "fast_native",
+                    "steps_taken": 0,
+                    "guardrail_warning": err,
+                    "summary": "Pre-flight memory/disk guardrail blocked local llama-server launch; fell back to fast_native. Use screen_capture from the outer planner or switch to Cloud API.",
+                }));
+            }
+        }
+        Err(err) => return Err(err),
+    };
     let VisionEndpoint {
         url,
         model,
         api_key,
         extra_headers,
-    } = resolve_vision_endpoint(&cfg)?;
+    } = vision_endpoint;
 
-    let (cap_side, cap_quality) = if mode == "observe" {
-        (960, 75)
-    } else {
-        (768, 65)
-    };
-    let (b64, width, height) = capture_frame_jpeg(policy, cap_side, cap_quality)?;
-
-    if mode == "observe" {
-        let content = call_vision_model(
-            &url,
-            &model,
-            api_key.as_deref(),
-            &extra_headers,
-            "You are a concise desktop screen observer. Describe what is visible and directly answer the user's question.",
-            goal,
-            &b64,
-            512,
-        )?;
-        return Ok(json!({
-            "ok": true,
-            "mode": "observe",
-            "status": "completed",
-            "summary": content,
-            "screen": { "width": width, "height": height },
-        }));
-    }
-
-    if mode == "locate" {
-        let sys = "You are a GUI grounding model. Locate the requested UI element on the screenshot and respond ONLY with JSON: {\"action\":\"click\",\"x\":<int>,\"y\":<int>,\"coord_space\":\"normalized_1000\",\"thought\":\"<brief>\"}.";
-        let raw = call_vision_model(
-            &url,
-            &model,
-            api_key.as_deref(),
-            &extra_headers,
-            sys,
-            goal,
-            &b64,
-            160,
-        )?;
-        let parsed = parse_model_step(&raw, width, height)?;
-        let (x, y) = match parsed.action {
-            ParsedGuiAction::Click { x, y, .. } | ParsedGuiAction::Move { x, y } => (x, y),
-            other => {
-                return Err(format!(
-                    "locate mode expected coordinates, got {:?}",
-                    other
-                ))
-            }
-        };
-        return Ok(json!({
-            "ok": true,
-            "mode": "locate",
-            "status": "completed",
-            "grounding_source": "vlm",
-            "coordinates": { "x": x, "y": y },
-            "thought": parsed.thought,
-            "screen": { "width": width, "height": height },
-        }));
-    }
-
-    // Full 'act' loop
-    let uia_hint = desktop_input::desktop_input(
-        policy,
-        &json!({ "action": "get_tree", "window": window_hint, "max_items": 25 }),
-    )
-    .ok()
-    .and_then(|v| serde_json::to_string(&v).ok())
-    .map(|s| s.chars().take(800).collect::<String>());
-
-    let system_prompt = format!(
-        "You are a fast desktop GUI automation agent. Screen size is {width}x{height}. \
-         Respond ONLY with a single flat JSON object (no nested 'action parameters'). Examples: \
-         {{\"thought\":\"...\",\"action\":\"click\",\"x\":500,\"y\":300,\"coord_space\":\"normalized_1000\"}} or \
-         {{\"thought\":\"...\",\"action\":\"key_press\",\"keys\":[\"ctrl\",\"h\"]}} or \
-         {{\"thought\":\"...\",\"action\":\"type_text\",\"text\":\"hello\"}} or \
-         {{\"thought\":\"...\",\"action\":\"done\",\"summary\":\"...\"}}. \
-         Allowed actions: click(x,y,button?,count?), move(x,y), drag(x,y,to_x,to_y), \
-         type_text(text), key_press(keys), scroll(x?,y?,delta_y), wait(ms), sequence(steps), \
-         done(summary), needs_confirmation(reason,proposed_action). \
-         Use coord_space='normalized_1000' (0..1000) or exact pixels. \
-         {}",
-        if confirm_destructive {
-            "Before permanently deleting files, sending messages, or making payments, return action='needs_confirmation'."
+    let mut vlm_result: Value = (|| -> Result<Value, String> {
+        let (cap_side, cap_quality) = if mode == "observe" {
+            (960, 75)
         } else {
-            ""
+            (768, 65)
+        };
+        let (b64, width, height) = capture_frame_jpeg(policy, cap_side, cap_quality)?;
+
+        if mode == "observe" {
+            let content = call_vision_model(
+                &url,
+                &model,
+                api_key.as_deref(),
+                &extra_headers,
+                "You are a concise desktop screen observer. Describe what is visible and directly answer the user's question.",
+                goal,
+                &b64,
+                512,
+            )?;
+            return Ok(json!({
+                "ok": true,
+                "mode": "observe",
+                "status": "completed",
+                "summary": content,
+                "screen": { "width": width, "height": height },
+            }));
         }
-    );
 
-    let mut history: Vec<String> = Vec::new();
-    let mut last_expected_cursor: Option<(i64, i64)> = None;
-    let mut current_frame = (b64, width, height);
+        if mode == "locate" {
+            let sys = "You are a GUI grounding model. Locate the requested UI element on the screenshot and respond ONLY with JSON: {\"action\":\"click\",\"x\":<int>,\"y\":<int>,\"coord_space\":\"normalized_1000\",\"thought\":\"<brief>\"}.";
+            let raw = call_vision_model(
+                &url,
+                &model,
+                api_key.as_deref(),
+                &extra_headers,
+                sys,
+                goal,
+                &b64,
+                160,
+            )?;
+            let parsed = parse_model_step(&raw, width, height)?;
+            let (x, y) = match parsed.action {
+                ParsedGuiAction::Click { x, y, .. } | ParsedGuiAction::Move { x, y } => (x, y),
+                other => return Err(format!("locate mode expected coordinates, got {:?}", other)),
+            };
+            return Ok(json!({
+                "ok": true,
+                "mode": "locate",
+                "status": "completed",
+                "grounding_source": "vlm",
+                "coordinates": { "x": x, "y": y },
+                "thought": parsed.thought,
+                "screen": { "width": width, "height": height },
+            }));
+        }
 
-    for step_idx in 1..=max_steps {
-        // Kill-switch: abort if physical mouse moved unexpectedly since our last action.
-        if cfg.kill_switch_enabled {
-            if let (Some((ex, ey)), Some((cx, cy))) =
-                (last_expected_cursor, current_cursor(policy))
-            {
-                if (cx - ex).abs() > KILL_SWITCH_DRIFT_PX
-                    || (cy - ey).abs() > KILL_SWITCH_DRIFT_PX
+        // Full 'act' loop
+        let uia_hint = desktop_input::desktop_input(
+            policy,
+            &json!({ "action": "get_tree", "window": window_hint, "max_items": 25 }),
+        )
+        .ok()
+        .and_then(|v| serde_json::to_string(&v).ok())
+        .map(|s| s.chars().take(800).collect::<String>());
+
+        let system_prompt = format!(
+            "You are a fast desktop GUI automation agent. Screen size is {width}x{height}. \
+             Respond ONLY with a single flat JSON object (no nested 'action parameters'). Examples: \
+             {{\"thought\":\"...\",\"action\":\"click\",\"x\":500,\"y\":300,\"coord_space\":\"normalized_1000\"}} or \
+             {{\"thought\":\"...\",\"action\":\"key_press\",\"keys\":[\"ctrl\",\"h\"]}} or \
+             {{\"thought\":\"...\",\"action\":\"type_text\",\"text\":\"hello\"}} or \
+             {{\"thought\":\"...\",\"action\":\"done\",\"summary\":\"...\"}}. \
+             Allowed actions: click(x,y,button?,count?), move(x,y), drag(x,y,to_x,to_y), \
+             type_text(text), key_press(keys), scroll(x?,y?,delta_y), wait(ms), sequence(steps), \
+             done(summary), needs_confirmation(reason,proposed_action). \
+             Use coord_space='normalized_1000' (0..1000) or exact pixels. \
+             {}",
+            if confirm_destructive {
+                "Before permanently deleting files, sending messages, or making payments, return action='needs_confirmation'."
+            } else {
+                ""
+            }
+        );
+
+        let mut history: Vec<String> = Vec::new();
+        let mut last_expected_cursor: Option<(i64, i64)> = None;
+        let mut current_frame = (b64, width, height);
+
+        for step_idx in 1..=max_steps {
+            // Kill-switch: abort if physical mouse moved unexpectedly since our last action.
+            if cfg.kill_switch_enabled {
+                if let (Some((ex, ey)), Some((cx, cy))) =
+                    (last_expected_cursor, current_cursor(policy))
                 {
+                    if (cx - ex).abs() > KILL_SWITCH_DRIFT_PX
+                        || (cy - ey).abs() > KILL_SWITCH_DRIFT_PX
+                    {
+                        return Ok(json!({
+                            "ok": true,
+                            "mode": "act",
+                            "status": "aborted_by_user",
+                            "steps_taken": step_idx - 1,
+                            "summary": "Aborted immediately because physical mouse movement was detected.",
+                            "history": history,
+                        }));
+                    }
+                }
+            }
+
+            let mut user_prompt = format!("Goal: {goal}\nStep: {step_idx}/{max_steps}");
+            if !history.is_empty() {
+                user_prompt.push_str("\nPrevious steps:\n");
+                for h in &history {
+                    user_prompt.push_str("- ");
+                    user_prompt.push_str(h);
+                    user_prompt.push('\n');
+                }
+            }
+            if step_idx == 1 {
+                if let Some(ref tree) = uia_hint {
+                    user_prompt.push_str("\nActive UI tree snippet:\n");
+                    user_prompt.push_str(tree);
+                }
+            }
+
+            let raw = call_vision_model(
+                &url,
+                &model,
+                api_key.as_deref(),
+                &extra_headers,
+                &system_prompt,
+                &user_prompt,
+                &current_frame.0,
+                160,
+            )?;
+            let parsed = parse_model_step(&raw, current_frame.1, current_frame.2)?;
+
+            match &parsed.action {
+                ParsedGuiAction::Done { summary } => {
                     return Ok(json!({
                         "ok": true,
                         "mode": "act",
-                        "status": "aborted_by_user",
-                        "steps_taken": step_idx - 1,
-                        "summary": "Aborted immediately because physical mouse movement was detected.",
+                        "status": "completed",
+                        "steps_taken": step_idx,
+                        "summary": summary,
                         "history": history,
                     }));
                 }
+                ParsedGuiAction::NeedsConfirmation {
+                    reason,
+                    proposed_action,
+                } => {
+                    return Ok(json!({
+                        "ok": true,
+                        "mode": "act",
+                        "status": "needs_confirmation",
+                        "steps_taken": step_idx,
+                        "reason": reason,
+                        "proposed_action": proposed_action,
+                        "history": history,
+                    }));
+                }
+                _ => {
+                    let exec_res = execute_parsed_action(policy, &parsed.action)?;
+                    last_expected_cursor = current_cursor(policy);
+                    history.push(format!(
+                        "step {step_idx}: {:?} -> ok={}",
+                        parsed.action,
+                        exec_res.get("ok").and_then(Value::as_bool).unwrap_or(true)
+                    ));
+                }
+            }
+
+            if step_idx < max_steps {
+                thread::sleep(Duration::from_millis(250));
+                current_frame = capture_frame_jpeg(policy, 768, 65)?;
             }
         }
 
-        let mut user_prompt = format!("Goal: {goal}\nStep: {step_idx}/{max_steps}");
-        if !history.is_empty() {
-            user_prompt.push_str("\nPrevious steps:\n");
-            for h in &history {
-                user_prompt.push_str("- ");
-                user_prompt.push_str(h);
-                user_prompt.push('\n');
-            }
-        }
-        if step_idx == 1 {
-            if let Some(ref tree) = uia_hint {
-                user_prompt.push_str("\nActive UI tree snippet:\n");
-                user_prompt.push_str(tree);
-            }
-        }
+        Ok(json!({
+            "ok": true,
+            "mode": "act",
+            "status": "max_steps_reached",
+            "steps_taken": max_steps,
+            "summary": "Reached max_steps before model reported completion.",
+            "history": history,
+        }))
+    })()?;
 
-        let raw = call_vision_model(
-            &url,
-            &model,
-            api_key.as_deref(),
-            &extra_headers,
-            &system_prompt,
-            &user_prompt,
-            &current_frame.0,
-            160,
-        )?;
-        let parsed = parse_model_step(&raw, current_frame.1, current_frame.2)?;
-
-        match &parsed.action {
-            ParsedGuiAction::Done { summary } => {
-                return Ok(json!({
-                    "ok": true,
-                    "mode": "act",
-                    "status": "completed",
-                    "steps_taken": step_idx,
-                    "summary": summary,
-                    "history": history,
-                }));
-            }
-            ParsedGuiAction::NeedsConfirmation {
-                reason,
-                proposed_action,
-            } => {
-                return Ok(json!({
-                    "ok": true,
-                    "mode": "act",
-                    "status": "needs_confirmation",
-                    "steps_taken": step_idx,
-                    "reason": reason,
-                    "proposed_action": proposed_action,
-                    "history": history,
-                }));
-            }
-            _ => {
-                let exec_res = execute_parsed_action(policy, &parsed.action)?;
-                last_expected_cursor = current_cursor(policy);
-                history.push(format!(
-                    "step {step_idx}: {:?} -> ok={}",
-                    parsed.action,
-                    exec_res.get("ok").and_then(Value::as_bool).unwrap_or(true)
-                ));
-            }
-        }
-
-        if step_idx < max_steps {
-            thread::sleep(Duration::from_millis(250));
-            current_frame = capture_frame_jpeg(policy, 768, 65)?;
+    if let Some(warn) = guardrail_api_fallback_warning {
+        if let Some(obj) = vlm_result.as_object_mut() {
+            obj.insert("backend_used".to_string(), json!("api"));
+            obj.insert("guardrail_warning".to_string(), json!(warn));
         }
     }
-
-    Ok(json!({
-        "ok": true,
-        "mode": "act",
-        "status": "max_steps_reached",
-        "steps_taken": max_steps,
-        "summary": "Reached max_steps before model reported completion.",
-        "history": history,
-    }))
+    Ok(vlm_result)
 }
 
 // ---------------------------------------------------------------------------
@@ -2197,7 +2732,11 @@ pub fn ui_payload() -> GuiAgentUiPayload {
 /// Select the best prebuilt `llama.cpp` release zip asset name for this host.
 fn select_llama_release_asset(assets: &[Value]) -> Option<(String, String)> {
     let patterns: &[&str] = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-        &["bin-win-vulkan-x64.zip", "bin-win-avx2-x64.zip", "bin-win-cpu-x64.zip"]
+        &[
+            "bin-win-vulkan-x64.zip",
+            "bin-win-avx2-x64.zip",
+            "bin-win-cpu-x64.zip",
+        ]
     } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
         &["bin-win-vulkan-arm64.zip", "bin-win-cpu-arm64.zip"]
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -2205,7 +2744,12 @@ fn select_llama_release_asset(assets: &[Value]) -> Option<(String, String)> {
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         &["bin-macos-x64.tar.gz", "bin-macos-x64.zip"]
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        &["bin-ubuntu-vulkan-x64.tar.gz", "bin-ubuntu-x64.tar.gz", "bin-ubuntu-vulkan-x64.zip", "bin-ubuntu-x64.zip"]
+        &[
+            "bin-ubuntu-vulkan-x64.tar.gz",
+            "bin-ubuntu-x64.tar.gz",
+            "bin-ubuntu-vulkan-x64.zip",
+            "bin-ubuntu-x64.zip",
+        ]
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         &["bin-ubuntu-vulkan-arm64.tar.gz", "bin-ubuntu-arm64.tar.gz"]
     } else {
@@ -2259,7 +2803,9 @@ pub fn download_llama_server() -> Result<PathBuf, String> {
         .iter()
         .filter_map(|rel| rel.get("assets").and_then(Value::as_array))
         .find_map(|assets| select_llama_release_asset(assets))
-        .ok_or("no matching llama.cpp prebuilt archive found in recent releases for this OS/arch")?;
+        .ok_or(
+            "no matching llama.cpp prebuilt archive found in recent releases for this OS/arch",
+        )?;
 
     let dir = runtime_storage_dir();
     fs::create_dir_all(&dir)
@@ -2271,7 +2817,10 @@ pub fn download_llama_server() -> Result<PathBuf, String> {
         .send()
         .map_err(|e| format!("failed to download {asset_name}: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("GitHub returned HTTP {} for {asset_name}", resp.status()));
+        return Err(format!(
+            "GitHub returned HTTP {} for {asset_name}",
+            resp.status()
+        ));
     }
     let total = resp.content_length().unwrap_or(0);
     {
@@ -2345,9 +2894,8 @@ pub fn download_llama_server() -> Result<PathBuf, String> {
     }
     let _ = fs::remove_file(&zip_path);
 
-    find_llama_server_binary().ok_or_else(|| {
-        format!("extracted {asset_name}, but llama-server executable was not found")
-    })
+    find_llama_server_binary()
+        .ok_or_else(|| format!("extracted {asset_name}, but llama-server executable was not found"))
 }
 
 /// Spawn a background download + setup + activation task for a local HF model.
@@ -2398,7 +2946,8 @@ pub fn start_download_and_activate_local(
                 Ok(()) => {
                     rt.state = "idle".to_string();
                     rt.current_file = None;
-                    rt.message = Some("Model downloaded & GUI Agent activated (on-demand)".to_string());
+                    rt.message =
+                        Some("Model downloaded & GUI Agent activated (on-demand)".to_string());
                 }
                 Err(err) => {
                     rt.state = "error".to_string();
@@ -2438,7 +2987,9 @@ pub fn test_api_endpoint(base_url: &str, api_key: Option<&str>) -> Result<Value,
     let status = resp.status();
     let elapsed_ms = started.elapsed().as_millis() as u64;
     if !status.is_success() {
-        return Err(format!("API endpoint returned HTTP {status} ({elapsed_ms}ms)"));
+        return Err(format!(
+            "API endpoint returned HTTP {status} ({elapsed_ms}ms)"
+        ));
     }
     Ok(json!({
         "ok": true,
@@ -2449,10 +3000,7 @@ pub fn test_api_endpoint(base_url: &str, api_key: Option<&str>) -> Result<Value,
 
 /// Unified control action dispatcher for Desktop IPC and Web/Local HTTP control.
 pub fn handle_control_action(args: &Value) -> Result<Value, String> {
-    let op = args
-        .get("op")
-        .and_then(Value::as_str)
-        .unwrap_or("status");
+    let op = args.get("op").and_then(Value::as_str).unwrap_or("status");
 
     match op {
         "status" => serde_json::to_value(ui_payload())
@@ -2468,16 +3016,50 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
             serde_json::to_value(ui_payload())
                 .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
         }
+        "set_backend" => {
+            let raw = args
+                .get("backend")
+                .and_then(Value::as_str)
+                .ok_or("missing string 'backend'")?;
+            let backend = match raw {
+                "fast_native" => GuiAgentBackend::FastNative,
+                "local_hf" => GuiAgentBackend::LocalHf,
+                "api" => GuiAgentBackend::Api,
+                other => return Err(format!("unknown backend '{other}'")),
+            };
+            let mut cfg = load_config();
+            if cfg.backend == GuiAgentBackend::LocalHf && backend != GuiAgentBackend::LocalHf {
+                let _ = stop_local_runtime();
+            }
+            cfg.backend = backend;
+            if let Some(activate) = args.get("activate").and_then(Value::as_bool) {
+                cfg.enabled = activate;
+            }
+            save_config(&cfg)?;
+            serde_json::to_value(ui_payload())
+                .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
+        }
         "download_and_activate_local" => {
             let hw = detect_hardware_profile();
             let catalog = curated_model_catalog(&hw);
-            let (catalog_id, repo_id, gguf_file, mmproj_file) =
-                if let Some(cid) = args.get("catalog_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let (catalog_id, repo_id, gguf_file, mmproj_file, required_disk_gb, already_downloaded) =
+                if let Some(cid) = args
+                    .get("catalog_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     let entry = catalog
                         .into_iter()
                         .find(|m| m.id == cid)
                         .ok_or_else(|| format!("unknown catalog_id '{cid}'"))?;
-                    (Some(entry.id), entry.repo_id, entry.gguf_file, entry.mmproj_file)
+                    (
+                        Some(entry.id),
+                        entry.repo_id,
+                        entry.gguf_file,
+                        entry.mmproj_file,
+                        entry.disk_gb,
+                        entry.downloaded,
+                    )
                 } else {
                     let repo = args
                         .get("repo_id")
@@ -2497,8 +3079,11 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned);
-                    (None, repo, gguf, mm)
+                    (None, repo, gguf, mm, 4.0, false)
                 };
+            if !already_downloaded {
+                evaluate_download_guardrail(hw.free_disk_gb, required_disk_gb, &hw.storage_root)?;
+            }
             start_download_and_activate_local(catalog_id, repo_id, gguf_file, mmproj_file)?;
             serde_json::to_value(ui_payload())
                 .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
@@ -2535,7 +3120,11 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
                     Some(oid.trim().to_string())
                 };
             }
-            if args.get("activate").and_then(Value::as_bool).unwrap_or(true) {
+            if args
+                .get("activate")
+                .and_then(Value::as_bool)
+                .unwrap_or(true)
+            {
                 cfg.enabled = true;
             }
             save_config(&cfg)?;
@@ -2615,7 +3204,9 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
                 Some(model_dir.join(&gguf_file)),
                 Some(model_dir.join(format!("{gguf_file}.part"))),
                 mmproj_file.as_ref().map(|m| model_dir.join(m)),
-                mmproj_file.as_ref().map(|m| model_dir.join(format!("{m}.part"))),
+                mmproj_file
+                    .as_ref()
+                    .map(|m| model_dir.join(format!("{m}.part"))),
             ]
             .into_iter()
             .flatten()
@@ -2633,7 +3224,8 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
                 }
             }
             if was_active_model {
-                { let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
+                {
+                    let mut rt = runtime_lock().lock().unwrap_or_else(|p| p.into_inner());
                     rt.state = "idle".to_string();
                     rt.current_file = None;
                     rt.bytes_downloaded = 0;
@@ -2664,8 +3256,40 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
             if let Some(v) = args.get("idle_unload_sec").and_then(Value::as_u64) {
                 cfg.local.idle_unload_sec = v;
             }
+            let mut runtime_settings_changed = false;
             if let Some(v) = args.get("gpu_layers").and_then(Value::as_i64) {
-                cfg.local.gpu_layers = v.clamp(0, 999) as i32;
+                let next = v.clamp(0, 999) as i32;
+                if cfg.local.gpu_layers != next {
+                    cfg.local.gpu_layers = next;
+                    runtime_settings_changed = true;
+                }
+            }
+            if let Some(v) = args.get("context_size").and_then(Value::as_u64) {
+                let next = (v as u32).clamp(1024, MAX_CONTEXT_SIZE);
+                if cfg.local.context_size != next {
+                    cfg.local.context_size = next;
+                    runtime_settings_changed = true;
+                }
+            }
+            if let Some(v) = args.get("no_mmproj_offload").and_then(Value::as_bool) {
+                if cfg.local.no_mmproj_offload != v {
+                    cfg.local.no_mmproj_offload = v;
+                    runtime_settings_changed = true;
+                }
+            }
+            if let Some(storage_val) = args.get("storage_dir") {
+                let next_dir = storage_val
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if cfg.local.storage_dir != next_dir {
+                    cfg.local.storage_dir = next_dir;
+                    runtime_settings_changed = true;
+                }
+            }
+            if runtime_settings_changed {
+                let _ = stop_local_runtime();
             }
             save_config(&cfg)?;
             serde_json::to_value(ui_payload())
@@ -2732,11 +3356,26 @@ mod tests {
         );
     }
 
+    fn test_temp_dir(prefix: &str) -> PathBuf {
+        let name = format!("{prefix}-{}", uuid::Uuid::new_v4());
+        let candidates = [
+            std::env::temp_dir().join(&name),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/tmp")
+                .join(&name),
+        ];
+        for dir in candidates {
+            if fs::create_dir_all(&dir).is_ok() {
+                return dir;
+            }
+        }
+        panic!("failed to create test temp dir for {prefix}");
+    }
+
     #[test]
     fn config_roundtrip_and_sanitization_hide_api_key() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let dir = std::env::temp_dir().join(format!("rhm-gui-test-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = test_temp_dir("rhm-gui-test");
         let prev = std::env::var_os("MESH_CONFIG_DIR");
         std::env::set_var("MESH_CONFIG_DIR", &dir);
 
@@ -2798,14 +3437,328 @@ mod tests {
         let hw = HardwareProfile {
             total_ram_gb: 16.0,
             available_ram_gb: 10.0,
+            available_commit_gb: 12.0,
+            total_commit_gb: 24.0,
             free_disk_gb: 50.0,
+            system_drive_free_gb: 20.0,
+            storage_root: "D:\\rhm-models".to_string(),
+            storage_source: "config".to_string(),
             os: "windows".to_string(),
             arch: "x86_64".to_string(),
             recommended_compute: "vulkan".to_string(),
         };
         let catalog = curated_model_catalog(&hw);
-        assert!(catalog.len() >= 4);
-        assert!(catalog.iter().any(|m| m.id == "ui-tars-1.5-7b-q4km"));
-        assert!(catalog.iter().all(|m| m.disk_gb > 0.0 && m.peak_ram_gb > 0.0));
+        assert!(catalog.len() >= 5);
+        assert!(catalog.iter().any(|m| m.id == "qwen3-vl-4b-q4km"));
+        assert!(catalog.iter().any(|m| m.id == "holo2-4b-q4km"));
+        assert!(catalog
+            .iter()
+            .all(|m| m.disk_gb > 0.0 && m.peak_ram_gb > 0.0));
+    }
+
+    #[test]
+    fn fast_native_default_is_configured_and_zero_ram() {
+        let cfg = GuiAgentConfig::default();
+        assert_eq!(cfg.backend, GuiAgentBackend::FastNative);
+        assert!(cfg.is_configured());
+        assert_eq!(cfg.local.idle_unload_sec, DEFAULT_IDLE_UNLOAD_SEC);
+        assert_eq!(cfg.local.context_size, DEFAULT_CONTEXT_SIZE);
+        assert!(!cfg.local.no_mmproj_offload);
+    }
+
+    #[test]
+    fn effective_storage_root_respects_env_and_config_precedence() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let cfg_dir = test_temp_dir("rhm-gui-storage-cfg");
+        let custom_dir = test_temp_dir("rhm-gui-storage-custom");
+        let env_dir = test_temp_dir("rhm-gui-storage-env");
+
+        let prev_cfg = std::env::var_os("MESH_CONFIG_DIR");
+        let prev_storage = std::env::var_os("RHM_GUI_STORAGE_DIR");
+        std::env::set_var("MESH_CONFIG_DIR", &cfg_dir);
+        std::env::remove_var("RHM_GUI_STORAGE_DIR");
+
+        let (root_default, src_default) = effective_storage_root();
+        assert_eq!(root_default, cfg_dir);
+        assert_eq!(src_default, "default");
+
+        let mut cfg = GuiAgentConfig::default();
+        cfg.local.storage_dir = Some(custom_dir.to_string_lossy().into_owned());
+        save_config(&cfg).expect("save custom storage_dir");
+        let (root_cfg, src_cfg) = effective_storage_root();
+        assert_eq!(root_cfg, custom_dir);
+        assert_eq!(src_cfg, "config");
+
+        std::env::set_var("RHM_GUI_STORAGE_DIR", &env_dir);
+        let (root_env, src_env) = effective_storage_root();
+        assert_eq!(root_env, env_dir);
+        assert_eq!(src_env, "env");
+
+        match prev_cfg {
+            Some(v) => std::env::set_var("MESH_CONFIG_DIR", v),
+            None => std::env::remove_var("MESH_CONFIG_DIR"),
+        }
+        match prev_storage {
+            Some(v) => std::env::set_var("RHM_GUI_STORAGE_DIR", v),
+            None => std::env::remove_var("RHM_GUI_STORAGE_DIR"),
+        }
+        let _ = fs::remove_dir_all(&cfg_dir);
+        let _ = fs::remove_dir_all(&custom_dir);
+        let _ = fs::remove_dir_all(&env_dir);
+    }
+
+    #[test]
+    fn preflight_guardrails_block_low_commit_or_low_disk() {
+        assert!(evaluate_download_guardrail(10.0, 3.8, "D:\\rhm-models").is_ok());
+        let dl_err = evaluate_download_guardrail(4.0, 3.8, "C:\\Users\\test").unwrap_err();
+        assert!(dl_err.starts_with("INSUFFICIENT_DISK_SPACE:"));
+
+        assert!(evaluate_spawn_guardrail(8.0, 6.0, 5.5).is_ok());
+        let ram_err = evaluate_spawn_guardrail(5.0, 6.0, 5.5).unwrap_err();
+        assert!(ram_err.starts_with("INSUFFICIENT_MEMORY_OR_DISK:"));
+        let disk_err = evaluate_spawn_guardrail(12.0, 1.2, 5.5).unwrap_err();
+        assert!(disk_err.starts_with("INSUFFICIENT_MEMORY_OR_DISK:"));
+    }
+
+    #[test]
+    fn resolve_vision_endpoint_returns_fast_native_no_vlm() {
+        let cfg = GuiAgentConfig {
+            backend: GuiAgentBackend::FastNative,
+            ..Default::default()
+        };
+        let err = resolve_vision_endpoint(&cfg)
+            .err()
+            .expect("fast_native should return Err");
+        assert!(
+            err.starts_with("FAST_NATIVE_NO_VLM:"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn handle_control_action_set_backend_isolated() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = test_temp_dir("rhm-gui-set-backend");
+        let prev = std::env::var_os("MESH_CONFIG_DIR");
+        std::env::set_var("MESH_CONFIG_DIR", &dir);
+
+        let res_fn = handle_control_action(&json!({
+            "op": "set_backend",
+            "backend": "fast_native",
+            "activate": true
+        }))
+        .expect("set_backend fast_native");
+        assert_eq!(
+            res_fn.pointer("/snapshot/backend").and_then(Value::as_str),
+            Some("fast_native")
+        );
+        assert_eq!(
+            res_fn.pointer("/snapshot/enabled").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        let res_api = handle_control_action(&json!({
+            "op": "set_backend",
+            "backend": "api",
+            "activate": false
+        }))
+        .expect("set_backend api");
+        assert_eq!(
+            res_api.pointer("/snapshot/backend").and_then(Value::as_str),
+            Some("api")
+        );
+        assert_eq!(
+            res_api
+                .pointer("/snapshot/enabled")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+
+        let res_local = handle_control_action(&json!({
+            "op": "set_backend",
+            "backend": "local_hf"
+        }))
+        .expect("set_backend local_hf");
+        assert_eq!(
+            res_local
+                .pointer("/snapshot/backend")
+                .and_then(Value::as_str),
+            Some("local_hf")
+        );
+        assert_eq!(
+            res_local
+                .pointer("/snapshot/enabled")
+                .and_then(Value::as_bool),
+            Some(false)
+        );
+
+        let err_invalid = handle_control_action(&json!({
+            "op": "set_backend",
+            "backend": "bogus_backend"
+        }))
+        .unwrap_err();
+        assert!(
+            err_invalid.contains("unknown backend"),
+            "unexpected error: {err_invalid}"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("MESH_CONFIG_DIR", v),
+            None => std::env::remove_var("MESH_CONFIG_DIR"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_clamps_context_size_trims_storage_and_defaults_v1_json() {
+        let mut cfg = GuiAgentConfig::default();
+        cfg.local.context_size = 0;
+        cfg.normalize();
+        assert_eq!(cfg.local.context_size, 4096);
+
+        cfg.local.context_size = 512;
+        cfg.normalize();
+        assert_eq!(cfg.local.context_size, 1024);
+
+        cfg.local.context_size = 32768;
+        cfg.normalize();
+        assert_eq!(cfg.local.context_size, 8192);
+
+        cfg.local.storage_dir = Some("   D:\\models  ".to_string());
+        cfg.local.no_mmproj_offload = true;
+        cfg.normalize();
+        assert_eq!(cfg.local.storage_dir.as_deref(), Some("D:\\models"));
+
+        let serialized = serde_json::to_string(&cfg).expect("serialize");
+        let roundtrip: GuiAgentConfig = serde_json::from_str(&serialized).expect("deserialize");
+        assert!(roundtrip.local.no_mmproj_offload);
+        assert_eq!(roundtrip.local.storage_dir.as_deref(), Some("D:\\models"));
+
+        cfg.local.storage_dir = Some("   ".to_string());
+        cfg.normalize();
+        assert_eq!(cfg.local.storage_dir, None);
+
+        // v1 JSON lacking newer fields should deserialize with sensible defaults.
+        let v1_json = r#"{"schema_version":1,"enabled":true,"backend":"local_hf","local":{"repo_id":"org/repo","gguf_file":"model.gguf"}}"#;
+        let mut v1_cfg: GuiAgentConfig = serde_json::from_str(v1_json).expect("deserialize v1");
+        v1_cfg.normalize();
+        assert_eq!(v1_cfg.local.context_size, DEFAULT_CONTEXT_SIZE);
+        assert!(!v1_cfg.local.no_mmproj_offload);
+        assert_eq!(v1_cfg.local.storage_dir, None);
+        assert_eq!(v1_cfg.local.llama_port, DEFAULT_LLAMA_PORT);
+    }
+
+    #[test]
+    fn estimated_peak_ram_uses_catalog_or_default_fallback() {
+        let hw = HardwareProfile {
+            total_ram_gb: 16.0,
+            available_ram_gb: 10.0,
+            available_commit_gb: 12.0,
+            total_commit_gb: 24.0,
+            free_disk_gb: 50.0,
+            system_drive_free_gb: 20.0,
+            storage_root: "D:\\rhm-models".to_string(),
+            storage_source: "config".to_string(),
+            os: "windows".to_string(),
+            arch: "x86_64".to_string(),
+            recommended_compute: "vulkan".to_string(),
+        };
+
+        let catalog = curated_model_catalog(&hw);
+        let target = catalog
+            .iter()
+            .find(|m| m.id == "qwen3-vl-4b-q4km")
+            .expect("qwen3-vl-4b-q4km in catalog");
+
+        let mut cfg_cat = GuiAgentConfig::default();
+        cfg_cat.local.catalog_id = Some(target.id.clone());
+        assert_eq!(
+            estimated_peak_ram_for_config(&cfg_cat, &hw),
+            target.peak_ram_gb
+        );
+
+        let mut cfg_fallback = GuiAgentConfig::default();
+        cfg_fallback.local.catalog_id = Some("nonexistent-model-id".to_string());
+        cfg_fallback.local.repo_id = "nonexistent/repo".to_string();
+        cfg_fallback.local.gguf_file = "missing.gguf".to_string();
+        assert_eq!(estimated_peak_ram_for_config(&cfg_fallback, &hw), 5.0);
+    }
+
+    #[test]
+    fn free_disk_gb_for_path_handles_nonexistent_drive_and_nonexistent_subdir() {
+        let disks = Disks::new_with_refreshed_list();
+        let existing_sub = std::env::temp_dir().join("rhm-nonexistent-subdir-check-12345");
+        assert!(
+            free_disk_gb_for_path(&existing_sub, &disks) > 0.0,
+            "expected > 0.0 GB for nonexistent subdir on existing drive"
+        );
+
+        #[cfg(windows)]
+        {
+            let unused_drive =
+                ('Q'..='Z').find(|letter| !Path::new(&format!("{letter}:\\")).exists());
+            if let Some(letter) = unused_drive {
+                let bogus = PathBuf::from(format!("{letter}:\\nonexistent\\models"));
+                assert_eq!(
+                    free_disk_gb_for_path(&bogus, &disks),
+                    0.0,
+                    "expected 0.0 GB for unmounted drive {letter}:"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_definitions_include_plan_mode_and_steps_items() {
+        let defs = gui_agent_tool_definitions();
+        assert_eq!(defs.len(), 1);
+        let def = &defs[0];
+        assert_eq!(def.name, "gui_agent");
+        assert!(def.description.contains("fast_native"));
+        assert!(def.description.contains("needs_vision_from_planner"));
+        assert!(def.description.contains("plan"));
+
+        let modes = def
+            .input_schema
+            .pointer("/properties/mode/enum")
+            .and_then(Value::as_array)
+            .expect("mode enum");
+        assert!(modes.iter().any(|v| v.as_str() == Some("plan")));
+
+        let items_props = def
+            .input_schema
+            .pointer("/properties/steps/items/properties")
+            .and_then(Value::as_object)
+            .expect("steps.items.properties");
+        for key in [
+            "action",
+            "query",
+            "goal",
+            "control_type",
+            "button",
+            "count",
+            "allow_ocr",
+            "allow_neural",
+            "keys",
+            "text",
+            "ms",
+            "timeout_ms",
+            "verify_timeout_ms",
+            "window",
+            "command",
+            "args",
+            "expect_window",
+            "expect_text",
+            "expect_gone",
+        ] {
+            assert!(
+                items_props.contains_key(key),
+                "steps.items.properties missing '{key}'"
+            );
+        }
+        assert!(
+            def.input_schema.get("required").is_none(),
+            "goal should not be unconditionally required when mode='plan' is supported"
+        );
     }
 }

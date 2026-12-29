@@ -778,7 +778,6 @@ fn remote_control_enabled() -> bool {
         .remote_control
 }
 
-
 async fn handle_tools_hub_control(
     state: &AppState,
     args: &Value,
@@ -822,7 +821,9 @@ async fn handle_tools_hub_control(
             "toggle_mcp" | "toggle_skill" | "toggle_harness_import"
         );
         if !is_read_only && !allowed_web_mut {
-            return Err("privileged tools_hub mutation requires local loopback control".to_string());
+            return Err(
+                "privileged tools_hub mutation requires local loopback control".to_string(),
+            );
         }
         if allowed_web_mut && !remote_control_enabled() {
             return Err("remote_control_disabled: tools_hub mutations are blocked while remote control is disabled".to_string());
@@ -916,14 +917,8 @@ async fn handle_tools_hub_control(
                         .collect()
                 })
                 .unwrap_or_default();
-            let cwd = args
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let url = args
-                .get("url")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_string);
+            let url = args.get("url").and_then(Value::as_str).map(str::to_string);
 
             let saved = tools_hub::upsert_mcp_server(LocalMcpServer {
                 id,
@@ -1120,22 +1115,35 @@ pub(super) async fn dispatch_control_action(
                     .into_response(),
             }
         }
-        Some("tools_hub") => {
-            match handle_tools_hub_control(state, &args, origin).await {
-                Ok(val) => {
-                    (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response()
-                }
-                Err(err) if err.contains("requires local loopback") || err.contains("remote_control_disabled") => {
-                    web_forbidden_response(&err)
-                }
-                Err(err) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": err })),
-                )
-                    .into_response(),
+        Some("tools_hub") => match handle_tools_hub_control(state, &args, origin).await {
+            Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response(),
+            Err(err)
+                if err.contains("requires local loopback")
+                    || err.contains("remote_control_disabled") =>
+            {
+                web_forbidden_response(&err)
             }
-        }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response(),
+        },
         Some("gui_agent") => {
+            let op = args
+                .get("op")
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+                .trim()
+                .to_ascii_lowercase();
+            if origin == ControlOrigin::Web {
+                let is_read_only_op = matches!(op.as_str(), "status");
+                if !is_read_only_op && !remote_control_enabled() {
+                    return web_forbidden_response(
+                        "remote_control_disabled: gui_agent mutations are blocked while remote control is disabled",
+                    );
+                }
+            }
             let res = tokio::task::spawn_blocking(move || {
                 rhm_core::gui_agent::handle_control_action(&args)
             })
@@ -1144,6 +1152,9 @@ pub(super) async fn dispatch_control_action(
             .and_then(|r| r);
             match res {
                 Ok(val) => {
+                    if !matches!(op.as_str(), "status" | "test_api") {
+                        state.notify_tools_list_changed();
+                    }
                     (StatusCode::OK, Json(json!({ "ok": true, "result": val }))).into_response()
                 }
                 Err(err) => (

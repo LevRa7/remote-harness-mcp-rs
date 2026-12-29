@@ -190,6 +190,7 @@ pub enum UiCommand {
         path: Option<String>,
     },
     ToolsPickSkillsDir,
+    GuiPickStorageDir,
     ToolsOpenSkillsDir,
     ToolsToggleSkill {
         id: String,
@@ -216,6 +217,10 @@ pub enum UiCommand {
 /// Parse a raw JSON string received from the WebView IPC bridge.
 pub fn parse_command(raw: &str) -> Result<UiCommand, serde_json::Error> {
     serde_json::from_str(raw)
+}
+
+fn default_true_ipc() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -465,8 +470,12 @@ mod tests {
             UiCommand::TailscaleLogout
         );
     }
-}
 
-fn default_true_ipc() -> bool {
-    true
+    #[test]
+    fn parses_gui_pick_storage_dir_command() {
+        assert_eq!(
+            serde_json::from_str::<UiCommand>(r#"{"cmd":"gui_pick_storage_dir"}"#).unwrap(),
+            UiCommand::GuiPickStorageDir
+        );
+    }
 }

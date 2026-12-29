@@ -18,9 +18,9 @@ use crate::orchestrator;
 use crate::policy::NodePolicy;
 use crate::protocol::{ToolAnnotations, ToolDefinition};
 use crate::shares;
-use crate::tools_hub;
 use crate::shell_tools;
 use crate::termux_api;
+use crate::tools_hub;
 use crate::updater;
 use crate::win_places;
 
@@ -305,14 +305,16 @@ pub fn tool_annotations(name: &str) -> ToolAnnotations {
             open_world_hint: true,
         },
         // Destructive external / self-update / messaging actions
-        "mesh_update" | "device_messages" | "manage_local_mcp" | "manage_skills" | "manage_harness_imports" => {
-            ToolAnnotations {
-                read_only_hint: false,
-                destructive_hint: true,
-                idempotent_hint: false,
-                open_world_hint: true,
-            }
-        }
+        "mesh_update"
+        | "device_messages"
+        | "manage_local_mcp"
+        | "manage_skills"
+        | "manage_harness_imports" => ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: false,
+            open_world_hint: true,
+        },
         // Conservative MCP default for any unrecognized tool
         _ => ToolAnnotations {
             read_only_hint: false,
@@ -1099,6 +1101,7 @@ mod tests {
             "share_gdrive",
             "mesh_update",
             "desktop_input",
+            "gui_agent",
             "device_control",
             "device_capture",
             "device_messages",

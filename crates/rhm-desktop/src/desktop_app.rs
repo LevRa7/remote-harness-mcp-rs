@@ -433,7 +433,8 @@ pub fn run() -> anyhow::Result<()> {
             }
 
             Event::UserEvent(UserEvent::FillMcpModal(json_str)) => {
-                let script = format!("window.__rhmFillMcpModal && window.__rhmFillMcpModal({json_str});");
+                let script =
+                    format!("window.__rhmFillMcpModal && window.__rhmFillMcpModal({json_str});");
                 let _ = webview.evaluate_script(&script);
             }
             Event::UserEvent(UserEvent::Toast(msg)) => {
@@ -509,7 +510,8 @@ pub fn run() -> anyhow::Result<()> {
                                 match rhm_core::tools_hub::detect_mcp_from_folder(&folder) {
                                     Ok(detected) => {
                                         if let Ok(json_str) = serde_json::to_string(&detected) {
-                                            let _ = proxy.send_event(UserEvent::FillMcpModal(json_str));
+                                            let _ =
+                                                proxy.send_event(UserEvent::FillMcpModal(json_str));
                                         }
                                         let msg = if is_ru {
                                             format!("Определён MCP: {}", detected.name)
@@ -539,7 +541,8 @@ pub fn run() -> anyhow::Result<()> {
                             };
                             let cur_path = PathBuf::from(&current);
                             let initial_dir = cur_path.is_dir().then_some(cur_path);
-                            if let Some(folder) = pick_folder_native(title, initial_dir.as_deref()) {
+                            if let Some(folder) = pick_folder_native(title, initial_dir.as_deref())
+                            {
                                 let chosen = folder.to_string_lossy().into_owned();
                                 let _ = ctrl.handle_command(UiCommand::ToolsSetSkillsDir {
                                     path: Some(chosen),
@@ -553,10 +556,37 @@ pub fn run() -> anyhow::Result<()> {
                             }
                         });
                     }
+                    CommandOutcome::PickGuiStorageDir => {
+                        let ctrl = Arc::clone(&controller);
+                        let proxy = proxy.clone();
+                        let snap = ctrl.snapshot();
+                        let current = snap.gui_agent.snapshot.hardware.storage_root;
+                        std::thread::spawn(move || {
+                            let cur_path = PathBuf::from(&current);
+                            let initial_dir = cur_path.is_dir().then_some(cur_path);
+                            if let Some(folder) = pick_folder_native(
+                                "Select GUI Agent Models Folder",
+                                initial_dir.as_deref(),
+                            ) {
+                                let chosen = folder.to_string_lossy().into_owned();
+                                let _ = ctrl.handle_command(UiCommand::GuiAgentAction {
+                                    payload: serde_json::json!({
+                                        "op": "update_settings",
+                                        "storage_dir": chosen,
+                                    }),
+                                });
+                                let _ = proxy.send_event(UserEvent::Toast(
+                                    "GUI Agent storage folder updated".to_string(),
+                                ));
+                            }
+                        });
+                    }
                     CommandOutcome::OpenFolder { path } => {
                         #[cfg(windows)]
                         {
-                            let _ = std::process::Command::new("explorer.exe").arg(&path).spawn();
+                            let _ = std::process::Command::new("explorer.exe")
+                                .arg(&path)
+                                .spawn();
                         }
                         #[cfg(target_os = "macos")]
                         {

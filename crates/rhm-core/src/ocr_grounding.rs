@@ -1,4 +1,4 @@
-﻿//! Fast, non-LLM visual grounding layer for `gui_agent`.
+//! Fast, non-LLM visual grounding layer for `gui_agent`.
 //!
 //! Runs a sub-second Tier-1 OCR + semantic/fuzzy/bilingual/spatial matcher
 //! before waking up any local VLM (`llama-server`) or calling a cloud vision API.
@@ -99,7 +99,7 @@ pub fn score_grounding_candidate(
     // 3. Contiguous phrase match: e.g. goal core = "search orders flipkart", cand = "search orders".
     let phrase_bonus = if goal_core_phrase.contains(&cand_phrase) && cand_tokens.len() >= 2 {
         0.10
-    } else if cand_phrase.contains(&goal_core_phrase) && goal_tokens.len() >= 1 {
+    } else if cand_phrase.contains(&goal_core_phrase) && !goal_tokens.is_empty() {
         0.08
     } else {
         0.0
@@ -164,7 +164,9 @@ fn extract_spatial_hints(norm: &str) -> SpatialHints {
                 h.bottom = true
             }
             "left" | "слева" | "левый" | "левая" | "левом" => h.left = true,
-            "right" | "справа" | "правый" | "правая" | "правом" => h.right = true,
+            "right" | "справа" | "правый" | "правая" | "правом" => {
+                h.right = true
+            }
             "center" | "middle" | "центр" | "центре" | "центру" | "посередине" => {
                 h.center = true
             }
@@ -274,13 +276,21 @@ fn bilingual_synonyms(tok: &str) -> &'static [&'static str] {
         "cart" | "bag" => &["корзина", "корзину"],
         "войти" | "вход" | "логин" => &["login", "signin", "sign"],
         "login" | "signin" => &["войти", "вход"],
-        "настройки" | "настройка" | "параметры" => &["settings", "preferences", "options", "параметры", "настройки"],
+        "настройки" | "настройка" | "параметры" => &[
+            "settings",
+            "preferences",
+            "options",
+            "параметры",
+            "настройки",
+        ],
         "settings" => &["настройки", "параметры"],
         "история" | "историю" | "истории" => &["history"],
         "history" => &["история", "историю"],
         "профиль" | "аккаунт" => &["profile", "account"],
         "profile" | "account" => &["профиль", "аккаунт"],
-        "адрес" | "адресная" | "адресной" | "строка" => &["address", "url"],
+        "адрес" | "адресная" | "адресной" | "строка" => {
+            &["address", "url"]
+        }
         "address" => &["адрес", "адресная", "адресной"],
         "главная" | "домой" => &["home"],
         "home" => &["главная", "домой"],
@@ -304,7 +314,9 @@ fn bilingual_synonyms(tok: &str) -> &'static [&'static str] {
         "bluetooth" => &["блютуз", "блютус"],
         "пуск" => &["start"],
         "start" => &["пуск"],
-        "устройство" | "устройства" | "устройств" => &["device", "devices"],
+        "устройство" | "устройства" | "устройств" => {
+            &["device", "devices"]
+        }
         "device" | "devices" => &["устройство", "устройства"],
         "добавить" | "добавление" => &["add"],
         "add" => &["добавить"],
@@ -365,11 +377,11 @@ fn locate_via_windows_ocr(
     goal: &str,
     img: &image::DynamicImage,
 ) -> Result<Option<GroundingMatch>, String> {
+    use windows::core::HSTRING;
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::DataWriter;
-    use windows::core::HSTRING;
 
     let started = Instant::now();
     let screen_w = img.width() as i64;
@@ -408,17 +420,11 @@ fn locate_via_windows_ocr(
     let buffer = writer
         .DetachBuffer()
         .map_err(|e| format!("WinRT DataWriter::DetachBuffer failed: {e}"))?;
-    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
-        &buffer,
-        BitmapPixelFormat::Rgba8,
-        ocr_w,
-        ocr_h,
-    )
-    .map_err(|e| format!("WinRT SoftwareBitmap::CreateCopyFromBuffer failed: {e}"))?;
+    let bitmap =
+        SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Rgba8, ocr_w, ocr_h)
+            .map_err(|e| format!("WinRT SoftwareBitmap::CreateCopyFromBuffer failed: {e}"))?;
 
-    let has_cyrillic = goal
-        .chars()
-        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    let has_cyrillic = goal.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
 
     // Order languages so the most likely script runs first; only run the fallback
     // language if the first pass doesn't hit threshold.
@@ -451,9 +457,7 @@ fn locate_via_windows_ocr(
             let cy = (((cand.y as f64) + (cand.height as f64) * 0.5) * scale_y).round() as i64;
             let score = score_grounding_candidate(goal, &cand.text, cx, cy, screen_w, screen_h);
             if score >= OCR_MATCH_THRESHOLD {
-                let replace = best_match
-                    .as_ref()
-                    .is_none_or(|cur| score > cur.score);
+                let replace = best_match.as_ref().is_none_or(|cur| score > cur.score);
                 if replace {
                     best_match = Some(GroundingMatch {
                         text: cand.text,
@@ -499,7 +503,8 @@ fn extract_ocr_candidates(result: &windows::Media::Ocr::OcrResult) -> Vec<OcrCan
             continue;
         }
 
-        let mut word_items: Vec<(String, f32, f32, f32, f32)> = Vec::with_capacity(word_count as usize);
+        let mut word_items: Vec<(String, f32, f32, f32, f32)> =
+            Vec::with_capacity(word_count as usize);
         for wi in 0..word_count {
             if let Ok(w) = words.GetAt(wi) {
                 let text = w.Text().map(|s| s.to_string()).unwrap_or_default();
@@ -524,16 +529,15 @@ fn extract_ocr_candidates(result: &windows::Media::Ocr::OcrResult) -> Vec<OcrCan
             let mut min_y = f32::MAX;
             let mut max_x = f32::MIN;
             let mut max_y = f32::MIN;
-            for end in start..max_end {
-                let (ref wt, x0, y0, x1, y1) = word_items[end];
+            for (wt, x0, y0, x1, y1) in &word_items[start..max_end] {
                 if !phrase.is_empty() {
                     phrase.push(' ');
                 }
                 phrase.push_str(wt);
-                min_x = min_x.min(x0);
-                min_y = min_y.min(y0);
-                max_x = max_x.max(x1);
-                max_y = max_y.max(y1);
+                min_x = min_x.min(*x0);
+                min_y = min_y.min(*y0);
+                max_x = max_x.max(*x1);
+                max_y = max_y.max(*y1);
                 out.push(OcrCandidate {
                     text: phrase.clone(),
                     x: min_x.round() as i64,
@@ -563,19 +567,32 @@ fn extract_ocr_candidates(result: &windows::Media::Ocr::OcrResult) -> Vec<OcrCan
     out
 }
 
-
-/// Returns true if an `act` goal is a straightforward single-target click/open request
-/// safe to satisfy via Tier-0 (UIA) or Tier-1 (OCR) without waking up a VLM.
-
 /// Strip leading imperative verbs ("открой ", "нажми ", "click ", etc.) so UIA `query`
 /// matches the actual control label (e.g. "открой Bluetooth" -> "Bluetooth").
 pub fn strip_leading_action_verb(goal: &str) -> &str {
     let trimmed = goal.trim();
     let lower = trimmed.to_lowercase();
     for prefix in [
-        "открой ", "нажми на ", "нажми ", "кликни на ", "кликни ", "выбери ", "перейди в ",
-        "перейди ", "зайди в ", "зайди ", "проверь ", "click on ", "click ", "tap on ",
-        "tap ", "open ", "press ", "select ", "go to ", "switch to ",
+        "открой ",
+        "нажми на ",
+        "нажми ",
+        "кликни на ",
+        "кликни ",
+        "выбери ",
+        "перейди в ",
+        "перейди ",
+        "зайди в ",
+        "зайди ",
+        "проверь ",
+        "click on ",
+        "click ",
+        "tap on ",
+        "tap ",
+        "open ",
+        "press ",
+        "select ",
+        "go to ",
+        "switch to ",
     ] {
         if lower.starts_with(prefix) {
             return trimmed[prefix.len()..].trim();
@@ -584,20 +601,62 @@ pub fn strip_leading_action_verb(goal: &str) -> &str {
     trimmed
 }
 
+/// Returns true if an `act` goal is a straightforward single-target click/open request
+/// safe to satisfy via Tier-0 (UIA) or Tier-1 (OCR) without waking up a VLM.
 pub fn is_simple_click_goal(goal: &str) -> bool {
     let lower = goal.to_lowercase();
     let multi_or_non_click = [
-        " and ", " then ", " after ", " type ", " enter ", " write ", " scroll ", " drag ",
-        " wait ", " press ", " hotkey", " ctrl", " alt", " shift", " shortcut",
-        " и затем ", " и потом ", " и нажми ", " и кликни ", " и введи ", " затем ", " потом ", " после ", " введи", " напиши", " прокрут", " скролл",
-        " перетащ", " подожд", " проверь", " найди и ", " открой и ",
+        " and ",
+        " then ",
+        " after ",
+        " type ",
+        " enter ",
+        " write ",
+        " scroll ",
+        " drag ",
+        " wait ",
+        " press ",
+        " hotkey",
+        " ctrl",
+        " alt",
+        " shift",
+        " shortcut",
+        " и затем ",
+        " и потом ",
+        " и нажми ",
+        " и кликни ",
+        " и введи ",
+        " затем ",
+        " потом ",
+        " после ",
+        " введи",
+        " напиши",
+        " прокрут",
+        " скролл",
+        " перетащ",
+        " подожд",
+        " проверь",
+        " найди и ",
+        " открой и ",
     ];
     if multi_or_non_click.iter().any(|k| lower.contains(k)) {
         return false;
     }
     let click_verbs = [
-        "click", "tap", "open ", "select ", "press ", "go to ", "switch to ",
-        "нажми", "кликни", "открой ", "выбери ", "перейди ", "зайди ", "проверь ",
+        "click",
+        "tap",
+        "open ",
+        "select ",
+        "press ",
+        "go to ",
+        "switch to ",
+        "нажми",
+        "кликни",
+        "открой ",
+        "выбери ",
+        "перейди ",
+        "зайди ",
+        "проверь ",
     ];
     click_verbs.iter().any(|v| lower.contains(v))
 }
@@ -606,9 +665,29 @@ pub fn is_simple_click_goal(goal: &str) -> bool {
 pub fn is_destructive_goal(goal: &str) -> bool {
     let lower = goal.to_lowercase();
     let danger = [
-        "delete", "remove", "erase", "format", "buy", "purchase", "pay", "checkout",
-        "submit", "send", "uninstall", "reset", "shutdown", "restart",
-        "удал", "сотр", "формат", "куп", "оплат", "отправ", "сброс", "выключ", "перезагруз",
+        "delete",
+        "remove",
+        "erase",
+        "format",
+        "buy",
+        "purchase",
+        "pay",
+        "checkout",
+        "submit",
+        "send",
+        "uninstall",
+        "reset",
+        "shutdown",
+        "restart",
+        "удал",
+        "сотр",
+        "формат",
+        "куп",
+        "оплат",
+        "отправ",
+        "сброс",
+        "выключ",
+        "перезагруз",
     ];
     danger.iter().any(|d| lower.contains(d))
 }
@@ -623,9 +702,18 @@ mod tests {
         let s_btn = score_grounding_candidate(goal, "Search Orders", 1200, 180, 1920, 1280);
         let s_brand = score_grounding_candidate(goal, "Flipkart", 100, 40, 1920, 1280);
         let s_other = score_grounding_candidate(goal, "My Orders", 150, 100, 1920, 1280);
-        assert!(s_btn > 0.75, "expected high score for Search Orders, got {s_btn}");
-        assert!(s_btn > s_brand, "Search Orders ({s_btn}) should beat Flipkart ({s_brand})");
-        assert!(s_btn > s_other, "Search Orders ({s_btn}) should beat My Orders ({s_other})");
+        assert!(
+            s_btn > 0.75,
+            "expected high score for Search Orders, got {s_btn}"
+        );
+        assert!(
+            s_btn > s_brand,
+            "Search Orders ({s_btn}) should beat Flipkart ({s_brand})"
+        );
+        assert!(
+            s_btn > s_other,
+            "Search Orders ({s_btn}) should beat My Orders ({s_other})"
+        );
     }
 
     #[test]
@@ -633,7 +721,10 @@ mod tests {
         let goal = "Flipkart logo at top left";
         let top_left = score_grounding_candidate(goal, "Flipkart", 120, 50, 1920, 1280);
         let bottom_right = score_grounding_candidate(goal, "Flipkart", 1700, 1100, 1920, 1280);
-        assert!(top_left > bottom_right, "top_left={top_left} vs bottom_right={bottom_right}");
+        assert!(
+            top_left > bottom_right,
+            "top_left={top_left} vs bottom_right={bottom_right}"
+        );
         assert!(top_left >= 0.90, "expected >=0.90, got {top_left}");
     }
 
@@ -641,13 +732,19 @@ mod tests {
     fn bilingual_russian_goal_matches_english_ui() {
         let goal = "синяя кнопка поиска заказов";
         let score = score_grounding_candidate(goal, "Search Orders", 1100, 180, 1920, 1280);
-        assert!(score >= 0.75, "expected bilingual match >=0.75, got {score}");
+        assert!(
+            score >= 0.75,
+            "expected bilingual match >=0.75, got {score}"
+        );
     }
 
     #[test]
     fn tolerates_single_ocr_typo() {
         let goal = "Search Orders button";
         let score = score_grounding_candidate(goal, "Search 0rders", 1100, 180, 1920, 1280);
-        assert!(score >= 0.75, "expected OCR typo tolerance >=0.75, got {score}");
+        assert!(
+            score >= 0.75,
+            "expected OCR typo tolerance >=0.75, got {score}"
+        );
     }
 }

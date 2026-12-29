@@ -1,4 +1,4 @@
-﻿//! Tier-1.5 non-LLM neural visual grounding: OmniParser `icon_detect` (YOLOv8)
+//! Tier-1.5 non-LLM neural visual grounding: OmniParser `icon_detect` (YOLOv8)
 //! + quantized `CLIP ViT-B/32` via ONNX Runtime (`ort` dynamic loading).
 //!
 //! Decides WHERE to click for textless icons, avatars, buttons, and visual controls
@@ -30,6 +30,9 @@ pub struct NeuralGroundingMatch {
     pub width: i64,
     pub height: i64,
     pub score: f64,
+    pub raw_sim: f64,
+    pub margin: f64,
+    pub clip_prompt: String,
     pub yolo_conf: f64,
     pub yolo_ms: u64,
     pub clip_ms: u64,
@@ -38,6 +41,12 @@ pub struct NeuralGroundingMatch {
     pub screen_w: i64,
     pub screen_h: i64,
 }
+
+/// Minimum raw cosine similarity (CLIP ViT-B/32) required to accept a candidate.
+const MIN_CLIP_RAW_SIM: f64 = 0.27;
+/// Minimum top1 - top2 cosine similarity gap required when >= 2 candidates exist,
+/// preventing blind argmax clicks on bright taskbar/desktop icons when the target is absent.
+const MIN_CLIP_MARGIN: f64 = 0.015;
 
 struct ClipTokenizer {
     vocab: HashMap<String, i64>,
@@ -68,7 +77,13 @@ impl ClipTokenizer {
         let cleaned: String = text
             .to_lowercase()
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c.is_ascii_whitespace() { c } else { ' ' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c.is_ascii_whitespace() {
+                    c
+                } else {
+                    ' '
+                }
+            })
             .collect();
 
         for word in cleaned.split_whitespace() {
@@ -189,13 +204,20 @@ fn get_engine() -> Result<&'static Mutex<NeuralEngine>, String> {
         }
 
         let mut provider: &'static str = "cpu";
-        let use_dml = std::env::var("RHM_NEURAL_DIRECTML").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let use_dml = std::env::var("RHM_NEURAL_DIRECTML")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         let yolo = {
             #[cfg(windows)]
-            let try_dml = if use_dml { Session::builder(&env)
-                .and_then(|b| Ok(b.with_execution_providers([ort::ep::DirectML::default().build()])?))
-                .and_then(|mut b| b.commit_from_file(&yolo_path)) } else { Err(ort::Error::new("directml disabled by default")) };
+            let try_dml = if use_dml {
+                Session::builder(&env)
+                    .and_then(|b| {
+                        Ok(b.with_execution_providers([ort::ep::DirectML::default().build()])?)
+                    })
+                    .and_then(|mut b| b.commit_from_file(&yolo_path))
+            } else {
+                Err(ort::Error::new("directml disabled by default"))
+            };
             #[cfg(not(windows))]
             let try_dml: Result<Session, ort::Error> = Err(ort::Error::new("no directml"));
 
@@ -217,7 +239,9 @@ fn get_engine() -> Result<&'static Mutex<NeuralEngine>, String> {
             #[cfg(windows)]
             let try_dml = if provider == "directml" {
                 Session::builder(&env)
-                    .and_then(|b| Ok(b.with_execution_providers([ort::ep::DirectML::default().build()])?))
+                    .and_then(|b| {
+                        Ok(b.with_execution_providers([ort::ep::DirectML::default().build()])?)
+                    })
                     .and_then(|mut b| b.commit_from_file(&vision_path))
             } else {
                 Err(ort::Error::new("skip dml"))
@@ -263,20 +287,37 @@ fn get_engine() -> Result<&'static Mutex<NeuralEngine>, String> {
 }
 
 /// Translate common Russian UI words to English so English CLIP ViT-B/32 scores Russian goals accurately.
-fn normalize_goal_for_clip(goal: &str) -> String {
+/// Returns `None` when no translatable ASCII/English target token remains (preventing `ClipTokenizer`
+/// from stripping all Cyrillic and sending a bare `"UI icon or button"` prompt that clicks random icons).
+fn normalize_goal_for_clip(goal: &str) -> Option<String> {
     let mut words: Vec<String> = Vec::new();
+    let mut untranslated_cyrillic = 0usize;
+    let mut spatial_only_count = 0usize;
+
     for raw in goal.split_whitespace() {
         let lower = raw
             .trim_matches(|c: char| !c.is_alphanumeric())
             .to_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
         let mapped = match lower.as_str() {
-            "лупа" | "поиск" | "поиска" | "найти" => "magnifying glass search icon",
+            "лупа" | "поиск" | "поиска" | "найти" => {
+                "magnifying glass search icon"
+            }
             "корзина" | "корзину" => "shopping cart icon",
-            "шестеренка" | "шестерёнка" | "настройки" | "настроек" => "gear settings icon",
+            "шестеренка" | "шестерёнка" | "настройки" | "настроек" | "параметры" => {
+                "gear settings icon"
+            }
             "крестик" | "закрыть" => "close x button",
+            "свернуть" => "minimize minus button",
+            "развернуть" => "maximize square button",
             "меню" | "гамбургер" => "hamburger menu icon",
-            "профиль" | "аватар" | "аватарка" | "аккаунт" => "user profile avatar icon",
+            "профиль" | "аватар" | "аватарка" | "аккаунт" => {
+                "user profile avatar icon"
+            }
             "назад" | "стрелка" => "back arrow button",
+            "вперед" | "вперёд" => "forward arrow button",
             "обновить" | "перезагрузить" => "refresh reload arrow icon",
             "плюс" | "добавить" | "новая" => "plus add new tab button",
             "вкладка" | "вкладку" => "tab",
@@ -286,23 +327,67 @@ fn normalize_goal_for_clip(goal: &str) -> String {
             "скрепка" | "прикрепить" | "файл" => "paperclip attach file icon",
             "скачать" | "загрузить" => "download arrow icon",
             "звезда" | "избранное" | "закладка" => "star bookmark icon",
-            "кнопка" | "кнопку" | "иконка" | "иконку" | "нажми" | "кликни" | "открой" => "",
-            "сверху" | "вверху" => "top",
-            "снизу" | "внизу" => "bottom",
-            "слева" => "left",
-            "справа" => "right",
-            _ => lower.as_str(),
+            "уведомления" | "уведомление" | "колокольчик" => {
+                "bell notification icon"
+            }
+            "звук" | "громкость" | "динамик" => "volume speaker icon",
+            "вайфай" | "сеть" | "интернет" => "wifi network signal icon",
+            "блютуз" => "bluetooth icon",
+            "батарея" | "аккумулятор" | "заряд" => "battery icon",
+            "камера" => "camera icon",
+            "папка" | "проводник" => "folder file explorer icon",
+            "печать" | "принтер" => "printer icon",
+            "замок" | "безопасность" | "щит" => "shield lock security icon",
+            "пауза" => "pause button",
+            "воспроизвести" | "плей" => "play triangle button",
+            "удалить" | "мусорка" => "trash delete icon",
+            "поделиться" => "share icon",
+            "копировать" => "copy icon",
+            "пуск" | "старт" => "windows start button logo",
+            "кнопка" | "кнопку" | "иконка" | "иконку" | "значок" | "ярлык" | "нажми" | "кликни"
+            | "открой" | "выбери" | "перейди" | "включи" | "выключи" | "и" | "в" | "на" | "по"
+            | "с" | "для" | "из" | "к" | "от" | "у" => "",
+            "сверху" | "вверху" | "верхний" | "верхняя" => {
+                spatial_only_count += 1;
+                "top"
+            }
+            "снизу" | "внизу" | "нижний" | "нижняя" => {
+                spatial_only_count += 1;
+                "bottom"
+            }
+            "слева" | "левый" | "левая" => {
+                spatial_only_count += 1;
+                "left"
+            }
+            "справа" | "правый" | "правая" => {
+                spatial_only_count += 1;
+                "right"
+            }
+            other => {
+                if other.is_ascii() && other.chars().any(|c| c.is_ascii_alphanumeric()) {
+                    other
+                } else {
+                    untranslated_cyrillic += 1;
+                    ""
+                }
+            }
         };
         if !mapped.is_empty() {
             words.push(mapped.to_string());
         }
     }
-    let joined = words.join(" ");
-    if joined.is_empty() {
-        goal.to_string()
-    } else {
-        format!("UI icon or button: {joined}")
+
+    let meaningful_words = words.len().saturating_sub(spatial_only_count);
+    if meaningful_words == 0 {
+        return None;
     }
+    // Avoid hallucinating icon matches on long untranslated Russian text labels
+    // that belong to UIA/OCR (e.g. "Проверить наличие обновлений").
+    if untranslated_cyrillic >= 2 {
+        return None;
+    }
+
+    Some(format!("UI icon or button: {}", words.join(" ")))
 }
 
 /// Run Tier-1.5 neural grounding (OmniParser YOLO + CLIP ViT-B/32) on the live screen.
@@ -312,7 +397,15 @@ pub fn locate_via_neural_classifier(goal: &str) -> Result<Option<NeuralGrounding
 }
 
 /// Run Tier-1.5 neural grounding on an already-captured image (also usable in unit/offline tests).
-pub fn locate_in_image(goal: &str, img: &DynamicImage) -> Result<Option<NeuralGroundingMatch>, String> {
+pub fn locate_in_image(
+    goal: &str,
+    img: &DynamicImage,
+) -> Result<Option<NeuralGroundingMatch>, String> {
+    // Reject goals with no translatable target tokens BEFORE running YOLO/CLIP (0 ms).
+    let Some(clip_prompt) = normalize_goal_for_clip(goal) else {
+        return Ok(None);
+    };
+
     let engine_mutex = get_engine()?;
     let mut engine = engine_mutex
         .lock()
@@ -336,7 +429,15 @@ pub fn locate_in_image(goal: &str, img: &DynamicImage) -> Result<Option<NeuralGr
     let (yolo_shape, yolo_data) = yolo_outputs["output0"]
         .try_extract_tensor::<f32>()
         .map_err(|e| format!("yolo extract: {e}"))?;
-    let boxes = postprocess_yolo(yolo_shape, yolo_data, scale, pad_x, pad_y, screen_w as f32, screen_h as f32);
+    let boxes = postprocess_yolo(
+        yolo_shape,
+        yolo_data,
+        scale,
+        pad_x,
+        pad_y,
+        screen_w as f32,
+        screen_h as f32,
+    );
     drop(yolo_outputs);
     let yolo_ms = t_yolo.elapsed().as_millis() as u64;
 
@@ -350,7 +451,6 @@ pub fn locate_in_image(goal: &str, img: &DynamicImage) -> Result<Option<NeuralGr
 
     // --- Stage B: CLIP ViT-B/32 (Text + Batched Vision Crops) ---
     let t_clip = Instant::now();
-    let clip_prompt = normalize_goal_for_clip(goal);
     let token_ids = engine.tokenizer.encode(&clip_prompt);
     let seq_len = token_ids.len();
     let text_tensor = Tensor::from_array(([1usize, seq_len], token_ids))
@@ -386,7 +486,9 @@ pub fn locate_in_image(goal: &str, img: &DynamicImage) -> Result<Option<NeuralGr
 
     let mut best_idx = 0usize;
     let mut best_score = f64::NEG_INFINITY;
-    let mut best_raw_sim = 0.0_f64;
+    let mut best_raw_sim = f64::NEG_INFINITY;
+    let mut second_raw_sim = f64::NEG_INFINITY;
+    let mut scored_count = 0usize;
 
     for (idx, b) in candidates.iter().enumerate() {
         let start = idx * emb_dim;
@@ -400,23 +502,43 @@ pub fn locate_in_image(goal: &str, img: &DynamicImage) -> Result<Option<NeuralGr
             .zip(text_emb.iter())
             .map(|(a, c)| (*a as f64) * (*c as f64))
             .sum();
+        scored_count += 1;
         let cx = ((b.x1 + b.x2) * 0.5) as f64 / (screen_w as f64);
         let cy = ((b.y1 + b.y2) * 0.5) as f64 / (screen_h as f64);
         let spatial_bonus = spatial_adjustment(&spatial_hints, cx, cy);
         let total = cos_sim + spatial_bonus;
         if total > best_score {
+            if best_raw_sim.is_finite() && best_raw_sim > second_raw_sim {
+                second_raw_sim = best_raw_sim;
+            }
             best_score = total;
             best_raw_sim = cos_sim;
             best_idx = idx;
+        } else if cos_sim > second_raw_sim {
+            second_raw_sim = cos_sim;
         }
     }
     drop(vision_outputs);
     let clip_ms = t_clip.elapsed().as_millis() as u64;
 
-    // CLIP ViT-B/32 cosine similarity for matching UI icons typically sits in 0.22..0.38.
-    if best_raw_sim < 0.27 {
+    // Require both strong raw CLIP cosine similarity AND clear separation from the runner-up.
+    let min_sim = std::env::var("RHM_NEURAL_MIN_SIM")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(MIN_CLIP_RAW_SIM);
+    let min_margin = std::env::var("RHM_NEURAL_MIN_MARGIN")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(MIN_CLIP_MARGIN);
+    let Some(margin) = accept_clip_candidate(
+        best_raw_sim,
+        second_raw_sim,
+        scored_count,
+        min_sim,
+        min_margin,
+    ) else {
         return Ok(None);
-    }
+    };
 
     let win = &candidates[best_idx];
     let cx = ((win.x1 + win.x2) * 0.5).round() as i64;
@@ -430,6 +552,9 @@ pub fn locate_in_image(goal: &str, img: &DynamicImage) -> Result<Option<NeuralGr
         width: w,
         height: h,
         score: best_score,
+        raw_sim: best_raw_sim,
+        margin,
+        clip_prompt,
         yolo_conf: win.conf as f64,
         yolo_ms,
         clip_ms,
@@ -496,10 +621,16 @@ fn postprocess_yolo(
         let y1 = ((cy - bh * 0.5 - pad_y) / scale).clamp(0.0, screen_h - 1.0);
         let x2 = ((cx + bw * 0.5 - pad_x) / scale).clamp(0.0, screen_w - 1.0);
         let y2 = ((cy + bh * 0.5 - pad_y) / scale).clamp(0.0, screen_h - 1.0);
-        if (x2 - x1) < 6.0 || (y2 - y1) < 6.0 {
+        if (x2 - x1) < 12.0 || (y2 - y1) < 12.0 {
             continue;
         }
-        raw.push(DetectedBox { x1, y1, x2, y2, conf });
+        raw.push(DetectedBox {
+            x1,
+            y1,
+            x2,
+            y2,
+            conf,
+        });
     }
     raw.sort_by(|a, b| b.conf.total_cmp(&a.conf));
 
@@ -528,9 +659,30 @@ fn box_iou(a: &DetectedBox, b: &DetectedBox) -> f32 {
     inter / (area_a + area_b - inter).max(1e-6)
 }
 
+fn accept_clip_candidate(
+    best_raw_sim: f64,
+    second_raw_sim: f64,
+    scored_count: usize,
+    min_sim: f64,
+    min_margin: f64,
+) -> Option<f64> {
+    if !best_raw_sim.is_finite() || scored_count == 0 {
+        return None;
+    }
+    let margin = if scored_count >= 2 && second_raw_sim.is_finite() {
+        (best_raw_sim - second_raw_sim).max(0.0)
+    } else {
+        1.0
+    };
+    if best_raw_sim < min_sim || (scored_count >= 2 && margin < min_margin) {
+        return None;
+    }
+    Some(margin)
+}
+
 fn append_clip_crop(img: &DynamicImage, b: &DetectedBox, out: &mut Vec<f32>) {
     const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
-    const STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
+    const STD: [f32; 3] = [0.26862954, 0.2613026, 0.2757771];
 
     let margin = 8.0_f32;
     let x = (b.x1 - margin).max(0.0) as u32;
@@ -540,7 +692,10 @@ fn append_clip_crop(img: &DynamicImage, b: &DetectedBox, out: &mut Vec<f32>) {
     let w = x2.saturating_sub(x).max(1);
     let h = y2.saturating_sub(y).max(1);
 
-    let crop = img.crop_imm(x, y, w, h).resize_exact(224, 224, FilterType::Triangle).to_rgb8();
+    let crop = img
+        .crop_imm(x, y, w, h)
+        .resize_exact(224, 224, FilterType::Triangle)
+        .to_rgb8();
     let plane = 224 * 224;
     let base = out.len();
     out.resize(base + 3 * plane, 0.0);
@@ -573,8 +728,12 @@ fn extract_spatial_flags(goal: &str) -> SpatialFlags {
     let mut f = SpatialFlags::default();
     for tok in lower.split(|c: char| !c.is_alphanumeric()) {
         match tok {
-            "top" | "upper" | "сверху" | "вверху" | "верхний" | "верхняя" => f.top = true,
-            "bottom" | "lower" | "снизу" | "внизу" | "нижний" | "нижняя" => f.bottom = true,
+            "top" | "upper" | "сверху" | "вверху" | "верхний" | "верхняя" => {
+                f.top = true
+            }
+            "bottom" | "lower" | "снизу" | "внизу" | "нижний" | "нижняя" => {
+                f.bottom = true
+            }
             "left" | "слева" | "левый" | "левая" => f.left = true,
             "right" | "справа" | "правый" | "правая" => f.right = true,
             _ => {}
@@ -598,4 +757,91 @@ fn spatial_adjustment(f: &SpatialFlags, nx: f64, ny: f64) -> f64 {
         bonus += if nx > 0.62 { 0.03 } else { -0.03 };
     }
     bonus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        accept_clip_candidate, normalize_goal_for_clip, MIN_CLIP_MARGIN, MIN_CLIP_RAW_SIM,
+    };
+
+    #[test]
+    fn rejects_untranslated_cyrillic_phrases() {
+        assert_eq!(
+            normalize_goal_for_clip("нажми Проверить наличие обновлений"),
+            None
+        );
+        assert_eq!(normalize_goal_for_clip("нажми Несуществующая кнопка"), None);
+        assert_eq!(normalize_goal_for_clip("кликни справа"), None);
+    }
+
+    #[test]
+    fn translates_known_icon_prompts() {
+        assert_eq!(
+            normalize_goal_for_clip("нажми лупа поиск").as_deref(),
+            Some("UI icon or button: magnifying glass search icon magnifying glass search icon")
+        );
+        assert_eq!(
+            normalize_goal_for_clip("нажми шестеренка сверху").as_deref(),
+            Some("UI icon or button: gear settings icon top")
+        );
+        assert_eq!(
+            normalize_goal_for_clip("click Bluetooth icon").as_deref(),
+            Some("UI icon or button: click bluetooth icon")
+        );
+    }
+
+    #[test]
+    fn clip_candidate_selection_enforces_similarity_and_margin() {
+        // Below MIN_CLIP_RAW_SIM is rejected even with large margin.
+        assert_eq!(
+            accept_clip_candidate(
+                MIN_CLIP_RAW_SIM - 0.01,
+                0.10,
+                3,
+                MIN_CLIP_RAW_SIM,
+                MIN_CLIP_MARGIN
+            ),
+            None
+        );
+
+        // Margin smaller than MIN_CLIP_MARGIN (0.015) with >= 2 candidates is rejected.
+        assert_eq!(
+            accept_clip_candidate(0.32, 0.31, 4, MIN_CLIP_RAW_SIM, MIN_CLIP_MARGIN),
+            None
+        );
+
+        // Margin >= MIN_CLIP_MARGIN with >= 2 candidates is accepted.
+        let accepted = accept_clip_candidate(0.35, 0.30, 4, MIN_CLIP_RAW_SIM, MIN_CLIP_MARGIN)
+            .expect("should accept candidate with clear margin");
+        assert!((accepted - 0.05).abs() < 1e-9);
+
+        // Single candidate above MIN_CLIP_RAW_SIM is accepted with margin 1.0.
+        assert_eq!(
+            accept_clip_candidate(
+                0.30,
+                f64::NEG_INFINITY,
+                1,
+                MIN_CLIP_RAW_SIM,
+                MIN_CLIP_MARGIN
+            ),
+            Some(1.0)
+        );
+
+        // Zero candidates or non-finite similarity is rejected.
+        assert_eq!(
+            accept_clip_candidate(0.40, 0.10, 0, MIN_CLIP_RAW_SIM, MIN_CLIP_MARGIN),
+            None
+        );
+        assert_eq!(
+            accept_clip_candidate(
+                f64::NEG_INFINITY,
+                0.10,
+                1,
+                MIN_CLIP_RAW_SIM,
+                MIN_CLIP_MARGIN
+            ),
+            None
+        );
+    }
 }
