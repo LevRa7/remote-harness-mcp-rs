@@ -287,6 +287,8 @@ pub struct ApiEndpointConfig {
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
+    pub default_execution_mode: Option<String>,
+    #[serde(default)]
     pub role: AgentRole,
     #[serde(default)]
     pub last_test_ok: Option<bool>,
@@ -311,6 +313,7 @@ impl fmt::Debug for ApiEndpointConfig {
             .field("discovered_models", &self.discovered_models)
             .field("allowed_models", &self.allowed_models)
             .field("default_model", &self.default_model)
+            .field("default_execution_mode", &self.default_execution_mode)
             .field("role", &self.role)
             .field("last_test_ok", &self.last_test_ok)
             .field("last_test_latency_ms", &self.last_test_latency_ms)
@@ -377,6 +380,7 @@ impl ApiEndpointConfig {
             discovered_models: self.discovered_models.clone(),
             allowed_models: self.allowed_models.clone(),
             default_model: self.default_model.clone(),
+            default_execution_mode: self.default_execution_mode.clone(),
             role: self.role,
             last_test_ok: self.last_test_ok,
             last_test_latency_ms: self.last_test_latency_ms,
@@ -432,6 +436,8 @@ pub struct ApiEndpointSnapshot {
     pub discovered_models: Vec<String>,
     pub allowed_models: Vec<String>,
     pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_execution_mode: Option<String>,
     pub role: AgentRole,
     pub last_test_ok: Option<bool>,
     pub last_test_latency_ms: Option<u64>,

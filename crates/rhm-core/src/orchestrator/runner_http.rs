@@ -3,9 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::{Client, ClientBuilder};
 use reqwest::redirect::Policy;
@@ -16,14 +17,29 @@ use crate::orchestrator::config::{
     ApiEndpointConfig,
 };
 use crate::orchestrator::discovery::redact_secret;
-use crate::orchestrator::runs::{OutputCallback, RunStatus};
+use crate::orchestrator::runner_cli::{
+    brief_tool_args, format_wall_clock, human_subagent_tool_label, summarize_tool_result_text,
+    truncate_single_line,
+};
+use crate::orchestrator::runs::{
+    ActionCallback, OutputCallback, RunAction, RunStatus, MAX_ACTION_DETAIL_BYTES,
+};
+use crate::orchestrator::session_store::{
+    self, SessionMeta, SessionStore, TranscriptEvent, DEFAULT_MAX_SESSIONS,
+    DEFAULT_SESSION_TTL_DAYS,
+};
 use crate::policy::NodePolicy;
 
-pub const DEFAULT_TOOL_USE_MAX_TURNS: usize = 8;
-pub const MAX_TOOL_USE_TURNS: usize = 16;
+pub const DEFAULT_TOOL_USE_MAX_TURNS: usize = 24;
+pub const MAX_TOOL_USE_TURNS: usize = 64;
 const TOOL_RESULT_MAX_CHARS: usize = 32_768;
 const MAX_TOOL_LOOP_CONTEXT_CHARS: usize = 256_000;
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HTTP_RETRIES: usize = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 120;
+const RETRY_SLEEP_STEP: Duration = Duration::from_millis(200);
+const THOUGHT_PREVIEW_MAX_CHARS: usize = 240;
+const LAST_STEP_PROMPT: &str = "You have reached the maximum number of tool turns. Do not call any more tools. Provide a concise final summary of what you completed, what remains, and any blockers.";
 /// Maximum number of upstream error-body characters included in an error.
 const HTTP_ERROR_PREVIEW_MAX_CHARS: usize = 160;
 /// Cap on HTTP response body bytes read from an upstream endpoint to prevent OOM.
@@ -250,6 +266,10 @@ pub struct HttpRunRequest {
     pub policy: NodePolicy,
     pub cancel: Arc<AtomicBool>,
     pub on_output: Option<OutputCallback>,
+    pub on_action: Option<ActionCallback>,
+    pub run_id: Option<String>,
+    pub resume_run_id: Option<String>,
+    pub sessions_dir: Option<PathBuf>,
 }
 
 /// Outcome of an HTTP API subagent run.
@@ -303,6 +323,442 @@ pub fn curated_openai_tools(policy: &NodePolicy) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn now_iso8601_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3600;
+    let minute = (sod % 3600) / 60;
+    let second = sod % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn truncate_detail_bytes(val: Option<&Value>, max_bytes: usize) -> String {
+    let Some(v) = val else {
+        return String::new();
+    };
+    let raw = match v {
+        Value::Null => return String::new(),
+        Value::Object(map) if map.is_empty() => return String::new(),
+        Value::String(s) => s.trim().to_string(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    };
+    if raw.is_empty() || raw.len() <= max_bytes {
+        return raw;
+    }
+    const SUFFIX: &str = "\n[...truncated]";
+    let budget = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = budget.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{SUFFIX}", &raw[..end])
+}
+
+fn canonicalize_json(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json(v));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonical_json_string(val: &Value) -> String {
+    serde_json::to_string(&canonicalize_json(val)).unwrap_or_else(|_| val.to_string())
+}
+
+pub(crate) fn is_retryable_http_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504)
+}
+
+pub(crate) fn parse_retry_after_secs(header_val: Option<&str>) -> Option<u64> {
+    let raw = header_val?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(secs.min(MAX_RETRY_AFTER_SECS))
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_context_overflow_error(status: u16, body: &str) -> bool {
+    if !matches!(status, 400 | 413 | 422) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("context length")
+        || lower.contains("context_length")
+        || lower.contains("maximum context")
+        || lower.contains("token limit")
+        || lower.contains("too many tokens")
+        || lower.contains("context window")
+        || lower.contains("prompt is too long")
+        || lower.contains("input is too long")
+}
+
+fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+    {
+        return false;
+    }
+    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
+}
+
+fn compute_retry_delay(attempt: usize, retry_after_secs: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after_secs {
+        return Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS));
+    }
+    let base_secs = 1_u64 << attempt.min(3); // 1s, 2s, 4s, 8s
+    let jitter_ms = now_unix_ms() % 250;
+    Duration::from_secs(base_secs) + Duration::from_millis(jitter_ms)
+}
+
+enum SleepOutcome {
+    Completed,
+    Cancelled,
+    TimedOut,
+}
+
+fn sleep_interruptible(
+    duration: Duration,
+    cancel: &AtomicBool,
+    started: Instant,
+    total_budget: Duration,
+) -> SleepOutcome {
+    let wait_until = Instant::now() + duration;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return SleepOutcome::Cancelled;
+        }
+        let Some(remaining_budget) = total_budget.checked_sub(started.elapsed()) else {
+            return SleepOutcome::TimedOut;
+        };
+        if remaining_budget.is_zero() {
+            return SleepOutcome::TimedOut;
+        }
+        let now = Instant::now();
+        if now >= wait_until {
+            return SleepOutcome::Completed;
+        }
+        let step = (wait_until - now)
+            .min(remaining_budget)
+            .min(RETRY_SLEEP_STEP);
+        std::thread::sleep(step);
+    }
+}
+
+enum ChatSendError {
+    Cancelled,
+    TimedOut(String),
+    Failed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_chat_request_with_retry(
+    client: &Client,
+    url: &str,
+    api_key: Option<&str>,
+    extra_headers: &BTreeMap<String, String>,
+    request_headers: &[(String, String)],
+    body: &mut Value,
+    timeout_sec: u64,
+    total_budget: Duration,
+    started: Instant,
+    cancel: &AtomicBool,
+) -> Result<String, ChatSendError> {
+    let mut attempt: usize = 0;
+    let mut stripped_tool_choice = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ChatSendError::Cancelled);
+        }
+        let Some(remaining) = total_budget.checked_sub(started.elapsed()) else {
+            return Err(ChatSendError::TimedOut(format!(
+                "HTTP subagent timed out after {timeout_sec}s"
+            )));
+        };
+        if remaining.is_zero() {
+            return Err(ChatSendError::TimedOut(format!(
+                "HTTP subagent timed out after {timeout_sec}s"
+            )));
+        }
+
+        let mut http_req = client.post(url).timeout(remaining).json(body);
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            http_req = http_req.bearer_auth(key);
+        }
+        for (header_name, header_value) in request_headers {
+            http_req = http_req.header(header_name.as_str(), header_value.as_str());
+        }
+
+        let resp = match http_req.send() {
+            Ok(r) => r,
+            Err(err) => {
+                if attempt < MAX_HTTP_RETRIES && is_retryable_reqwest_error(&err) {
+                    let delay = compute_retry_delay(attempt, None);
+                    attempt += 1;
+                    match sleep_interruptible(delay, cancel, started, total_budget) {
+                        SleepOutcome::Completed => continue,
+                        SleepOutcome::Cancelled => return Err(ChatSendError::Cancelled),
+                        SleepOutcome::TimedOut => {
+                            return Err(ChatSendError::TimedOut(format!(
+                                "HTTP subagent timed out after {timeout_sec}s"
+                            )));
+                        }
+                    }
+                }
+                let is_timeout = err.is_timeout();
+                let msg = redact_all_secrets(
+                    &format!("HTTP request failed: {err}"),
+                    api_key,
+                    extra_headers,
+                );
+                return if is_timeout {
+                    Err(ChatSendError::TimedOut(msg))
+                } else {
+                    Err(ChatSendError::Failed(msg))
+                };
+            }
+        };
+
+        let status_code = resp.status();
+        let retry_after = parse_retry_after_secs(
+            resp.headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+        );
+        let resp_text = match read_response_body_capped(resp, MAX_HTTP_RESPONSE_BYTES) {
+            Ok(text) => text,
+            Err(err) => return Err(ChatSendError::Failed(err)),
+        };
+
+        if status_code.is_success() {
+            return Ok(resp_text);
+        }
+
+        let status_u16 = status_code.as_u16();
+
+        // Compatibility fallback: some OpenAI-compatible gateways reject `tool_choice`.
+        if status_u16 == 400
+            && !stripped_tool_choice
+            && body.get("tool_choice").is_some()
+            && resp_text.to_ascii_lowercase().contains("tool_choice")
+        {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("tool_choice");
+            }
+            stripped_tool_choice = true;
+            continue;
+        }
+
+        if attempt < MAX_HTTP_RETRIES && is_retryable_http_status(status_u16) {
+            let delay = compute_retry_delay(attempt, retry_after);
+            attempt += 1;
+            match sleep_interruptible(delay, cancel, started, total_budget) {
+                SleepOutcome::Completed => continue,
+                SleepOutcome::Cancelled => return Err(ChatSendError::Cancelled),
+                SleepOutcome::TimedOut => {
+                    return Err(ChatSendError::TimedOut(format!(
+                        "HTTP subagent timed out after {timeout_sec}s"
+                    )));
+                }
+            }
+        }
+
+        let preview = error_response_preview(&resp_text);
+        let msg = redact_all_secrets(
+            &format!("endpoint returned HTTP {status_u16}: {preview}"),
+            api_key,
+            extra_headers,
+        );
+        return Err(ChatSendError::Failed(msg));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DoomLoopDecision {
+    Allow,
+    Warn(String),
+    HardStop(String),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DoomLoopTracker {
+    last_signature: Option<(String, String)>,
+    last_output: Option<String>,
+    consecutive_count: usize,
+}
+
+impl DoomLoopTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn check_before_exec(
+        &mut self,
+        tool_name: &str,
+        canonical_args: &str,
+    ) -> DoomLoopDecision {
+        if tool_name == "job_output" {
+            return DoomLoopDecision::Allow;
+        }
+        let sig = (tool_name.to_string(), canonical_args.to_string());
+        if self.last_signature.as_ref() == Some(&sig) && self.consecutive_count >= 3 {
+            self.consecutive_count = self.consecutive_count.saturating_add(1);
+            return DoomLoopDecision::HardStop(format!(
+                "Doom-loop guard triggered: tool '{tool_name}' was called {} consecutive times with identical arguments without progress. Do NOT repeat this call; switch approach or summarize your findings.",
+                self.consecutive_count
+            ));
+        }
+        DoomLoopDecision::Allow
+    }
+
+    pub(crate) fn record_result(
+        &mut self,
+        tool_name: &str,
+        canonical_args: &str,
+        output: &str,
+        is_error: bool,
+    ) -> DoomLoopDecision {
+        if tool_name == "job_output" {
+            return DoomLoopDecision::Allow;
+        }
+        let sig = (tool_name.to_string(), canonical_args.to_string());
+        let same_sig = self.last_signature.as_ref() == Some(&sig);
+        let same_output = self.last_output.as_deref() == Some(output);
+
+        if same_sig && (is_error || same_output) {
+            self.consecutive_count = self.consecutive_count.saturating_add(1);
+            self.last_output = Some(output.to_string());
+        } else {
+            self.last_signature = Some(sig);
+            self.last_output = Some(output.to_string());
+            self.consecutive_count = 1;
+        }
+
+        if self.consecutive_count == 3 {
+            DoomLoopDecision::Warn(format!(
+                "\n[Warning: tool '{tool_name}' has now produced the same result or error 3 times in a row with identical arguments. Change your strategy instead of repeating this call.]"
+            ))
+        } else if self.consecutive_count >= 4 {
+            DoomLoopDecision::HardStop(format!(
+                "Doom-loop guard triggered: tool '{tool_name}' was called {} consecutive times with identical arguments without progress. Do NOT repeat this call; switch approach or summarize your findings.",
+                self.consecutive_count
+            ))
+        } else {
+            DoomLoopDecision::Allow
+        }
+    }
+}
+
+fn persist_seeded_message(store: &SessionStore, msg: &Value, model: &str) {
+    let ts = now_iso8601_utc();
+    let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+    match role {
+        "system" => {
+            if let Some(content) = msg.get("content").and_then(Value::as_str) {
+                let _ = store.append_event(&TranscriptEvent::SystemPrompt {
+                    ts,
+                    content: content.to_string(),
+                });
+            }
+        }
+        "user" => {
+            if let Some(content) = msg.get("content").and_then(Value::as_str) {
+                let _ = store.append_event(&TranscriptEvent::UserMessage {
+                    ts,
+                    content: content.to_string(),
+                });
+            }
+        }
+        "assistant" => {
+            let content = msg
+                .get("content")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let tool_calls = msg.get("tool_calls").and_then(Value::as_array).cloned();
+            let _ = store.append_event(&TranscriptEvent::AssistantMessage {
+                ts,
+                content,
+                tool_calls,
+                model: Some(model.to_string()),
+            });
+        }
+        "tool" => {
+            let tool_call_id = msg
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let content = msg
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let _ = store.append_event(&TranscriptEvent::ToolResult {
+                ts,
+                tool_call_id,
+                tool_name: String::new(),
+                content,
+                is_error: false,
+                duration_ms: 0,
+            });
+        }
+        _ => {}
+    }
+}
+
+fn finalize_session(
+    session_store: Option<&SessionStore>,
+    session_meta: &mut Option<SessionMeta>,
+    status: &str,
+    turns_used: usize,
+    error: Option<&str>,
+) {
+    let Some(store) = session_store else {
+        return;
+    };
+    if let Some(err_msg) = error {
+        let _ = store.append_event(&TranscriptEvent::Error {
+            ts: now_iso8601_utc(),
+            message: err_msg.to_string(),
+        });
+    }
+    if let Some(meta) = session_meta.as_mut() {
+        meta.status = status.to_string();
+        meta.turn_count = turns_used as u32;
+        meta.updated_at = now_iso8601_utc();
+        let _ = store.write_meta(meta);
+    }
 }
 
 /// Run an OpenAI-compatible `/chat/completions` subagent (single turn or ReAct loop).
@@ -398,108 +854,181 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
         HttpExecutionMode::ToolUse => curated_openai_tools(&subagent_policy),
     };
 
-    let mut messages = Vec::new();
-    let mut context_chars = 0usize;
-    if let Some(sys) = req
-        .system_prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        context_chars = context_chars.saturating_add(sys.chars().count());
-        messages.push(json!({ "role": "system", "content": sys }));
+    let sessions_dir = req
+        .sessions_dir
+        .clone()
+        .unwrap_or_else(session_store::default_sessions_dir);
+
+    let session_store = if let Some(ref run_id) = req.run_id {
+        let _ = session_store::gc_old_sessions(
+            &sessions_dir,
+            DEFAULT_SESSION_TTL_DAYS,
+            DEFAULT_MAX_SESSIONS,
+        );
+        match SessionStore::open(sessions_dir.clone(), run_id) {
+            Ok(store) => Some(store),
+            Err(err) => {
+                if let Some(cb) = &req.on_output {
+                    cb(&format!(
+                        "[session] warning: failed to open session store: {err}\n"
+                    ));
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut parent_run_id: Option<String> = None;
+    let mut resume_attempts: u32 = 0;
+    let mut messages: Vec<Value> = Vec::new();
+    let mut context_chars: usize = 0;
+
+    if let Some(ref prev_id) = req.resume_run_id {
+        let continuation = if req.prompt.trim().is_empty() {
+            None
+        } else {
+            Some(req.prompt.as_str())
+        };
+        match session_store::load_messages_for_resume(&sessions_dir, prev_id, continuation) {
+            Ok(resume_ctx) => {
+                parent_run_id = Some(prev_id.clone());
+                resume_attempts = resume_ctx.next_resume_attempts;
+                for msg in &resume_ctx.messages {
+                    context_chars = context_chars.saturating_add(
+                        serde_json::to_string(msg)
+                            .map(|s| s.chars().count())
+                            .unwrap_or(0),
+                    );
+                }
+                messages = resume_ctx.messages;
+            }
+            Err(err) => {
+                if let Some(ref store) = session_store {
+                    let _ = store.append_event(&TranscriptEvent::Error {
+                        ts: now_iso8601_utc(),
+                        message: err.clone(),
+                    });
+                }
+                return HttpRunOutcome {
+                    status: RunStatus::Failed,
+                    turns_used: 0,
+                    output: String::new(),
+                    truncated: false,
+                    error: Some(err),
+                };
+            }
+        }
+    } else {
+        if let Some(sys) = req
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            context_chars = context_chars.saturating_add(sys.chars().count());
+            messages.push(json!({ "role": "system", "content": sys }));
+        }
+        context_chars = context_chars.saturating_add(req.prompt.chars().count());
+        messages.push(json!({ "role": "user", "content": req.prompt }));
     }
-    context_chars = context_chars.saturating_add(req.prompt.chars().count());
-    messages.push(json!({ "role": "user", "content": req.prompt }));
+
+    let mut session_meta = session_store.as_ref().map(|store| {
+        let now_ts = now_iso8601_utc();
+        let meta = SessionMeta {
+            run_id: store.run_id().to_string(),
+            parent_run_id: parent_run_id.clone(),
+            endpoint_id: req.endpoint.id.clone(),
+            model: req.model.clone(),
+            cwd: req.policy.workspace.to_string_lossy().into_owned(),
+            read_only: req.policy.read_only,
+            allow_shell: req.policy.allow_shell,
+            status: "running".to_string(),
+            created_at: now_ts.clone(),
+            updated_at: now_ts,
+            turn_count: 0,
+            resume_attempts,
+        };
+        let _ = store.write_meta(&meta);
+        for msg in &messages {
+            persist_seeded_message(store, msg, &req.model);
+        }
+        meta
+    });
 
     let mut turns_used = 0usize;
     let mut last_text = String::new();
+    let mut any_tool_calls_made = false;
+    let mut doom_loop = DoomLoopTracker::new();
 
-    for _turn in 0..max_turns {
+    for turn_idx in 0..max_turns {
+        let turn = turn_idx + 1;
         if req.cancel.load(Ordering::Acquire) {
+            let err = "run cancelled".to_string();
+            finalize_session(
+                session_store.as_ref(),
+                &mut session_meta,
+                "cancelled",
+                turns_used,
+                Some(&err),
+            );
             return HttpRunOutcome {
                 status: RunStatus::Cancelled,
                 turns_used,
                 output: last_text,
                 truncated: false,
-                error: Some("run cancelled".to_string()),
+                error: Some(err),
             };
         }
         let Some(remaining) = total_budget.checked_sub(started.elapsed()) else {
+            let err = format!("HTTP subagent timed out after {}s", req.timeout_sec);
+            finalize_session(
+                session_store.as_ref(),
+                &mut session_meta,
+                "timed_out",
+                turns_used,
+                Some(&err),
+            );
             return HttpRunOutcome {
                 status: RunStatus::TimedOut,
                 turns_used,
                 output: last_text,
                 truncated: false,
-                error: Some(format!(
-                    "HTTP subagent timed out after {}s",
-                    req.timeout_sec
-                )),
+                error: Some(err),
             };
         };
         if remaining.is_zero() {
+            let err = format!("HTTP subagent timed out after {}s", req.timeout_sec);
+            finalize_session(
+                session_store.as_ref(),
+                &mut session_meta,
+                "timed_out",
+                turns_used,
+                Some(&err),
+            );
             return HttpRunOutcome {
                 status: RunStatus::TimedOut,
                 turns_used,
                 output: last_text,
                 truncated: false,
-                error: Some(format!(
-                    "HTTP subagent timed out after {}s",
-                    req.timeout_sec
-                )),
+                error: Some(err),
             };
         }
 
         let client = match shared_http_client() {
             Ok(c) => c,
             Err(err) => {
-                return HttpRunOutcome {
-                    status: RunStatus::Failed,
+                let msg = redact_all_secrets(&err, api_key, &req.endpoint.extra_headers);
+                finalize_session(
+                    session_store.as_ref(),
+                    &mut session_meta,
+                    "failed",
                     turns_used,
-                    output: last_text,
-                    truncated: false,
-                    error: Some(redact_all_secrets(
-                        &err,
-                        api_key,
-                        &req.endpoint.extra_headers,
-                    )),
-                };
-            }
-        };
-
-        let mut body = json!({
-            "model": req.model,
-            "messages": messages,
-        });
-        if !tools_payload.is_empty() {
-            body["tools"] = Value::Array(tools_payload.clone());
-            body["tool_choice"] = Value::String("auto".to_string());
-        }
-
-        let mut http_req = client.post(&url).timeout(remaining).json(&body);
-        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-            http_req = http_req.bearer_auth(key);
-        }
-        for (header_name, header_value) in &request_headers {
-            http_req = http_req.header(header_name.as_str(), header_value.as_str());
-        }
-
-        turns_used += 1;
-        let resp = match http_req.send() {
-            Ok(r) => r,
-            Err(err) => {
-                let is_timeout = err.is_timeout();
-                let msg = redact_all_secrets(
-                    &format!("HTTP request failed: {err}"),
-                    api_key,
-                    &req.endpoint.extra_headers,
+                    Some(&msg),
                 );
                 return HttpRunOutcome {
-                    status: if is_timeout {
-                        RunStatus::TimedOut
-                    } else {
-                        RunStatus::Failed
-                    },
+                    status: RunStatus::Failed,
                     turns_used,
                     output: last_text,
                     truncated: false,
@@ -508,48 +1037,115 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
             }
         };
 
-        let status_code = resp.status();
-        let resp_text = match read_response_body_capped(resp, MAX_HTTP_RESPONSE_BYTES) {
+        let is_last_step = req.execution_mode == HttpExecutionMode::ToolUse
+            && turn == max_turns
+            && any_tool_calls_made;
+        if is_last_step {
+            messages.push(json!({ "role": "user", "content": LAST_STEP_PROMPT }));
+            context_chars = context_chars.saturating_add(LAST_STEP_PROMPT.chars().count());
+            if let Some(ref store) = session_store {
+                let _ = store.append_event(&TranscriptEvent::UserMessage {
+                    ts: now_iso8601_utc(),
+                    content: LAST_STEP_PROMPT.to_string(),
+                });
+            }
+        }
+
+        let mut body = json!({
+            "model": req.model,
+            "messages": messages,
+        });
+        if !tools_payload.is_empty() && !is_last_step {
+            body["tools"] = Value::Array(tools_payload.clone());
+            body["tool_choice"] = Value::String("auto".to_string());
+        }
+
+        turns_used += 1;
+        let resp_text = match send_chat_request_with_retry(
+            client,
+            &url,
+            api_key,
+            &req.endpoint.extra_headers,
+            &request_headers,
+            &mut body,
+            req.timeout_sec,
+            total_budget,
+            started,
+            &req.cancel,
+        ) {
             Ok(text) => text,
-            Err(err) => {
+            Err(ChatSendError::Cancelled) => {
+                let err = "run cancelled".to_string();
+                finalize_session(
+                    session_store.as_ref(),
+                    &mut session_meta,
+                    "cancelled",
+                    turns_used,
+                    Some(&err),
+                );
                 return HttpRunOutcome {
-                    status: RunStatus::Failed,
+                    status: RunStatus::Cancelled,
                     turns_used,
                     output: last_text,
                     truncated: false,
                     error: Some(err),
                 };
             }
-        };
-        if !status_code.is_success() {
-            let preview = error_response_preview(&resp_text);
-            let msg = redact_all_secrets(
-                &format!("endpoint returned HTTP {}: {preview}", status_code.as_u16()),
-                api_key,
-                &req.endpoint.extra_headers,
-            );
-            return HttpRunOutcome {
-                status: RunStatus::Failed,
-                turns_used,
-                output: last_text,
-                truncated: false,
-                error: Some(msg),
-            };
-        }
-
-        let parsed: Value = match serde_json::from_str(&resp_text) {
-            Ok(v) => v,
-            Err(err) => {
+            Err(ChatSendError::TimedOut(msg)) => {
+                finalize_session(
+                    session_store.as_ref(),
+                    &mut session_meta,
+                    "timed_out",
+                    turns_used,
+                    Some(&msg),
+                );
+                return HttpRunOutcome {
+                    status: RunStatus::TimedOut,
+                    turns_used,
+                    output: last_text,
+                    truncated: false,
+                    error: Some(msg),
+                };
+            }
+            Err(ChatSendError::Failed(msg)) => {
+                finalize_session(
+                    session_store.as_ref(),
+                    &mut session_meta,
+                    "failed",
+                    turns_used,
+                    Some(&msg),
+                );
                 return HttpRunOutcome {
                     status: RunStatus::Failed,
                     turns_used,
                     output: last_text,
                     truncated: false,
-                    error: Some(redact_all_secrets(
-                        &format!("invalid JSON response from endpoint: {err}"),
-                        api_key,
-                        &req.endpoint.extra_headers,
-                    )),
+                    error: Some(msg),
+                };
+            }
+        };
+
+        let parsed: Value = match serde_json::from_str(&resp_text) {
+            Ok(v) => v,
+            Err(err) => {
+                let msg = redact_all_secrets(
+                    &format!("invalid JSON response from endpoint: {err}"),
+                    api_key,
+                    &req.endpoint.extra_headers,
+                );
+                finalize_session(
+                    session_store.as_ref(),
+                    &mut session_meta,
+                    "failed",
+                    turns_used,
+                    Some(&msg),
+                );
+                return HttpRunOutcome {
+                    status: RunStatus::Failed,
+                    turns_used,
+                    output: last_text,
+                    truncated: false,
+                    error: Some(msg),
                 };
             }
         };
@@ -560,14 +1156,34 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
             .and_then(|arr| arr.first())
             .and_then(|choice| choice.get("message"))
         else {
+            let msg = "endpoint response missing choices[0].message".to_string();
+            finalize_session(
+                session_store.as_ref(),
+                &mut session_meta,
+                "failed",
+                turns_used,
+                Some(&msg),
+            );
             return HttpRunOutcome {
                 status: RunStatus::Failed,
                 turns_used,
                 output: last_text,
                 truncated: false,
-                error: Some("endpoint response missing choices[0].message".to_string()),
+                error: Some(msg),
             };
         };
+
+        if let Some(reasoning) = message
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(cb) = &req.on_output {
+                let preview = truncate_single_line(reasoning, THOUGHT_PREVIEW_MAX_CHARS);
+                cb(&format!("[thought] {preview}\n"));
+            }
+        }
 
         let content = extract_message_text(message);
         if !content.is_empty() {
@@ -582,32 +1198,62 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
             .and_then(Value::as_array)
             .filter(|calls| !calls.is_empty());
 
-        if req.execution_mode == HttpExecutionMode::ToolUse {
+        if let Some(ref store) = session_store {
+            let _ = store.append_event(&TranscriptEvent::AssistantMessage {
+                ts: now_iso8601_utc(),
+                content: if content.is_empty() {
+                    None
+                } else {
+                    Some(content.clone())
+                },
+                tool_calls: tool_calls.cloned(),
+                model: Some(req.model.clone()),
+            });
+        }
+
+        if req.execution_mode == HttpExecutionMode::ToolUse && !is_last_step {
             if let Some(calls) = tool_calls {
+                any_tool_calls_made = true;
                 let assistant_msg_chars = serde_json::to_string(message)
                     .map(|s| s.chars().count())
                     .unwrap_or(0);
                 context_chars = context_chars.saturating_add(assistant_msg_chars);
                 if context_chars > MAX_TOOL_LOOP_CONTEXT_CHARS {
+                    let err = format!(
+                        "tool_use context limit exceeded ({MAX_TOOL_LOOP_CONTEXT_CHARS} chars)"
+                    );
+                    finalize_session(
+                        session_store.as_ref(),
+                        &mut session_meta,
+                        "truncated",
+                        turns_used,
+                        Some(&err),
+                    );
                     return HttpRunOutcome {
                         status: RunStatus::Succeeded,
                         turns_used,
                         output: last_text,
                         truncated: true,
-                        error: Some(format!(
-                            "tool_use context limit exceeded ({MAX_TOOL_LOOP_CONTEXT_CHARS} chars)"
-                        )),
+                        error: Some(err),
                     };
                 }
                 messages.push(message.clone());
                 for call in calls {
                     if req.cancel.load(Ordering::Acquire) {
+                        let err = "run cancelled during tool execution".to_string();
+                        finalize_session(
+                            session_store.as_ref(),
+                            &mut session_meta,
+                            "cancelled",
+                            turns_used,
+                            Some(&err),
+                        );
                         return HttpRunOutcome {
                             status: RunStatus::Cancelled,
                             turns_used,
                             output: last_text,
                             truncated: false,
-                            error: Some("run cancelled during tool execution".to_string()),
+                            error: Some(err),
                         };
                     }
                     let call_id = call
@@ -630,42 +1276,154 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
                         )),
                     };
 
-                    let tool_output = if !is_subagent_tool_allowed(tool_name, &subagent_policy) {
-                        json!({
-                            "error": format!("tool '{tool_name}' is not permitted for subagents")
-                        })
-                    } else {
-                        match parsed_args {
-                            Err(err) => json!({ "error": err }),
-                            Ok(args_val) => match crate::tools::call_tool_for_dispatched_subagent(
-                                &subagent_policy,
-                                tool_name,
-                                &args_val,
-                            ) {
-                                Ok(val) => val,
-                                Err(err) => json!({ "error": err }),
-                            },
+                    let args_for_display = parsed_args.as_ref().ok().unwrap_or(raw_args);
+                    let tool_label = human_subagent_tool_label(tool_name);
+                    let args_summary = brief_tool_args(Some(args_for_display));
+                    let args_full =
+                        truncate_detail_bytes(Some(args_for_display), MAX_ACTION_DETAIL_BYTES);
+                    let canonical_args = canonical_json_string(args_for_display);
+
+                    let start_action = RunAction {
+                        key: call_id.clone(),
+                        timestamp: format_wall_clock(),
+                        level: "RUN".to_string(),
+                        tool_name: tool_name.to_string(),
+                        tool_label: tool_label.to_string(),
+                        args_summary: args_summary.clone(),
+                        args_full: args_full.clone(),
+                        result_summary: String::new(),
+                        result_full: String::new(),
+                        duration_ms: None,
+                        running: true,
+                    };
+                    if let Some(cb) = &req.on_action {
+                        cb(start_action.clone());
+                    }
+                    if let Some(ref store) = session_store {
+                        let _ = store.append_action(&start_action);
+                        let _ = store.append_event(&TranscriptEvent::ToolStart {
+                            ts: now_iso8601_utc(),
+                            tool_call_id: call_id.clone(),
+                            tool_name: tool_name.to_string(),
+                            args_summary: args_summary.clone(),
+                        });
+                    }
+                    if let Some(cb) = &req.on_output {
+                        if args_summary.is_empty() {
+                            cb(&format!("▸ {tool_label}\n"));
+                        } else {
+                            cb(&format!("▸ {tool_label} {args_summary}\n"));
+                        }
+                    }
+
+                    let tool_started = Instant::now();
+                    let (tool_output, is_error, hard_stopped) = match doom_loop
+                        .check_before_exec(tool_name, &canonical_args)
+                    {
+                        DoomLoopDecision::HardStop(stop_msg) => {
+                            (json!({ "error": stop_msg }), true, true)
+                        }
+                        DoomLoopDecision::Allow | DoomLoopDecision::Warn(_) => {
+                            if !is_subagent_tool_allowed(tool_name, &subagent_policy) {
+                                (
+                                    json!({
+                                        "error": format!("tool '{tool_name}' is not permitted for subagents")
+                                    }),
+                                    true,
+                                    false,
+                                )
+                            } else {
+                                match parsed_args {
+                                    Err(err) => (json!({ "error": err }), true, false),
+                                    Ok(args_val) => {
+                                        match crate::tools::call_tool_for_dispatched_subagent(
+                                            &subagent_policy,
+                                            tool_name,
+                                            &args_val,
+                                        ) {
+                                            Ok(val) => (val, false, false),
+                                            Err(err) => (json!({ "error": err }), true, false),
+                                        }
+                                    }
+                                }
+                            }
                         }
                     };
+                    let elapsed_ms = tool_started.elapsed().as_millis() as u64;
 
                     let mut serialized =
                         serde_json::to_string(&tool_output).unwrap_or_else(|_| "{}".to_string());
+                    if !hard_stopped {
+                        if let DoomLoopDecision::Warn(warn_msg) = doom_loop.record_result(
+                            tool_name,
+                            &canonical_args,
+                            &serialized,
+                            is_error,
+                        ) {
+                            serialized.push_str(&warn_msg);
+                        }
+                    }
                     if serialized.chars().count() > TOOL_RESULT_MAX_CHARS {
                         serialized = serialized.chars().take(TOOL_RESULT_MAX_CHARS).collect();
                         serialized.push_str("...(truncated)");
                     }
 
+                    let result_summary = summarize_tool_result_text(Some(&tool_output), is_error);
+                    let result_full =
+                        truncate_detail_bytes(Some(&tool_output), MAX_ACTION_DETAIL_BYTES);
+                    let end_action = RunAction {
+                        key: call_id.clone(),
+                        timestamp: format_wall_clock(),
+                        level: if is_error { "ERR" } else { "TOOL" }.to_string(),
+                        tool_name: tool_name.to_string(),
+                        tool_label: tool_label.to_string(),
+                        args_summary: args_summary.clone(),
+                        args_full,
+                        result_summary: result_summary.clone(),
+                        result_full,
+                        duration_ms: Some(elapsed_ms),
+                        running: false,
+                    };
+                    if let Some(cb) = &req.on_action {
+                        cb(end_action.clone());
+                    }
+                    if let Some(ref store) = session_store {
+                        let _ = store.append_action(&end_action);
+                        let _ = store.append_event(&TranscriptEvent::ToolResult {
+                            ts: now_iso8601_utc(),
+                            tool_call_id: call_id.clone(),
+                            tool_name: tool_name.to_string(),
+                            content: serialized.clone(),
+                            is_error,
+                            duration_ms: elapsed_ms,
+                        });
+                    }
+                    if let Some(cb) = &req.on_output {
+                        let marker = if is_error { "✕" } else { "✓" };
+                        cb(&format!(
+                            "{marker} {tool_label} ({elapsed_ms}ms): {result_summary}\n"
+                        ));
+                    }
+
                     let remaining_budget =
                         MAX_TOOL_LOOP_CONTEXT_CHARS.saturating_sub(context_chars);
                     if remaining_budget == 0 {
+                        let err = format!(
+                            "tool_use context limit exceeded ({MAX_TOOL_LOOP_CONTEXT_CHARS} chars)"
+                        );
+                        finalize_session(
+                            session_store.as_ref(),
+                            &mut session_meta,
+                            "truncated",
+                            turns_used,
+                            Some(&err),
+                        );
                         return HttpRunOutcome {
                             status: RunStatus::Succeeded,
                             turns_used,
                             output: last_text,
                             truncated: true,
-                            error: Some(format!(
-                                "tool_use context limit exceeded ({MAX_TOOL_LOOP_CONTEXT_CHARS} chars)"
-                            )),
+                            error: Some(err),
                         };
                     }
                     let added_chars = serialized.chars().count();
@@ -677,14 +1435,22 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
                             "tool_call_id": call_id,
                             "content": serialized,
                         }));
+                        let err = format!(
+                            "tool_use context limit exceeded ({MAX_TOOL_LOOP_CONTEXT_CHARS} chars)"
+                        );
+                        finalize_session(
+                            session_store.as_ref(),
+                            &mut session_meta,
+                            "truncated",
+                            turns_used,
+                            Some(&err),
+                        );
                         return HttpRunOutcome {
                             status: RunStatus::Succeeded,
                             turns_used,
                             output: last_text,
                             truncated: true,
-                            error: Some(format!(
-                                "tool_use context limit exceeded ({MAX_TOOL_LOOP_CONTEXT_CHARS} chars)"
-                            )),
+                            error: Some(err),
                         };
                     }
                     context_chars = context_chars.saturating_add(added_chars);
@@ -695,10 +1461,22 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
                         "content": serialized,
                     }));
                 }
+                if let (Some(ref store), Some(ref mut meta)) = (&session_store, &mut session_meta) {
+                    meta.turn_count = turns_used as u32;
+                    meta.updated_at = now_iso8601_utc();
+                    let _ = store.write_meta(meta);
+                }
                 continue;
             }
         }
 
+        finalize_session(
+            session_store.as_ref(),
+            &mut session_meta,
+            "succeeded",
+            turns_used,
+            None,
+        );
         return HttpRunOutcome {
             status: RunStatus::Succeeded,
             turns_used,
@@ -708,12 +1486,20 @@ pub fn run_http(req: HttpRunRequest) -> HttpRunOutcome {
         };
     }
 
+    let err = format!("reached max_turns limit ({max_turns})");
+    finalize_session(
+        session_store.as_ref(),
+        &mut session_meta,
+        "truncated",
+        turns_used,
+        Some(&err),
+    );
     HttpRunOutcome {
         status: RunStatus::Succeeded,
         turns_used,
         output: last_text,
         truncated: true,
-        error: Some(format!("reached max_turns limit ({max_turns})")),
+        error: Some(err),
     }
 }
 
@@ -915,6 +1701,7 @@ mod tests {
             discovered_models: Vec::new(),
             allowed_models: Vec::new(),
             default_model: None,
+            default_execution_mode: None,
             role: AgentRole::Coding,
             last_test_ok: None,
             last_test_latency_ms: None,
@@ -1162,6 +1949,10 @@ mod tests {
             policy: NodePolicy::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             on_output: None,
+            on_action: None,
+            run_id: None,
+            resume_run_id: None,
+            sessions_dir: None,
         };
 
         let outcome = run_http(req);
@@ -1172,5 +1963,120 @@ mod tests {
             err.contains("blocked SSRF target"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_is_retryable_status_and_retry_after_cap() {
+        for status in [429, 500, 502, 503, 504] {
+            assert!(
+                is_retryable_http_status(status),
+                "status {status} should be retryable"
+            );
+        }
+        for status in [200, 400, 401, 403, 404, 413, 422] {
+            assert!(
+                !is_retryable_http_status(status),
+                "status {status} should not be retryable"
+            );
+        }
+
+        assert_eq!(parse_retry_after_secs(None), None);
+        assert_eq!(parse_retry_after_secs(Some("not-a-number")), None);
+        assert_eq!(parse_retry_after_secs(Some(" 15 ")), Some(15));
+        assert_eq!(parse_retry_after_secs(Some("120")), Some(120));
+        assert_eq!(parse_retry_after_secs(Some("999")), Some(120));
+        assert_eq!(
+            compute_retry_delay(0, Some(999)),
+            Duration::from_secs(MAX_RETRY_AFTER_SECS)
+        );
+    }
+
+    #[test]
+    fn test_is_context_overflow_error() {
+        assert!(is_context_overflow_error(
+            400,
+            "This model's maximum context length is 128000 tokens"
+        ));
+        assert!(is_context_overflow_error(
+            413,
+            "Payload rejected: too many tokens in prompt"
+        ));
+        assert!(is_context_overflow_error(
+            422,
+            "Request exceeded token limit for context window"
+        ));
+        assert!(!is_context_overflow_error(500, "maximum context length"));
+        assert!(!is_context_overflow_error(400, "invalid api key"));
+    }
+
+    #[test]
+    fn test_doom_loop_tracker_warn_hard_stop_and_job_output_exempt() {
+        let mut tracker = DoomLoopTracker::new();
+        let args = canonical_json_string(&json!({ "path": "src/lib.rs" }));
+
+        // Calls 1 & 2 with identical error allow.
+        assert_eq!(
+            tracker.check_before_exec("read_file", &args),
+            DoomLoopDecision::Allow
+        );
+        assert_eq!(
+            tracker.record_result("read_file", &args, "err1", true),
+            DoomLoopDecision::Allow
+        );
+
+        assert_eq!(
+            tracker.check_before_exec("read_file", &args),
+            DoomLoopDecision::Allow
+        );
+        assert_eq!(
+            tracker.record_result("read_file", &args, "err2", true),
+            DoomLoopDecision::Allow
+        );
+
+        // Call 3 warns.
+        assert_eq!(
+            tracker.check_before_exec("read_file", &args),
+            DoomLoopDecision::Allow
+        );
+        assert!(matches!(
+            tracker.record_result("read_file", &args, "err3", true),
+            DoomLoopDecision::Warn(_)
+        ));
+
+        // Call 4 hard-stops BEFORE execution.
+        assert!(matches!(
+            tracker.check_before_exec("read_file", &args),
+            DoomLoopDecision::HardStop(_)
+        ));
+
+        // Switching tool resets the streak.
+        let other_args = canonical_json_string(&json!({ "path": "Cargo.toml" }));
+        assert_eq!(
+            tracker.check_before_exec("read_file", &other_args),
+            DoomLoopDecision::Allow
+        );
+        assert_eq!(
+            tracker.record_result("read_file", &other_args, "ok", false),
+            DoomLoopDecision::Allow
+        );
+
+        // `job_output` is always exempt even when repeated identically.
+        let job_args = canonical_json_string(&json!({ "job_id": "j1" }));
+        for _ in 0..6 {
+            assert_eq!(
+                tracker.check_before_exec("job_output", &job_args),
+                DoomLoopDecision::Allow
+            );
+            assert_eq!(
+                tracker.record_result("job_output", &job_args, "still running", false),
+                DoomLoopDecision::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn test_default_and_max_tool_turns_raised() {
+        assert_eq!(DEFAULT_TOOL_USE_MAX_TURNS, 24);
+        assert_eq!(MAX_TOOL_USE_TURNS, 64);
     }
 }

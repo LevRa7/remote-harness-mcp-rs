@@ -300,9 +300,7 @@ impl LeaseManager {
 fn prune_expired_locked(map: &mut BTreeMap<String, WriteLease>, now_ms: u64, now_instant: Instant) {
     map.retain(|_, lease| {
         lease.expires_at_unix_ms > now_ms
-            && lease
-                .expires_at_instant
-                .is_none_or(|exp| now_instant < exp)
+            && lease.expires_at_instant.is_none_or(|exp| now_instant < exp)
     });
 }
 

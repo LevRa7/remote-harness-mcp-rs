@@ -10,6 +10,7 @@ pub mod manifests;
 pub mod runner_cli;
 pub mod runner_http;
 pub mod runs;
+pub mod session_store;
 pub mod worktree;
 
 pub use config::{EnforcementMode, HarnessSource};
@@ -397,6 +398,7 @@ impl OrchestratorRuntime {
                 discovered_models: upsert.discovered_models.unwrap_or_default(),
                 allowed_models,
                 default_model,
+                default_execution_mode: None,
                 role: upsert.role,
                 last_test_ok: None,
                 last_test_latency_ms: None,
@@ -1135,17 +1137,28 @@ impl OrchestratorRuntime {
                     );
                 }
                 ResolvedTarget::Api { endpoint, model } => {
+                    let effective_execution_mode = spec.execution_mode.unwrap_or_else(|| {
+                        endpoint
+                            .default_execution_mode
+                            .as_deref()
+                            .and_then(|raw| HttpExecutionMode::parse(raw).ok())
+                            .unwrap_or(HttpExecutionMode::PromptResponse)
+                    });
                     let outcome = run_http(HttpRunRequest {
                         endpoint,
                         model,
                         prompt: spec.prompt,
                         system_prompt: spec.system_prompt,
-                        execution_mode: spec.execution_mode,
+                        execution_mode: effective_execution_mode,
                         max_turns: spec.max_turns,
                         timeout_sec: spec.timeout_sec,
                         policy: run_policy,
                         cancel,
                         on_output: Some(on_output),
+                        on_action: Some(on_action),
+                        run_id: Some(entry.run_id.clone()),
+                        resume_run_id: spec.resume_run_id.clone(),
+                        sessions_dir: None,
                     });
                     if let Some(ref handle) = worktree_handle {
                         finalize_worktree(&entry, handle, spec.keep_worktree);
@@ -1368,8 +1381,33 @@ impl OrchestratorRuntime {
                 let updated = self.mark_runs_seen(&ids);
                 Ok(json!({ "ok": true, "updated": updated }))
             }
+            "actions" => {
+                let run_id = required_str(args, "run_id")?;
+                let actions_limit = args
+                    .get("actions_limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(100)
+                    .clamp(1, 500) as usize;
+                let mut actions = if let Some(entry) = self.run_manager.get(&run_id) {
+                    entry.read_actions()
+                } else {
+                    session_store::SessionStore::read_actions(
+                        &session_store::default_sessions_dir(),
+                        &run_id,
+                    )?
+                };
+                let start = actions.len().saturating_sub(actions_limit);
+                if start > 0 {
+                    actions.drain(..start);
+                }
+                Ok(json!({
+                    "run_id": run_id,
+                    "count": actions.len(),
+                    "actions": actions,
+                }))
+            }
             other => Err(format!(
-                "unknown orchestrator_jobs action '{other}'; expected list, output, wait, wait_all, wait_any, cancel, clear, worktree_diff, worktree_cleanup, or mark_seen"
+                "unknown orchestrator_jobs action '{other}'; expected list, output, wait, wait_all, wait_any, cancel, clear, worktree_diff, worktree_cleanup, mark_seen, or actions"
             )),
         }
     }
@@ -1837,9 +1875,10 @@ struct DispatchTaskSpec {
     worktree: bool,
     base_ref: Option<String>,
     keep_worktree: bool,
-    execution_mode: HttpExecutionMode,
+    execution_mode: Option<HttpExecutionMode>,
     max_turns: usize,
     system_prompt: Option<String>,
+    resume_run_id: Option<String>,
 }
 
 enum ResolvedTarget {
@@ -1891,7 +1930,24 @@ fn parse_single_task(
     default_cwd: &Path,
     cfg: &OrchestratorConfig,
 ) -> Result<DispatchTaskSpec, String> {
-    let prompt = required_str(obj, "prompt")?;
+    let resume_run_id = match obj
+        .get("resume_run_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(session_store::sanitize_run_id(raw)?),
+        None => None,
+    };
+    let prompt = if resume_run_id.is_some() {
+        obj.get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        required_str(obj, "prompt")?
+    };
     let target_id = obj
         .get("target")
         .or_else(|| obj.get("target_id"))
@@ -1956,8 +2012,8 @@ fn parse_single_task(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => HttpExecutionMode::parse(raw)?,
-        None => HttpExecutionMode::PromptResponse,
+        Some(raw) => Some(HttpExecutionMode::parse(raw)?),
+        None => None,
     };
     let max_turns = obj
         .get("max_turns")
@@ -1986,6 +2042,7 @@ fn parse_single_task(
         execution_mode,
         max_turns,
         system_prompt,
+        resume_run_id,
     })
 }
 
@@ -2659,8 +2716,9 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
                     "base_ref": { "type": "string", "description": "Optional Git ref/commit for the worktree base (defaults to HEAD)." },
                     "keep_worktree": { "type": "boolean", "default": true, "description": "Keep the worktree after completion (when false, clean worktrees with no changes are auto-removed)." },
                     "execution_mode": { "type": "string", "enum": ["prompt_response", "tool_use"] },
-                    "max_turns": { "type": "integer", "minimum": 1, "maximum": 16 },
+                    "max_turns": { "type": "integer", "minimum": 1, "maximum": MAX_TOOL_USE_TURNS },
                     "system_prompt": { "type": "string" },
+                    "resume_run_id": { "type": "string", "description": "Optional prior HTTP subagent run_id to resume from persisted session history." },
                     "wait": { "type": "boolean" },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "description": "Atomic MCP wait budget in milliseconds (clamped to 50_000 ms; decoupled from timeout_sec)." },
                     "tasks": {
@@ -2679,8 +2737,9 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
                                 "base_ref": { "type": "string" },
                                 "keep_worktree": { "type": "boolean", "default": true },
                                 "execution_mode": { "type": "string", "enum": ["prompt_response", "tool_use"] },
-                                "max_turns": { "type": "integer", "minimum": 1, "maximum": 16 },
-                                "system_prompt": { "type": "string" }
+                                "max_turns": { "type": "integer", "minimum": 1, "maximum": MAX_TOOL_USE_TURNS },
+                                "system_prompt": { "type": "string" },
+                                "resume_run_id": { "type": "string", "description": "Optional prior HTTP subagent run_id to resume from persisted session history." }
                             },
                             "required": ["prompt"]
                         }
@@ -2695,12 +2754,13 @@ pub fn orchestrator_tool_definitions() -> Vec<ToolDefinition> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "output", "wait", "wait_all", "wait_any", "cancel", "clear", "worktree_diff", "worktree_cleanup", "mark_seen"] },
+                    "action": { "type": "string", "enum": ["list", "output", "wait", "wait_all", "wait_any", "cancel", "clear", "worktree_diff", "worktree_cleanup", "mark_seen", "actions"] },
                     "run_id": { "type": "string" },
                     "job_id": { "type": "string" },
                     "batch_id": { "type": "string" },
                     "job_ids": { "type": "array", "items": { "type": "string" } },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 64 },
+                    "actions_limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS, "default": DEFAULT_WAIT_MS },
                     "cursor": { "type": "integer", "minimum": 0 },
                     "max_chars": { "type": "integer", "minimum": 1 },
@@ -2926,6 +2986,7 @@ mod tests {
                 discovered_models: vec!["qwen-2.5".to_string()],
                 allowed_models: vec!["qwen-2.5".to_string()],
                 default_model: Some("qwen-2.5".to_string()),
+                default_execution_mode: None,
                 role: AgentRole::Fast,
                 last_test_ok: Some(true),
                 last_test_latency_ms: Some(42),
@@ -3509,9 +3570,10 @@ mod tests {
             worktree: false,
             base_ref: None,
             keep_worktree: true,
-            execution_mode: HttpExecutionMode::PromptResponse,
+            execution_mode: Some(HttpExecutionMode::PromptResponse),
             max_turns: 4,
             system_prompt: None,
+            resume_run_id: None,
         };
 
         let rw_policy = NodePolicy {

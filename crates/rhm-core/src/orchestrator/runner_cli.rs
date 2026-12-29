@@ -1367,7 +1367,7 @@ fn is_json_cli_harness(kind: CliHarnessKind) -> bool {
 }
 
 #[cfg(windows)]
-fn format_wall_clock() -> String {
+pub(crate) fn format_wall_clock() -> String {
     #[repr(C)]
     struct SystemTimeWin {
         w_year: u16,
@@ -1395,7 +1395,7 @@ fn format_wall_clock() -> String {
 }
 
 #[cfg(all(unix, target_pointer_width = "64"))]
-fn format_wall_clock() -> String {
+pub(crate) fn format_wall_clock() -> String {
     extern "C" {
         fn time(tloc: *mut i64) -> i64;
         fn localtime_r(timep: *const i64, result: *mut u8) -> *mut u8;
@@ -1419,7 +1419,7 @@ fn format_wall_clock() -> String {
 }
 
 #[cfg(not(any(windows, all(unix, target_pointer_width = "64"))))]
-fn format_wall_clock() -> String {
+pub(crate) fn format_wall_clock() -> String {
     format_wall_clock_utc()
 }
 
@@ -1437,7 +1437,7 @@ fn format_wall_clock_utc() -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-fn human_subagent_tool_label(tool: &str) -> &str {
+pub(crate) fn human_subagent_tool_label(tool: &str) -> &str {
     match tool.to_ascii_lowercase().as_str() {
         "read_file" | "view_file" | "read" => "Read file",
         "write_file" | "write_to_file" | "write" => "Write file",
@@ -1465,7 +1465,7 @@ fn human_subagent_tool_label(tool: &str) -> &str {
     }
 }
 
-fn truncate_single_line(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_single_line(s: &str, max_chars: usize) -> String {
     let single: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if single.chars().count() > max_chars {
         format!("{}…", single.chars().take(max_chars).collect::<String>())
@@ -1485,7 +1485,7 @@ fn format_arg_value(val: &Value, max_chars: usize) -> String {
     }
 }
 
-fn brief_tool_args(val: Option<&Value>) -> String {
+pub(crate) fn brief_tool_args(val: Option<&Value>) -> String {
     let Some(v) = val else {
         return String::new();
     };
@@ -1565,7 +1565,7 @@ fn brief_tool_args(val: Option<&Value>) -> String {
     }
 }
 
-fn summarize_tool_result_text(val: Option<&Value>, is_err: bool) -> String {
+pub(crate) fn summarize_tool_result_text(val: Option<&Value>, is_err: bool) -> String {
     let Some(v) = val else {
         return if is_err {
             "error".to_string()
