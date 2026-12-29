@@ -354,19 +354,21 @@ pub fn share_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "share_gdrive",
-            description: "Upload files to Google Drive (OAuth Device Flow, drive.file scope), \
-                          share explicit Drive links, delete temporary transfers, clean up old \
-                          transfers, or log out. \
-                          Account workflow: if you are running in a Google-authenticated client \
-                          (e.g. Gemini), first look up your own Google email (e.g. \
-                          profile:get_self_profile) and pass it in account='<email>' on every \
-                          share_gdrive call so each account uses its own isolated token file \
-                          (gdrive_token_<email>.json) and uploads directly to your own Drive; if \
-                          that account has no token yet, share_gdrive returns status='auth_required' \
-                          so the user can authorize it once. If you have no Google account (non-Google \
-                          MCP client) and the user did not specifically ask for Google Drive, use \
-                          share_file or serve_dir instead. Use action='share' with anyone_with_link=true \
-                          when the user explicitly requests a shareable Google Drive link.",
+            description:
+                "Upload files to Google Drive (OAuth Device Flow, drive.file scope) using \
+                          a REQUIRED per-account token (account='<email>'), share explicit Drive \
+                          links, delete temporary transfers, clean up old transfers, or log out. \
+                          Account workflow: ALWAYS pass account='<email>' (first look up your own \
+                          Google email via profile:get_self_profile in Gemini or another \
+                          Google-authenticated client, or ask the user) so each Google account \
+                          uses its own isolated token file (gdrive_token_<email>.json) and uploads \
+                          directly to that account's Drive; if that account has no token yet, \
+                          share_gdrive returns status='auth_required' so the user can authorize it \
+                          once. Calls without account are rejected (never fall back to a shared \
+                          token). If you have no Google account (non-Google MCP client) and the \
+                          user did not specifically ask for Google Drive, use share_file or \
+                          serve_dir instead. Use action='share' with anyone_with_link=true when \
+                          the user explicitly requests a shareable Google Drive link.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -392,7 +394,7 @@ pub fn share_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "account": {
                         "type": "string",
-                        "description": "Google account email selecting an isolated per-account OAuth token (gdrive_token_<email>.json). Pass your own Google email to keep accounts isolated."
+                        "description": "REQUIRED. Google account email selecting an isolated per-account OAuth token (gdrive_token_<email>.json). Always pass the active Google account email; never omit."
                     },
                     "share_with_email": {
                         "type": "string",
@@ -404,6 +406,7 @@ pub fn share_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "max_age_hours": { "type": "number" }
                 },
+                "required": ["account"],
                 "additionalProperties": false
             }),
         },
@@ -1521,6 +1524,7 @@ fn is_protected_source(path: &Path, directory: bool) -> bool {
         || lower.starts_with(".env.")
         || lower.ends_with(".env")
         || lower == ".mcp_token"
+        || (lower.starts_with("gdrive_token_") && lower.ends_with(".json"))
         || lower.ends_with(".db")
         || lower.ends_with(".db-wal")
         || lower.ends_with(".db-shm")
@@ -1625,13 +1629,22 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(raw) => Some(validate_gdrive_email(raw)?),
-        None => None,
+        Some(raw) => validate_gdrive_email(raw)?,
+        None => {
+            return Err(
+                "missing required parameter 'account' (Google account email). \
+                 Look up your active Google account email (e.g. via profile:get_self_profile, \
+                 or ask the user which Google Drive account to use) and retry share_gdrive with \
+                 account='<email>'. Each Google account uses its own isolated OAuth token and \
+                 will prompt for authorization if not yet linked."
+                    .to_string(),
+            );
+        }
     };
 
     match action.as_str() {
         "cleanup" | "logout" => {
-            if !gdrive_token_path_for(account.as_deref()).is_file() {
+            if !gdrive_token_path_for(Some(account.as_str())).is_file() {
                 return Ok(json!({
                     "ok": true,
                     "status": "not_authenticated",
@@ -1645,7 +1658,7 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
                 }));
             }
             if action == "logout" {
-                return gdrive_logout(account.as_deref());
+                return gdrive_logout(Some(account.as_str()));
             }
             let max_age_hours = args
                 .get("max_age_hours")
@@ -1657,9 +1670,9 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .unwrap_or(TRANSFER_FOLDER_NAME);
-            cleanup_gdrive_transfers(max_age_hours, folder_name, account.as_deref())
+            cleanup_gdrive_transfers(max_age_hours, folder_name, Some(account.as_str()))
         }
-        "share" => share_gdrive_access(args, account.as_deref()),
+        "share" => share_gdrive_access(args, Some(account.as_str())),
         "delete" => {
             let file_id = args
                 .get("file_id")
@@ -1668,9 +1681,9 @@ pub fn share_gdrive(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
                 .filter(|value| !value.is_empty())
                 .map(str::to_string);
             let file_ids = string_array(args.get("file_ids"))?;
-            delete_gdrive_files(file_id.as_deref(), &file_ids, account.as_deref())
+            delete_gdrive_files(file_id.as_deref(), &file_ids, Some(account.as_str()))
         }
-        "upload" => upload_gdrive(policy, args, account.as_deref()),
+        "upload" => upload_gdrive(policy, args, Some(account.as_str())),
         other => Err(format!(
             "Unknown action '{other}'. Use 'upload', 'share', 'delete', 'cleanup', or 'logout'."
         )),
@@ -1811,9 +1824,15 @@ fn upload_gdrive(
             "folder_name": folder_name,
             "ephemeral": !keep
         });
+        if let Some(acc) = account {
+            result["account"] = Value::String(acc.to_string());
+        }
         if let Some(email) = share_with_email.as_deref() {
             result["shared_with_email"] = Value::String(email.to_string());
         }
+        let account_arg = account
+            .map(|acc| format!("account='{acc}', "))
+            .unwrap_or_default();
         if anyone_with_link {
             result["anyone_with_link"] = Value::Bool(true);
             result["direct_download_url"] = Value::String(format!(
@@ -1822,15 +1841,15 @@ fn upload_gdrive(
         } else {
             result["access_hint"] = Value::String(format!(
                 "If your Google Drive tool cannot read file_id '{file_id}' (account mismatch), \
-                 look up your own Google email and call share_gdrive(action='share', \
+                 look up your own Google email and call share_gdrive({account_arg}action='share', \
                  share_with_email='<email>') to trust your account on '{folder_name}', or call \
-                 share_gdrive(action='share', file_id='{file_id}', anyone_with_link=true) if you \
-                 have no Google account."
+                 share_gdrive({account_arg}action='share', file_id='{file_id}', anyone_with_link=true) \
+                 if you have no Google account."
             ));
         }
         if !keep {
             result["cleanup_hint"] = Value::String(format!(
-                "Temporary transfer: call share_gdrive(action='delete', file_id='{file_id}') \
+                "Temporary transfer: call share_gdrive({account_arg}action='delete', file_id='{file_id}') \
                  immediately after downloading into your sandbox."
             ));
         }
@@ -1954,25 +1973,30 @@ fn upload_gdrive(
     if let Some(first) = single_id {
         response["file_id"] = first;
     }
+    if let Some(acc) = account {
+        response["account"] = Value::String(acc.to_string());
+    }
     if let Some(email) = share_with_email.as_deref() {
         response["shared_with_email"] = Value::String(email.to_string());
     }
+    let account_arg = account
+        .map(|acc| format!("account='{acc}', "))
+        .unwrap_or_default();
     if anyone_with_link {
         response["anyone_with_link"] = Value::Bool(true);
     } else {
         response["access_hint"] = Value::String(format!(
             "If your Google Drive tool cannot read these file_ids (account mismatch), look up your \
-             own Google email and call share_gdrive(action='share', share_with_email='<email>') to \
-             trust your account on '{folder_name}', or call share_gdrive(action='share', \
+             own Google email and call share_gdrive({account_arg}action='share', share_with_email='<email>') to \
+             trust your account on '{folder_name}', or call share_gdrive({account_arg}action='share', \
              file_ids=[...], anyone_with_link=true) if you have no Google account."
         ));
     }
     if !keep {
-        response["cleanup_hint"] = Value::String(
-            "Temporary transfer: call share_gdrive(action='delete', file_ids=...) \
+        response["cleanup_hint"] = Value::String(format!(
+            "Temporary transfer: call share_gdrive({account_arg}action='delete', file_ids=...) \
              immediately after your sandbox/subagents finish downloading."
-                .to_string(),
-        );
+        ));
     }
     Ok(response)
 }
@@ -3500,6 +3524,7 @@ mod tests {
         assert_eq!(schema("share_file")["required"], json!(["path"]));
         assert_eq!(schema("serve_dir")["required"], json!(["path"]));
         assert_eq!(schema("unshare")["required"], json!(["name"]));
+        assert_eq!(schema("share_gdrive")["required"], json!(["account"]));
         assert_eq!(
             schema("share_gdrive")["properties"]["action"]["enum"],
             json!(["upload", "share", "delete", "cleanup", "logout"])
@@ -3687,61 +3712,120 @@ mod tests {
     }
 
     #[test]
-    fn share_gdrive_cleanup_and_logout_return_not_authenticated_without_token() {
-        let dir = TestDir::new("gdrive-no-token");
-        let missing = dir.path.join("missing-token.json");
-        assert!(!missing.exists());
+    fn share_gdrive_requires_account_and_never_falls_back_to_shared_token() {
+        let dir = TestDir::new("gdrive-require-account");
         let policy = policy_for(&dir.path);
         let _guard = crate::policy::TEST_HOME_ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = std::env::var_os("MESH_GDRIVE_TOKEN_FILE");
-        std::env::set_var("MESH_GDRIVE_TOKEN_FILE", missing.as_os_str());
-        assert_eq!(gdrive_token_path(), missing);
+        let previous = std::env::var_os("MESH_CONFIG_DIR");
+        std::env::set_var("MESH_CONFIG_DIR", dir.path.as_os_str());
+        // Even when a legacy shared gdrive_token.json exists on disk, omitting `account` must fail.
+        fs::write(
+            dir.path.join("gdrive_token.json"),
+            r#"{"access_token":"legacy","expires_at":9999999999.0}"#,
+        )
+        .expect("write legacy token");
 
-        let cleanup = share_gdrive(&policy, &json!({ "action": "cleanup" }))
-            .expect("cleanup must not start OAuth");
+        let err = share_gdrive(&policy, &json!({ "action": "cleanup" })).unwrap_err();
+        assert!(
+            err.contains("missing required parameter 'account'"),
+            "{err}"
+        );
+
+        let err =
+            share_gdrive(&policy, &json!({ "action": "upload", "account": "   " })).unwrap_err();
+        assert!(
+            err.contains("missing required parameter 'account'"),
+            "{err}"
+        );
+
+        // A different account with no isolated token file must not see the legacy token.
+        let other = share_gdrive(
+            &policy,
+            &json!({ "action": "cleanup", "account": "other@example.com" }),
+        )
+        .expect("cleanup with isolated account");
+        assert_eq!(other["status"], "not_authenticated");
+        assert_eq!(other["account"], "other@example.com");
+
+        match previous {
+            Some(value) => std::env::set_var("MESH_CONFIG_DIR", value),
+            None => std::env::remove_var("MESH_CONFIG_DIR"),
+        }
+    }
+
+    #[test]
+    fn share_gdrive_cleanup_and_logout_return_not_authenticated_without_token() {
+        let dir = TestDir::new("gdrive-no-token");
+        let policy = policy_for(&dir.path);
+        let _guard = crate::policy::TEST_HOME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = std::env::var_os("MESH_CONFIG_DIR");
+        std::env::set_var("MESH_CONFIG_DIR", dir.path.as_os_str());
+        let expected_token = dir.path.join("gdrive_token_user_at_example.com.json");
+        assert!(!expected_token.exists());
+        assert_eq!(
+            gdrive_token_path_for(Some("user@example.com")),
+            expected_token
+        );
+
+        let cleanup = share_gdrive(
+            &policy,
+            &json!({ "action": "cleanup", "account": "user@example.com" }),
+        )
+        .expect("cleanup must not start OAuth");
         assert_eq!(cleanup["ok"], true);
         assert_eq!(cleanup["status"], "not_authenticated");
         assert_eq!(cleanup["action"], "cleanup");
+        assert_eq!(cleanup["account"], "user@example.com");
         assert_eq!(cleanup["cleaned"], 0);
 
-        let logout = share_gdrive(&policy, &json!({ "action": "logout" }))
-            .expect("logout must not start OAuth");
+        let logout = share_gdrive(
+            &policy,
+            &json!({ "action": "logout", "account": "user@example.com" }),
+        )
+        .expect("logout must not start OAuth");
         assert_eq!(logout["ok"], true);
         assert_eq!(logout["status"], "not_authenticated");
         assert_eq!(logout["action"], "logout");
+        assert_eq!(logout["account"], "user@example.com");
         assert_eq!(logout["token_deleted"], false);
 
         match previous {
-            Some(value) => std::env::set_var("MESH_GDRIVE_TOKEN_FILE", value),
-            None => std::env::remove_var("MESH_GDRIVE_TOKEN_FILE"),
+            Some(value) => std::env::set_var("MESH_CONFIG_DIR", value),
+            None => std::env::remove_var("MESH_CONFIG_DIR"),
         }
     }
 
     #[test]
     fn share_gdrive_share_action_validates_inputs_without_network() {
         let policy = NodePolicy::default();
-        let err = share_gdrive(&policy, &json!({ "action": "share" })).unwrap_err();
+        let err = share_gdrive(
+            &policy,
+            &json!({ "action": "share", "account": "owner@example.com" }),
+        )
+        .unwrap_err();
         assert!(err.contains("share_with_email"), "{err}");
 
         let err = share_gdrive(
             &policy,
-            &json!({ "action": "share", "share_with_email": "not-an-email" }),
+            &json!({ "action": "share", "account": "owner@example.com", "share_with_email": "not-an-email" }),
         )
         .unwrap_err();
         assert!(err.contains("invalid share_with_email"), "{err}");
 
         let err = share_gdrive(
             &policy,
-            &json!({ "action": "share", "anyone_with_link": true }),
+            &json!({ "action": "share", "account": "owner@example.com", "anyone_with_link": true }),
         )
         .unwrap_err();
         assert!(err.contains("file_id"), "{err}");
 
         let err = share_gdrive(
             &policy,
-            &json!({ "action": "share", "file_id": "../bad", "anyone_with_link": true }),
+            &json!({ "action": "share", "account": "owner@example.com", "file_id": "../bad", "anyone_with_link": true }),
         )
         .unwrap_err();
         assert!(err.contains("invalid Google Drive file_id"), "{err}");
@@ -3750,7 +3834,11 @@ mod tests {
     #[test]
     fn share_gdrive_delete_requires_file_ids_without_network() {
         let policy = NodePolicy::default();
-        let error = share_gdrive(&policy, &json!({ "action": "delete" })).unwrap_err();
+        let error = share_gdrive(
+            &policy,
+            &json!({ "action": "delete", "account": "owner@example.com" }),
+        )
+        .unwrap_err();
         assert!(
             error.contains("file_id") || error.contains("file_ids"),
             "{error}"
@@ -4103,12 +4191,16 @@ mod tests {
         let key = home.join(".ssh/id_rsa").to_string_lossy().to_string();
         let error = share_gdrive(
             &policy,
-            &json!({ "action": "upload", "paths": [key.clone()] }),
+            &json!({ "action": "upload", "account": "user@example.com", "paths": [key.clone()] }),
         )
         .unwrap_err();
         assert!(error.contains("sensitive path"), "{error}");
 
-        let error = share_gdrive(&policy, &json!({ "action": "upload", "path": key })).unwrap_err();
+        let error = share_gdrive(
+            &policy,
+            &json!({ "action": "upload", "account": "user@example.com", "path": key }),
+        )
+        .unwrap_err();
         assert!(error.contains("sensitive path"), "{error}");
     }
 

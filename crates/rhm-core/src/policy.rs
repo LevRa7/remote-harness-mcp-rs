@@ -521,7 +521,10 @@ fn sensitive_read_reason_for_variant(path: &Path) -> Option<&'static str> {
     }
 
     if let Some(last) = parts.last() {
-        if SENSITIVE_NODE_FILE_NAMES.contains(&last.as_str()) {
+        let last_lower = last.to_ascii_lowercase();
+        if SENSITIVE_NODE_FILE_NAMES.contains(&last.as_str())
+            || (last_lower.starts_with("gdrive_token_") && last_lower.ends_with(".json"))
+        {
             return Some("the node credential or orchestrator configuration file");
         }
     }
