@@ -494,13 +494,15 @@ pub(super) async fn verify_token_and_optional_2fa(
     }
 }
 
-
 fn extract_endpoint_api_key(
     headers: &HeaderMap,
     query: Option<&str>,
     strict_header_auth: bool,
 ) -> Option<String> {
-    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
         if let Some(token) = auth
             .strip_prefix("Bearer ")
             .or_else(|| auth.strip_prefix("bearer "))
@@ -561,8 +563,8 @@ pub(super) async fn auth_middleware(
     }
 
     let peer_addr = peer_addr_from_extensions(request.extensions());
-    let enforce_2fa =
-        state.password_store.is_enabled() && (matches!(path, "/mcp" | "/sse" | "/messages") || path.starts_with("/mcp/"));
+    let enforce_2fa = state.password_store.is_enabled()
+        && (matches!(path, "/mcp" | "/sse" | "/messages") || path.starts_with("/mcp/"));
     match verify_token_and_optional_2fa(
         &state,
         request.headers(),

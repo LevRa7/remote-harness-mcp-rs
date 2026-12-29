@@ -911,8 +911,7 @@ pub(super) async fn web_control(
 
 fn cached_orchestrator_snapshot_value() -> Arc<Value> {
     type SnapshotCache = std::sync::Mutex<Option<(u64, Arc<Value>)>>;
-    static CACHE: std::sync::OnceLock<SnapshotCache> =
-        std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<SnapshotCache> = std::sync::OnceLock::new();
     let rev = rhm_core::orchestrator::state_revision();
     let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());

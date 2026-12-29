@@ -359,11 +359,12 @@ impl McpProxyManager {
         Ok(handle)
     }
 
-    async fn forward_stdio(&self, srv: &LocalMcpServer, payload: &Value) -> Result<Option<Value>, String> {
-        let is_initialize = payload
-            .get("method")
-            .and_then(|v| v.as_str())
-            == Some("initialize");
+    async fn forward_stdio(
+        &self,
+        srv: &LocalMcpServer,
+        payload: &Value,
+    ) -> Result<Option<Value>, String> {
+        let is_initialize = payload.get("method").and_then(|v| v.as_str()) == Some("initialize");
         let handle = self
             .get_or_spawn(srv, is_initialize)
             .await
@@ -482,8 +483,7 @@ impl McpProxyManager {
         match req.send().await {
             Ok(resp) => {
                 self.clear_error(&srv.id);
-                let status =
-                    StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+                let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
                 let content_type = resp
                     .headers()
                     .get(header::CONTENT_TYPE)
@@ -570,7 +570,10 @@ impl McpProxyManager {
         timeout: Duration,
     ) -> Result<Value, String> {
         let Some(ref url) = srv.url else {
-            return Err(format!("HTTP MCP server '{}' has no URL configured", srv.id));
+            return Err(format!(
+                "HTTP MCP server '{}' has no URL configured",
+                srv.id
+            ));
         };
         let mut req = self
             .http
@@ -599,7 +602,10 @@ impl McpProxyManager {
             .await
             .map_err(|e| format!("failed reading HTTP MCP response: {e}"))?;
         if !status.is_success() {
-            let msg = format!("upstream HTTP MCP returned {status}: {}", text.chars().take(300).collect::<String>());
+            let msg = format!(
+                "upstream HTTP MCP returned {status}: {}",
+                text.chars().take(300).collect::<String>()
+            );
             self.set_error(&srv.id, msg.clone());
             return Err(msg);
         }
@@ -649,7 +655,12 @@ impl McpProxyManager {
                             timeout.as_secs()
                         )
                     })??
-                    .ok_or_else(|| format!("MCP server '{}' returned no response for '{method}'", srv.id))?
+                    .ok_or_else(|| {
+                        format!(
+                            "MCP server '{}' returned no response for '{method}'",
+                            srv.id
+                        )
+                    })?
             }
             McpTransport::Http => self.call_http_jsonrpc(srv, &payload, timeout).await?,
         };
@@ -785,24 +796,24 @@ fn jsonrpc_error(status: StatusCode, code: i64, message: &str) -> Response {
         .into_response()
 }
 
-fn find_server(slug: &str) -> Result<LocalMcpServer, Response> {
+fn find_server(slug: &str) -> Result<LocalMcpServer, Box<Response>> {
     let cfg = tools_hub::load_config();
     let Some(srv) = tools_hub::effective_mcp_servers(&cfg)
         .into_iter()
         .find(|s| s.id == slug)
     else {
-        return Err(jsonrpc_error(
+        return Err(Box::new(jsonrpc_error(
             StatusCode::NOT_FOUND,
             -32004,
             &format!("Local MCP server '{slug}' not found"),
-        ));
+        )));
     };
     if !srv.enabled {
-        return Err(jsonrpc_error(
+        return Err(Box::new(jsonrpc_error(
             StatusCode::SERVICE_UNAVAILABLE,
             -32003,
             &format!("Local MCP server '{slug}' is disabled"),
-        ));
+        )));
     }
     Ok(srv)
 }
@@ -892,7 +903,7 @@ pub(super) async fn proxy_mcp_post(
 ) -> Response {
     let srv = match find_server(&slug) {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let parsed_payload: Option<Value> = serde_json::from_slice(&body).ok();
@@ -1009,7 +1020,7 @@ pub(super) async fn proxy_mcp_get(
 ) -> Response {
     let srv = match find_server(&slug) {
         Ok(s) => s,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     match srv.transport {
@@ -1080,7 +1091,7 @@ pub(super) async fn proxy_mcp_delete(
 ) -> Response {
     match find_server(&slug) {
         Ok(_) => StatusCode::OK.into_response(),
-        Err(resp) => resp,
+        Err(resp) => *resp,
     }
 }
 
@@ -1122,15 +1133,15 @@ mod proxy_logging_tests {
         let sse = Bytes::from_static(
             b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n",
         );
-        let parsed_sse = parse_http_proxy_log_result(StatusCode::OK, "text/event-stream", &sse)
-            .expect("ok sse");
+        let parsed_sse =
+            parse_http_proxy_log_result(StatusCode::OK, "text/event-stream", &sse).expect("ok sse");
         assert_eq!(parsed_sse["ok"], json!(true));
 
         let rpc_err = Bytes::from_static(
             br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rate limited"}}"#,
         );
-        let err = parse_http_proxy_log_result(StatusCode::OK, "application/json", &rpc_err)
-            .unwrap_err();
+        let err =
+            parse_http_proxy_log_result(StatusCode::OK, "application/json", &rpc_err).unwrap_err();
         assert!(err.contains("rate limited"));
     }
 
@@ -1152,7 +1163,11 @@ mod proxy_logging_tests {
 
         let args = json!({ "chat": "saved", "text": "ping" });
         let (call_id, args_summary, args_full, started) =
-            super::super::mcp::begin_external_tool_call(&state, "mcp_tg-local__send_message", &args);
+            super::super::mcp::begin_external_tool_call(
+                &state,
+                "mcp_tg-local__send_message",
+                &args,
+            );
         super::super::mcp::record_external_tool_call(
             &state,
             call_id,

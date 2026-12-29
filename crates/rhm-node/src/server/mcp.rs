@@ -265,7 +265,8 @@ pub(super) fn dispatch_rpc(
             let policy = lock_policy(&state.policy).clone();
             let server_name = policy.server_name.clone();
             let mut instruction_parts = Vec::new();
-            if let Some(orch_instr) = rhm_core::orchestrator::build_initialize_instructions(&policy) {
+            if let Some(orch_instr) = rhm_core::orchestrator::build_initialize_instructions(&policy)
+            {
                 instruction_parts.push(orch_instr);
             }
             if let Some(hub_instr) = rhm_core::tools_hub::build_tools_hub_instructions() {
@@ -859,7 +860,9 @@ fn validate_http_url(raw: &str, label: &str) -> Result<String, String> {
         return Err(format!("'{label}' must start with http:// or https://"));
     }
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!("'{label}' must not contain whitespace or control characters"));
+        return Err(format!(
+            "'{label}' must not contain whitespace or control characters"
+        ));
     }
     Ok(trimmed.to_string())
 }
@@ -1358,10 +1361,9 @@ async fn fetch_url_text(url: &str) -> Result<String, String> {
 }
 
 fn copy_dir_recursive_no_git(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst)
-        .map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
-    let entries = std::fs::read_dir(src)
-        .map_err(|e| format!("failed to read {}: {e}", src.display()))?;
+    std::fs::create_dir_all(dst).map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+    let entries =
+        std::fs::read_dir(src).map_err(|e| format!("failed to read {}: {e}", src.display()))?;
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name == ".git" {
@@ -1372,8 +1374,9 @@ fn copy_dir_recursive_no_git(src: &std::path::Path, dst: &std::path::Path) -> Re
         if from.is_dir() {
             copy_dir_recursive_no_git(&from, &to)?;
         } else if from.is_file() {
-            std::fs::copy(&from, &to)
-                .map_err(|e| format!("failed to copy {} -> {}: {e}", from.display(), to.display()))?;
+            std::fs::copy(&from, &to).map_err(|e| {
+                format!("failed to copy {} -> {}: {e}", from.display(), to.display())
+            })?;
         }
     }
     Ok(())
@@ -1447,7 +1450,8 @@ async fn handle_manage_skills(state: &AppState, arguments: &Value) -> Result<Val
                 .filter(|s| !s.trim().is_empty())
             {
                 let name = explicit_name.ok_or_else(|| {
-                    "missing required 'id' or 'name' when installing skill from 'content'".to_string()
+                    "missing required 'id' or 'name' when installing skill from 'content'"
+                        .to_string()
                 })?;
                 tools_hub::install_skill_content(&name, content)?
             } else if let Some(raw_url) = arguments
@@ -1464,7 +1468,9 @@ async fn handle_manage_skills(state: &AppState, arguments: &Value) -> Result<Val
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| slug_from_url(&normalized));
                 if slug.is_empty() {
-                    return Err("could not derive skill slug from url; pass 'id' or 'name'".to_string());
+                    return Err(
+                        "could not derive skill slug from url; pass 'id' or 'name'".to_string()
+                    );
                 }
 
                 let is_direct_md = normalized.to_ascii_lowercase().ends_with(".md")
@@ -1491,7 +1497,9 @@ async fn handle_manage_skills(state: &AppState, arguments: &Value) -> Result<Val
                     let mut fetched = None;
                     for br in branches {
                         let candidate = if subdir.is_empty() {
-                            format!("https://raw.githubusercontent.com/{owner}/{repo}/{br}/SKILL.md")
+                            format!(
+                                "https://raw.githubusercontent.com/{owner}/{repo}/{br}/SKILL.md"
+                            )
                         } else {
                             format!(
                                 "https://raw.githubusercontent.com/{owner}/{repo}/{br}/{subdir}/SKILL.md"
@@ -1520,18 +1528,13 @@ async fn handle_manage_skills(state: &AppState, arguments: &Value) -> Result<Val
                 if src.is_file() {
                     let content = std::fs::read_to_string(src)
                         .map_err(|e| format!("failed to read {}: {e}", src.display()))?;
-                    let fallback = src
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("skill");
+                    let fallback = src.file_stem().and_then(|s| s.to_str()).unwrap_or("skill");
                     let name = explicit_name.as_deref().unwrap_or(fallback);
                     tools_hub::install_skill_content(name, &content)?
                 } else if src.is_dir() {
-                    let fallback = src
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("skill");
-                    let slug = tools_hub::sanitize_slug(explicit_name.as_deref().unwrap_or(fallback));
+                    let fallback = src.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
+                    let slug =
+                        tools_hub::sanitize_slug(explicit_name.as_deref().unwrap_or(fallback));
                     if slug.is_empty() {
                         return Err("invalid skill slug".to_string());
                     }
@@ -1543,13 +1546,16 @@ async fn handle_manage_skills(state: &AppState, arguments: &Value) -> Result<Val
                     tools_hub::scan_skills_in_dir(&eff, &tools_hub::load_config().disabled_skills)
                         .into_iter()
                         .find(|s| s.id == slug)
-                        .ok_or_else(|| format!("copied skill folder '{slug}' does not contain SKILL.md"))?
+                        .ok_or_else(|| {
+                            format!("copied skill folder '{slug}' does not contain SKILL.md")
+                        })?
                 } else {
                     return Err(format!("source_path '{}' does not exist", source_path));
                 }
             } else {
                 return Err(
-                    "action='install' requires one of 'url', 'content', or 'source_path'".to_string(),
+                    "action='install' requires one of 'url', 'content', or 'source_path'"
+                        .to_string(),
                 );
             };
 

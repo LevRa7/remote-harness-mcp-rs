@@ -329,7 +329,12 @@ pub fn save_config(cfg: &ToolsHubConfig) -> Result<(), String> {
 
 /// Resolve the effective skills directory and ensure the default directory exists.
 pub fn effective_skills_dir(cfg: &ToolsHubConfig) -> PathBuf {
-    if let Some(custom) = cfg.skills_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(custom) = cfg
+        .skills_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return PathBuf::from(custom);
     }
     let def = default_skills_dir();
@@ -404,7 +409,7 @@ pub fn scan_skills_in_dir(dir: &Path, disabled: &BTreeSet<String>) -> Vec<SkillE
     let mut seen_ids = BTreeSet::new();
     let mut prefix = Vec::new();
     scan_skills_recursive(dir, 0, &mut prefix, disabled, &mut seen_ids, &mut out);
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -560,7 +565,7 @@ pub fn effective_skills(cfg: &ToolsHubConfig) -> Vec<SkillEntry> {
             out.push(sk);
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -757,7 +762,6 @@ pub fn build_snapshot(
     }
 }
 
-
 /// Generate a cryptographically random per-endpoint API key (`rhm_mcp_<64 hex chars>`).
 pub fn generate_mcp_api_key() -> String {
     format!(
@@ -889,7 +893,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                                     url: None,
                                     headers: BTreeMap::new(),
                                     api_key: String::new(),
-            source: None,
+                                    source: None,
                                 });
                             } else if let Some(url) = entry.get("url").and_then(Value::as_str) {
                                 return Ok(LocalMcpServer {
@@ -904,7 +908,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                                     url: Some(url.to_string()),
                                     headers: BTreeMap::new(),
                                     api_key: String::new(),
-            source: None,
+                                    source: None,
                                 });
                             }
                         }
@@ -957,7 +961,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                     url: None,
                     headers: BTreeMap::new(),
                     api_key: String::new(),
-            source: None,
+                    source: None,
                 });
             }
         }
@@ -973,16 +977,16 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                     .and_then(Value::as_str)
                     .unwrap_or(&folder_name)
                     .to_string();
-                let display_name = pkg_name
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&pkg_name)
-                    .to_string();
+                let display_name = pkg_name.rsplit('/').next().unwrap_or(&pkg_name).to_string();
                 let entry_rel = doc
                     .get("bin")
                     .and_then(|b| match b {
                         Value::String(s) => Some(s.clone()),
-                        Value::Object(m) => m.values().next().and_then(Value::as_str).map(str::to_string),
+                        Value::Object(m) => m
+                            .values()
+                            .next()
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                         _ => None,
                     })
                     .or_else(|| doc.get("main").and_then(Value::as_str).map(str::to_string))
@@ -1011,7 +1015,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                         url: None,
                         headers: BTreeMap::new(),
                         api_key: String::new(),
-            source: None,
+                        source: None,
                     });
                 }
             }
@@ -1051,7 +1055,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                     url: None,
                     headers: BTreeMap::new(),
                     api_key: String::new(),
-            source: None,
+                    source: None,
                 });
             }
         }
@@ -1077,7 +1081,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                 url: None,
                 headers: BTreeMap::new(),
                 api_key: String::new(),
-            source: None,
+                source: None,
             });
         }
     }
@@ -1171,7 +1175,11 @@ pub fn set_skills_dir_in(path: &Path, dir: Option<String>) -> Result<PathBuf, St
     let mut cfg = load_config_from(path);
     let cleaned = dir.and_then(|s| {
         let t = s.trim().to_string();
-        if t.is_empty() { None } else { Some(t) }
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
     });
     if let Some(ref custom) = cleaned {
         let p = PathBuf::from(custom);
@@ -1316,7 +1324,6 @@ pub fn tool_read_skill(args: &Value) -> Result<Value, String> {
     }))
 }
 
-
 use crate::protocol::ToolDefinition;
 
 /// Build concise MCP `initialize.instructions` describing enabled local skills
@@ -1333,8 +1340,7 @@ pub fn build_tools_hub_instructions_for(cfg: &ToolsHubConfig) -> Option<String> 
         .filter(|s| s.enabled)
         .collect();
     let effective_mcps = effective_mcp_servers(cfg);
-    let enabled_mcps: Vec<&LocalMcpServer> =
-        effective_mcps.iter().filter(|s| s.enabled).collect();
+    let enabled_mcps: Vec<&LocalMcpServer> = effective_mcps.iter().filter(|s| s.enabled).collect();
 
     if enabled_skills.is_empty() && enabled_mcps.is_empty() {
         return None;
@@ -1426,8 +1432,8 @@ pub fn install_skill_content_in(
     let target_dir = eff.join(&slug);
     fs::create_dir_all(&target_dir)
         .map_err(|e| format!("failed to create skill dir {}: {e}", target_dir.display()))?;
-    let target_canon = fs::canonicalize(&target_dir)
-        .map_err(|e| format!("failed to resolve skill dir: {e}"))?;
+    let target_canon =
+        fs::canonicalize(&target_dir).map_err(|e| format!("failed to resolve skill dir: {e}"))?;
     if !target_canon.starts_with(&eff_canon) || target_canon == eff_canon {
         return Err("refusing to write skill outside skills directory".to_string());
     }
@@ -1910,7 +1916,8 @@ mod tests {
             ..ToolsHubConfig::default()
         };
         save_config_to(&cfg_path, &cfg).unwrap();
-        let content = "---\nname: Demo Skill\ndescription: Helps with demos\n---\n# Steps\n1. Do it\n";
+        let content =
+            "---\nname: Demo Skill\ndescription: Helps with demos\n---\n# Steps\n1. Do it\n";
         let installed = install_skill_content_in(&cfg_path, "demo-skill", content).unwrap();
         assert_eq!(installed.id, "demo-skill");
         assert_eq!(installed.name, "Demo Skill");

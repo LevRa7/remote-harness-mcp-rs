@@ -132,7 +132,11 @@ fn home_dir() -> Option<PathBuf> {
         std::env::var_os("USERPROFILE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
     }
     #[cfg(not(windows))]
     {
@@ -164,7 +168,7 @@ fn env_path(var: &str) -> Option<PathBuf> {
 fn local_appdata_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        return env_path("LOCALAPPDATA");
+        env_path("LOCALAPPDATA")
     }
     #[cfg(not(windows))]
     {
@@ -355,9 +359,7 @@ fn harness_paths(harness_id: &str) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)
             {
                 push_unique_path(
                     &mut roots,
-                    home.join("Library")
-                        .join("Application Support")
-                        .join("dsh"),
+                    home.join("Library").join("Application Support").join("dsh"),
                 );
             }
             for root in roots {
@@ -499,6 +501,7 @@ pub fn strip_jsonc(input: &str) -> String {
     clean
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_imported_mcp(
     harness_id: &str,
     raw_name: &str,
@@ -552,7 +555,11 @@ fn json_string_map(val: Option<&Value>) -> BTreeMap<String, String> {
     map
 }
 
-fn parse_json_mcp_entry(harness_id: &str, name: &str, obj: &serde_json::Map<String, Value>) -> Option<LocalMcpServer> {
+fn parse_json_mcp_entry(
+    harness_id: &str,
+    name: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Option<LocalMcpServer> {
     if obj.get("disabled").and_then(Value::as_bool) == Some(true)
         || obj.get("enabled").and_then(Value::as_bool) == Some(false)
     {
@@ -576,7 +583,11 @@ fn parse_json_mcp_entry(harness_id: &str, name: &str, obj: &serde_json::Map<Stri
 
     let is_http = matches!(
         type_str.as_deref(),
-        Some("remote") | Some("http") | Some("sse") | Some("streamable-http") | Some("streamable_http")
+        Some("remote")
+            | Some("http")
+            | Some("sse")
+            | Some("streamable-http")
+            | Some("streamable_http")
     ) || (url.is_some() && obj.get("command").is_none());
 
     if is_http {
@@ -1000,7 +1011,9 @@ pub fn parse_hermes_yaml(raw: &str) -> Vec<LocalMcpServer> {
                 "command" => cur.command = unquote_yaml(val),
                 "url" => cur.url = Some(unquote_yaml(val)),
                 "cwd" => cur.cwd = Some(unquote_yaml(val)),
-                "transport" | "type" => cur.transport = Some(unquote_yaml(val).to_ascii_lowercase()),
+                "transport" | "type" => {
+                    cur.transport = Some(unquote_yaml(val).to_ascii_lowercase())
+                }
                 "enabled" if val == "false" => cur.disabled = true,
                 "disabled" if val == "true" => cur.disabled = true,
                 "args" => {
@@ -1011,17 +1024,13 @@ pub fn parse_hermes_yaml(raw: &str) -> Vec<LocalMcpServer> {
                         sub_indent = indent;
                     }
                 }
-                "env" => {
-                    if val.is_empty() {
-                        sub_section = Some("env");
-                        sub_indent = indent;
-                    }
+                "env" if val.is_empty() => {
+                    sub_section = Some("env");
+                    sub_indent = indent;
                 }
-                "headers" => {
-                    if val.is_empty() {
-                        sub_section = Some("headers");
-                        sub_indent = indent;
-                    }
+                "headers" if val.is_empty() => {
+                    sub_section = Some("headers");
+                    sub_indent = indent;
                 }
                 _ => {}
             }
@@ -1119,7 +1128,9 @@ pub fn parse_dsh_yaml(raw: &str) -> Vec<LocalMcpServer> {
                     let val = v_raw.trim();
                     match key {
                         "serverName" => builder.name = unquote_yaml(val),
-                        "transport" => builder.transport = Some(unquote_yaml(val).to_ascii_lowercase()),
+                        "transport" => {
+                            builder.transport = Some(unquote_yaml(val).to_ascii_lowercase())
+                        }
                         "command" => builder.command = unquote_yaml(val),
                         "url" => builder.url = Some(unquote_yaml(val)),
                         "cwd" => builder.cwd = Some(unquote_yaml(val)),
@@ -1286,7 +1297,10 @@ mod tests {
         let ev = list.iter().find(|s| s.id == "opencode-everything").unwrap();
         assert_eq!(ev.transport, McpTransport::Stdio);
         assert_eq!(ev.command, "npx");
-        assert_eq!(ev.args, vec!["-y", "@modelcontextprotocol/server-everything"]);
+        assert_eq!(
+            ev.args,
+            vec!["-y", "@modelcontextprotocol/server-everything"]
+        );
         assert_eq!(ev.env.get("LOG_LEVEL").map(String::as_str), Some("info"));
         let c7 = list.iter().find(|s| s.id == "opencode-context7").unwrap();
         assert_eq!(c7.transport, McpTransport::Http);
@@ -1346,7 +1360,10 @@ other_section:
         assert_eq!(list.len(), 2);
         let fs_srv = list.iter().find(|s| s.id == "hermes-filesystem").unwrap();
         assert_eq!(fs_srv.command, "npx");
-        assert_eq!(fs_srv.args, vec!["-y", "@modelcontextprotocol/server-filesystem"]);
+        assert_eq!(
+            fs_srv.args,
+            vec!["-y", "@modelcontextprotocol/server-filesystem"]
+        );
         assert_eq!(fs_srv.env.get("DEBUG").map(String::as_str), Some("1"));
         let docs = list.iter().find(|s| s.id == "hermes-docs").unwrap();
         assert_eq!(docs.transport, McpTransport::Http);

@@ -1379,7 +1379,9 @@ fn initialize_includes_instructions_when_orchestrator_enabled() {
         .find(|t| t["name"] == "write_file")
         .expect("write_file tool");
     assert!(
-        write_tool["inputSchema"]["properties"].get("lease_id").is_none(),
+        write_tool["inputSchema"]["properties"]
+            .get("lease_id")
+            .is_none(),
         "lease_id must not appear in write_file schema when orchestrator is disabled"
     );
 
