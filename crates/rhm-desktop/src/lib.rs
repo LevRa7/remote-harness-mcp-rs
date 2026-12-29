@@ -8,5 +8,6 @@ pub mod config;
 pub mod controller;
 pub mod icon;
 pub mod ipc;
+pub mod logging;
 pub mod qr;
 pub mod state;
