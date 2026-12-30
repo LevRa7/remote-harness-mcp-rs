@@ -91,16 +91,23 @@ try {
         Write-Host "[INFO] crates/rhm-desktop not present; skipping rhm-desktop build." -ForegroundColor DarkGray
     }
 
+    $brokerCrate = Join-Path $repoRoot "crates\rhm-input-broker\Cargo.toml"
+    if (Test-Path $brokerCrate) {
+        Write-Host "[BUILD] Building rhm-input-broker (release, arch=$ArchLabel)..." -ForegroundColor Cyan
+        & cargo build --release -p rhm-input-broker @targetArgs
+        if ($LASTEXITCODE -ne 0) { throw "rhm-input-broker release build failed" }
+    }
+
     $releaseDir = if (-not [string]::IsNullOrWhiteSpace($Target)) {
         Join-Path $repoRoot "target\$Target\release"
     } else {
         Join-Path $repoRoot "target\release"
     }
 
-    # Pack rhm-node.exe, rhm-desktop.exe, and tsfunnel.dll into a compressed payload ZIP
+    # Pack rhm-node.exe, rhm-desktop.exe, rhm-input-broker.exe, and tsfunnel.dll into a compressed payload ZIP
     # embedded directly inside rhm-installer.exe so the installer is a single self-contained .exe.
     $payloadFiles = New-Object System.Collections.Generic.List[string]
-    foreach ($pbin in @("rhm-node.exe", "rhm-desktop.exe")) {
+    foreach ($pbin in @("rhm-node.exe", "rhm-desktop.exe", "rhm-input-broker.exe")) {
         $psrc = Join-Path $releaseDir $pbin
         if (Test-Path $psrc) {
             $payloadFiles.Add($psrc)
@@ -131,6 +138,15 @@ try {
 
     $payloadZip = Join-Path $localTmp "rhm-payload-$ArchLabel.zip"
     if (Test-Path $payloadZip) { Remove-Item -Force $payloadZip }
+    $driverDistDir = Join-Path $repoRoot "drivers\rhm-vhid\dist\$ArchLabel"
+    if (Test-Path (Join-Path $driverDistDir "rhm-vhid.inf")) {
+        $driverStage = Join-Path $localTmp "driver-stage-$ArchLabel\driver"
+        if (Test-Path $driverStage) { Remove-Item -Recurse -Force $driverStage }
+        New-Item -ItemType Directory -Force -Path $driverStage | Out-Null
+        Copy-Item -Force (Join-Path $driverDistDir "*") $driverStage
+        $payloadFiles.Add($driverStage)
+        Write-Host "[PACK] Including staged rhm-vhid driver bundle from $driverDistDir" -ForegroundColor Cyan
+    }
     if ($payloadFiles.Count -gt 0) {
         Write-Host "[PACK] Embedding $($payloadFiles.Count) payload file(s) into $payloadZip..." -ForegroundColor Cyan
         Compress-Archive -Path $payloadFiles.ToArray() -DestinationPath $payloadZip -CompressionLevel Optimal
@@ -146,7 +162,7 @@ try {
     }
 
     $staged = New-Object System.Collections.Generic.List[string]
-    $bins = @("rhm-installer.exe", "rhm-node.exe", "rhm-desktop.exe")
+    $bins = @("rhm-installer.exe", "rhm-node.exe", "rhm-desktop.exe", "rhm-input-broker.exe")
     if (-not $NoTsnet) {
         $bins += "tsfunnel.dll"
     }

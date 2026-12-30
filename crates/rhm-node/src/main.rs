@@ -80,6 +80,12 @@ struct Cli {
     /// Expose the local node via an in-process Cloudflare Quick Tunnel (*.trycloudflare.com).
     #[arg(long, global = true, default_value_t = false)]
     cloudflare: bool,
+    /// Expose the local node via an in-process OpenTunnel blind TLS bridge (*.opentunnel.xyz).
+    #[arg(long, global = true, default_value_t = false)]
+    opentunnel: bool,
+    /// Override the OpenTunnel relay API URL (defaults to https://opentunnel.xyz).
+    #[arg(long, global = true, env = "OPENTUNNEL_API")]
+    opentunnel_api: Option<String>,
     #[arg(long, global = true, default_value = "./.mcp_token")]
     token_file: PathBuf,
     /// Directory where embedded tsnet persists its Tailscale node state.
@@ -107,6 +113,8 @@ struct Cli {
 fn has_server_start_flags(cli: &Cli) -> bool {
     cli.funnel
         || cli.cloudflare
+        || cli.opentunnel
+        || cli.opentunnel_api.is_some()
         || cli.workspace.is_some()
         || cli.read_only
         || !cli.write_roots.is_empty()
@@ -397,8 +405,8 @@ async fn main() -> anyhow::Result<()> {
                 return rhm_node::tui::run_tui(&target).await;
             }
             // No running node detected in an interactive terminal: launch embedded node
-            // with Tailscale Funnel onboarding and enter the main TUI menu once ready.
-            cli.funnel = true;
+            // with OpenTunnel (zero-config E2EE HTTPS) and enter the main TUI menu once ready.
+            cli.opentunnel = true;
             if cli.state_dir.is_none() {
                 if let Some(cfg_dir) = default_config_dir() {
                     cli.state_dir = Some(cfg_dir.join("tsnet-state"));
@@ -410,7 +418,7 @@ async fn main() -> anyhow::Result<()> {
             interactive_tui_after_ready = true;
         }
         _ => {
-            if is_tty && cli.funnel {
+            if is_tty && (cli.funnel || cli.opentunnel) {
                 interactive_tui_after_ready = true;
             }
         }
@@ -429,12 +437,19 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let lang = UiLang::detect_initial();
-    let print_funnel_token = cli.funnel;
+    let print_funnel_token = cli.funnel || cli.opentunnel;
     let host_for_target = cli.host.clone();
     let port_for_target = cli.port;
     let no_auth_for_target = cli.no_auth;
     let token_file_for_target = cli.token_file.clone();
     let cli_token_for_target = cli.token.clone();
+
+    if let Some(ref api) = cli.opentunnel_api {
+        let trimmed = api.trim();
+        if !trimmed.is_empty() {
+            std::env::set_var("OPENTUNNEL_API", trimmed);
+        }
+    }
 
     if let Some(ref pass) = cli.password {
         std::env::set_var("RHM_PASSWORD", pass);
@@ -468,14 +483,26 @@ async fn main() -> anyhow::Result<()> {
         server_name: cli.server_name,
         funnel: cli.funnel,
         cloudflare: cli.cloudflare,
+        opentunnel: cli.opentunnel,
         token_file: cli.token_file,
         state_dir: cli.state_dir,
     };
 
     if interactive_tui_after_ready {
-        match lang {
-            UiLang::Ru => println!("Запуск Remote Harness MCP и подключение к Tailscale..."),
-            UiLang::En => println!("Starting Remote Harness MCP and connecting to Tailscale..."),
+        if cli.opentunnel {
+            match lang {
+                UiLang::Ru => println!("Запуск Remote Harness MCP и подключение к OpenTunnel..."),
+                UiLang::En => {
+                    println!("Starting Remote Harness MCP and connecting to OpenTunnel...")
+                }
+            }
+        } else {
+            match lang {
+                UiLang::Ru => println!("Запуск Remote Harness MCP и подключение к Tailscale..."),
+                UiLang::En => {
+                    println!("Starting Remote Harness MCP and connecting to Tailscale...")
+                }
+            }
         }
     }
 
@@ -501,6 +528,32 @@ async fn main() -> anyhow::Result<()> {
         NodeEvent::CloudflareReady { url, mcp_url, .. } => {
             println!("Cloudflare Quick Tunnel URL: {url}");
             println!("Cloudflare MCP Endpoint: {mcp_url}");
+        }
+        NodeEvent::OpenTunnelState { state } => {
+            if interactive_tui_after_ready {
+                println!("OpenTunnel: {state}");
+            } else {
+                tracing::info!(%state, "OpenTunnel state changed");
+            }
+        }
+        NodeEvent::OpenTunnelReady { url, mcp_url } => {
+            if interactive_tui_after_ready {
+                match lang {
+                    UiLang::Ru => {
+                        println!("OpenTunnel готов: {url}\nОткрываем главное меню...")
+                    }
+                    UiLang::En => {
+                        println!("OpenTunnel ready: {url}\nOpening main menu...")
+                    }
+                }
+                ready_notify_cb.notify_one();
+            } else {
+                println!("OpenTunnel URL: {url}");
+                println!("OpenTunnel MCP Endpoint: {mcp_url}");
+            }
+        }
+        NodeEvent::OpenTunnelError { message } => {
+            eprintln!("OpenTunnel error: {message}");
         }
         NodeEvent::TailscaleState { state } => {
             tracing::info!(%state, "Tailscale state changed");
@@ -713,7 +766,27 @@ mod tests {
         let cli = Cli::try_parse_from(["rhm-node", "--cloudflare"]).expect("parse --cloudflare");
         assert!(cli.cloudflare);
         assert!(!cli.funnel);
+        assert!(!cli.opentunnel);
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn cli_parses_opentunnel_flags() {
+        let cli = Cli::try_parse_from([
+            "rhm-node",
+            "--opentunnel",
+            "--opentunnel-api",
+            "https://tunnel.example.com",
+        ])
+        .expect("parse --opentunnel");
+        assert!(cli.opentunnel);
+        assert!(!cli.funnel);
+        assert!(!cli.cloudflare);
+        assert_eq!(
+            cli.opentunnel_api.as_deref(),
+            Some("https://tunnel.example.com")
+        );
+        assert!(has_server_start_flags(&cli));
     }
 
     #[test]

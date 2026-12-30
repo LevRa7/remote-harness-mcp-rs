@@ -54,7 +54,22 @@ mkdir -p \
   "$PKG_ROOT/DEBIAN" \
   "$PKG_ROOT/usr/bin" \
   "$PKG_ROOT/usr/lib/systemd/user" \
-  "$PKG_ROOT/usr/share/doc/rhm-node"
+  "$PKG_ROOT/usr/share/doc/rhm-node" \
+  "$PKG_ROOT/usr/share/remote-harness-mcp/hid"
+
+# Bundle optional Linux /dev/uinput HID assets (opt-in only; not auto-enabled)
+if [[ -f "$REPO_ROOT/packaging/linux/99-rhm-uinput.rules" ]]; then
+  install -m 0644 "$REPO_ROOT/packaging/linux/99-rhm-uinput.rules" \
+    "$PKG_ROOT/usr/share/remote-harness-mcp/hid/99-rhm-uinput.rules"
+fi
+if [[ -f "$REPO_ROOT/packaging/linux/rhm-uinput.conf" ]]; then
+  install -m 0644 "$REPO_ROOT/packaging/linux/rhm-uinput.conf" \
+    "$PKG_ROOT/usr/share/remote-harness-mcp/hid/rhm-uinput.conf"
+fi
+if [[ -f "$REPO_ROOT/scripts/install-linux-hid.sh" ]]; then
+  install -m 0755 "$REPO_ROOT/scripts/install-linux-hid.sh" \
+    "$PKG_ROOT/usr/share/remote-harness-mcp/hid/install-linux-hid.sh"
+fi
 
 install -m 0755 "$BINARY" "$PKG_ROOT/usr/bin/rhm-node"
 ln -s rhm-node "$PKG_ROOT/usr/bin/rhm"
@@ -149,6 +164,20 @@ Description: Remote Harness MCP standalone node and CLI
 CTRL
 } > "$PKG_ROOT/DEBIAN/control"
 chmod 0644 "$PKG_ROOT/DEBIAN/control"
+
+cat > "$PKG_ROOT/DEBIAN/postinst" <<'POSTINST'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "configure" ]]; then
+  if [[ "${RHM_INSTALL_HID_DRIVER:-0}" == "1" ]] && [[ -x /usr/share/remote-harness-mcp/hid/install-linux-hid.sh ]]; then
+    /usr/share/remote-harness-mcp/hid/install-linux-hid.sh --install
+  else
+    echo "Optional virtual HID input (/dev/uinput) is disabled by default."
+    echo "To enable it later, run: sudo /usr/share/remote-harness-mcp/hid/install-linux-hid.sh --install"
+  fi
+fi
+POSTINST
+chmod 0755 "$PKG_ROOT/DEBIAN/postinst"
 
 mkdir -p "$OUT_DIR"
 DEB_PATH="${OUT_DIR}/rhm-node_${VERSION}_${ARCH}.deb"

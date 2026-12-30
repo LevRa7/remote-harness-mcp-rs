@@ -22,6 +22,7 @@ INSTALL_DIR=""
 PORT="18096"
 MODE=""
 NO_SERVICE=0
+INSTALL_HID_DRIVER=0
 ASSUME_YES=0
 UNINSTALL=0
 SHOW_HELP=0
@@ -132,9 +133,10 @@ Remote Harness MCP — Установщик для Linux / WSL / macOS / Termux
   --from-source                   Собрать из исходников (cargo build --release)
   --install-dir <каталог>         Целевой каталог установки (по умолчанию: ~/.local/bin или $PREFIX/bin в Termux)
   --port <порт>                   Порт узла (по умолчанию: 18096)
-  --mode <funnel|cloudflare|localhost>
+  --mode <opentunnel|funnel|cloudflare|localhost>
                                   Режим туннеля (в режиме --yes по умолчанию: localhost)
   --no-service                    Не создавать сервис автозапуска (systemd / LaunchAgent)
+  --install-hid-driver            [Опционально] Настроить виртуальный HID-ввод (/dev/uinput на Linux)
   -y, --yes                       Неинтерактивный режим без запросов ввода
   --uninstall                     Удалить rhm-node, симлинк rhm, .app и сервис автозапуска
   --lang <en|ru>                  Язык интерфейса (en или ru)
@@ -160,9 +162,10 @@ Options:
   --from-source                   Build from source (cargo build --release)
   --install-dir <dir>             Target bin directory (default: ~/.local/bin, or $PREFIX/bin on Termux)
   --port <port>                   Node listen port (default: 18096)
-  --mode <funnel|cloudflare|localhost>
+  --mode <opentunnel|funnel|cloudflare|localhost>
                                   Tunnel exposure mode (default in --yes mode: localhost)
   --no-service                    Skip creating the autostart service (systemd / LaunchAgent)
+  --install-hid-driver            [Opt-in] Configure virtual HID input (/dev/uinput on Linux)
   -y, --yes                       Non-interactive mode (no stdin prompts)
   --uninstall                     Stop autostart service, remove rhm symlink, .app, and binaries
   --lang <en|ru>                  Output language (en or ru)
@@ -245,6 +248,10 @@ parse_args() {
         NO_SERVICE=1
         shift
         ;;
+      --install-hid-driver)
+        INSTALL_HID_DRIVER=1
+        shift
+        ;;
       -y|--yes)
         ASSUME_YES=1
         shift
@@ -284,9 +291,9 @@ validate_args() {
 
   if [[ -n "$MODE" ]]; then
     case "$MODE" in
-      funnel|cloudflare|localhost) ;;
+      opentunnel|funnel|cloudflare|localhost) ;;
       *)
-        die "$(msg "Invalid --mode value: $MODE (expected funnel, cloudflare, or localhost)" "Недопустимое значение --mode: $MODE (ожидается funnel, cloudflare или localhost)")"
+        die "$(msg "Invalid --mode value: $MODE (expected opentunnel, funnel, cloudflare, or localhost)" "Недопустимое значение --mode: $MODE (ожидается opentunnel, funnel, cloudflare или localhost)")"
         ;;
     esac
   fi
@@ -381,20 +388,22 @@ choose_mode() {
   fi
 
   printf '\n%s\n' "$(msg "Select tunnel exposure mode:" "Выберите режим доступа / туннеля:")"
-  printf '  1) localhost   — %s\n' "$(msg "Local machine only (default)" "Только локально (по умолчанию)")"
+  printf '  1) opentunnel  — %s\n' "$(msg "OpenTunnel E2EE (stable HTTPS URL, no account required)" "OpenTunnel E2EE (постоянный HTTPS URL, без аккаунта)")"
   printf '  2) funnel      — %s\n' "$(msg "Tailscale Funnel (stable HTTPS URL)" "Tailscale Funnel (постоянный HTTPS URL)")"
   printf '  3) cloudflare  — %s\n' "$(msg "Cloudflare Quick Tunnel (*.trycloudflare.com)" "Cloudflare Quick Tunnel (*.trycloudflare.com)")"
+  printf '  4) localhost   — %s\n' "$(msg "Local machine only" "Только локально")"
 
   local choice=""
-  read -r -p "$(msg "Choice [1-3, default 1]: " "Выбор [1-3, по умолчанию 1]: ")" choice || true
+  read -r -p "$(msg "Choice [1-4, default 1]: " "Выбор [1-4, по умолчанию 1]: ")" choice || true
   choice="$(to_lower "$choice")"
   case "$choice" in
-    2|funnel)       MODE="funnel" ;;
-    3|cloudflare)   MODE="cloudflare" ;;
-    ""|1|localhost) MODE="localhost" ;;
+    ""|1|opentunnel) MODE="opentunnel" ;;
+    2|funnel)        MODE="funnel" ;;
+    3|cloudflare)    MODE="cloudflare" ;;
+    4|localhost)     MODE="localhost" ;;
     *)
-      warn "$(msg "Unrecognized choice '$choice', defaulting to localhost." "Нераспознанный выбор '$choice', используется localhost.")"
-      MODE="localhost"
+      warn "$(msg "Unrecognized choice '$choice', defaulting to opentunnel." "Нераспознанный выбор '$choice', используется opentunnel.")"
+      MODE="opentunnel"
       ;;
   esac
 }
@@ -886,11 +895,12 @@ seed_macos_desktop_config_if_missing() {
   local cfg_file="${cfg_dir}/config.json"
   [[ -f "$cfg_file" ]] && return 0
 
-  local tunnel_json="tailscale_funnel"
+  local tunnel_json="opentunnel"
   case "$MODE" in
-    cloudflare) tunnel_json="cloudflare" ;;
-    localhost)  tunnel_json="localhost" ;;
-    funnel|"")  tunnel_json="tailscale_funnel" ;;
+    opentunnel|"") tunnel_json="opentunnel" ;;
+    cloudflare)    tunnel_json="cloudflare" ;;
+    localhost)     tunnel_json="localhost" ;;
+    funnel)        tunnel_json="tailscale_funnel" ;;
   esac
 
   mkdir -p "$cfg_dir"
@@ -1003,6 +1013,7 @@ setup_macos_launch_agent() {
   local path_env="${INSTALL_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
   local mode_flag=""
   case "$MODE" in
+    opentunnel) mode_flag=" --opentunnel" ;;
     funnel)     mode_flag=" --funnel" ;;
     cloudflare) mode_flag=" --cloudflare" ;;
     localhost)  mode_flag="" ;;
@@ -1077,6 +1088,7 @@ setup_systemd_service() {
 
   local mode_flag=""
   case "$MODE" in
+    opentunnel) mode_flag=" --opentunnel" ;;
     funnel)     mode_flag=" --funnel" ;;
     cloudflare) mode_flag=" --cloudflare" ;;
     localhost)  mode_flag="" ;;
@@ -1102,6 +1114,35 @@ EOF
   systemctl --user daemon-reload >/dev/null 2>&1 || true
   SERVICE_CREATED="$unit_file"
   ok "$(msg "Created systemd user service: ${unit_file}" "Создан пользовательский сервис systemd: ${unit_file}")"
+}
+
+# ---------------------------------------------------------------------------
+# Optional Virtual HID Driver Setup (opt-in via --install-hid-driver)
+# ---------------------------------------------------------------------------
+setup_hid_driver() {
+  [[ "$INSTALL_HID_DRIVER" -eq 1 ]] || return 0
+
+  if [[ "$OS_TYPE" == "linux" && "$IS_TERMUX" -eq 0 ]]; then
+    local helper=""
+    if [[ -n "$SCRIPT_DIR" && -x "${SCRIPT_DIR}/scripts/install-linux-hid.sh" ]]; then
+      helper="${SCRIPT_DIR}/scripts/install-linux-hid.sh"
+    elif [[ -x "/usr/share/remote-harness-mcp/hid/install-linux-hid.sh" ]]; then
+      helper="/usr/share/remote-harness-mcp/hid/install-linux-hid.sh"
+    fi
+    info "$(msg "Configuring optional Linux /dev/uinput virtual HID permissions (requires sudo)..." "Настройка опционального виртуального HID-ввода /dev/uinput на Linux (требуется sudo)...")"
+    if [[ -n "$helper" ]]; then
+      "$helper" --install --user "${USER:-}" || warn "$(msg "Failed to configure /dev/uinput permissions." "Не удалось настроить права /dev/uinput.")"
+    else
+      warn "$(msg "install-linux-hid.sh not found next to install.sh; configure /etc/udev/rules.d/99-rhm-uinput.rules manually." "Скрипт install-linux-hid.sh не найден рядом с install.sh; настройте /etc/udev/rules.d/99-rhm-uinput.rules вручную.")"
+    fi
+  elif [[ "$OS_TYPE" == "darwin" ]]; then
+    if [[ -n "$SCRIPT_DIR" && -x "${SCRIPT_DIR}/scripts/install-macos-hid.sh" ]]; then
+      info "$(msg "Configuring optional macOS virtual HID driver..." "Настройка опционального виртуального HID-драйвера macOS...")"
+      "${SCRIPT_DIR}/scripts/install-macos-hid.sh" --install || warn "$(msg "macOS HID driver setup requires manual approval in System Settings." "Настройка HID-драйвера macOS требует подтверждения в Системных настройках.")"
+    else
+      warn "$(msg "Run scripts/install-macos-hid.sh --install to set up Karabiner VirtualHIDDevice on macOS." "Запустите scripts/install-macos-hid.sh --install для установки Karabiner VirtualHIDDevice на macOS.")"
+    fi
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1185,6 +1226,7 @@ main() {
   install_macos_desktop_app
   ensure_path
   setup_service
+  setup_hid_driver
   print_summary
 }
 

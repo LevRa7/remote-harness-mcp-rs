@@ -15,6 +15,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 cloudflare-quick-tunnel.workspace = true
+opentunnel.workspace = true
 crossterm = "0.28"
 flate2 = "1.1"
 futures-util.workspace = true

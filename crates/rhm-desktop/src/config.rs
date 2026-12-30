@@ -11,8 +11,11 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TunnelMode {
-    /// In-process Tailscale Funnel (`tsnet`).
+    /// In-process OpenTunnel blind TLS bridge (`*.opentunnel.xyz`, E2EE, zero-config).
     #[default]
+    #[serde(rename = "opentunnel")]
+    OpenTunnel,
+    /// In-process Tailscale Funnel (`tsnet`).
     TailscaleFunnel,
     /// In-process Cloudflare Quick Tunnel (QUIC, no binary).
     Cloudflare,
@@ -23,6 +26,7 @@ pub enum TunnelMode {
 impl TunnelMode {
     pub fn label(self) -> &'static str {
         match self {
+            Self::OpenTunnel => "OpenTunnel",
             Self::TailscaleFunnel => "Tailscale Funnel",
             Self::Cloudflare => "Cloudflare Tunnel",
             Self::Localhost => "Localhost only",
@@ -124,6 +128,10 @@ pub struct DesktopConfig {
     pub language: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<serde_json::Value>,
+    #[serde(default)]
+    pub hid_backend: rhm_core::hid_input::InputBackendPreference,
+    #[serde(default)]
+    pub allow_elevated_input: bool,
 }
 
 impl Default for DesktopConfig {
@@ -139,7 +147,7 @@ impl Default for DesktopConfig {
         Self {
             server_name: rhm_core::policy::default_server_name(),
             port: 18096,
-            tunnel_mode: TunnelMode::TailscaleFunnel,
+            tunnel_mode: TunnelMode::OpenTunnel,
             no_auth: false,
             read_only: false,
             workspace,
@@ -150,6 +158,8 @@ impl Default for DesktopConfig {
             onboarding_completed: false,
             language: default_language(),
             theme: None,
+            hid_backend: rhm_core::hid_input::InputBackendPreference::Auto,
+            allow_elevated_input: false,
         }
     }
 }
@@ -330,6 +340,8 @@ mod tests {
             onboarding_completed: true,
             language: "ru".to_string(),
             theme: Some(serde_json::json!({"mode": "light", "preset": "arctic"})),
+            hid_backend: rhm_core::hid_input::InputBackendPreference::HidDriverOnly,
+            allow_elevated_input: true,
         };
 
         original.save_to(&path).expect("save config");

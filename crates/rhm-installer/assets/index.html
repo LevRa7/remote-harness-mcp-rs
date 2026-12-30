@@ -1032,6 +1032,16 @@
             <span class="m3-track"><span class="m3-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span></span>
           </span>
         </label>
+        <label class="toggle-row">
+          <div class="toggle-text">
+            <span class="toggle-title" data-i18n="opt_hid_title">Install virtual peripheral (HID) driver</span>
+            <span class="toggle-sub" data-i18n="opt_hid_sub">Optional · Requires UAC · Enables hardware-level mouse/keyboard input &amp; admin windows</span>
+          </div>
+          <span class="m3-switch">
+            <input type="checkbox" id="opt-hid-driver" />
+            <span class="m3-track"><span class="m3-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span></span>
+          </span>
+        </label>
       </div>
     </section>
 
@@ -1104,8 +1114,8 @@
 
 <script>
 (function () {
-  const INSTALL_STEP_IDS = ['prepare', 'binaries', 'path', 'shortcuts', 'register'];
-  const UNINSTALL_STEP_IDS = ['stop_processes', 'shortcuts', 'registry', 'path', 'files'];
+  const INSTALL_STEP_IDS = ['prepare', 'binaries', 'path', 'shortcuts', 'hid_driver', 'register'];
+  const UNINSTALL_STEP_IDS = ['stop_processes', 'hid_driver', 'shortcuts', 'registry', 'path', 'files'];
 
   const I18N = {
     en: {
@@ -1146,6 +1156,8 @@
       opt_autostart_sub: 'Registers HKCU\\...\\CurrentVersion\\Run for automatic startup',
       opt_launch_title: 'Launch after installation',
       opt_launch_sub: 'Start Remote Harness MCP immediately when setup completes',
+      opt_hid_title: 'Install virtual peripheral (HID) driver',
+      opt_hid_sub: 'Optional · Requires UAC · Enables hardware-level mouse/keyboard input & admin windows',
 
       progress_installing: 'Installing Remote Harness MCP…',
       progress_uninstalling: 'Uninstalling Remote Harness MCP…',
@@ -1154,10 +1166,12 @@
         binaries: 'Copying rhm-node, tsfunnel & desktop binaries',
         path: 'Updating User PATH',
         shortcuts: 'Creating Start Menu & Desktop shortcuts',
+        hid_driver: 'Installing virtual peripheral (HID) driver & broker',
         register: 'Registering Uninstaller & Tray autostart'
       },
       uninstall_steps: {
         stop_processes: 'Stopping running Remote Harness processes',
+        hid_driver: 'Removing virtual peripheral (HID) driver & broker',
         shortcuts: 'Removing Start Menu & Desktop shortcuts',
         registry: 'Removing autostart & Add/Remove Programs entries',
         path: 'Cleaning User PATH environment variable',
@@ -1172,6 +1186,7 @@
       chip_path_updated: 'User PATH Updated',
       chip_shortcuts_created: 'Shortcuts Created',
       chip_tray_autostart: 'Windows Tray Autostart',
+      chip_hid_driver: 'HID Peripheral Driver',
       chip_arp_registered: 'Add/Remove Programs Registered',
 
       un_title: 'Uninstall Remote Harness MCP',
@@ -1240,6 +1255,8 @@
       opt_autostart_sub: 'Регистрирует автозапуск в HKCU\\...\\CurrentVersion\\Run',
       opt_launch_title: 'Запустить после установки',
       opt_launch_sub: 'Сразу открыть Remote Harness MCP по завершении установки',
+      opt_hid_title: 'Установить драйвер виртуальной периферии (HID)',
+      opt_hid_sub: 'Опционально · Требует UAC · Аппаратный ввод мыши/клавиатуры и окна администратора',
 
       progress_installing: 'Установка Remote Harness MCP…',
       progress_uninstalling: 'Удаление Remote Harness MCP…',
@@ -1248,10 +1265,12 @@
         binaries: 'Копирование файлов rhm-node, tsfunnel и desktop',
         path: 'Обновление переменной User PATH',
         shortcuts: 'Создание ярлыков в «Пуск» и на рабочем столе',
+        hid_driver: 'Установка драйвера периферии (HID) и службы брокера',
         register: 'Регистрация деинсталлятора и автозапуска'
       },
       uninstall_steps: {
         stop_processes: 'Остановка запущенных процессов Remote Harness',
+        hid_driver: 'Удаление драйвера периферии (HID) и службы брокера',
         shortcuts: 'Удаление ярлыков из «Пуск» и с рабочего стола',
         registry: 'Удаление автозапуска и записи в «Приложениях»',
         path: 'Очистка переменной среды User PATH',
@@ -1266,6 +1285,7 @@
       chip_path_updated: 'User PATH обновлён',
       chip_shortcuts_created: 'Ярлыки созданы',
       chip_tray_autostart: 'Автозапуск в трее',
+      chip_hid_driver: 'Драйвер периферии (HID)',
       chip_arp_registered: 'Добавлено в «Приложения»',
 
       un_title: 'Удаление Remote Harness MCP',
@@ -1526,6 +1546,7 @@
       if (data.added_to_path) chips.push(d.chip_path_updated);
       if (data.created_shortcuts) chips.push(d.chip_shortcuts_created);
       if (data.registered_autostart) chips.push(d.chip_tray_autostart);
+      if (data.installed_hid_driver) chips.push(d.chip_hid_driver);
       chips.push(d.chip_arp_registered);
       document.getElementById('summary-chips').innerHTML = chips
         .map((c) => `<span class="chip">${c}</span>`)
@@ -1669,7 +1690,8 @@
       add_to_path: document.getElementById('opt-path').checked,
       create_shortcuts: document.getElementById('opt-shortcuts').checked,
       autostart_tray: document.getElementById('opt-autostart').checked,
-      launch_after: document.getElementById('opt-launch').checked
+      launch_after: document.getElementById('opt-launch').checked,
+      install_hid_driver: document.getElementById('opt-hid-driver').checked
     });
   }
 
@@ -1708,6 +1730,7 @@
     document.getElementById('opt-shortcuts').checked = cfg.create_shortcuts !== false;
     document.getElementById('opt-autostart').checked = cfg.autostart_tray !== false;
     document.getElementById('opt-launch').checked = cfg.launch_after !== false;
+    document.getElementById('opt-hid-driver').checked = !!cfg.install_hid_driver;
 
     applyLanguage(state.lang);
     setStep(state.uninstallFlow ? 'uninstall_confirm' : 'welcome');

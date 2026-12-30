@@ -45,6 +45,10 @@ pub struct Cli {
     /// Disable GitHub Release fallback download when binaries are not found locally.
     #[arg(long)]
     pub offline: bool,
+
+    /// Opt-in: install the virtual peripheral (HID) input driver & broker service (requires UAC).
+    #[arg(long)]
+    pub install_hid_driver: bool,
 }
 
 impl Cli {

@@ -77,6 +77,7 @@ struct RuntimeView {
     tailscale_state: Option<String>,
     tailscale_auth_url: Option<String>,
     cloudflare_edge: Option<String>,
+    opentunnel_state: Option<String>,
     last_error: Option<String>,
     last_skills_sig: String,
     paused: bool,
@@ -114,6 +115,11 @@ pub struct NodeController {
 impl NodeController {
     pub fn new(mut config: DesktopConfig, config_path: PathBuf) -> anyhow::Result<Arc<Self>> {
         config.language = normalize_language(&config.language);
+        rhm_core::hid_input::set_hid_config(rhm_core::hid_input::HidInputConfig {
+            preference: config.hid_backend,
+            allow_elevated_input: config.allow_elevated_input,
+            broker_endpoint: None,
+        });
         let effective_no_auth = config.no_auth && config.tunnel_mode == TunnelMode::Cloudflare;
         if !effective_no_auth {
             let _ = config.ensure_token();
@@ -331,6 +337,7 @@ impl NodeController {
             rt_view.tailscale_auth_url = None;
             rt_view.tailscale_state = None;
             rt_view.cloudflare_edge = None;
+            rt_view.opentunnel_state = None;
             rt_view.paused = false;
         }
         self.push_log(
@@ -365,6 +372,7 @@ impl NodeController {
             server_name: Some(cfg.server_name.clone()),
             funnel: cfg.tunnel_mode == TunnelMode::TailscaleFunnel,
             cloudflare: cfg.tunnel_mode == TunnelMode::Cloudflare,
+            opentunnel: cfg.tunnel_mode == TunnelMode::OpenTunnel,
             token_file,
             state_dir: Some(state_dir),
         };
@@ -416,7 +424,7 @@ impl NodeController {
                                 view.status = NodeStatus::Starting;
                             }
                         }
-                        TunnelMode::TailscaleFunnel => {
+                        TunnelMode::TailscaleFunnel | TunnelMode::OpenTunnel => {
                             if view.tunnel_verified {
                                 view.status = if view.paused {
                                     NodeStatus::Paused
@@ -470,6 +478,7 @@ impl NodeController {
             view.tailscale_auth_url = None;
             view.tailscale_state = None;
             view.cloudflare_edge = None;
+            view.opentunnel_state = None;
             view.paused = false;
         }
         self.notify_changed();
@@ -526,7 +535,7 @@ impl NodeController {
                                 view.status = NodeStatus::Starting;
                             }
                         }
-                        TunnelMode::TailscaleFunnel => {
+                        TunnelMode::TailscaleFunnel | TunnelMode::OpenTunnel => {
                             if view.tunnel_verified {
                                 if !matches!(view.status, NodeStatus::Paused) {
                                     view.status = NodeStatus::Online;
@@ -557,6 +566,45 @@ impl NodeController {
                     "INFO",
                     format!("Cloudflare Tunnel ready: {url} (edge {edge})"),
                 );
+            }
+            NodeEvent::OpenTunnelStarting => {
+                {
+                    let mut view = lock(&self.runtime);
+                    view.opentunnel_state = Some("Starting...".to_string());
+                    view.last_error = None;
+                }
+                self.push_log("INFO", "Starting OpenTunnel blind TLS bridge...");
+            }
+            NodeEvent::OpenTunnelState { state } => {
+                {
+                    let mut view = lock(&self.runtime);
+                    view.opentunnel_state = Some(state.clone());
+                }
+                self.push_log("INFO", format!("OpenTunnel: {state}"));
+            }
+            NodeEvent::OpenTunnelReady { url, .. } => {
+                {
+                    let mut view = lock(&self.runtime);
+                    view.public_url = Some(url.clone());
+                    view.opentunnel_state = Some("Connected".to_string());
+                    view.tunnel_verified = true;
+                    view.last_error = None;
+                    if !matches!(view.status, NodeStatus::Paused | NodeStatus::Stopped) {
+                        view.status = NodeStatus::Online;
+                    }
+                }
+                self.push_log("INFO", format!("OpenTunnel ready: {url}"));
+            }
+            NodeEvent::OpenTunnelError { message } => {
+                {
+                    let mut view = lock(&self.runtime);
+                    view.opentunnel_state = Some("Error".to_string());
+                    view.last_error = Some(message.clone());
+                    if !matches!(view.status, NodeStatus::Stopped) {
+                        view.status = NodeStatus::Error;
+                    }
+                }
+                self.push_log("ERROR", format!("OpenTunnel error: {message}"));
             }
             NodeEvent::TailscaleStarting { hostname, port } => {
                 {
@@ -714,6 +762,7 @@ impl NodeController {
                     view.tunnel_verified = false;
                     view.tailscale_auth_url = None;
                     view.tailscale_state = None;
+                    view.opentunnel_state = None;
                 }
                 self.push_log("INFO", "Node stopped");
             }
@@ -1228,6 +1277,45 @@ impl NodeController {
                         "Remote control disabled"
                     },
                 );
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::SetHidBackend { preference } => {
+                {
+                    let mut cfg = lock(&self.config);
+                    cfg.hid_backend = preference;
+                    self.persist_config(&cfg);
+                }
+                rhm_core::hid_input::set_input_backend_preference(preference);
+                self.push_log(
+                    "INFO",
+                    format!(
+                        "HID input backend preference set to {}",
+                        preference.as_str()
+                    ),
+                );
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::SetAllowElevatedInput { enabled } => {
+                {
+                    let mut cfg = lock(&self.config);
+                    cfg.allow_elevated_input = enabled;
+                    self.persist_config(&cfg);
+                }
+                rhm_core::hid_input::set_allow_elevated_input(enabled);
+                self.push_log(
+                    if enabled { "WARN" } else { "INFO" },
+                    if enabled {
+                        "Local policy: elevated window input via HID driver ENABLED"
+                    } else {
+                        "Local policy: elevated window input via HID driver disabled"
+                    },
+                );
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::RefreshHidStatus => {
                 self.notify_changed();
                 CommandOutcome::Handled
             }
@@ -2139,7 +2227,7 @@ impl NodeController {
         let is_active = matches!(view.status, NodeStatus::Online | NodeStatus::Paused);
         let credentials_ready = match cfg.tunnel_mode {
             TunnelMode::Localhost => is_active,
-            TunnelMode::TailscaleFunnel | TunnelMode::Cloudflare => {
+            TunnelMode::OpenTunnel | TunnelMode::TailscaleFunnel | TunnelMode::Cloudflare => {
                 view.tunnel_verified && is_active
             }
         };
@@ -2161,6 +2249,7 @@ impl NodeController {
             tailscale_state: view.tailscale_state.clone(),
             tailscale_auth_url: view.tailscale_auth_url.clone(),
             cloudflare_edge: view.cloudflare_edge.clone(),
+            opentunnel_state: view.opentunnel_state.clone(),
             last_error: view.last_error.clone(),
             read_only: cfg.read_only,
             paused: view.paused,
@@ -2199,6 +2288,10 @@ impl NodeController {
             },
             update: rhm_core::updater::live_update_snapshot(),
             gui_agent: rhm_core::gui_agent::ui_payload(),
+            hid_driver: rhm_core::hid_input::current_hid_status(),
+            hid_backend: cfg.hid_backend,
+            allow_elevated_input: cfg.allow_elevated_input,
+            hid_elevated_audit_count: rhm_core::hid_input::recent_elevated_audit_entries(200).len(),
         }
     }
 }
@@ -2555,11 +2648,27 @@ mod tests {
             ctrl.handle_command(UiCommand::SetRemoteControl { enabled: false }),
             CommandOutcome::Handled
         );
+        assert_eq!(
+            ctrl.handle_command(UiCommand::SetHidBackend {
+                preference: rhm_core::hid_input::InputBackendPreference::OsApiOnly
+            }),
+            CommandOutcome::Handled
+        );
+        assert_eq!(
+            ctrl.handle_command(UiCommand::SetAllowElevatedInput { enabled: true }),
+            CommandOutcome::Handled
+        );
 
         let snap = ctrl.snapshot();
         assert!(snap.read_only);
         assert_eq!(snap.isolation, IsolationMode::Strict);
         assert!(!snap.remote_control);
+        assert_eq!(
+            snap.hid_backend,
+            rhm_core::hid_input::InputBackendPreference::OsApiOnly
+        );
+        assert!(snap.allow_elevated_input);
+        assert_eq!(snap.hid_driver.active_backend, "os_api");
         assert!(snap.qr_url_svg.contains("<svg"));
         assert!(snap.qr_json_svg.contains("<svg"));
 
@@ -2567,6 +2676,11 @@ mod tests {
         assert!(saved.read_only);
         assert_eq!(saved.isolation, IsolationMode::Strict);
         assert!(!saved.remote_control);
+        assert_eq!(
+            saved.hid_backend,
+            rhm_core::hid_input::InputBackendPreference::OsApiOnly
+        );
+        assert!(saved.allow_elevated_input);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -6,6 +6,7 @@ members = [
     "crates/rhm-android",
     "crates/rhm-desktop",
     "crates/rhm-installer",
+    "crates/rhm-input-broker",
 ]
 
 [workspace.package]
@@ -21,6 +22,7 @@ axum = "0.8"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 cloudflare-quick-tunnel = "0.3"
+opentunnel = "0.7"
 futures-util = "0.3"
 globset = "0.4"
 grep-regex = "0.1"

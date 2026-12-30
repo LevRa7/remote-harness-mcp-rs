@@ -233,6 +233,42 @@ pub(crate) fn capture_primary_screen_image() -> Result<DynamicImage, String> {
     }
 }
 
+/// Fast physical-pixel region capture (supports negative multi-monitor coordinates on Windows).
+#[allow(dead_code)]
+pub(crate) fn capture_region_image(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<DynamicImage, String> {
+    if width == 0 || height == 0 {
+        return Err("capture_region_image requires positive width and height".to_string());
+    }
+    if !has_graphical_display() {
+        return Err("no graphical display available for screen capture".to_string());
+    }
+    #[cfg(windows)]
+    {
+        capture_region_windows(x, y, width, height)
+    }
+    #[cfg(not(windows))]
+    {
+        let full = capture_primary_screen_image()?;
+        let fw = full.width();
+        let fh = full.height();
+        let cx = x.max(0) as u32;
+        let cy = y.max(0) as u32;
+        let cw = width.min(fw.saturating_sub(cx)).max(1);
+        let ch = height.min(fh.saturating_sub(cy)).max(1);
+        Ok(full.crop_imm(
+            cx.min(fw.saturating_sub(1)),
+            cy.min(fh.saturating_sub(1)),
+            cw,
+            ch,
+        ))
+    }
+}
+
 /// `screen_capture` MCP tool implementation.
 pub fn screen_capture(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let started = Instant::now();
@@ -1275,28 +1311,55 @@ fn sanitize_text(value: &str) -> String {
 /// `GetDIBits` as 32-bit BGRA, then a straight BGRA -> RGBA conversion.
 #[cfg(windows)]
 fn capture_primary_screen() -> Result<DynamicImage, String> {
+    let _dpi = crate::gui_safety::DpiAwarenessGuard::enter();
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, HORZRES, VERTRES};
+
+    let (width, height) = unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return Err("GetDC(0) failed: no desktop device context is available".to_string());
+        }
+        let w = GetDeviceCaps(screen_dc, HORZRES);
+        let h = GetDeviceCaps(screen_dc, VERTRES);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        (w, h)
+    };
+    if width <= 0 || height <= 0 {
+        return Err(format!(
+            "the primary display reported an invalid size: {width}x{height}"
+        ));
+    }
+    capture_region_windows(0, 0, width as u32, height as u32)
+}
+
+#[cfg(windows)]
+fn capture_region_windows(
+    origin_x: i32,
+    origin_y: i32,
+    width_u32: u32,
+    height_u32: u32,
+) -> Result<DynamicImage, String> {
+    let _dpi = crate::gui_safety::DpiAwarenessGuard::enter();
     use std::ffi::c_void;
 
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetDIBits, GetDeviceCaps, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, HORZRES, SRCCOPY, VERTRES,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        SRCCOPY,
     };
+
+    let width = i32::try_from(width_u32).map_err(|_| "region width out of range".to_string())?;
+    let height = i32::try_from(height_u32).map_err(|_| "region height out of range".to_string())?;
+    if width <= 0 || height <= 0 {
+        return Err(format!("invalid capture region size: {width}x{height}"));
+    }
 
     unsafe {
         let screen_dc = GetDC(HWND::default());
         if screen_dc.is_invalid() {
             return Err("GetDC(0) failed: no desktop device context is available".to_string());
-        }
-
-        let width = GetDeviceCaps(screen_dc, HORZRES);
-        let height = GetDeviceCaps(screen_dc, VERTRES);
-        if width <= 0 || height <= 0 {
-            let _ = ReleaseDC(HWND::default(), screen_dc);
-            return Err(format!(
-                "the primary display reported an invalid size: {width}x{height}"
-            ));
         }
 
         let memory_dc = CreateCompatibleDC(screen_dc);
@@ -1314,12 +1377,11 @@ fn capture_primary_screen() -> Result<DynamicImage, String> {
 
         let previous = SelectObject(memory_dc, bitmap);
         let result = (|| -> Result<DynamicImage, String> {
-            BitBlt(memory_dc, 0, 0, width, height, screen_dc, 0, 0, SRCCOPY)
-                .map_err(|error| format!("BitBlt failed: {error}"))?;
+            BitBlt(
+                memory_dc, 0, 0, width, height, screen_dc, origin_x, origin_y, SRCCOPY,
+            )
+            .map_err(|error| format!("BitBlt failed: {error}"))?;
 
-            // GetDIBits requires the bitmap not to be selected into a device
-            // context. Putting the previous object back leaves the captured
-            // pixels in `bitmap`, which is exactly what GetDIBits reads.
             if !previous.is_invalid() {
                 let _ = SelectObject(memory_dc, previous);
             }
@@ -1334,10 +1396,10 @@ fn capture_primary_screen() -> Result<DynamicImage, String> {
 
             let pixel_count = (width as usize)
                 .checked_mul(height as usize)
-                .ok_or_else(|| "the screen is too large to capture".to_string())?;
+                .ok_or_else(|| "the screen region is too large to capture".to_string())?;
             let buffer_len = pixel_count
                 .checked_mul(4)
-                .ok_or_else(|| "the screen is too large to capture".to_string())?;
+                .ok_or_else(|| "the screen region is too large to capture".to_string())?;
             let mut buffer = vec![0u8; buffer_len];
             let copied = GetDIBits(
                 memory_dc,

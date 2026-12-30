@@ -57,6 +57,7 @@ pub struct NodeConfig {
     pub server_name: Option<String>,
     pub funnel: bool,
     pub cloudflare: bool,
+    pub opentunnel: bool,
     pub token_file: PathBuf,
     pub state_dir: Option<PathBuf>,
 }
@@ -75,6 +76,7 @@ impl Default for NodeConfig {
             server_name: None,
             funnel: false,
             cloudflare: false,
+            opentunnel: false,
             token_file: PathBuf::from("./.mcp_token"),
             state_dir: None,
         }
@@ -94,6 +96,17 @@ pub enum NodeEvent {
         url: String,
         mcp_url: String,
         edge: String,
+    },
+    OpenTunnelStarting,
+    OpenTunnelState {
+        state: String,
+    },
+    OpenTunnelReady {
+        url: String,
+        mcp_url: String,
+    },
+    OpenTunnelError {
+        message: String,
     },
     TailscaleStarting {
         hostname: String,
@@ -416,6 +429,7 @@ pub async fn start_node(
         server_name,
         funnel,
         cloudflare,
+        opentunnel,
         token_file,
         state_dir,
         ..
@@ -509,6 +523,7 @@ pub async fn start_node(
         server = %server_name,
         funnel,
         cloudflare,
+        opentunnel,
         "rhm-node listening"
     );
 
@@ -618,6 +633,26 @@ pub async fn start_node(
         (None, None)
     };
 
+    let opentunnel_handle = if opentunnel {
+        let ot_cfg = crate::opentunnel_client::OpenTunnelConfig::for_node(
+            bound_port_val,
+            state_dir.as_deref(),
+        );
+        tracing::info!(
+            port = bound_port_val,
+            storage = %ot_cfg.storage_dir.display(),
+            api = ot_cfg.api_url.as_deref().unwrap_or("https://opentunnel.xyz"),
+            "starting in-process OpenTunnel blind TLS bridge"
+        );
+        Some(crate::opentunnel_client::spawn_opentunnel(
+            ot_cfg,
+            Arc::clone(&public_url),
+            on_event.clone(),
+        ))
+    } else {
+        None
+    };
+
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     // Detached SSE sessions and expired Streamable HTTP grace buffers are
     // evicted by a lightweight periodic reaper so transient disconnects can
@@ -650,6 +685,10 @@ pub async fn start_node(
             if let Err(error) = handle.shutdown().await {
                 tracing::warn!(%error, "failed to shut down Cloudflare Quick Tunnel");
             }
+        }
+
+        if let Some(handle) = opentunnel_handle {
+            handle.shutdown().await;
         }
 
         if let Some(ref mut guard) = runtime_guard {

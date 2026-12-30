@@ -10,6 +10,8 @@ BIN_DIR=""
 ARCH=""
 VERSION=""
 OUT_DIR="dist"
+CODESIGN_IDENTITY="${RHM_CODESIGN_IDENTITY:--}"
+NOTARY_PROFILE="${RHM_NOTARY_PROFILE:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -19,6 +21,8 @@ while [[ $# -gt 0 ]]; do
     --arch) ARCH="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --codesign-identity) CODESIGN_IDENTITY="$2"; shift 2 ;;
+    --notary-profile) NOTARY_PROFILE="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -66,6 +70,9 @@ if [[ -f "$REPO_ROOT/assets/icons/rhm-app.icns" ]]; then
 fi
 if [[ -f "$REPO_ROOT/install.sh" ]]; then
   install -m 0755 "$REPO_ROOT/install.sh" "$APP_DIR/Contents/Resources/install.sh"
+fi
+if [[ -f "$REPO_ROOT/scripts/install-macos-hid.sh" ]]; then
+  install -m 0755 "$REPO_ROOT/scripts/install-macos-hid.sh" "$APP_DIR/Contents/Resources/install-macos-hid.sh"
 fi
 
 assemble_binary() {
@@ -127,10 +134,21 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc sign the app bundle so macOS Gatekeeper / TCC permissions stay consistent
-codesign --force --sign - "$APP_DIR/Contents/MacOS/rhm-node" >/dev/null 2>&1 || true
-codesign --force --sign - "$APP_DIR/Contents/MacOS/rhm-desktop" >/dev/null 2>&1 || true
-codesign --force --sign - "$APP_DIR" >/dev/null 2>&1 || true
+# Sign binaries and bundles using a stable Developer ID identity when provided
+# (RHM_CODESIGN_IDENTITY / --codesign-identity) so macOS TCC Accessibility &
+# Screen Recording grants persist across updates; fall back to ad-hoc ("-").
+sign_target() {
+  local target="$1"
+  if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+    codesign --force --sign - "$target" >/dev/null 2>&1 || true
+  else
+    codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$target"
+  fi
+}
+
+sign_target "$APP_DIR/Contents/MacOS/rhm-node"
+sign_target "$APP_DIR/Contents/MacOS/rhm-desktop"
+sign_target "$APP_DIR"
 
 # Copy standalone CLI binaries for direct release / self-updater consumption
 if [[ -n "$X64_DIR" && -f "$X64_DIR/rhm-node" ]]; then
@@ -181,17 +199,33 @@ if [[ ! -x "$INSTALL_SH" ]]; then
   exit 1
 fi
 
+HID_FLAG=""
 if [[ -t 0 ]]; then
-  "$INSTALL_SH" --binary "$APP_PATH/Contents/MacOS/rhm-node" --desktop-app "$APP_PATH"
+  for arg in "$@"; do
+    if [[ "$arg" == "--install-hid-driver" ]]; then
+      HID_FLAG="--install-hid-driver"
+    fi
+  done
+  "$INSTALL_SH" --binary "$APP_PATH/Contents/MacOS/rhm-node" --desktop-app "$APP_PATH" ${HID_FLAG:+$HID_FLAG}
 else
-  osascript - "$INSTALL_SH" "$APP_PATH" <<'OSA'
+  # Opt-in virtual HID driver prompt (default button skips HID driver)
+  HID_CHOICE="$(osascript -e 'display dialog "Install optional macOS Virtual HID driver (Karabiner DriverKit)?\n\nDefault: Skip (standard Accessibility input works without a driver)." buttons {"Skip (Recommended)", "Install HID Driver"} default button "Skip (Recommended)" with title "Remote Harness MCP Installer"' -e 'button returned of result' 2>/dev/null || echo "Skip (Recommended)")"
+  if [[ "$HID_CHOICE" == "Install HID Driver" ]]; then
+    HID_FLAG="--install-hid-driver"
+  fi
+  osascript - "$INSTALL_SH" "$APP_PATH" "$HID_FLAG" <<'OSA'
 on run argv
   set installSh to quoted form of (item 1 of argv)
   set appPath to quoted form of (item 2 of argv)
   set nodeBin to quoted form of ((item 2 of argv) & "/Contents/MacOS/rhm-node")
+  set hidFlag to item 3 of argv
+  set extraArgs to ""
+  if hidFlag is not "" then
+    set extraArgs to " " & hidFlag
+  end if
   tell application "Terminal"
     activate
-    do script (installSh & " --binary " & nodeBin & " --desktop-app " & appPath)
+    do script (installSh & " --binary " & nodeBin & " --desktop-app " & appPath & extraArgs)
   end tell
 end run
 OSA
@@ -235,7 +269,11 @@ cat > "$INSTALLER_APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --deep --sign - "$INSTALLER_APP" >/dev/null 2>&1 || true
+if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+  codesign --force --deep --sign - "$INSTALLER_APP" >/dev/null 2>&1 || true
+else
+  codesign --force --deep --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$INSTALLER_APP"
+fi
 
 DMG_PATH="$OUT_DIR_ABS/RemoteHarnessMCP-macOS-${DMG_LABEL}.dmg"
 hdiutil create \
@@ -244,6 +282,15 @@ hdiutil create \
   -ov \
   -format UDZO \
   "$DMG_PATH"
+
+if [[ "$CODESIGN_IDENTITY" != "-" ]]; then
+  codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH"
+  if [[ -n "$NOTARY_PROFILE" ]] && command -v xcrun >/dev/null 2>&1; then
+    echo "Submitting DMG for notarization with profile '$NOTARY_PROFILE'..."
+    xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG_PATH"
+  fi
+fi
 
 (
   cd "$OUT_DIR_ABS"

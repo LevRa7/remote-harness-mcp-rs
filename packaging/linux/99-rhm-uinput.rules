@@ -1,0 +1,3 @@
+# Remote Harness MCP — Optional Virtual HID (/dev/uinput) access rule
+# Installed only when the user opts in via install-linux-hid.sh or install.sh --install-hid-driver
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="rhm-input", OPTIONS+="static_node=uinput"

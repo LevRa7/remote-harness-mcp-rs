@@ -29,6 +29,13 @@ pub enum UiCommand {
     SetRemoteControl {
         enabled: bool,
     },
+    SetHidBackend {
+        preference: rhm_core::hid_input::InputBackendPreference,
+    },
+    SetAllowElevatedInput {
+        enabled: bool,
+    },
+    RefreshHidStatus,
     SetTunnelMode {
         mode: TunnelMode,
     },
@@ -284,6 +291,20 @@ mod tests {
         assert_eq!(
             parse_command(r#"{"cmd":"set_remote_control","enabled":false}"#).unwrap(),
             UiCommand::SetRemoteControl { enabled: false }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"set_hid_backend","preference":"hid_driver_only"}"#).unwrap(),
+            UiCommand::SetHidBackend {
+                preference: rhm_core::hid_input::InputBackendPreference::HidDriverOnly
+            }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"set_allow_elevated_input","enabled":true}"#).unwrap(),
+            UiCommand::SetAllowElevatedInput { enabled: true }
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"refresh_hid_status"}"#).unwrap(),
+            UiCommand::RefreshHidStatus
         );
         assert_eq!(
             parse_command(r#"{"cmd":"set_tunnel_mode","mode":"cloudflare"}"#).unwrap(),
