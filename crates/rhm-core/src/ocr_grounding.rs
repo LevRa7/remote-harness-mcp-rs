@@ -30,6 +30,7 @@ pub struct GroundingMatch {
     pub screen_h: i64,
 }
 
+#[allow(dead_code)]
 const OCR_MATCH_THRESHOLD: f64 = 0.62;
 
 /// Try to locate a UI element by visible text using native OS OCR + fuzzy/semantic scoring.
