@@ -372,6 +372,343 @@ impl HidSink for VhfDeviceSink {
     }
 }
 
+/// Map a USB HID Keyboard Usage ID (Usage Page 0x07) to a Win32 Virtual-Key code.
+#[cfg(windows)]
+fn hid_usage_to_vk(usage: u8) -> Option<u16> {
+    let vk: u16 = match usage {
+        // Letters A-Z (0x04..=0x1D -> 'A'..'Z' = 0x41..=0x5A)
+        0x04..=0x1D => 0x41 + u16::from(usage - 0x04),
+        // Digits 1-9 (0x1E..=0x26 -> '1'..'9' = 0x31..=0x39), 0 (0x27 -> '0' = 0x30)
+        0x1E..=0x26 => 0x31 + u16::from(usage - 0x1E),
+        0x27 => 0x30,
+        // Control & editing keys
+        0x28 => 0x0D, // Return / Enter
+        0x29 => 0x1B, // Escape
+        0x2A => 0x08, // Backspace
+        0x2B => 0x09, // Tab
+        0x2C => 0x20, // Space
+        0x2D => 0xBD, // - / _
+        0x2E => 0xBB, // = / +
+        0x2F => 0xDB, // [ / {
+        0x30 => 0xDD, // ] / }
+        0x31 => 0xDC, // \ / |
+        0x33 => 0xBA, // ; / :
+        0x34 => 0xDE, // ' / "
+        0x35 => 0xC0, // ` / ~
+        0x36 => 0xBC, // , / <
+        0x37 => 0xBE, // . / >
+        0x38 => 0xBF, // / / ?
+        0x39 => 0x14, // Caps Lock
+        // Function keys F1-F12 (0x3A..=0x45 -> 0x70..=0x7B)
+        0x3A..=0x45 => 0x70 + u16::from(usage - 0x3A),
+        // Navigation
+        0x46 => 0x2C, // PrintScreen
+        0x47 => 0x91, // ScrollLock
+        0x48 => 0x13, // Pause
+        0x49 => 0x2D, // Insert
+        0x4A => 0x24, // Home
+        0x4B => 0x21, // PageUp
+        0x4C => 0x2E, // Delete
+        0x4D => 0x23, // End
+        0x4E => 0x22, // PageDown
+        0x4F => 0x27, // RightArrow
+        0x50 => 0x25, // LeftArrow
+        0x51 => 0x28, // DownArrow
+        0x52 => 0x26, // UpArrow
+        // Modifiers
+        0xE0 => 0xA2, // Left Control
+        0xE1 => 0xA0, // Left Shift
+        0xE2 => 0xA4, // Left Alt
+        0xE3 => 0x5B, // Left Win
+        0xE4 => 0xA3, // Right Control
+        0xE5 => 0xA1, // Right Shift
+        0xE6 => 0xA5, // Right Alt
+        0xE7 => 0x5C, // Right Win
+        _ => return None,
+    };
+    Some(vk)
+}
+
+/// Elevated Win32 `SendInput` sink running inside the user's interactive desktop session
+/// with Administrator privileges (bypasses UIPI for Admin/elevated windows when the
+/// optional `rhm-vhid` kernel driver is not installed).
+#[cfg(windows)]
+mod win_send_input {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct MouseInput {
+        pub dx: i32,
+        pub dy: i32,
+        pub mouse_data: u32,
+        pub dw_flags: u32,
+        pub time: u32,
+        pub dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct KeybdInput {
+        pub w_vk: u16,
+        pub w_scan: u16,
+        pub dw_flags: u32,
+        pub time: u32,
+        pub dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    pub union InputUnion {
+        pub mi: MouseInput,
+        pub ki: KeybdInput,
+        pub _pad: [u8; 32],
+    }
+
+    #[repr(C)]
+    pub struct Input {
+        pub r#type: u32,
+        pub u: InputUnion,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        pub fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
+        pub fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
+    }
+}
+
+#[cfg(windows)]
+pub struct ElevatedSendInputSink {
+    state: Mutex<HidStateTracker>,
+}
+
+#[cfg(windows)]
+impl Default for ElevatedSendInputSink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+impl ElevatedSendInputSink {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(HidStateTracker::default()),
+        }
+    }
+
+    fn send_mouse(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> Result<(), String> {
+        const INPUT_MOUSE: u32 = 0;
+
+        let inp = win_send_input::Input {
+            r#type: INPUT_MOUSE,
+            u: win_send_input::InputUnion {
+                mi: win_send_input::MouseInput {
+                    dx,
+                    dy,
+                    mouse_data,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        };
+        let sent = unsafe {
+            win_send_input::SendInput(1, &inp, std::mem::size_of::<win_send_input::Input>() as i32)
+        };
+        if sent == 0 {
+            return Err("SendInput(mouse) returned 0 (blocked or desktop unavailable)".to_string());
+        }
+        Ok(())
+    }
+
+    fn send_key(vk: u16, down: bool) -> Result<(), String> {
+        const INPUT_KEYBOARD: u32 = 1;
+        const KEYEVENTF_KEYUP: u32 = 0x0002;
+        const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+
+        let scan = unsafe { win_send_input::MapVirtualKeyW(u32::from(vk), 0) } as u16;
+        let is_extended = matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0xA3 | 0xA5);
+        let mut flags = 0u32;
+        if is_extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if !down {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let inp = win_send_input::Input {
+            r#type: INPUT_KEYBOARD,
+            u: win_send_input::InputUnion {
+                ki: win_send_input::KeybdInput {
+                    w_vk: vk,
+                    w_scan: scan,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        };
+        let sent = unsafe {
+            win_send_input::SendInput(1, &inp, std::mem::size_of::<win_send_input::Input>() as i32)
+        };
+        if sent == 0 {
+            return Err(
+                "SendInput(keyboard) returned 0 (blocked or desktop unavailable)".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl HidSink for ElevatedSendInputSink {
+    fn mode(&self) -> &'static str {
+        "elevated_sendinput"
+    }
+
+    fn is_ready(&self) -> bool {
+        true
+    }
+
+    fn apply(&self, cmd: &HidBrokerCommand) -> Result<(), String> {
+        const MOUSEEVENTF_MOVE: u32 = 0x0001;
+        const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+        const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+        const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+        const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+        const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+        const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+        const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+        const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+        const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
+        const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match *cmd {
+            HidBrokerCommand::Ping => Ok(()),
+            HidBrokerCommand::MoveAbs { x, y } => {
+                state.apply(cmd);
+                let dx = ((u32::from(x.min(32767)) * 65535) / 32767) as i32;
+                let dy = ((u32::from(y.min(32767)) * 65535) / 32767) as i32;
+                Self::send_mouse(
+                    dx,
+                    dy,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                )
+            }
+            HidBrokerCommand::MouseButton { button, down } => {
+                state.apply(cmd);
+                let flag = match (button, down) {
+                    (HidMouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+                    (HidMouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+                    (HidMouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+                    (HidMouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+                    (HidMouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+                    (HidMouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+                };
+                Self::send_mouse(0, 0, 0, flag)
+            }
+            HidBrokerCommand::Wheel { delta_y, delta_x } => {
+                if delta_y != 0 {
+                    let amount = (delta_y.saturating_mul(120)) as u32;
+                    Self::send_mouse(0, 0, amount, MOUSEEVENTF_WHEEL)?;
+                }
+                if delta_x != 0 {
+                    let amount = (delta_x.saturating_mul(120)) as u32;
+                    Self::send_mouse(0, 0, amount, MOUSEEVENTF_HWHEEL)?;
+                }
+                Ok(())
+            }
+            HidBrokerCommand::Key { usage, down } => {
+                state.apply(cmd);
+                let vk = hid_usage_to_vk(usage)
+                    .ok_or_else(|| format!("unsupported HID usage 0x{usage:02X}"))?;
+                Self::send_key(vk, down)
+            }
+            HidBrokerCommand::ReleaseAll => {
+                let held_buttons = state.buttons;
+                let held_mods = state.modifiers;
+                let held_keys: Vec<u8> = state.pressed_keys.iter().copied().collect();
+                state.apply(cmd);
+                if held_buttons & 0x01 != 0 {
+                    let _ = Self::send_mouse(0, 0, 0, MOUSEEVENTF_LEFTUP);
+                }
+                if held_buttons & 0x02 != 0 {
+                    let _ = Self::send_mouse(0, 0, 0, MOUSEEVENTF_RIGHTUP);
+                }
+                if held_buttons & 0x04 != 0 {
+                    let _ = Self::send_mouse(0, 0, 0, MOUSEEVENTF_MIDDLEUP);
+                }
+                for bit in 0u8..8 {
+                    if held_mods & (1 << bit) != 0 {
+                        if let Some(vk) = hid_usage_to_vk(0xE0 + bit) {
+                            let _ = Self::send_key(vk, false);
+                        }
+                    }
+                }
+                for usage in held_keys {
+                    if let Some(vk) = hid_usage_to_vk(usage) {
+                        let _ = Self::send_key(vk, false);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn release_all(&self) {
+        let _ = self.apply(&HidBrokerCommand::ReleaseAll);
+    }
+}
+
+/// Automatically prefers the hardware-level `rhm-vhid` UMDF2 driver when present,
+/// and seamlessly falls back to `ElevatedSendInputSink` when running elevated in
+/// the user's interactive desktop session.
+#[cfg(windows)]
+pub struct AutoHidSink {
+    vhid: VhfDeviceSink,
+    elevated: ElevatedSendInputSink,
+}
+
+#[cfg(windows)]
+impl AutoHidSink {
+    pub fn new(device_path: impl Into<String>) -> Self {
+        Self {
+            vhid: VhfDeviceSink::new(device_path),
+            elevated: ElevatedSendInputSink::new(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl HidSink for AutoHidSink {
+    fn mode(&self) -> &'static str {
+        if self.vhid.is_ready() {
+            self.vhid.mode()
+        } else {
+            self.elevated.mode()
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.vhid.is_ready() || self.elevated.is_ready()
+    }
+
+    fn apply(&self, cmd: &HidBrokerCommand) -> Result<(), String> {
+        if self.vhid.is_ready() {
+            self.vhid.apply(cmd)
+        } else {
+            self.elevated.apply(cmd)
+        }
+    }
+
+    fn release_all(&self) {
+        if self.vhid.is_ready() {
+            self.vhid.release_all();
+        }
+        self.elevated.release_all();
+    }
+}
+
 /// Dispatch one parsed [`HidBrokerCommand`] against `sink`.
 pub fn handle_command(sink: &dyn HidSink, cmd: &HidBrokerCommand) -> HidBrokerResponse {
     match cmd {
@@ -596,7 +933,7 @@ fn main() -> Result<()> {
         let sink: Arc<dyn HidSink> = if cli.mock {
             Arc::new(MockHidSink::default())
         } else {
-            Arc::new(VhfDeviceSink::new(&cli.device))
+            Arc::new(AutoHidSink::new(&cli.device))
         };
         let stop = Arc::new(AtomicBool::new(false));
         tracing::info!(

@@ -1313,10 +1313,70 @@ impl NodeController {
                     },
                 );
                 self.notify_changed();
+                #[cfg(all(windows, not(test)))]
+                if enabled && !rhm_core::hid_input::current_hid_status().broker_reachable {
+                    let ctrl = Arc::clone(self);
+                    ctrl.push_orchestrator_toast(
+                        "Requesting Administrator (UAC) permission to start HID Input Broker...",
+                    );
+                    std::thread::spawn(move || match install_or_start_hid_driver_elevated() {
+                        Ok(msg) => {
+                            ctrl.push_log("INFO", &msg);
+                            ctrl.push_orchestrator_toast(msg);
+                            ctrl.notify_changed();
+                        }
+                        Err(err) => {
+                            {
+                                let mut cfg = lock(&ctrl.config);
+                                cfg.allow_elevated_input = false;
+                                ctrl.persist_config(&cfg);
+                            }
+                            rhm_core::hid_input::set_allow_elevated_input(false);
+                            ctrl.push_log("WARN", format!("HID broker start failed: {err}"));
+                            ctrl.push_orchestrator_toast(format!(
+                                "HID broker not started (elevated input off): {err}"
+                            ));
+                            ctrl.notify_changed();
+                        }
+                    });
+                }
                 CommandOutcome::Handled
             }
             UiCommand::RefreshHidStatus => {
                 self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::InstallOrStartHidDriver => {
+                let ctrl = Arc::clone(self);
+                ctrl.push_orchestrator_toast(
+                    "Requesting Administrator (UAC) permission to install/start HID broker...",
+                );
+                std::thread::spawn(move || match install_or_start_hid_driver_elevated() {
+                    Ok(msg) => {
+                        // If the user previously forced OS API only, switch back to Auto so
+                        // the newly started elevated broker activates immediately.
+                        {
+                            let mut cfg = lock(&ctrl.config);
+                            if cfg.hid_backend
+                                == rhm_core::hid_input::InputBackendPreference::OsApiOnly
+                            {
+                                cfg.hid_backend = rhm_core::hid_input::InputBackendPreference::Auto;
+                                ctrl.persist_config(&cfg);
+                                rhm_core::hid_input::set_input_backend_preference(
+                                    rhm_core::hid_input::InputBackendPreference::Auto,
+                                );
+                            }
+                        }
+                        ctrl.push_log("INFO", &msg);
+                        ctrl.push_orchestrator_toast(msg);
+                        ctrl.notify_changed();
+                    }
+                    Err(err) => {
+                        ctrl.push_log("WARN", format!("HID broker install/start failed: {err}"));
+                        ctrl.push_orchestrator_toast(format!("HID broker error: {err}"));
+                        ctrl.notify_changed();
+                    }
+                });
                 CommandOutcome::Handled
             }
             UiCommand::SetTunnelMode { mode } => {
@@ -2117,7 +2177,7 @@ impl NodeController {
                 let ctrl = Arc::clone(self);
                 std::thread::spawn(move || {
                     match rhm_core::gui_agent::handle_control_action(&payload) {
-                        Ok(_) => {
+                        Ok(res) => {
                             if !matches!(op.as_str(), "status" | "test_api") {
                                 if let Some(handle) = lock(&ctrl.handle).as_ref() {
                                     handle.notify_tools_list_changed();
@@ -2125,13 +2185,21 @@ impl NodeController {
                             }
                             ctrl.push_log("GUI", format!("GUI Agent action '{op}' succeeded"));
                             if op == "test_api" {
-                                ctrl.push_orchestrator_toast("GUI Agent API connection OK");
+                                let proto = res
+                                    .get("protocol")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("api");
+                                let ms =
+                                    res.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                                ctrl.push_orchestrator_toast(format!(
+                                    "GUI Agent API OK ({proto}, {ms}ms)"
+                                ));
                             } else if op == "configure_api" {
                                 ctrl.push_orchestrator_toast("GUI Agent API saved & activated");
-                            } else if op == "download_and_activate_local" {
-                                ctrl.push_orchestrator_toast("Downloading GUI Agent model...");
                             } else if op == "set_backend" {
-                                ctrl.push_orchestrator_toast("GUI Agent backend updated");
+                                ctrl.push_orchestrator_toast("GUI Agent mode updated");
+                            } else if op == "update_settings" {
+                                ctrl.push_orchestrator_toast("GUI Agent settings saved");
                             }
                         }
                         Err(err) => {
@@ -2462,6 +2530,182 @@ fn format_wall_clock_utc() -> String {
     let m = (secs / 60) % 60;
     let s = secs % 60;
     format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Install or start the privileged `RhmInputBroker` service (and stage `rhm-vhid.inf`
+/// if present alongside the binary) via an elevated Windows UAC PowerShell prompt.
+#[cfg(windows)]
+fn install_or_start_hid_driver_elevated() -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // 0. Fast-path: if the broker is already running and healthy, no UAC prompt is needed.
+    let pipe_name = rhm_core::hid_input::active_hid_config().resolved_pipe_name();
+    let transport = rhm_core::hid_input::WinNamedPipeTransport::new(&pipe_name);
+    {
+        use rhm_core::hid_input::HidTransport;
+        if let Ok(resp) = transport.send(&rhm_core::hid_input::HidBrokerCommand::Ping) {
+            if resp.ok && resp.driver_ready {
+                let mode = resp.mode.as_deref().unwrap_or("hid");
+                return Ok(match mode {
+                    "vhid" => "HID Kernel Driver & Broker are active".to_string(),
+                    "elevated_sendinput" => {
+                        "Elevated Admin Input Broker is active (UAC/Admin windows supported)"
+                            .to_string()
+                    }
+                    _ => format!("HID Input Broker active ({mode})"),
+                });
+            }
+        }
+    }
+
+    // 1. Locate `rhm-input-broker.exe` next to current exe or standard install directories.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("rhm-input-broker.exe"));
+        }
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let local_root = PathBuf::from(&local_app);
+        candidates.push(
+            local_root
+                .join("RemoteHarnessMCP")
+                .join("rhm-input-broker.exe"),
+        );
+        candidates.push(
+            local_root
+                .join("Programs")
+                .join("RemoteHarnessMCP")
+                .join("rhm-input-broker.exe"),
+        );
+    }
+    candidates
+        .push(PathBuf::from(r"C:\Program Files\RemoteHarnessMCP").join("rhm-input-broker.exe"));
+
+    let broker_exe = candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            "rhm-input-broker.exe not found next to rhm-desktop.exe. Build it with `cargo build -p rhm-input-broker` or run the installer with HID Driver enabled.".to_string()
+        })?;
+
+    // Optional UMDF2 driver INF next to exe or in drivers/rhm-vhid/rhm-vhid.inf
+    let mut inf_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = broker_exe.parent() {
+        inf_candidates.push(dir.join("rhm-vhid.inf"));
+        inf_candidates.push(dir.join("drivers").join("rhm-vhid").join("rhm-vhid.inf"));
+    }
+    let inf_path = inf_candidates.into_iter().find(|p| p.is_file());
+
+    let broker_str = broker_exe.to_string_lossy().replace('\'', "''");
+    let mut ps_lines = vec![
+        "$ErrorActionPreference = 'Continue'".to_string(),
+        format!("$broker = '{broker_str}'"),
+        "Get-Process -Name 'rhm-input-broker' -ErrorAction SilentlyContinue | Stop-Process -Force"
+            .to_string(),
+        "Start-Sleep -Milliseconds 150".to_string(),
+    ];
+    if let Some(inf) = inf_path {
+        let inf_str = inf.to_string_lossy().replace('\'', "''");
+        ps_lines.push(format!(
+            "& pnputil.exe /add-driver '{inf_str}' /install | Out-Null"
+        ));
+    }
+    // Launch the broker elevated in the user's interactive desktop session (Session 1) so
+    // it can serve both `rhm-vhid` (when installed) and elevated Admin SendInput (UIPI bypass).
+    ps_lines.push(
+        "Start-Process -FilePath $broker -ArgumentList '--console' -WindowStyle Hidden".to_string(),
+    );
+    ps_lines.push(
+        "Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue".to_string(),
+    );
+
+    let script_path =
+        std::env::temp_dir().join(format!("rhm-hid-start-{}.ps1", std::process::id()));
+    std::fs::write(&script_path, ps_lines.join("\r\n"))
+        .map_err(|e| format!("failed to write temporary UAC script: {e}"))?;
+
+    let script_escaped = script_path.to_string_lossy().replace('\'', "''");
+    // Do NOT pass `-Wait` to `Start-Process -Verb RunAs`: `ShellExecuteEx` already blocks
+    // until the user accepts or cancels the UAC prompt, whereas `-Wait` can hang indefinitely
+    // on the long-lived `rhm-input-broker.exe --console` child process handles.
+    let launch_cmd = format!(
+        "try {{ Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{script_escaped}') -ErrorAction Stop; exit 0 }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
+    );
+
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &launch_cmd,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let _ = std::fs::remove_file(&script_path);
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                "UAC prompt was cancelled or denied".to_string()
+            } else {
+                stderr
+            };
+            return Err(detail);
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&script_path);
+            return Err(format!("failed to invoke UAC prompt: {e}"));
+        }
+    }
+
+    // Probe \\.\pipe\rhm-input-broker directly (even if preference was OsApiOnly).
+    for _ in 0..40 {
+        use rhm_core::hid_input::HidTransport;
+        if let Ok(resp) = transport.send(&rhm_core::hid_input::HidBrokerCommand::Ping) {
+            if resp.ok {
+                let mode = resp.mode.as_deref().unwrap_or("hid");
+                return Ok(match mode {
+                    "vhid" => "HID Kernel Driver & Broker are active".to_string(),
+                    "elevated_sendinput" => {
+                        "Elevated Admin Input Broker is active (UAC/Admin windows supported)"
+                            .to_string()
+                    }
+                    _ => format!("HID Input Broker active ({mode})"),
+                });
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+
+    Err(
+        "rhm-input-broker did not respond on \\\\.\\pipe\\rhm-input-broker after UAC start"
+            .to_string(),
+    )
+}
+
+#[cfg(not(windows))]
+fn install_or_start_hid_driver_elevated() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Err("On macOS, grant Accessibility & Input Monitoring permissions in System Settings -> Privacy & Security.".to_string())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Err("On Linux, ensure /dev/uinput is accessible (add your user to the `input` group and reload udev rules).".to_string())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err("HID broker auto-install is only supported on Windows.".to_string())
+    }
 }
 
 #[cfg(test)]

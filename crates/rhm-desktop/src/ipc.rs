@@ -36,6 +36,7 @@ pub enum UiCommand {
         enabled: bool,
     },
     RefreshHidStatus,
+    InstallOrStartHidDriver,
     SetTunnelMode {
         mode: TunnelMode,
     },
@@ -305,6 +306,10 @@ mod tests {
         assert_eq!(
             parse_command(r#"{"cmd":"refresh_hid_status"}"#).unwrap(),
             UiCommand::RefreshHidStatus
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"install_or_start_hid_driver"}"#).unwrap(),
+            UiCommand::InstallOrStartHidDriver
         );
         assert_eq!(
             parse_command(r#"{"cmd":"set_tunnel_mode","mode":"cloudflare"}"#).unwrap(),

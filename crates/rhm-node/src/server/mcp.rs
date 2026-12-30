@@ -59,13 +59,14 @@ pub(super) fn remote_tool_arguments(params: &Value) -> Value {
 }
 
 fn cached_tools_list_payload() -> Value {
-    type ToolsListCache = Mutex<Option<((u64, u64, u64), Value)>>;
+    type ToolsListCache = Mutex<Option<((u64, u64, u64, u64), Value)>>;
     static CACHED_TOOLS_LIST: std::sync::OnceLock<ToolsListCache> = std::sync::OnceLock::new();
     let cache = CACHED_TOOLS_LIST.get_or_init(|| Mutex::new(None));
     let rev = (
         rhm_core::orchestrator::state_revision(),
         rhm_core::device_bridge::revision(),
         rhm_core::tools_hub::state_revision(),
+        rhm_core::gui_agent::state_revision(),
     );
     let mut guard = cache
         .lock()
@@ -271,6 +272,9 @@ pub(super) fn dispatch_rpc(
             }
             if let Some(hub_instr) = rhm_core::tools_hub::build_tools_hub_instructions() {
                 instruction_parts.push(hub_instr);
+            }
+            if let Some(gui_instr) = rhm_core::gui_agent::build_initialize_instructions() {
+                instruction_parts.push(gui_instr);
             }
             let instructions = if instruction_parts.is_empty() {
                 None

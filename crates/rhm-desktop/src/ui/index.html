@@ -6,6 +6,52 @@
 <title>Remote Harness MCP</title>
 <style>
 __SHARED_CSS__
+/* Balanced desktop Node dashboard: fits cleanly with zero scroll and no dead void at the bottom */
+#view-dashboard.active {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  gap: 10px;
+}
+#view-dashboard .card-hero {
+  padding: 11px 16px;
+}
+#view-dashboard .grid-2 {
+  gap: 10px;
+  margin-top: 0;
+  flex: 1 0 auto;
+  align-items: stretch;
+}
+#view-dashboard .card {
+  padding: 12px 16px;
+}
+#view-dashboard .grid-2 > .card {
+  display: flex;
+  flex-direction: column;
+}
+#view-dashboard .card-title-row {
+  margin-bottom: 6px;
+}
+#view-dashboard .field-group {
+  margin-top: 8px;
+  gap: 3px;
+}
+#view-dashboard .toggle-row {
+  margin-top: 8px;
+  padding-top: 8px;
+}
+#view-dashboard .mcp-card {
+  margin-top: 0;
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+#view-dashboard .qr-box {
+  width: clamp(144px, 20vh, 184px);
+  height: clamp(144px, 20vh, 184px);
+  padding: 6px;
+}
 </style>
 </head>
 <body>
@@ -170,6 +216,23 @@ __SHARED_CSS__
             </div>
             <button id="btnTailscaleLogout" type="button" class="btn btn-outlined btn-sm" data-i18n="tsLogoutBtn" onclick="logoutTailscale()">Sign out</button>
           </div>
+
+          <div class="field-block" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--outline-variant, rgba(255,255,255,0.08));">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:4px; flex-wrap:wrap;">
+              <label class="field-label" style="margin:0;" data-i18n="hidDriverLabel">Virtual Peripheral (HID) Driver</label>
+              <div style="display:flex; align-items:center; gap:5px;">
+                <span id="hidStatusBadge" class="brand-tag warn">Not Installed</span>
+                <button id="btnHidInstallStart" type="button" class="btn btn-primary btn-sm" style="padding:2px 9px; font-size:11px;" data-i18n="hidStartInstall" onclick="send({cmd:'install_or_start_hid_driver'})">Install &amp; Enable</button>
+                <button type="button" class="btn btn-outlined btn-sm" style="padding:2px 8px; font-size:11px;" data-i18n="hidRefresh" onclick="send({cmd:'refresh_hid_status'})">Check</button>
+              </div>
+            </div>
+            <div id="hidStatusDetail" class="toggle-sub" style="margin-bottom:6px;">Fallback: OS API (SendInput)</div>
+            <div class="segmented">
+              <button id="hid-auto" class="seg-btn" data-i18n="hidModeAuto" onclick="send({cmd:'set_hid_backend', preference:'auto'})">Auto</button>
+              <button id="hid-os" class="seg-btn" data-i18n="hidModeOs" onclick="send({cmd:'set_hid_backend', preference:'os_api_only'})">OS API</button>
+              <button id="hid-only" class="seg-btn" data-i18n="hidModeDriver" onclick="send({cmd:'set_hid_backend', preference:'hid_driver_only'})">HID only</button>
+            </div>
+          </div>
         </div>
 
         <!-- 3. Access & Security Settings Card -->
@@ -216,30 +279,15 @@ __SHARED_CSS__
             </label>
           </div>
 
-          <div class="field-block" style="margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--outline-variant, rgba(255,255,255,0.08));">
-            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
-              <label class="field-label" style="margin:0;" data-i18n="hidDriverLabel">Virtual Peripheral (HID) Driver</label>
-              <div style="display:flex; align-items:center; gap:6px;">
-                <span id="hidStatusBadge" class="brand-tag">OS API</span>
-                <button type="button" class="btn btn-outlined btn-sm" style="padding:2px 8px; font-size:11px;" data-i18n="hidRefresh" onclick="send({cmd:'refresh_hid_status'})">Check</button>
-              </div>
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title" data-i18n="hidElevatedTitle">Allow Admin / Elevated Windows</div>
+              <div class="toggle-sub" data-i18n="hidElevatedSub">Local-only · Requests Admin (UAC) to start HID broker for elevated windows</div>
             </div>
-            <div id="hidStatusDetail" class="toggle-sub" style="margin-bottom:8px;">Fallback: OS API (SendInput)</div>
-            <div class="segmented" style="margin-bottom:8px;">
-              <button id="hid-auto" class="seg-btn" data-i18n="hidModeAuto" onclick="send({cmd:'set_hid_backend', preference:'auto'})">Auto</button>
-              <button id="hid-os" class="seg-btn" data-i18n="hidModeOs" onclick="send({cmd:'set_hid_backend', preference:'os_api_only'})">OS API</button>
-              <button id="hid-only" class="seg-btn" data-i18n="hidModeDriver" onclick="send({cmd:'set_hid_backend', preference:'hid_driver_only'})">HID only</button>
-            </div>
-            <div class="toggle-row" style="margin-top:4px;">
-              <div>
-                <div class="toggle-title" data-i18n="hidElevatedTitle">Allow Admin / Elevated Windows</div>
-                <div class="toggle-sub" data-i18n="hidElevatedSub">Local-only · Permits HID input into elevated windows when driver is active</div>
-              </div>
-              <label class="switch">
-                <input id="chkAllowElevatedInput" type="checkbox" onchange="send({cmd:'set_allow_elevated_input', enabled: this.checked})" />
-                <span class="slider"></span>
-              </label>
-            </div>
+            <label class="switch">
+              <input id="chkAllowElevatedInput" type="checkbox" onchange="send({cmd:'set_allow_elevated_input', enabled: this.checked})" />
+              <span class="slider"></span>
+            </label>
           </div>
         </div>
       </div>
@@ -315,150 +363,116 @@ __TOOLS_HTML__
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span class="card-title" data-i18n="guiTitle">GUI Agent (Visual Computer Control)</span>
             <span id="guiStatusBadge" class="brand-tag">OFF</span>
-            <span id="guiToolBadge" class="brand-tag">MCP tool: inactive</span>
+            <span id="guiToolBadge" class="brand-tag">MCP tool: hidden</span>
+            <span id="guiProtocolBadge" class="brand-tag">Default (Screenshots)</span>
           </div>
           <label class="switch">
             <input id="chkGuiEnabled" type="checkbox" onchange="toggleGuiEnabled(this.checked)" />
             <span class="slider"></span>
           </label>
         </div>
-        <div class="toggle-sub" data-i18n="guiSubtitle">Let AI clients inspect and operate the desktop via Fast Native (0 RAM) mode, a local Hugging Face vision model, or an external OpenAI-compatible Vision API. The gui_agent MCP tool activates automatically once configured and enabled.</div>
-        <div id="guiHardwareBar" class="code-box" style="margin-top:12px;justify-content:space-between;flex-wrap:wrap;gap:8px;">
-          <span id="guiHardwareText" class="code-text">Detecting hardware…</span>
-          <span id="guiRuntimeBinaryBadge" class="brand-tag">llama-server: checking</span>
-        </div>
+        <div class="toggle-sub" data-i18n="guiSubtitle">Let AI clients inspect and operate the desktop via Default screenshot mode (0 API keys), Gemini Live / GPT Realtime streaming, or an HTTP Vision API. The gui_agent MCP tool activates automatically once enabled.</div>
       </div>
 
       <div class="card" style="margin-top:12px;">
         <div class="card-title-row">
-          <span class="card-title" data-i18n="guiBackendTitle">Model Backend</span>
-          <div class="segmented" role="group" aria-label="GUI Agent Backend">
-            <button id="guiModeFastNative" type="button" class="seg-btn active" data-i18n="guiModeFastNative" onclick="setGuiPanelMode('fast_native')">Fast Native (0 RAM)</button>
-            <button id="guiModeApi" type="button" class="seg-btn" data-i18n="guiModeApi" onclick="setGuiPanelMode('api')">Cloud API</button>
-            <button id="guiModeLocal" type="button" class="seg-btn" data-i18n="guiModeLocal" onclick="setGuiPanelMode('local_hf')">Local GGUF</button>
+          <span class="card-title" data-i18n="guiBackendTitle">Execution Mode</span>
+          <div class="segmented" role="group" aria-label="GUI Agent Mode">
+            <button id="guiModeDefault" type="button" class="seg-btn active" data-i18n="guiModeDefault" onclick="setGuiPanelMode('default_screenshots')">Default (Screenshots)</button>
+            <button id="guiModeLive" type="button" class="seg-btn" data-i18n="guiModeLive" onclick="setGuiPanelMode('live_stream')">Live (Gemini / GPT)</button>
+            <button id="guiModeHttp" type="button" class="seg-btn" data-i18n="guiModeHttp" onclick="setGuiPanelMode('vision_http')">Vision API (HTTP)</button>
           </div>
         </div>
 
-        <!-- Fast Native Panel (0 MB VLM RAM) -->
-        <div id="guiFastNativePanel" style="margin-top:12px;">
+        <!-- Default Mode: Screenshots + Native UIA/OCR (0 API keys) -->
+        <div id="guiDefaultPanel" style="margin-top:12px;">
           <div class="banner" style="display:flex;flex-direction:column;gap:6px;">
-            <div style="font-weight:600;" data-i18n="guiFastNativeTitle">Zero-RAM Deterministic Mode (UIA + OS OCR)</div>
-            <div class="toggle-sub" data-i18n="guiFastNativeDesc">0 MB VLM RAM, 0 GB model disk, &lt;50 ms native Windows UI Automation + WinRT OCR. Never spawns llama-server. For visual-only targets, escalates cleanly to the outer multimodal MCP client.</div>
+            <div style="font-weight:600;" data-i18n="guiDefaultTitle">Default Screenshot &amp; Native UIA/OCR Mode</div>
+            <div class="toggle-sub" data-i18n="guiDefaultDesc">Works out of the box with no extra API keys and 0 MB model RAM. Uses native OS UI Automation + OCR (&lt;50 ms) and hands off ruled screenshots directly to your connected MCP client (Gemini, Claude, ChatGPT, Cursor).</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
-            <button id="btnGuiActivateFastNative" type="button" class="btn btn-primary" data-i18n="guiActivateFastNative" onclick="guiActivateFastNative()">Activate Fast Native</button>
+            <button id="btnGuiActivateDefault" type="button" class="btn btn-primary" data-i18n="guiActivateDefault" onclick="guiActivateDefault()">Activate Default Mode</button>
           </div>
         </div>
 
-        <!-- Local Hugging Face Panel -->
-        <div id="guiLocalPanel" class="hidden" style="margin-top:12px;">
-          <div class="field-group" style="margin-bottom:10px;">
-            <label class="field-label" data-i18n="guiStorageDirLabel">Models &amp; Runtime Storage Folder</label>
-            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-              <input id="guiStorageDirInput" class="input input-mono" type="text" style="flex:1;min-width:200px;" readonly data-i18n-placeholder="guiStorageDirPlaceholder" placeholder="Default config directory" />
-              <span id="guiStorageSourceBadge" class="brand-tag">default</span>
-              <button id="btnGuiPickStorageDir" type="button" class="btn btn-outlined btn-sm" data-i18n="guiChooseFolder" onclick="guiPickStorageDir()">Choose Folder...</button>
-              <button id="btnGuiResetStorageDir" type="button" class="btn btn-outlined btn-sm" data-i18n="guiResetStorage" onclick="guiResetStorageDir()">Reset</button>
-            </div>
-          </div>
+        <!-- Live / Realtime Mode (Gemini Live Bidi / OpenAI GPT Realtime) -->
+        <div id="guiLivePanel" class="hidden" style="margin-top:12px;">
           <div class="field-group">
-            <label class="field-label" for="guiCatalogSelect" data-i18n="guiModelSelectLabel">Select Hugging Face Vision Model</label>
-            <select id="guiCatalogSelect" class="input" onchange="onGuiCatalogChange()"></select>
-          </div>
-
-          <div id="guiModelDetails" class="banner" style="margin-top:8px;display:flex;flex-direction:column;gap:4px;">
-            <div id="guiModelMeta" style="font-weight:600;"></div>
-            <div id="guiModelSummary" class="toggle-sub"></div>
-          </div>
-
-          <div id="guiCustomHfBox" class="hidden" style="margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-            <div class="field-group" style="grid-column:1 / -1;">
-              <label class="field-label" for="guiCustomRepo" data-i18n="guiCustomRepo">Hugging Face Repo ID</label>
-              <input id="guiCustomRepo" class="input input-mono" type="text" placeholder="owner/model-GGUF" />
-            </div>
-            <div class="field-group">
-              <label class="field-label" for="guiCustomGguf" data-i18n="guiCustomGguf">GGUF Filename</label>
-              <input id="guiCustomGguf" class="input input-mono" type="text" placeholder="model.Q4_K_M.gguf" />
-            </div>
-            <div class="field-group">
-              <label class="field-label" for="guiCustomMmproj" data-i18n="guiCustomMmproj">mmproj Filename (optional)</label>
-              <input id="guiCustomMmproj" class="input input-mono" type="text" placeholder="mmproj-model-f16.gguf" />
+            <label class="field-label" data-i18n="guiLivePresetLabel">Live Provider Preset</label>
+            <div class="segmented" role="group" aria-label="Live Provider Preset">
+              <button id="guiLivePresetGemini" type="button" class="seg-btn active" onclick="applyGuiLivePreset('gemini')">Gemini Live</button>
+              <button id="guiLivePresetOpenAi" type="button" class="seg-btn" onclick="applyGuiLivePreset('openai')">GPT Realtime</button>
+              <button id="guiLivePresetCustom" type="button" class="seg-btn" data-i18n="guiLivePresetCustom" onclick="applyGuiLivePreset('custom')">Custom / Proxy</button>
             </div>
           </div>
-
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
-            <button id="btnGuiDownloadActivate" type="button" class="btn btn-primary" onclick="guiDownloadAndActivate()">Download &amp; Activate</button>
-            <button id="btnGuiStopRuntime" type="button" class="btn btn-outlined" data-i18n="guiStopRuntime" onclick="guiStopRuntime()" disabled>Stop / Unload Runtime</button>
-            <button id="btnGuiDeleteModel" type="button" class="btn btn-outlined" onclick="guiDeleteLocalModel()" disabled>Delete Model</button>
-          </div>
-
-          <div id="guiRuntimeBox" class="banner hidden" style="margin-top:12px;flex-direction:column;gap:6px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;">
-              <span id="guiRuntimeMsg" style="font-weight:500;"></span>
-              <span id="guiRuntimePct" class="brand-tag">0%</span>
-            </div>
-            <div style="width:100%;height:8px;background:rgba(128,128,128,0.22);border-radius:999px;overflow:hidden;">
-              <div id="guiProgressFill" style="height:100%;width:0%;background:var(--accent, #4f8cff);transition:width 0.25s ease;"></div>
-            </div>
-            <div id="guiRuntimeSub" class="toggle-sub"></div>
-          </div>
-        </div>
-
-        <!-- API Backend Panel -->
-        <div id="guiApiPanel" class="hidden" style="margin-top:12px;">
-          <div class="field-group">
-            <label class="field-label" for="guiOrchEndpointImport" data-i18n="guiImportOrch">Import from Orchestrator API (optional)</label>
-            <select id="guiOrchEndpointImport" class="input" onchange="importGuiEndpointFromOrch(this.value)">
+          <div class="field-group" style="margin-top:10px;">
+            <label class="field-label" for="guiLiveOrchImport" data-i18n="guiImportOrch">Import from Orchestrator API (optional)</label>
+            <select id="guiLiveOrchImport" class="input" onchange="importGuiEndpointFromOrch(this.value, 'live')">
               <option value="">— Select existing endpoint —</option>
             </select>
           </div>
           <div class="field-group" style="margin-top:8px;">
-            <label class="field-label" for="guiApiBaseUrl" data-i18n="guiApiBaseUrl">Base URL</label>
-            <input id="guiApiBaseUrl" class="input input-mono" type="text" placeholder="https://api.openai.com/v1" />
+            <label class="field-label" for="guiLiveBaseUrl" data-i18n="guiLiveBaseUrl">Endpoint URL</label>
+            <input id="guiLiveBaseUrl" class="input input-mono" type="text" placeholder="https://generativelanguage.googleapis.com" oninput="updateGuiLiveProtocolPreview()" />
           </div>
           <div class="field-group" style="margin-top:8px;">
-            <label class="field-label" for="guiApiKey" data-i18n="guiApiKey">API Key</label>
-            <input id="guiApiKey" class="input input-mono" type="password" placeholder="sk-..." />
+            <label class="field-label" for="guiLiveApiKey" data-i18n="guiApiKey">API Key</label>
+            <input id="guiLiveApiKey" class="input input-mono" type="password" placeholder="AIza... / sk-..." />
           </div>
           <div class="field-group" style="margin-top:8px;">
-            <label class="field-label" for="guiApiModel" data-i18n="guiApiModel">Vision Model ID</label>
-            <input id="guiApiModel" class="input input-mono" type="text" placeholder="qwen3-vl-32b-instruct / gpt-4o / claude-sonnet-4" />
+            <label class="field-label" for="guiLiveModel" data-i18n="guiLiveModel">Live Model ID</label>
+            <input id="guiLiveModel" class="input input-mono" type="text" placeholder="gemini-3.1-flash-live-preview / gpt-realtime" oninput="updateGuiLiveProtocolPreview()" />
+          </div>
+          <div class="banner" style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <span class="toggle-sub" data-i18n="guiLiveHint">Continuous WebSocket screen stream with 0..1000 coordinate grid &amp; OCR grounding.</span>
+            <span id="guiLiveProtoPreview" class="brand-tag online">Gemini Live (Bidi WS)</span>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
-            <button id="btnGuiTestApi" type="button" class="btn btn-outlined" data-i18n="guiTestApi" onclick="guiTestApi()">Test Connection</button>
-            <button id="btnGuiSaveApi" type="button" class="btn btn-primary" data-i18n="guiSaveApi" onclick="guiSaveApi()">Save &amp; Activate</button>
+            <button id="btnGuiTestLive" type="button" class="btn btn-outlined" data-i18n="guiTestApi" onclick="guiTestApi('live')">Test Connection</button>
+            <button id="btnGuiSaveLive" type="button" class="btn btn-primary" data-i18n="guiSaveApi" onclick="guiSaveApi('live')">Save &amp; Activate</button>
+          </div>
+        </div>
+
+        <!-- Classic HTTP Vision API (Batch Screenshots up to 16 steps) -->
+        <div id="guiHttpPanel" class="hidden" style="margin-top:12px;">
+          <div class="field-group">
+            <label class="field-label" for="guiHttpOrchImport" data-i18n="guiImportOrch">Import from Orchestrator API (optional)</label>
+            <select id="guiHttpOrchImport" class="input" onchange="importGuiEndpointFromOrch(this.value, 'http')">
+              <option value="">— Select existing endpoint —</option>
+            </select>
+          </div>
+          <div class="field-group" style="margin-top:8px;">
+            <label class="field-label" for="guiHttpBaseUrl" data-i18n="guiApiBaseUrl">Base URL</label>
+            <input id="guiHttpBaseUrl" class="input input-mono" type="text" placeholder="https://api.openai.com/v1" />
+          </div>
+          <div class="field-group" style="margin-top:8px;">
+            <label class="field-label" for="guiHttpApiKey" data-i18n="guiApiKey">API Key</label>
+            <input id="guiHttpApiKey" class="input input-mono" type="password" placeholder="sk-..." />
+          </div>
+          <div class="field-group" style="margin-top:8px;">
+            <label class="field-label" for="guiHttpModel" data-i18n="guiApiModel">Vision Model ID</label>
+            <input id="guiHttpModel" class="input input-mono" type="text" placeholder="gemini-2.5-flash / gpt-4o / claude-sonnet-4" />
+          </div>
+          <div class="banner" style="margin-top:10px;">
+            <div class="toggle-sub" data-i18n="guiHttpHint">Classic screenshot-based HTTP Vision API: plans up to 16 sequential UI actions per screenshot with kill-switch &amp; stop-on-error.</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+            <button id="btnGuiTestHttp" type="button" class="btn btn-outlined" data-i18n="guiTestApi" onclick="guiTestApi('http')">Test Connection</button>
+            <button id="btnGuiSaveHttp" type="button" class="btn btn-primary" data-i18n="guiSaveApi" onclick="guiSaveApi('http')">Save &amp; Activate</button>
           </div>
         </div>
       </div>
 
       <div class="card" style="margin-top:12px;">
         <div class="card-title-row">
-          <span class="card-title" data-i18n="guiSafetyTitle">Safety &amp; Runtime Settings</span>
+          <span class="card-title" data-i18n="guiSafetyTitle">Safety &amp; Execution Settings</span>
           <button type="button" class="btn btn-tonal btn-sm" data-i18n="guiSaveSettings" onclick="guiSaveSettings()">Save Settings</button>
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px;">
+        <div style="display:grid;grid-template-columns:1fr;gap:12px;margin-top:10px;max-width:280px;">
           <div class="field-group">
             <label class="field-label" for="guiMaxSteps" data-i18n="guiMaxSteps">Default Max Steps (1–30)</label>
             <input id="guiMaxSteps" class="input" type="number" min="1" max="30" value="12" />
           </div>
-          <div class="field-group">
-            <label class="field-label" for="guiIdleUnload" data-i18n="guiIdleUnload">Idle RAM Unload (sec, 0 = never)</label>
-            <input id="guiIdleUnload" class="input" type="number" min="0" max="86400" value="180" />
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="guiContextSize" data-i18n="guiContextSize">Local Context Size (1024-8192)</label>
-            <input id="guiContextSize" class="input" type="number" min="1024" max="8192" step="512" value="4096" />
-          </div>
-        </div>
-        <div class="toggle-row" style="margin-top:10px;">
-          <div>
-            <div class="toggle-title" data-i18n="guiNoMmprojOffload">Keep vision encoder on CPU (--no-mmproj-offload)</div>
-            <div class="toggle-sub" data-i18n="guiNoMmprojOffloadSub">Workaround for AMD Vulkan iGPU coordinate/numerical drift on local GGUF mmproj</div>
-          </div>
-          <label class="switch">
-            <input id="chkGuiNoMmprojOffload" type="checkbox" />
-            <span class="slider"></span>
-          </label>
         </div>
         <div class="toggle-row" style="margin-top:10px;">
           <div>
@@ -508,42 +522,30 @@ __CUSTOM_CLI_MODAL_HTML__
       tabTools: 'Tools',
       tabGuiAgent: 'GUI Agent',
       guiTitle: 'GUI Agent (Visual Computer Control)',
-      guiSubtitle: 'Let AI clients inspect and operate the desktop via Fast Native (0 RAM) mode, a local Hugging Face vision model, or an external OpenAI-compatible Vision API. The gui_agent MCP tool activates automatically once configured and enabled.',
-      guiBackendTitle: 'Model Backend',
-      guiModeFastNative: 'Fast Native (0 RAM)',
-      guiFastNativeTitle: 'Zero-RAM Deterministic Mode (UIA + OS OCR)',
-      guiFastNativeDesc: '0 MB VLM RAM, 0 GB model disk, <50 ms native Windows UI Automation + WinRT OCR. Never spawns llama-server. For visual-only targets, escalates cleanly to the outer multimodal MCP client.',
-      guiActivateFastNative: 'Activate Fast Native',
-      guiFastNativeActive: 'Fast Native Active (0 MB RAM)',
-      guiStorageDirLabel: 'Models & Runtime Storage Folder',
-      guiStorageDirPlaceholder: 'Default config directory',
-      guiChooseFolder: 'Choose Folder...',
-      guiResetStorage: 'Reset',
-      guiModeLocal: 'Local (Hugging Face)',
-      guiModeApi: 'API (OpenAI-compatible)',
-      guiModelSelectLabel: 'Select Hugging Face Vision Model',
-      guiCustomRepo: 'Hugging Face Repo ID',
-      guiCustomGguf: 'GGUF Filename',
-      guiCustomMmproj: 'mmproj Filename (optional)',
-      guiDownloadActivate: 'Download & Activate',
-      guiActivateModel: 'Activate Model',
-      guiActiveOnDemand: 'Active (On-Demand)',
-      guiActiveInRam: 'Active (In RAM)',
-      guiDeleteModel: 'Delete Model',
-      guiStopRuntime: 'Stop / Unload Runtime',
+      guiSubtitle: 'Let AI clients inspect and operate the desktop via Default screenshot mode (0 API keys), Gemini Live / GPT Realtime streaming, or an HTTP Vision API. The gui_agent MCP tool activates automatically once enabled.',
+      guiBackendTitle: 'Execution Mode',
+      guiModeDefault: 'Default (Screenshots)',
+      guiModeLive: 'Live (Gemini / GPT)',
+      guiModeHttp: 'Vision API (HTTP)',
+      guiDefaultTitle: 'Default Screenshot & Native UIA/OCR Mode',
+      guiDefaultDesc: 'Works out of the box with no extra API keys and 0 MB model RAM. Uses native OS UI Automation + OCR (<50 ms) and hands off ruled screenshots directly to your connected MCP client (Gemini, Claude, ChatGPT, Cursor).',
+      guiActivateDefault: 'Activate Default Mode',
+      guiDefaultActive: 'Default Mode Active',
+      guiLivePresetLabel: 'Live Provider Preset',
+      guiLivePresetCustom: 'Custom / Proxy',
+      guiLiveBaseUrl: 'Endpoint URL',
+      guiLiveModel: 'Live Model ID',
+      guiLiveHint: 'Continuous WebSocket screen stream with 0..1000 coordinate grid & OCR grounding.',
+      guiHttpHint: 'Classic screenshot-based HTTP Vision API: plans up to 16 sequential UI actions per screenshot with kill-switch & stop-on-error.',
       guiImportOrch: 'Import from Orchestrator API (optional)',
       guiApiBaseUrl: 'Base URL',
       guiApiKey: 'API Key',
       guiApiModel: 'Vision Model ID',
       guiTestApi: 'Test Connection',
       guiSaveApi: 'Save & Activate',
-      guiSafetyTitle: 'Safety & Runtime Settings',
+      guiSafetyTitle: 'Safety & Execution Settings',
       guiSaveSettings: 'Save Settings',
       guiMaxSteps: 'Default Max Steps (1–30)',
-      guiIdleUnload: 'Idle RAM Unload (sec, 0 = never)',
-      guiContextSize: 'Local Context Size (1024-8192)',
-      guiNoMmprojOffload: 'Keep vision encoder on CPU (--no-mmproj-offload)',
-      guiNoMmprojOffloadSub: 'Workaround for AMD Vulkan iGPU coordinate/numerical drift on local GGUF mmproj',
       guiConfirmDestructive: 'Confirm destructive actions',
       guiConfirmDestructiveSub: 'Pause and ask confirmation before payments, deletes, sends, or password fields',
       guiKillSwitch: 'Physical mouse-move kill-switch',
@@ -650,18 +652,23 @@ __CUSTOM_CLI_MODAL_HTML__
       remoteControlTitle: 'Remote Control',
       remoteControlSub: 'Allow cabinet / MCP to change switches remotely',
       hidDriverLabel: 'Virtual Peripheral (HID) Driver',
+      hidStartInstall: 'Install & Enable',
       hidRefresh: 'Check',
       hidModeAuto: 'Auto',
       hidModeOs: 'OS API',
       hidModeDriver: 'HID only',
       hidElevatedTitle: 'Allow Admin / Elevated Windows',
-      hidElevatedSub: 'Local-only · Permits HID input into elevated windows when driver is active',
-      hidBadgeActive: 'HID Active',
-      hidBadgeFallback: 'OS API Fallback',
+      hidElevatedSub: 'Local-only · Requests Admin (UAC) to start HID broker for elevated windows',
+      hidBadgeActive: 'HID Driver Active',
+      hidBadgeElevated: 'Elevated Broker Active',
+      hidBadgeNotInstalled: 'Not Installed',
+      hidBadgeFallback: 'OS API Only',
       hidBadgeUnavailable: 'HID Unavailable',
-      hidDetailReady: 'Broker connected · hardware-level HID input active',
+      hidDetailReady: 'Broker connected · hardware-level HID driver active',
+      hidDetailElevated: 'Elevated Admin broker active · UAC/Admin windows supported',
+      hidDetailNotInstalled: 'HID driver/broker is not running · Click "Install & Enable" (UAC)',
       hidDetailFallback: 'Driver/broker not running · using OS API fallback',
-      hidDetailOsOnly: 'Forced to OS API by local setting',
+      hidDetailOsOnly: 'Forced to OS API by local setting · Click "Install & Enable" to activate broker',
       mcpTitle: 'MCP Connection & QR',
       authModeBearer: 'bearer',
       authModeNoAuth: 'no-auth',
@@ -863,42 +870,30 @@ __CUSTOM_CLI_MODAL_HTML__
       tabTools: 'Инструменты',
       tabGuiAgent: 'GUI Агент',
       guiTitle: 'GUI Агент (Визуальное управление ПК)',
-      guiSubtitle: 'Позволяет AI-клиентам видеть экран и управлять мышью/клавиатурой через режим Fast Native (0 RAM), локальную Vision-модель с Hugging Face или внешний OpenAI-совместимый API. MCP-инструмент gui_agent включается автоматически после настройки.',
-      guiBackendTitle: 'Бэкенд модели',
-      guiModeFastNative: 'Fast Native (0 RAM)',
-      guiFastNativeTitle: 'Детерминированный режим без RAM (UIA + OS OCR)',
-      guiFastNativeDesc: '0 МБ RAM на VLM, 0 ГБ на диске, <50 мс через нативный Windows UI Automation + WinRT OCR. Не запускает llama-server. Для чисто визуальных целей корректно передаёт управление внешнему мультимодальному MCP-клиенту.',
-      guiActivateFastNative: 'Активировать Fast Native',
-      guiFastNativeActive: 'Fast Native активен (0 МБ RAM)',
-      guiStorageDirLabel: 'Папка хранения моделей и рантайма',
-      guiStorageDirPlaceholder: 'Каталог конфигурации по умолчанию',
-      guiChooseFolder: 'Выбрать папку...',
-      guiResetStorage: 'Сбросить',
-      guiModeLocal: 'Локально (Hugging Face)',
-      guiModeApi: 'API (OpenAI-совместимый)',
-      guiModelSelectLabel: 'Выберите Vision-модель с Hugging Face',
-      guiCustomRepo: 'Hugging Face Repo ID',
-      guiCustomGguf: 'Имя файла GGUF',
-      guiCustomMmproj: 'Имя файла mmproj (опционально)',
-      guiDownloadActivate: 'Скачать и активировать',
-      guiActivateModel: 'Активировать модель',
-      guiActiveOnDemand: 'Активна (по требованию)',
-      guiActiveInRam: 'Активна (в RAM)',
-      guiDeleteModel: 'Удалить с диска',
-      guiStopRuntime: 'Остановить и выгрузить из RAM',
+      guiSubtitle: 'Позволяет AI-клиентам видеть экран и управлять ПК: по умолчанию через скриншоты + UIA/OCR (без ключей), через Live-стрим (Gemini Live / GPT Realtime) или через Vision API по скриншотам.',
+      guiBackendTitle: 'Режим работы',
+      guiModeDefault: 'По умолчанию (Скрины)',
+      guiModeLive: 'Live (Gemini / GPT)',
+      guiModeHttp: 'Vision API (HTTP)',
+      guiDefaultTitle: 'Режим по умолчанию (Скриншоты + UIA/OCR)',
+      guiDefaultDesc: 'Работает сразу без дополнительных API-ключей и без расхода RAM. Использует нативный UI Automation + OCR (<50 мс) и передаёт скриншоты с сеткой вашему MCP-клиенту (Gemini, Claude, ChatGPT, Cursor).',
+      guiActivateDefault: 'Включить режим по умолчанию',
+      guiDefaultActive: 'Режим по умолчанию активен',
+      guiLivePresetLabel: 'Пресет Live-провайдера',
+      guiLivePresetCustom: 'Свой / Прокси',
+      guiLiveBaseUrl: 'Endpoint URL',
+      guiLiveModel: 'ID Live-модели',
+      guiLiveHint: 'Непрерывный WebSocket-стрим экрана с координатной сеткой 0..1000 и OCR.',
+      guiHttpHint: 'Классический Vision API по скриншотам: планирование до 16 шагов за запрос с kill-switch и остановкой при ошибке.',
       guiImportOrch: 'Импорт из API Оркестратора (опционально)',
       guiApiBaseUrl: 'Base URL',
       guiApiKey: 'API ключ',
       guiApiModel: 'ID Vision-модели',
       guiTestApi: 'Проверить подключение',
       guiSaveApi: 'Сохранить и активировать',
-      guiSafetyTitle: 'Безопасность и параметры запуска',
+      guiSafetyTitle: 'Безопасность и параметры выполнения',
       guiSaveSettings: 'Сохранить настройки',
       guiMaxSteps: 'Макс. шагов по умолчанию (1–30)',
-      guiIdleUnload: 'Выгрузка из RAM при простое (сек, 0 = нет)',
-      guiContextSize: 'Локальный размер контекста (1024-8192)',
-      guiNoMmprojOffload: 'Держать vision-энкодер на CPU (--no-mmproj-offload)',
-      guiNoMmprojOffloadSub: 'Обход дрейфа координат/вычислений AMD Vulkan iGPU для локальных GGUF mmproj',
       guiConfirmDestructive: 'Подтверждать опасные действия',
       guiConfirmDestructiveSub: 'Ставить на паузу перед оплатой, удалением, отправкой или вводом паролей',
       guiKillSwitch: 'Аварийная остановка движением мыши',
@@ -1005,18 +1000,23 @@ __CUSTOM_CLI_MODAL_HTML__
       remoteControlTitle: 'Удалённое управление',
       remoteControlSub: 'Разрешить MCP-клиенту менять переключатели удалённо',
       hidDriverLabel: 'Драйвер виртуальной периферии (HID)',
+      hidStartInstall: 'Установить и включить',
       hidRefresh: 'Проверить',
       hidModeAuto: 'Авто',
       hidModeOs: 'OS API',
       hidModeDriver: 'Только HID',
       hidElevatedTitle: 'Ввод в окна администратора (UAC)',
-      hidElevatedSub: 'Только локально · Разрешает HID-ввод в elevated-окна при активном драйвере',
-      hidBadgeActive: 'HID активен',
-      hidBadgeFallback: 'Откат на OS API',
+      hidElevatedSub: 'Только локально · Запрашивает права администратора (UAC) для запуска HID-брокера',
+      hidBadgeActive: 'HID драйвер активен',
+      hidBadgeElevated: 'Admin-брокер активен',
+      hidBadgeNotInstalled: 'Не установлен',
+      hidBadgeFallback: 'Только OS API',
       hidBadgeUnavailable: 'HID недоступен',
-      hidDetailReady: 'Брокер подключён · активен аппаратный HID-ввод',
+      hidDetailReady: 'Брокер подключён · активен аппаратный HID-драйвер',
+      hidDetailElevated: 'Привилегированный брокер активен · ввод в окна администратора работает',
+      hidDetailNotInstalled: 'HID-драйвер/брокер не запущен · Нажмите «Установить и включить» (UAC)',
       hidDetailFallback: 'Драйвер/брокер не запущен · используется OS API',
-      hidDetailOsOnly: 'Принудительно выбран OS API в локальных настройках',
+      hidDetailOsOnly: 'Принудительно выбран OS API · Нажмите «Установить и включить» для активации брокера',
       mcpTitle: 'Подключение MCP и QR',
       authModeBearer: 'токен',
       authModeNoAuth: 'без токена',
@@ -3696,23 +3696,33 @@ __SHARED_UI_JS__
     document.getElementById('chkAllowElevatedInput').checked = !!next.allow_elevated_input;
     const hidBadge = document.getElementById('hidStatusBadge');
     const hidDetail = document.getElementById('hidStatusDetail');
+    const hidStartBtn = document.getElementById('btnHidInstallStart');
     const hid = next.hid_driver || {};
+    if (hidStartBtn) {
+      hidStartBtn.classList.toggle('hidden', !!hid.broker_reachable);
+    }
     const dict = I18N[currentLang] || I18N.en;
     if (hid.active_backend === 'hid_driver') {
-      hidBadge.textContent = dict.hidBadgeActive || 'HID Active';
+      const isElevatedBroker = hid.broker_mode === 'elevated_sendinput';
+      hidBadge.textContent = isElevatedBroker
+        ? (dict.hidBadgeElevated || 'Elevated Broker Active')
+        : (dict.hidBadgeActive || 'HID Driver Active');
       hidBadge.className = 'brand-tag ok';
-      const modeTag = hid.broker_mode ? ` (${hid.broker_mode})` : '';
-      hidDetail.textContent = `${dict.hidDetailReady || 'HID active'}${modeTag}`;
+      hidDetail.textContent = isElevatedBroker
+        ? (dict.hidDetailElevated || 'Elevated Admin broker active · UAC/Admin windows supported')
+        : (dict.hidDetailReady || 'Broker connected · hardware-level HID driver active');
     } else if (hid.active_backend === 'unavailable') {
       hidBadge.textContent = dict.hidBadgeUnavailable || 'HID Unavailable';
       hidBadge.className = 'brand-tag warn';
-      hidDetail.textContent = hid.detail || dict.hidDetailFallback || 'HID unavailable';
-    } else {
-      hidBadge.textContent = dict.hidBadgeFallback || 'OS API Fallback';
+      hidDetail.textContent = hid.detail || dict.hidDetailNotInstalled || 'HID unavailable';
+    } else if (hidPref === 'os_api_only') {
+      hidBadge.textContent = dict.hidBadgeFallback || 'OS API Only';
       hidBadge.className = 'brand-tag';
-      hidDetail.textContent = hidPref === 'os_api_only'
-        ? (dict.hidDetailOsOnly || 'OS API only')
-        : (dict.hidDetailFallback || 'Using OS API fallback');
+      hidDetail.textContent = dict.hidDetailOsOnly || 'Forced to OS API by local setting';
+    } else {
+      hidBadge.textContent = dict.hidBadgeNotInstalled || 'Not Installed';
+      hidBadge.className = 'brand-tag warn';
+      hidDetail.textContent = dict.hidDetailNotInstalled || 'HID driver/broker is not running · Click "Install & Enable" (UAC)';
     }
 
     // MCP & QR Card — strictly gated on credentials_ready
@@ -3800,26 +3810,38 @@ __SHARED_UI_JS__
   }
 
   let guiSelectedModeOverride = null;
-  let guiLastServerBackend = null;
-  let guiCatalogSignature = '';
+  let guiLastServerModeKey = null;
   let guiSelectedOrchEpId = '';
+  let guiLivePreset = 'gemini';
+
+  function guiServerModeKey(snap) {
+    if (!snap || snap.backend === 'fast_native' || snap.backend === 'local_hf') {
+      return 'default_screenshots';
+    }
+    const proto = (snap.api && snap.api.detected_protocol) || '';
+    if (proto === 'gemini_bidi' || proto === 'openai_realtime') {
+      return 'live_stream';
+    }
+    return 'vision_http';
+  }
 
   function applyGuiPanelMode(mode) {
-    const isFast = mode === 'fast_native';
-    const isLocal = mode === 'local_hf';
-    const isApi = mode === 'api';
-    const btnFast = document.getElementById('guiModeFastNative');
-    const btnLocal = document.getElementById('guiModeLocal');
-    const btnApi = document.getElementById('guiModeApi');
-    if (btnFast) btnFast.classList.toggle('active', isFast);
-    if (btnLocal) btnLocal.classList.toggle('active', isLocal);
-    if (btnApi) btnApi.classList.toggle('active', isApi);
-    const pFast = document.getElementById('guiFastNativePanel');
-    const pLocal = document.getElementById('guiLocalPanel');
-    const pApi = document.getElementById('guiApiPanel');
-    if (pFast) pFast.classList.toggle('hidden', !isFast);
-    if (pLocal) pLocal.classList.toggle('hidden', !isLocal);
-    if (pApi) pApi.classList.toggle('hidden', !isApi);
+    const isDef = mode === 'default_screenshots';
+    const isLive = mode === 'live_stream';
+    const isHttp = mode === 'vision_http';
+    const btnDef = document.getElementById('guiModeDefault');
+    const btnLive = document.getElementById('guiModeLive');
+    const btnHttp = document.getElementById('guiModeHttp');
+    if (btnDef) btnDef.classList.toggle('active', isDef);
+    if (btnLive) btnLive.classList.toggle('active', isLive);
+    if (btnHttp) btnHttp.classList.toggle('active', isHttp);
+    const pDef = document.getElementById('guiDefaultPanel');
+    const pLive = document.getElementById('guiLivePanel');
+    const pHttp = document.getElementById('guiHttpPanel');
+    if (pDef) pDef.classList.toggle('hidden', !isDef);
+    if (pLive) pLive.classList.toggle('hidden', !isLive);
+    if (pHttp) pHttp.classList.toggle('hidden', !isHttp);
+    if (isLive) updateGuiLiveProtocolPreview();
   }
 
   function setGuiPanelMode(mode) {
@@ -3827,183 +3849,122 @@ __SHARED_UI_JS__
     applyGuiPanelMode(mode);
   }
 
-  function guiActivateFastNative() {
+  function guiActivateDefault() {
     guiSelectedModeOverride = null;
     send({ cmd: 'gui_agent_action', payload: { op: 'set_backend', backend: 'fast_native', activate: true } });
-  }
-
-  function guiPickStorageDir() {
-    send({ cmd: 'gui_pick_storage_dir' });
-  }
-
-  function guiResetStorageDir() {
-    send({ cmd: 'gui_agent_action', payload: { op: 'update_settings', storage_dir: '' } });
   }
 
   function toggleGuiEnabled(enabled) {
     send({ cmd: 'gui_agent_action', payload: { op: 'set_enabled', enabled: !!enabled } });
   }
 
-  function guiFitLabel(fit) {
-    if (fit === 'recommended') return currentLang === 'ru' ? 'Рекомендуется' : 'Recommended';
-    if (fit === 'tight') return currentLang === 'ru' ? 'Впритык по RAM' : 'Tight RAM';
-    return currentLang === 'ru' ? 'Мало RAM' : 'Insufficient RAM';
+  function setGuiLivePresetButtons(preset) {
+    guiLivePreset = preset;
+    const bG = document.getElementById('guiLivePresetGemini');
+    const bO = document.getElementById('guiLivePresetOpenAi');
+    const bC = document.getElementById('guiLivePresetCustom');
+    if (bG) bG.classList.toggle('active', preset === 'gemini');
+    if (bO) bO.classList.toggle('active', preset === 'openai');
+    if (bC) bC.classList.toggle('active', preset === 'custom');
   }
 
-  function guiFitIcon(fit) {
-    if (fit === 'recommended') return '✓';
-    if (fit === 'tight') return '!';
-    return '✕';
-  }
-
-  function updateGuiModelDetails() {
-    const sel = document.getElementById('guiCatalogSelect');
-    const customBox = document.getElementById('guiCustomHfBox');
-    const detailsBox = document.getElementById('guiModelDetails');
-    const metaEl = document.getElementById('guiModelMeta');
-    const sumEl = document.getElementById('guiModelSummary');
-    if (!sel) return;
-    const val = sel.value;
-    const isCustom = val === '__custom__';
-    customBox.classList.toggle('hidden', !isCustom);
-    detailsBox.classList.toggle('hidden', isCustom);
-    if (isCustom || !state || !state.gui_agent) return;
-    const entry = (state.gui_agent.catalog || []).find(m => m.id === val);
-    if (!entry) return;
-    const dlTag = entry.downloaded
-      ? (currentLang === 'ru' ? `Скачана (${entry.local_size_mb || Math.round(entry.disk_gb * 1024)} MB)` : `Downloaded (${entry.local_size_mb || Math.round(entry.disk_gb * 1024)} MB)`)
-      : (entry.has_local_files
-          ? (currentLang === 'ru' ? `Частично на диске (${entry.local_size_mb} MB)` : `Partial on disk (${entry.local_size_mb} MB)`)
-          : (currentLang === 'ru' ? 'Не скачана' : 'Not downloaded'));
-    metaEl.textContent =
-      `${entry.display_name} · ${entry.quant} · ${entry.disk_gb.toFixed(1)} GB disk · ~${entry.peak_ram_gb.toFixed(1)} GB RAM · ${guiFitLabel(entry.fit)} · ${dlTag}`;
-    sumEl.textContent = `${entry.summary} (${entry.repo_id})`;
-  }
-
-  function updateGuiLocalButtons() {
-    const sel = document.getElementById('guiCatalogSelect');
-    const btnDl = document.getElementById('btnGuiDownloadActivate');
-    const btnDel = document.getElementById('btnGuiDeleteModel');
-    if (!sel || !btnDl || !state || !state.gui_agent || !state.gui_agent.snapshot) return;
-    const snap = state.gui_agent.snapshot;
-    const rt = snap.runtime || {};
-    const isBusy = rt.state === 'downloading' || rt.state === 'downloading_runtime' || rt.state === 'downloading_model' || rt.state === 'starting';
-    const val = sel.value;
-    const isCustom = val === '__custom__';
-    const entry = !isCustom ? (state.gui_agent.catalog || []).find(m => m.id === val) : null;
-    const isSelectedActive = !!snap.active && snap.backend === 'local_hf' && (
-      (!isCustom && snap.local && snap.local.catalog_id === val) ||
-      (isCustom && snap.local && !snap.local.catalog_id && !!snap.local.repo_id)
-    );
-    const isDownloaded = !!(entry && entry.downloaded);
-    const hasLocalFiles = !!(entry && (entry.downloaded || entry.has_local_files));
-
-    if (isSelectedActive && (isDownloaded || isCustom)) {
-      btnDl.textContent = rt.running ? t('guiActiveInRam') : t('guiActiveOnDemand');
-      btnDl.className = 'btn btn-outlined';
-      btnDl.disabled = true;
-    } else if (isDownloaded) {
-      btnDl.textContent = t('guiActivateModel');
-      btnDl.className = 'btn btn-primary';
-      btnDl.disabled = isBusy;
+  function applyGuiLivePreset(preset) {
+    setGuiLivePresetButtons(preset);
+    const urlEl = document.getElementById('guiLiveBaseUrl');
+    const modelEl = document.getElementById('guiLiveModel');
+    if (!urlEl || !modelEl) return;
+    if (preset === 'gemini') {
+      urlEl.value = 'https://generativelanguage.googleapis.com';
+      modelEl.value = 'gemini-3.1-flash-live-preview';
+    } else if (preset === 'openai') {
+      urlEl.value = 'https://api.openai.com/v1';
+      modelEl.value = 'gpt-realtime';
     } else {
-      btnDl.textContent = t('guiDownloadActivate');
-      btnDl.className = 'btn btn-primary';
-      btnDl.disabled = isBusy;
-    }
-
-    if (btnDel) {
-      const sizeStr = entry && entry.local_size_mb > 0
-        ? (entry.local_size_mb >= 1024 ? ` (${(entry.local_size_mb / 1024).toFixed(1)} GB)` : ` (${entry.local_size_mb} MB)`)
-        : '';
-      btnDel.textContent = t('guiDeleteModel') + sizeStr;
-      btnDel.disabled = isBusy || (!isCustom && !hasLocalFiles);
-    }
-  }
-
-  function guiDeleteLocalModel() {
-    const sel = document.getElementById('guiCatalogSelect');
-    if (!sel) return;
-    if (sel.value === '__custom__') {
-      const repo_id = (document.getElementById('guiCustomRepo').value || '').trim();
-      const gguf_file = (document.getElementById('guiCustomGguf').value || '').trim();
-      const mmproj_file = (document.getElementById('guiCustomMmproj').value || '').trim();
-      if (!repo_id || !gguf_file) return;
-      send({
-        cmd: 'gui_agent_action',
-        payload: { op: 'delete_local_model', repo_id, gguf_file, mmproj_file: mmproj_file || null }
-      });
-    } else {
-      send({
-        cmd: 'gui_agent_action',
-        payload: { op: 'delete_local_model', catalog_id: sel.value }
-      });
-    }
-  }
-
-  function onGuiCatalogChange() {
-    updateGuiModelDetails();
-    updateGuiLocalButtons();
-  }
-
-  function guiDownloadAndActivate() {
-    const sel = document.getElementById('guiCatalogSelect');
-    if (!sel) return;
-    if (sel.value === '__custom__') {
-      const repo_id = (document.getElementById('guiCustomRepo').value || '').trim();
-      const gguf_file = (document.getElementById('guiCustomGguf').value || '').trim();
-      const mmproj_file = (document.getElementById('guiCustomMmproj').value || '').trim();
-      if (!repo_id || !gguf_file) {
-        showToast(currentLang === 'ru' ? 'Укажите Repo ID и GGUF файл' : 'Enter Repo ID and GGUF filename');
-        return;
+      if (!urlEl.value || urlEl.value.includes('generativelanguage.googleapis.com') || urlEl.value.includes('api.openai.com')) {
+        urlEl.value = 'http://127.0.0.1:2048/v1';
       }
-      guiSelectedModeOverride = null;
-      send({
-        cmd: 'gui_agent_action',
-        payload: { op: 'download_and_activate_local', repo_id, gguf_file, mmproj_file: mmproj_file || null }
-      });
+      if (!modelEl.value) {
+        modelEl.value = 'gemini-3.1-flash-live-preview';
+      }
+    }
+    updateGuiLiveProtocolPreview();
+  }
+
+  function detectGuiLiveTransportMode() {
+    const model = ((document.getElementById('guiLiveModel') || {}).value || '').trim().toLowerCase();
+    const base = ((document.getElementById('guiLiveBaseUrl') || {}).value || '').trim().toLowerCase();
+    if (guiLivePreset === 'openai') return 'live_openai';
+    if (guiLivePreset === 'gemini') return 'live_gemini';
+    if (model.includes('realtime') || model.includes('gpt-') || base.includes('api.openai.com')) {
+      return 'live_openai';
+    }
+    return 'live_gemini';
+  }
+
+  function updateGuiLiveProtocolPreview() {
+    const el = document.getElementById('guiLiveProtoPreview');
+    if (!el) return;
+    const mode = detectGuiLiveTransportMode();
+    if (mode === 'live_openai') {
+      el.textContent = 'OpenAI Realtime (WS)';
     } else {
-      guiSelectedModeOverride = null;
-      send({
-        cmd: 'gui_agent_action',
-        payload: { op: 'download_and_activate_local', catalog_id: sel.value }
-      });
+      el.textContent = 'Gemini Live (Bidi WS)';
     }
   }
 
-  function guiStopRuntime() {
-    send({ cmd: 'gui_agent_action', payload: { op: 'stop_runtime' } });
-  }
-
-  function importGuiEndpointFromOrch(epId) {
+  function importGuiEndpointFromOrch(epId, target) {
     guiSelectedOrchEpId = epId || '';
     if (!epId || !state || !state.orchestrator) return;
     const ep = (state.orchestrator.api_endpoints || []).find(e => e.id === epId);
     if (!ep) return;
-    document.getElementById('guiApiBaseUrl').value = ep.base_url || '';
-    if (ep.default_model) {
-      document.getElementById('guiApiModel').value = ep.default_model;
+    const baseId = target === 'live' ? 'guiLiveBaseUrl' : 'guiHttpBaseUrl';
+    const modelId = target === 'live' ? 'guiLiveModel' : 'guiHttpModel';
+    const baseEl = document.getElementById(baseId);
+    const modelEl = document.getElementById(modelId);
+    if (baseEl) baseEl.value = ep.base_url || '';
+    if (modelEl && ep.default_model) modelEl.value = ep.default_model;
+    if (target === 'live') {
+      setGuiLivePresetButtons('custom');
+      updateGuiLiveProtocolPreview();
     }
     showToast(currentLang === 'ru' ? `Импортирован URL из ${ep.name}` : `Imported URL from ${ep.name}`);
   }
 
-  function guiTestApi() {
-    const base_url = (document.getElementById('guiApiBaseUrl').value || '').trim();
-    const api_key = (document.getElementById('guiApiKey').value || '').trim();
+  function guiTestApi(target) {
+    const isLive = target === 'live';
+    const base_url = ((document.getElementById(isLive ? 'guiLiveBaseUrl' : 'guiHttpBaseUrl') || {}).value || '').trim();
+    const api_key = ((document.getElementById(isLive ? 'guiLiveApiKey' : 'guiHttpApiKey') || {}).value || '').trim();
+    const model = ((document.getElementById(isLive ? 'guiLiveModel' : 'guiHttpModel') || {}).value || '').trim();
+    const transport_mode = isLive ? detectGuiLiveTransportMode() : 'screenshot_http';
+    if (!base_url) {
+      showToast(currentLang === 'ru' ? 'Укажите Endpoint URL' : 'Enter Endpoint URL');
+      return;
+    }
     send({
       cmd: 'gui_agent_action',
-      payload: { op: 'test_api', base_url, api_key: api_key || undefined }
+      payload: {
+        op: 'test_api',
+        base_url,
+        api_key: api_key || undefined,
+        model: model || undefined,
+        transport_mode
+      }
     });
   }
 
-  function guiSaveApi() {
-    const base_url = (document.getElementById('guiApiBaseUrl').value || '').trim();
-    const api_key = (document.getElementById('guiApiKey').value || '').trim();
-    const model = (document.getElementById('guiApiModel').value || '').trim();
+  function guiSaveApi(target) {
+    const isLive = target === 'live';
+    const baseEl = document.getElementById(isLive ? 'guiLiveBaseUrl' : 'guiHttpBaseUrl');
+    const keyEl = document.getElementById(isLive ? 'guiLiveApiKey' : 'guiHttpApiKey');
+    const modelEl = document.getElementById(isLive ? 'guiLiveModel' : 'guiHttpModel');
+    const base_url = ((baseEl || {}).value || '').trim();
+    const api_key = ((keyEl || {}).value || '').trim();
+    const model = ((modelEl || {}).value || '').trim();
     if (!base_url || !model) {
-      showToast(currentLang === 'ru' ? 'Укажите Base URL и Model ID' : 'Base URL and Model ID are required');
+      showToast(currentLang === 'ru' ? 'Укажите Endpoint URL и Model ID' : 'Endpoint URL and Model ID are required');
       return;
     }
+    const transport_mode = isLive ? detectGuiLiveTransportMode() : 'screenshot_http';
     guiSelectedModeOverride = null;
     send({
       cmd: 'gui_agent_action',
@@ -4012,30 +3973,25 @@ __SHARED_UI_JS__
         base_url,
         api_key: api_key || undefined,
         model,
+        transport_mode,
         orchestrator_endpoint_id: guiSelectedOrchEpId || undefined,
         activate: true
       }
     });
-    document.getElementById('guiApiKey').value = '';
+    if (keyEl) keyEl.value = '';
   }
 
   function guiSaveSettings() {
-    const default_max_steps = parseInt(document.getElementById('guiMaxSteps').value || '12', 10);
-    const idle_unload_sec = parseInt(document.getElementById('guiIdleUnload').value || '180', 10);
-    const context_size = parseInt((document.getElementById('guiContextSize') || {}).value || '4096', 10);
-    const confirm_destructive = !!document.getElementById('chkGuiConfirmDestructive').checked;
-    const kill_switch_enabled = !!document.getElementById('chkGuiKillSwitch').checked;
-    const no_mmproj_offload = !!(document.getElementById('chkGuiNoMmprojOffload') || {}).checked;
+    const default_max_steps = parseInt((document.getElementById('guiMaxSteps') || {}).value || '12', 10);
+    const confirm_destructive = !!(document.getElementById('chkGuiConfirmDestructive') || {}).checked;
+    const kill_switch_enabled = !!(document.getElementById('chkGuiKillSwitch') || {}).checked;
     send({
       cmd: 'gui_agent_action',
       payload: {
         op: 'update_settings',
         default_max_steps: isNaN(default_max_steps) ? 12 : default_max_steps,
-        idle_unload_sec: isNaN(idle_unload_sec) ? 180 : idle_unload_sec,
-        context_size: isNaN(context_size) ? 4096 : context_size,
         confirm_destructive,
-        kill_switch_enabled,
-        no_mmproj_offload
+        kill_switch_enabled
       }
     });
   }
@@ -4044,15 +4000,11 @@ __SHARED_UI_JS__
     const payload = next.gui_agent;
     if (!payload || !payload.snapshot) return;
     const snap = payload.snapshot;
-    const catalog = payload.catalog || [];
-    const rt = snap.runtime || {};
-    const hw = snap.hardware || {};
+    const api = snap.api || {};
 
     const tabBadge = document.getElementById('guiTabBadge');
-    const isBusy = rt.state === 'downloading' || rt.state === 'downloading_runtime' || rt.state === 'downloading_model' || rt.state === 'starting';
-    const isBlocked = rt.state === 'guardrail_blocked';
     if (tabBadge) {
-      tabBadge.textContent = isBusy ? '…' : (snap.active ? 'ON' : 'OFF');
+      tabBadge.textContent = snap.active ? 'ON' : 'OFF';
       tabBadge.classList.toggle('online', !!snap.active);
     }
 
@@ -4061,164 +4013,110 @@ __SHARED_UI_JS__
 
     const statusBadge = document.getElementById('guiStatusBadge');
     if (statusBadge) {
-      let label = snap.active ? 'ACTIVE' : (snap.configured ? 'DISABLED' : 'NOT CONFIGURED');
-      if (rt.running) label = 'RUNNING';
-      else if (isBusy) label = rt.state.toUpperCase();
-      else if (isBlocked) label = 'BLOCKED';
-      else if (rt.state === 'error') label = 'ERROR';
+      const label = snap.active ? 'ACTIVE' : (snap.configured ? 'DISABLED' : 'NOT CONFIGURED');
       statusBadge.textContent = label;
-      statusBadge.className = 'brand-tag' + (rt.running ? ' online' : (isBlocked || rt.state === 'error' ? ' err' : (isBusy ? ' warn' : (snap.active ? ' online' : ''))));
+      statusBadge.className = 'brand-tag' + (snap.active ? ' online' : '');
     }
 
+    const isLiveApi =
+      snap.active &&
+      snap.backend === 'api' &&
+      (api.detected_protocol === 'gemini_bidi' || api.detected_protocol === 'openai_realtime');
     const toolBadge = document.getElementById('guiToolBadge');
     if (toolBadge) {
-      toolBadge.textContent = snap.active ? 'MCP tool: gui_agent ON' : 'MCP tool: hidden';
+      toolBadge.textContent = isLiveApi
+        ? 'MCP tools: gui_live_navigate (priority) + gui_agent'
+        : snap.active
+          ? 'MCP tool: gui_agent ON'
+          : 'MCP tool: hidden';
       toolBadge.className = 'brand-tag' + (snap.active ? ' online' : '');
     }
 
-    const hwText = document.getElementById('guiHardwareText');
-    if (hwText) {
-      const commitFree = (hw.available_commit_gb ?? hw.available_ram_gb ?? 0).toFixed(1);
-      const sysDisk = (hw.system_drive_free_gb ?? hw.free_disk_gb ?? 0).toFixed(1);
-      hwText.textContent =
-        `RAM: ${(hw.total_ram_gb || 0).toFixed(1)} GB (${(hw.available_ram_gb || 0).toFixed(1)} GB free, Commit ${commitFree} GB free) | Storage Disk: ${(hw.free_disk_gb || 0).toFixed(1)} GB | System Drive: ${sysDisk} GB | ${hw.recommended_compute || 'cpu'}`;
-    }
-    const storageInput = document.getElementById('guiStorageDirInput');
-    if (storageInput) {
-      storageInput.value = hw.storage_root || '';
-    }
-    const storageBadge = document.getElementById('guiStorageSourceBadge');
-    if (storageBadge) {
-      const src = hw.storage_source || 'default';
-      storageBadge.textContent = src === 'env' ? 'ENV (RHM_GUI_STORAGE_DIR)' : src;
-      storageBadge.className = 'brand-tag' + (src !== 'default' ? ' online' : '');
-    }
-    const btnPickStorage = document.getElementById('btnGuiPickStorageDir');
-    const btnResetStorage = document.getElementById('btnGuiResetStorageDir');
-    if (btnPickStorage) btnPickStorage.disabled = (hw.storage_source === 'env') || isBusy;
-    if (btnResetStorage) btnResetStorage.disabled = (hw.storage_source !== 'config') || isBusy;
-    const binBadge = document.getElementById('guiRuntimeBinaryBadge');
-    if (binBadge) {
-      let binLabel = rt.llama_server_found ? 'llama-server: ready' : 'llama-server: auto-download';
-      if (rt.running) {
-        binLabel = currentLang === 'ru' ? 'llama-server: в RAM' : 'llama-server: loaded in RAM';
-      } else if (rt.llama_server_found && snap.active && snap.backend === 'local_hf') {
-        binLabel = currentLang === 'ru' ? 'llama-server: готов · idle (по требованию)' : 'llama-server: ready · idle (on-demand)';
+    const serverModeKey = guiServerModeKey(snap);
+    const protoBadge = document.getElementById('guiProtocolBadge');
+    if (protoBadge) {
+      let protoLabel = currentLang === 'ru' ? 'По умолчанию (Скрины)' : 'Default (Screenshots)';
+      if (snap.backend === 'api') {
+        if (api.detected_protocol === 'gemini_bidi') protoLabel = 'Gemini Live (Bidi WS)';
+        else if (api.detected_protocol === 'openai_realtime') protoLabel = 'GPT Realtime (WS)';
+        else protoLabel = 'Vision API (HTTP Batch)';
       }
-      binBadge.textContent = binLabel;
-      binBadge.className = 'brand-tag' + (rt.llama_server_found || rt.running ? ' online' : '');
+      protoBadge.textContent = protoLabel;
+      protoBadge.className = 'brand-tag' + (snap.active ? ' online' : '');
     }
 
-    const serverBackend = snap.backend || null;
-    if (guiLastServerBackend !== null && serverBackend !== guiLastServerBackend) {
+    if (guiLastServerModeKey !== null && serverModeKey !== guiLastServerModeKey) {
       guiSelectedModeOverride = null;
     }
-    guiLastServerBackend = serverBackend;
-    const activeMode = guiSelectedModeOverride || serverBackend || 'fast_native';
+    guiLastServerModeKey = serverModeKey;
+    const activeMode = guiSelectedModeOverride || serverModeKey;
     applyGuiPanelMode(activeMode);
-    const btnFastAct = document.getElementById('btnGuiActivateFastNative');
-    if (btnFastAct) {
-      const isFastActive = !!snap.active && snap.backend === 'fast_native';
-      btnFastAct.textContent = isFastActive ? t('guiFastNativeActive') : t('guiActivateFastNative');
-      btnFastAct.disabled = isFastActive;
+
+    const btnDefAct = document.getElementById('btnGuiActivateDefault');
+    if (btnDefAct) {
+      const isDefActive = !!snap.active && snap.backend === 'fast_native';
+      btnDefAct.textContent = isDefActive ? t('guiDefaultActive') : t('guiActivateDefault');
+      btnDefAct.disabled = isDefActive;
     }
 
-    const sel = document.getElementById('guiCatalogSelect');
-    const sig = catalog.map(m => `${m.id}:${m.downloaded}:${m.has_local_files}:${m.local_size_mb}:${m.fit}`).join('|') + '|' + currentLang;
-    if (sel && sig !== guiCatalogSignature) {
-      const prevVal = sel.value;
-      guiCatalogSignature = sig;
-      sel.innerHTML = catalog.map(m => {
-        const dl = m.downloaded ? ' ★' : '';
-        const text = `[${guiFitIcon(m.fit)}] ${m.display_name} — ${m.disk_gb.toFixed(1)} GB disk / ~${m.peak_ram_gb.toFixed(1)} GB RAM (${guiFitLabel(m.fit)})${dl}`;
-        return `<option value="${escapeHtml(m.id)}">${escapeHtml(text)}</option>`;
-      }).join('') + `<option value="__custom__">${currentLang === 'ru' ? 'Своя модель Hugging Face (GGUF)…' : 'Custom Hugging Face GGUF repo…'}</option>`;
+    const eps = (next.orchestrator && next.orchestrator.api_endpoints) ? next.orchestrator.api_endpoints : [];
+    const firstLabel = currentLang === 'ru' ? '— Выбрать существующий API —' : '— Select existing endpoint —';
+    const optsHtml = `<option value="">${firstLabel}</option>` + eps.map(ep =>
+      `<option value="${escapeHtml(ep.id)}">${escapeHtml(ep.name || ep.id)} (${escapeHtml(ep.base_url || '')})</option>`
+    ).join('');
+    ['guiLiveOrchImport', 'guiHttpOrchImport'].forEach(selId => {
+      const selEl = document.getElementById(selId);
+      if (!selEl) return;
+      const cur = selEl.value;
+      selEl.innerHTML = optsHtml;
+      if (cur && eps.some(e => e.id === cur)) selEl.value = cur;
+    });
 
-      if (prevVal && Array.from(sel.options).some(o => o.value === prevVal)) {
-        sel.value = prevVal;
-      } else if (snap.local && snap.local.catalog_id && Array.from(sel.options).some(o => o.value === snap.local.catalog_id)) {
-        sel.value = snap.local.catalog_id;
-      } else if (snap.local && snap.local.repo_id && !snap.local.catalog_id) {
-        sel.value = '__custom__';
+    const savedKeyHint = api.has_api_key
+      ? (api.api_key_hint
+          ? (currentLang === 'ru' ? `Сохранён (${api.api_key_hint}) — оставьте пустым` : `Saved (${api.api_key_hint}) — leave blank to keep`)
+          : (currentLang === 'ru' ? 'Сохранён — оставьте пустым' : 'Saved — leave blank to keep'))
+      : null;
+
+    const isSavedLive = api.detected_protocol === 'gemini_bidi' || api.detected_protocol === 'openai_realtime';
+    const liveBase = document.getElementById('guiLiveBaseUrl');
+    const liveModel = document.getElementById('guiLiveModel');
+    const liveKey = document.getElementById('guiLiveApiKey');
+    if (liveBase && document.activeElement !== liveBase && !liveBase.value && isSavedLive && api.base_url) {
+      liveBase.value = api.base_url;
+    }
+    if (liveModel && document.activeElement !== liveModel && !liveModel.value && isSavedLive && api.model) {
+      liveModel.value = api.model;
+    }
+    if (liveKey) {
+      liveKey.placeholder = (isSavedLive && savedKeyHint) ? savedKeyHint : 'AIza... / sk-...';
+    }
+    if (isSavedLive) {
+      if (api.detected_protocol === 'openai_realtime') {
+        setGuiLivePresetButtons((api.base_url || '').includes('api.openai.com') ? 'openai' : 'custom');
+      } else {
+        setGuiLivePresetButtons((api.base_url || '').includes('generativelanguage.googleapis.com') ? 'gemini' : 'custom');
       }
-    }
-    updateGuiModelDetails();
-
-    const repoEl = document.getElementById('guiCustomRepo');
-    if (repoEl && document.activeElement !== repoEl && snap.local && !snap.local.catalog_id && snap.local.repo_id) {
-      repoEl.value = snap.local.repo_id;
-    }
-    const ggufEl = document.getElementById('guiCustomGguf');
-    if (ggufEl && document.activeElement !== ggufEl && snap.local && !snap.local.catalog_id && snap.local.gguf_file) {
-      ggufEl.value = snap.local.gguf_file;
-    }
-    const mmEl = document.getElementById('guiCustomMmproj');
-    if (mmEl && document.activeElement !== mmEl && snap.local && !snap.local.catalog_id && snap.local.mmproj_file) {
-      mmEl.value = snap.local.mmproj_file;
+      updateGuiLiveProtocolPreview();
     }
 
-    updateGuiLocalButtons();
-    const btnStop = document.getElementById('btnGuiStopRuntime');
-    if (btnStop) btnStop.disabled = !rt.running;
-
-    const rtBox = document.getElementById('guiRuntimeBox');
-    if (rtBox) {
-      const showRt = isBusy || rt.running || rt.state === 'error' || isBlocked || !!rt.message;
-      rtBox.classList.toggle('hidden', !showRt);
-      rtBox.classList.toggle('banner-error', rt.state === 'error' || isBlocked);
-      if (showRt) {
-        const pct = Math.max(0, Math.min(100, rt.percent || (rt.running ? 100 : 0)));
-        document.getElementById('guiRuntimeMsg').textContent = rt.message || (rt.running ? `Running ${rt.loaded_model || ''}` : rt.state);
-        document.getElementById('guiRuntimePct').textContent = rt.running ? `PID ${rt.pid || ''}` : `${pct.toFixed(0)}%`;
-        document.getElementById('guiProgressFill').style.width = `${pct.toFixed(1)}%`;
-        const mbDl = ((rt.bytes_downloaded || 0) / (1024 * 1024)).toFixed(1);
-        const mbTot = ((rt.bytes_total || 0) / (1024 * 1024)).toFixed(1);
-        document.getElementById('guiRuntimeSub').textContent = rt.current_file
-          ? `${rt.current_file}${rt.bytes_total ? ` (${mbDl} / ${mbTot} MB)` : ''}`
-          : (rt.port ? `127.0.0.1:${rt.port}` : '');
-      }
+    const httpBase = document.getElementById('guiHttpBaseUrl');
+    const httpModel = document.getElementById('guiHttpModel');
+    const httpKey = document.getElementById('guiHttpApiKey');
+    if (httpBase && document.activeElement !== httpBase && !httpBase.value && !isSavedLive && api.base_url) {
+      httpBase.value = api.base_url;
     }
-
-    const impSel = document.getElementById('guiOrchEndpointImport');
-    if (impSel) {
-      const eps = (next.orchestrator && next.orchestrator.api_endpoints) ? next.orchestrator.api_endpoints : [];
-      const curImp = impSel.value;
-      const firstLabel = currentLang === 'ru' ? '— Выбрать существующий API —' : '— Select existing endpoint —';
-      impSel.innerHTML = `<option value="">${firstLabel}</option>` + eps.map(ep =>
-        `<option value="${escapeHtml(ep.id)}">${escapeHtml(ep.name || ep.id)} (${escapeHtml(ep.base_url || '')})</option>`
-      ).join('');
-      if (curImp && eps.some(e => e.id === curImp)) impSel.value = curImp;
+    if (httpModel && document.activeElement !== httpModel && !httpModel.value && !isSavedLive && api.model) {
+      httpModel.value = api.model;
     }
-
-    const apiBase = document.getElementById('guiApiBaseUrl');
-    if (apiBase && document.activeElement !== apiBase && snap.api && snap.api.base_url && !apiBase.value) {
-      apiBase.value = snap.api.base_url;
-    }
-    const apiModel = document.getElementById('guiApiModel');
-    if (apiModel && document.activeElement !== apiModel && snap.api && snap.api.model && !apiModel.value) {
-      apiModel.value = snap.api.model;
-    }
-    const apiKey = document.getElementById('guiApiKey');
-    if (apiKey && snap.api) {
-      apiKey.placeholder = snap.api.has_api_key
-        ? (snap.api.api_key_hint ? `Saved (${snap.api.api_key_hint}) — leave blank to keep` : 'Saved — leave blank to keep')
-        : 'sk-...';
+    if (httpKey) {
+      httpKey.placeholder = (!isSavedLive && savedKeyHint) ? savedKeyHint : 'sk-...';
     }
 
     const maxStepsEl = document.getElementById('guiMaxSteps');
     if (maxStepsEl && document.activeElement !== maxStepsEl) {
       maxStepsEl.value = String(snap.default_max_steps || 12);
     }
-    const idleEl = document.getElementById('guiIdleUnload');
-    if (idleEl && document.activeElement !== idleEl && snap.local) {
-      idleEl.value = String(snap.local.idle_unload_sec ?? 180);
-    }
-    const ctxEl = document.getElementById('guiContextSize');
-    if (ctxEl && document.activeElement !== ctxEl && snap.local) {
-      ctxEl.value = String(snap.local.context_size ?? 4096);
-    }
-    const chkNoMmproj = document.getElementById('chkGuiNoMmprojOffload');
-    if (chkNoMmproj && snap.local) chkNoMmproj.checked = !!snap.local.no_mmproj_offload;
     const chkDestr = document.getElementById('chkGuiConfirmDestructive');
     if (chkDestr) chkDestr.checked = !!snap.confirm_destructive;
     const chkKill = document.getElementById('chkGuiKillSwitch');

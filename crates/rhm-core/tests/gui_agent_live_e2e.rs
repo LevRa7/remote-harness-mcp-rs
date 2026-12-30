@@ -488,8 +488,7 @@ fn live_e2e_gemini_live_proxy_2048() {
             base_url: base_url.clone(),
             api_key: Some(api_key),
             model: model.clone(),
-            orchestrator_endpoint_id: None,
-            extra_headers: Default::default(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -713,8 +712,7 @@ fn live_e2e_multi_app_windows_browser_telegram() {
             base_url: base_url.clone(),
             api_key: Some(api_key),
             model: model.clone(),
-            orchestrator_endpoint_id: None,
-            extra_headers: Default::default(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -916,8 +914,7 @@ fn live_e2e_custom_goal_from_env() {
             base_url: base_url.clone(),
             api_key: Some(api_key),
             model: model.clone(),
-            orchestrator_endpoint_id: None,
-            extra_headers: Default::default(),
+            ..Default::default()
         },
         ..Default::default()
     };

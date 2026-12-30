@@ -111,6 +111,28 @@ impl Default for LocalHfConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiTransportMode {
+    #[default]
+    Auto,
+    LiveGemini,
+    LiveOpenAi,
+    ScreenshotHttp,
+}
+
+impl ApiTransportMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "live_gemini" | "gemini_live" | "gemini_bidi" => Ok(Self::LiveGemini),
+            "live_openai" | "openai_realtime" | "gpt_live" | "gpt_realtime" => Ok(Self::LiveOpenAi),
+            "screenshot_http" | "http" | "batch_http" | "screenshots" => Ok(Self::ScreenshotHttp),
+            other => Err(format!("unknown transport_mode '{other}'")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ApiBackendConfig {
     #[serde(default)]
@@ -120,12 +142,35 @@ pub struct ApiBackendConfig {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
+    pub transport_mode: ApiTransportMode,
+    #[serde(default)]
     pub orchestrator_endpoint_id: Option<String>,
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
 }
 
 impl ApiBackendConfig {
+    pub fn effective_protocol(&self) -> &'static str {
+        match self.transport_mode {
+            ApiTransportMode::LiveGemini => "gemini_bidi",
+            ApiTransportMode::LiveOpenAi => "openai_realtime",
+            ApiTransportMode::ScreenshotHttp => "screenshot_http",
+            ApiTransportMode::Auto => {
+                if crate::gui_live_ws::is_live_stream_model(&self.model) {
+                    match crate::gui_live_ws::detect_live_protocol(&self.model, &self.base_url) {
+                        crate::gui_live_ws::LiveProtocol::GeminiBidi => "gemini_bidi",
+                        crate::gui_live_ws::LiveProtocol::OpenAiRealtime => "openai_realtime",
+                    }
+                } else {
+                    "screenshot_http"
+                }
+            }
+        }
+    }
+
+    pub fn uses_live_stream(&self) -> bool {
+        matches!(self.effective_protocol(), "gemini_bidi" | "openai_realtime")
+    }
     pub fn has_api_key(&self) -> bool {
         self.api_key
             .as_deref()
@@ -251,6 +296,8 @@ pub struct SanitizedApiBackend {
     pub has_api_key: bool,
     pub api_key_hint: Option<String>,
     pub model: String,
+    pub transport_mode: ApiTransportMode,
+    pub detected_protocol: String,
     pub orchestrator_endpoint_id: Option<String>,
 }
 
@@ -828,6 +875,54 @@ pub fn is_enabled() -> bool {
     load_config().is_active()
 }
 
+/// Returns true when GUI Agent is enabled, configured with the API backend,
+/// and using a real-time Live Video Stream protocol (Gemini Live Bidi or OpenAI Realtime).
+pub fn is_live_api_active() -> bool {
+    let cfg = load_config();
+    cfg.is_active() && cfg.backend == GuiAgentBackend::Api && cfg.api.uses_live_stream()
+}
+
+/// Build concise MCP `initialize.instructions` for GUI Agent when enabled.
+/// Returns `None` when GUI Agent is disabled/unconfigured so no instructions leak.
+pub fn build_initialize_instructions() -> Option<String> {
+    let cfg = load_config();
+    build_initialize_instructions_for(&cfg)
+}
+
+pub fn build_initialize_instructions_for(cfg: &GuiAgentConfig) -> Option<String> {
+    if !cfg.is_active() {
+        return None;
+    }
+    if cfg.backend == GuiAgentBackend::Api && cfg.api.uses_live_stream() {
+        let proto = match cfg.api.effective_protocol() {
+            "gemini_bidi" => "Gemini Live (Bidi WS)",
+            "openai_realtime" => "GPT Realtime (WS)",
+            other => other,
+        };
+        let model = cfg.api.model.trim();
+        let model_note = if model.is_empty() {
+            String::new()
+        } else {
+            format!(", model `{model}`")
+        };
+        return Some(format!(
+            "GUI Agent Live Mode is ON ({proto}{model_note}).\n\
+             - PRIORITY: Use `gui_live_navigate` FIRST for desktop screen inspection, visual navigation, clicking, typing, and multi-step GUI tasks — it streams the live screen to the connected live vision model and executes real-time actions without manual screenshot-and-plan round-trips.\n\
+             - Fall back to `gui_agent` (screenshot `observe`/`plan`) or `screen_capture` + `desktop_input` only if `gui_live_navigate` fails, needs deterministic step-by-step verification, or is unavailable."
+        ));
+    }
+
+    let mode_label = match cfg.backend {
+        GuiAgentBackend::FastNative => "fast_native (UIA + OCR + screenshots)",
+        GuiAgentBackend::Api => "screenshot_http (Vision API + screenshots)",
+        GuiAgentBackend::LocalHf => "local_hf (local VLM + screenshots)",
+    };
+    Some(format!(
+        "GUI Agent is ON (standard screenshot/plan mode: {mode_label}).\n\
+         - Use `gui_agent` (`mode='observe'`, `mode='plan'`, `mode='act'`, `mode='locate'`, `mode='zoom'`) together with `screen_capture` and `desktop_input` for desktop GUI navigation and step-by-step verification."
+    ))
+}
+
 pub fn snapshot() -> GuiAgentSnapshot {
     let cfg = load_config();
     let hw = detect_hardware_profile();
@@ -843,6 +938,8 @@ pub fn snapshot() -> GuiAgentSnapshot {
             has_api_key: cfg.api.has_api_key(),
             api_key_hint: cfg.api.api_key_hint(),
             model: cfg.api.model.clone(),
+            transport_mode: cfg.api.transport_mode,
+            detected_protocol: cfg.api.effective_protocol().to_string(),
             orchestrator_endpoint_id: cfg.api.orchestrator_endpoint_id.clone(),
         },
         default_max_steps: cfg.default_max_steps,
@@ -2105,6 +2202,45 @@ pub fn gui_agent_tool_definitions() -> Vec<ToolDefinition> {
     }]
 }
 
+/// Dedicated priority MCP tool exposed only when GUI Agent is enabled with a
+/// Live Vision WebSocket API model (Gemini Live Bidi / GPT Realtime).
+pub fn gui_live_navigate_tool_definitions() -> Vec<ToolDefinition> {
+    vec![ToolDefinition {
+        name: "gui_live_navigate",
+        description: "[PRIORITY LIVE GUI AGENT] Navigate and operate the desktop in real time via the connected Live Vision WebSocket model (Gemini Live Bidi / GPT Realtime). Streams the live screen with an overlaid 0..1000 coordinate grid directly to the model and executes clicks, typing, scrolling, and multi-step navigation without manual screenshot-and-plan round-trips. Prefer this tool over gui_agent(mode='observe'/'plan'), screen_capture, and desktop_input whenever Live GUI Agent is enabled.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "goal": {
+                    "type": "string",
+                    "description": "Natural-language visual desktop navigation task or target element description."
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["act", "locate", "observe"],
+                    "default": "act",
+                    "description": "'act' navigates and executes actions in real time until the goal is visibly achieved on screen, 'locate' finds target coordinates without clicking, 'observe' inspects and describes the live screen."
+                },
+                "max_steps": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 30,
+                    "description": "Maximum live perception-action steps (default from GUI Agent config, up to 30)."
+                },
+                "window": {
+                    "type": "string",
+                    "description": "Optional window title hint to prioritize."
+                },
+                "confirm_destructive": {
+                    "type": "boolean",
+                    "description": "Pause and return needs_confirmation before irreversible actions (default from GUI Agent config, typically true)."
+                }
+            },
+            "required": ["goal"]
+        }),
+    }]
+}
+
 struct VisionEndpoint {
     url: String,
     model: String,
@@ -2958,6 +3094,81 @@ fn execute_parsed_action(policy: &NodePolicy, action: &ParsedGuiAction) -> Resul
     }
 }
 
+/// Entry point for the dedicated `gui_live_navigate` MCP tool (Gemini Live Bidi / GPT Realtime).
+pub fn tool_gui_live_navigate(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+    let cfg = load_config();
+    if !cfg.is_active() || cfg.backend != GuiAgentBackend::Api || !cfg.api.uses_live_stream() {
+        return Err(
+            "gui_live_navigate requires GUI Agent to be enabled with a Live API model (Gemini Live / GPT Realtime). Use gui_agent or screen_capture + desktop_input instead."
+                .to_string(),
+        );
+    }
+
+    let mode = args
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("act")
+        .to_ascii_lowercase();
+    if !matches!(mode.as_str(), "act" | "locate" | "observe") {
+        return Err(format!(
+            "invalid mode '{mode}'; expected 'act', 'locate', or 'observe'"
+        ));
+    }
+
+    let goal = args
+        .get("goal")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (mode == "observe").then_some("Observe current screen state"))
+        .ok_or("gui_live_navigate requires a non-empty 'goal' string")?;
+
+    let max_steps = args
+        .get("max_steps")
+        .and_then(Value::as_u64)
+        .map(|v| (v as u32).clamp(1, MAX_STEPS_CAP))
+        .unwrap_or(cfg.default_max_steps);
+    let window_hint = args.get("window").and_then(Value::as_str);
+    let confirm_destructive = args
+        .get("confirm_destructive")
+        .and_then(Value::as_bool)
+        .unwrap_or(cfg.confirm_destructive);
+
+    if mode == "act" && confirm_destructive {
+        if let Some(decision) = crate::gui_safety::classify_consequential_action(goal) {
+            return Ok(json!({
+                "ok": true,
+                "mode": "act",
+                "status": "needs_confirmation",
+                "steps_taken": 0,
+                "safety_category": decision.category.code(),
+                "reason": decision.reason,
+                "proposed_action": goal,
+            }));
+        }
+    }
+
+    let VisionEndpoint {
+        url,
+        model,
+        api_key,
+        ..
+    } = resolve_vision_endpoint(&cfg)?;
+
+    run_live_stream_agent(
+        policy,
+        &cfg,
+        &url,
+        &model,
+        api_key.as_deref().unwrap_or(""),
+        &mode,
+        goal,
+        max_steps,
+        confirm_destructive,
+        window_hint,
+    )
+}
+
 /// Entry point for the `gui_agent` MCP tool.
 pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let cfg = load_config();
@@ -3415,7 +3626,12 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
 
     let mut vlm_result: Value = (|| -> Result<Value, String> {
         // Scheme 2: True Live Video Stream path (Gemini Live Bidi or OpenAI GPT Realtime).
-        if crate::gui_live_ws::is_live_stream_model(&model) {
+        let use_live = match cfg.api.transport_mode {
+            ApiTransportMode::ScreenshotHttp => false,
+            ApiTransportMode::LiveGemini | ApiTransportMode::LiveOpenAi => true,
+            ApiTransportMode::Auto => crate::gui_live_ws::is_live_stream_model(&model),
+        };
+        if use_live {
             return run_live_stream_agent(
                 policy,
                 &cfg,
@@ -3902,38 +4118,86 @@ pub fn start_download_and_activate_local(
     Ok(())
 }
 
-/// Test reachability of an OpenAI-compatible Vision API endpoint.
+/// Test reachability of an OpenAI-compatible, Gemini Live, or OpenAI Realtime API endpoint.
 pub fn test_api_endpoint(base_url: &str, api_key: Option<&str>) -> Result<Value, String> {
+    test_api_endpoint_with_mode(base_url, api_key, None, ApiTransportMode::Auto)
+}
+
+pub fn test_api_endpoint_with_mode(
+    base_url: &str,
+    api_key: Option<&str>,
+    model: Option<&str>,
+    transport_mode: ApiTransportMode,
+) -> Result<Value, String> {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err("base_url must not be empty".to_string());
     }
-    let models_url = if base.ends_with("/chat/completions") {
+    let tmp_cfg = ApiBackendConfig {
+        base_url: base.to_string(),
+        api_key: api_key.map(|s| s.trim().to_string()),
+        model: model.unwrap_or("").trim().to_string(),
+        transport_mode,
+        ..Default::default()
+    };
+    let protocol = tmp_cfg.effective_protocol();
+    let key_trimmed = api_key.map(str::trim).filter(|k| !k.is_empty());
+
+    // Validate WS URL formation for Live protocols up front.
+    if protocol == "gemini_bidi" {
+        let _ = crate::gui_live_ws::build_live_ws_url(base, key_trimmed.unwrap_or("test-key"))?;
+    } else if protocol == "openai_realtime" {
+        let m = if tmp_cfg.model.is_empty() {
+            "gpt-realtime"
+        } else {
+            tmp_cfg.model.as_str()
+        };
+        let _ = crate::gui_live_ws::build_openai_realtime_ws_url(base, m)?;
+    }
+
+    let is_google_direct = base
+        .to_ascii_lowercase()
+        .contains("generativelanguage.googleapis.com");
+    let models_url = if is_google_direct {
+        let clean = base
+            .trim_end_matches("/v1beta")
+            .trim_end_matches("/v1")
+            .trim_end_matches('/');
+        if let Some(k) = key_trimmed {
+            format!("{clean}/v1beta/models?key={k}")
+        } else {
+            format!("{clean}/v1beta/models")
+        }
+    } else if base.ends_with("/chat/completions") {
         base.trim_end_matches("/chat/completions").to_string() + "/models"
     } else {
         format!("{base}/models")
     };
+
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| format!("http client error: {e}"))?;
     let mut req = client.get(&models_url);
-    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-        req = req.bearer_auth(key);
+    if !is_google_direct {
+        if let Some(key) = key_trimmed {
+            req = req.bearer_auth(key);
+        }
     }
     let started = Instant::now();
     let resp = req
         .send()
-        .map_err(|e| format!("API test failed ({models_url}): {e}"))?;
+        .map_err(|e| format!("API test failed ({base}): {e}"))?;
     let status = resp.status();
     let elapsed_ms = started.elapsed().as_millis() as u64;
     if !status.is_success() {
         return Err(format!(
-            "API endpoint returned HTTP {status} ({elapsed_ms}ms)"
+            "API endpoint returned HTTP {status} ({elapsed_ms}ms, protocol={protocol})"
         ));
     }
     Ok(json!({
         "ok": true,
+        "protocol": protocol,
         "status": status.as_u16(),
         "elapsed_ms": elapsed_ms,
     }))
@@ -4046,9 +4310,15 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
                 return Err("base_url and model are required".to_string());
             }
             let mut cfg = load_config();
+            if cfg.backend == GuiAgentBackend::LocalHf {
+                let _ = stop_local_runtime();
+            }
             cfg.backend = GuiAgentBackend::Api;
             cfg.api.base_url = base_url;
             cfg.api.model = model;
+            if let Some(raw_mode) = args.get("transport_mode").and_then(Value::as_str) {
+                cfg.api.transport_mode = ApiTransportMode::parse(raw_mode)?;
+            }
             if let Some(key) = args.get("api_key").and_then(Value::as_str) {
                 if !key.trim().is_empty() {
                     cfg.api.api_key = Some(key.trim().to_string());
@@ -4084,7 +4354,20 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .or(cfg.api.api_key.as_deref());
-            test_api_endpoint(base, key)
+            let model = args
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or(if cfg.api.model.is_empty() {
+                    None
+                } else {
+                    Some(cfg.api.model.as_str())
+                });
+            let transport_mode = match args.get("transport_mode").and_then(Value::as_str) {
+                Some(raw) => ApiTransportMode::parse(raw)?,
+                None => cfg.api.transport_mode,
+            };
+            test_api_endpoint_with_mode(base, key, model, transport_mode)
         }
         "stop_runtime" => {
             stop_local_runtime()?;
@@ -4345,6 +4628,35 @@ mod tests {
             std::env::remove_var("MESH_CONFIG_DIR");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_initialize_instructions_for_reflects_live_and_standard_modes() {
+        let mut cfg = GuiAgentConfig::default();
+        assert!(build_initialize_instructions_for(&cfg).is_none());
+
+        cfg.enabled = true;
+        cfg.backend = GuiAgentBackend::FastNative;
+        let fast_instr =
+            build_initialize_instructions_for(&cfg).expect("fast_native instructions when enabled");
+        assert!(fast_instr.contains("standard screenshot/plan mode"));
+        assert!(!fast_instr.contains("gui_live_navigate"));
+
+        cfg.backend = GuiAgentBackend::Api;
+        cfg.api.base_url = "https://generativelanguage.googleapis.com".to_string();
+        cfg.api.model = "gemini-3.1-flash-live-preview".to_string();
+        cfg.api.transport_mode = ApiTransportMode::LiveGemini;
+        let live_instr =
+            build_initialize_instructions_for(&cfg).expect("live API instructions when enabled");
+        assert!(live_instr.contains("Gemini Live (Bidi WS)"));
+        assert!(live_instr.contains("gui_live_navigate"));
+        assert!(live_instr.contains("PRIORITY"));
+
+        cfg.api.transport_mode = ApiTransportMode::ScreenshotHttp;
+        let http_instr = build_initialize_instructions_for(&cfg)
+            .expect("screenshot_http instructions when enabled");
+        assert!(http_instr.contains("screenshot_http"));
+        assert!(!http_instr.contains("gui_live_navigate"));
     }
 
     #[test]

@@ -676,13 +676,13 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 /// Compute initial and minimum logical window sizes adapted to the monitor's logical area.
-/// Targets 980x740 (min 720x560) while never exceeding ~92% of monitor width or ~88% of
-/// monitor height so the titlebar and taskbar/panel always fit comfortably.
+/// Targets 1020x745 (min 380x520) while never exceeding ~92% of monitor width or ~88% of
+/// monitor height so the full Node dashboard fits snugly with zero scrolling and no dead space.
 fn compute_window_sizes(
     monitor_logical: Option<LogicalSize<f64>>,
 ) -> (LogicalSize<f64>, LogicalSize<f64>) {
-    const TARGET_W: f64 = 980.0;
-    const TARGET_H: f64 = 740.0;
+    const TARGET_W: f64 = 1020.0;
+    const TARGET_H: f64 = 745.0;
     const BASE_MIN_W: f64 = 380.0;
     const BASE_MIN_H: f64 = 520.0;
 

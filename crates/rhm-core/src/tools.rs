@@ -174,7 +174,12 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     tools.extend(tools_hub::skills_tool_definitions());
     tools.extend(tools_hub::local_mcp_tool_definitions());
     tools.extend(updater::updater_tool_definitions());
+    let live_gui_active =
+        desktop_input::is_desktop_input_available() && gui_agent::is_live_api_active();
     if desktop_input::is_desktop_input_available() {
+        if live_gui_active {
+            tools.extend(gui_agent::gui_live_navigate_tool_definitions());
+        }
         tools.extend(desktop_input::desktop_input_tool_definitions());
         if gui_agent::is_enabled() {
             tools.extend(gui_agent::gui_agent_tool_definitions());
@@ -196,6 +201,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         tools.push(def);
     }
     tools.push(orchestrator::orchestrator_config_tool_definition());
+    if live_gui_active {
+        for tool in &mut tools {
+            tool.description = gui_live_tool_description(tool.name, tool.description, true);
+        }
+    }
     if orchestrator::is_enabled() {
         tools.extend(orchestrator::orchestrator_tool_definitions());
         for tool in &mut tools {
@@ -264,12 +274,14 @@ pub fn tool_annotations(name: &str) -> ToolAnnotations {
             idempotent_hint: true,
             open_world_hint: false,
         },
-        "edit_file" | "batch_edit" | "desktop_input" | "gui_agent" => ToolAnnotations {
-            read_only_hint: false,
-            destructive_hint: true,
-            idempotent_hint: false,
-            open_world_hint: false,
-        },
+        "edit_file" | "batch_edit" | "desktop_input" | "gui_agent" | "gui_live_navigate" => {
+            ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: true,
+                idempotent_hint: false,
+                open_world_hint: false,
+            }
+        }
         // Arbitrary shell / background execution
         "bash_exec" | "run_job" | "orchestrator_dispatch" => ToolAnnotations {
             read_only_hint: false,
@@ -413,6 +425,7 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         "win_places" => tool_response(win_places::win_places(args)),
         "desktop_input" => tool_response(desktop_input::desktop_input(&policy, args)),
         "gui_agent" => tool_response(gui_agent::tool_gui_agent(&policy, args)),
+        "gui_live_navigate" => tool_response(gui_agent::tool_gui_live_navigate(&policy, args)),
         "screen_capture" => tool_response(media::screen_capture(&policy, args)),
         "read_media" => tool_response(media::read_media(&policy, args)),
         "share_file" => tool_response(shares::share_file(&policy, args)),
@@ -568,6 +581,15 @@ macro_rules! with_orchestrator_prefix {
     };
 }
 
+macro_rules! with_live_gui_fallback_prefix {
+    ($base:literal) => {
+        concat!(
+            "[LIVE GUI AGENT ON: prefer gui_live_navigate FIRST for visual screen navigation; use this only as fallback or for deterministic low-level steps] ",
+            $base
+        )
+    };
+}
+
 fn is_orchestrator_direct_tool(name: &str) -> bool {
     matches!(
         name,
@@ -698,6 +720,28 @@ fn orchestrator_tool_description(
             with_orchestrator_prefix!("Run a host shell command with timeout and paginated output.")
         }
         "run_job" => with_orchestrator_prefix!("Start a background command; returns a job id."),
+        _ => base,
+    }
+}
+
+fn gui_live_tool_description(
+    name: &str,
+    base: &'static str,
+    live_gui_active: bool,
+) -> &'static str {
+    if !live_gui_active {
+        return base;
+    }
+    match name {
+        "desktop_input" => with_live_gui_fallback_prefix!(
+            "Inspect desktop UI tree (get_tree), batch steps (sequence), and simulate mouse/keyboard input on Windows, Linux X11, and macOS."
+        ),
+        "screen_capture" => with_live_gui_fallback_prefix!(
+            "Capture the primary screen and save it as a PNG or JPEG image."
+        ),
+        "gui_agent" => with_live_gui_fallback_prefix!(
+            "Delegate a visual desktop GUI task to the desktop grounding agent. Supports fast_native (0 MB RAM UIA + WinRT OCR + @s<rev>:e<idx> refs, escalating unresolved visual targets with status='needs_vision_from_planner') and two vision execution schemes: (1) Classic Screenshot + Multi-Step Planning (HTTP Vision API / Local GGUF: plans up to 16 moves per screenshot via action='sequence'), and (2) Live Video Stream (Gemini Live Bidi / GPT Realtime WebSocket: continuous background screen stream with zero turn-based screenshot overhead, where the model emits coordinates/actions directly in real time until done). Supports mode='observe', mode='locate', mode='zoom' (400x260 @ 2.0x), mode='act', and mode='plan'."
+        ),
         _ => base,
     }
 }
@@ -1102,6 +1146,7 @@ mod tests {
             "mesh_update",
             "desktop_input",
             "gui_agent",
+            "gui_live_navigate",
             "device_control",
             "device_capture",
             "device_messages",
@@ -1115,6 +1160,30 @@ mod tests {
         assert!(tool_annotations("share_file").open_world_hint);
         assert!(tool_annotations("mesh_update").destructive_hint);
         assert!(tool_annotations("mesh_update").open_world_hint);
+    }
+
+    #[test]
+    fn gui_live_tool_description_annotates_fallback_gui_tools_only_when_live_active() {
+        let base_input = "Inspect desktop UI tree (get_tree), batch steps (sequence), and simulate mouse/keyboard input on Windows, Linux X11, and macOS.";
+        let base_capture = "Capture the primary screen and save it as a PNG or JPEG image.";
+        assert_eq!(
+            gui_live_tool_description("desktop_input", base_input, false),
+            base_input
+        );
+        assert_eq!(
+            gui_live_tool_description("screen_capture", base_capture, false),
+            base_capture
+        );
+        assert!(gui_live_tool_description("desktop_input", base_input, true)
+            .starts_with("[LIVE GUI AGENT ON: prefer gui_live_navigate FIRST"));
+        assert!(
+            gui_live_tool_description("screen_capture", base_capture, true)
+                .starts_with("[LIVE GUI AGENT ON: prefer gui_live_navigate FIRST")
+        );
+        assert_eq!(
+            gui_live_tool_description("list_dir", "List directory entries", true),
+            "List directory entries"
+        );
     }
 
     #[test]

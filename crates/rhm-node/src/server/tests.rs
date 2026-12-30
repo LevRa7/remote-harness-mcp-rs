@@ -1476,6 +1476,119 @@ fn tools_list_refreshes_dynamically_when_orchestrator_revision_changes() {
 }
 
 #[test]
+fn tools_list_and_initialize_refresh_dynamically_for_gui_agent_modes() {
+    if !rhm_core::desktop_input::is_desktop_input_available() {
+        return;
+    }
+    let _guard = OrchestratorEnabledGuard::acquire();
+    let cfg_dir = TestDir::new();
+    let prev_cfg_dir = std::env::var_os("MESH_CONFIG_DIR");
+    std::env::set_var("MESH_CONFIG_DIR", cfg_dir.path());
+
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                std::env::set_var("MESH_CONFIG_DIR", prev);
+            } else {
+                std::env::remove_var("MESH_CONFIG_DIR");
+            }
+            let _ = rhm_core::gui_agent::handle_control_action(&json!({ "op": "status" }));
+        }
+    }
+    let _restore = RestoreEnv(prev_cfg_dir);
+
+    let state = AppState::new(NodePolicy::default(), None, true);
+    let list_tools = || -> Vec<Value> {
+        rpc_result(
+            &state,
+            json!({ "jsonrpc": "2.0", "id": 21, "method": "tools/list" }),
+        )["tools"]
+            .as_array()
+            .expect("tools array")
+            .clone()
+    };
+    let init_instructions = || -> Option<String> {
+        dispatch_rpc(
+            &state,
+            request(json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test", "version": "0" }
+                }
+            })),
+            None,
+        )
+        .response
+        .expect("initialize response")
+        .result
+        .expect("initialize result")
+        .get("instructions")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    };
+
+    // 1) Disabled: neither gui_agent nor gui_live_navigate should be listed.
+    rhm_core::gui_agent::handle_control_action(&json!({ "op": "set_enabled", "enabled": false }))
+        .expect("disable gui_agent");
+    let tools_off = list_tools();
+    assert!(!tools_off.iter().any(|t| t["name"] == "gui_agent"));
+    assert!(!tools_off.iter().any(|t| t["name"] == "gui_live_navigate"));
+    if let Some(instr) = init_instructions() {
+        assert!(!instr.contains("GUI Agent"));
+    }
+
+    // 2) Enabled in standard fast_native mode: gui_agent present, gui_live_navigate absent.
+    rhm_core::gui_agent::handle_control_action(&json!({
+        "op": "set_backend",
+        "backend": "fast_native",
+        "activate": true
+    }))
+    .expect("enable fast_native");
+    let tools_fast = list_tools();
+    assert!(tools_fast.iter().any(|t| t["name"] == "gui_agent"));
+    assert!(!tools_fast.iter().any(|t| t["name"] == "gui_live_navigate"));
+    let fast_instr = init_instructions().expect("instructions in fast_native mode");
+    assert!(fast_instr.contains("standard screenshot/plan mode"));
+    assert!(!fast_instr.contains("gui_live_navigate"));
+
+    // 3) Enabled with Gemini Live API: gui_live_navigate added as priority tool + instructions.
+    rhm_core::gui_agent::handle_control_action(&json!({
+        "op": "configure_api",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "model": "gemini-3.1-flash-live-preview",
+        "transport_mode": "live_gemini",
+        "activate": true
+    }))
+    .expect("configure live_gemini");
+    let tools_live = list_tools();
+    assert!(tools_live.iter().any(|t| t["name"] == "gui_live_navigate"));
+    assert!(tools_live.iter().any(|t| t["name"] == "gui_agent"));
+    let desktop_desc = tools_live
+        .iter()
+        .find(|t| t["name"] == "desktop_input")
+        .and_then(|t| t["description"].as_str())
+        .expect("desktop_input description");
+    assert!(desktop_desc.contains("prefer gui_live_navigate FIRST"));
+    let live_instr = init_instructions().expect("instructions in live mode");
+    assert!(live_instr.contains("PRIORITY"));
+    assert!(live_instr.contains("gui_live_navigate"));
+
+    // 4) Disabled again: cache must invalidate so both GUI tools disappear immediately.
+    rhm_core::gui_agent::handle_control_action(&json!({ "op": "set_enabled", "enabled": false }))
+        .expect("disable gui_agent again");
+    let tools_off_again = list_tools();
+    assert!(!tools_off_again.iter().any(|t| t["name"] == "gui_agent"));
+    assert!(!tools_off_again
+        .iter()
+        .any(|t| t["name"] == "gui_live_navigate"));
+}
+
+#[test]
 fn notify_tools_list_changed_pushes_notification_to_active_sse_sessions() {
     let state = AppState::new(NodePolicy::default(), None, true);
     let (_id, _tx, mut rx, _guard) = attach_sse(&state, None).expect("open session");
