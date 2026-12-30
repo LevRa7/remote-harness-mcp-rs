@@ -59,10 +59,16 @@ __SHARED_CSS__
           <div class="onboarding-sub" data-i18n="onboardSub">Pick how your AI clients will reach this computer.</div>
         </div>
         <div class="onboarding-grid">
-          <button type="button" class="onboarding-option recommended" onclick="selectTunnelAndStart('tailscale_funnel')">
+          <button type="button" class="onboarding-option recommended" onclick="selectTunnelAndStart('opentunnel')">
+            <div class="onboarding-opt-head">
+              <span class="onboarding-opt-title" data-i18n="onboardOtTitle">OpenTunnel (E2EE)</span>
+              <span class="brand-tag online" data-i18n="onboardRecommended">Recommended</span>
+            </div>
+            <div class="onboarding-opt-desc" data-i18n="onboardOtDesc">Permanent end-to-end encrypted HTTPS URL, no account required. Ready in ~15 seconds.</div>
+          </button>
+          <button type="button" class="onboarding-option" onclick="selectTunnelAndStart('tailscale_funnel')">
             <div class="onboarding-opt-head">
               <span class="onboarding-opt-title" data-i18n="onboardTsTitle">Tailscale Funnel</span>
-              <span class="brand-tag online" data-i18n="onboardRecommended">Recommended</span>
             </div>
             <div class="onboarding-opt-desc" data-i18n="onboardTsDesc">Permanent HTTPS domain, zero-config auth &amp; automatic Funnel/HTTPS check. Browser opens automatically for sign-in.</div>
           </button>
@@ -121,6 +127,7 @@ __SHARED_CSS__
           </div>
 
           <div class="segmented" role="group" aria-label="Tunnel Mode">
+            <button id="tm-opentunnel" class="seg-btn" data-i18n="tmOpenTunnel" onclick="setTunnel('opentunnel')">OpenTunnel</button>
             <button id="tm-tailscale" class="seg-btn" data-i18n="tmTailscale" onclick="setTunnel('tailscale_funnel')">Tailscale Funnel</button>
             <button id="tm-cloudflare" class="seg-btn" data-i18n="tmCloudflare" onclick="setTunnel('cloudflare')">Cloudflare</button>
             <button id="tm-localhost" class="seg-btn" data-i18n="tmLocalhost" onclick="setTunnel('localhost')">Localhost</button>
@@ -208,6 +215,32 @@ __SHARED_CSS__
               <span class="slider"></span>
             </label>
           </div>
+
+          <div class="field-block" style="margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--outline-variant, rgba(255,255,255,0.08));">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px;">
+              <label class="field-label" style="margin:0;" data-i18n="hidDriverLabel">Virtual Peripheral (HID) Driver</label>
+              <div style="display:flex; align-items:center; gap:6px;">
+                <span id="hidStatusBadge" class="brand-tag">OS API</span>
+                <button type="button" class="btn btn-outlined btn-sm" style="padding:2px 8px; font-size:11px;" data-i18n="hidRefresh" onclick="send({cmd:'refresh_hid_status'})">Check</button>
+              </div>
+            </div>
+            <div id="hidStatusDetail" class="toggle-sub" style="margin-bottom:8px;">Fallback: OS API (SendInput)</div>
+            <div class="segmented" style="margin-bottom:8px;">
+              <button id="hid-auto" class="seg-btn" data-i18n="hidModeAuto" onclick="send({cmd:'set_hid_backend', preference:'auto'})">Auto</button>
+              <button id="hid-os" class="seg-btn" data-i18n="hidModeOs" onclick="send({cmd:'set_hid_backend', preference:'os_api_only'})">OS API</button>
+              <button id="hid-only" class="seg-btn" data-i18n="hidModeDriver" onclick="send({cmd:'set_hid_backend', preference:'hid_driver_only'})">HID only</button>
+            </div>
+            <div class="toggle-row" style="margin-top:4px;">
+              <div>
+                <div class="toggle-title" data-i18n="hidElevatedTitle">Allow Admin / Elevated Windows</div>
+                <div class="toggle-sub" data-i18n="hidElevatedSub">Local-only · Permits HID input into elevated windows when driver is active</div>
+              </div>
+              <label class="switch">
+                <input id="chkAllowElevatedInput" type="checkbox" onchange="send({cmd:'set_allow_elevated_input', enabled: this.checked})" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -251,13 +284,13 @@ __SHARED_CSS__
         </div>
       </div>
 
-      <!-- 4b. Cloudflare Pending Panel (shown while Cloudflare tunnel is connecting) -->
+      <!-- 4b. Tunnel Pending Panel (shown while OpenTunnel or Cloudflare tunnel is connecting) -->
       <div id="tunnelPendingCard" class="card mcp-card hidden">
         <div class="card-title-row">
-          <span class="card-title" data-i18n="cfConnectingTitle">Connecting Cloudflare Quick Tunnel</span>
-          <span class="brand-tag warn" data-i18n="status_starting">STARTING</span>
+          <span id="tunnelPendingTitle" class="card-title" data-i18n="cfConnectingTitle">Connecting Cloudflare Quick Tunnel</span>
+          <span id="tunnelPendingBadge" class="brand-tag warn" data-i18n="status_starting">STARTING</span>
         </div>
-        <div class="toggle-sub" data-i18n="cfConnectingDesc">Establishing encrypted QUIC tunnel… Your MCP endpoint, Bearer token, and QR code will appear once verified.</div>
+        <div id="tunnelPendingDesc" class="toggle-sub" data-i18n="cfConnectingDesc">Establishing encrypted QUIC tunnel… Your MCP endpoint, Bearer token, and QR code will appear once verified.</div>
       </div>
 
       <!-- 4. MCP Connection & QR Card (hidden until credentials_ready === true) -->
@@ -590,6 +623,7 @@ __CUSTOM_CLI_MODAL_HTML__
       tailscaleFunnelBtn: 'Enable Funnel in Tailscale',
       tunnelWarmupText: 'Link created — it may take up to 10 minutes to become reachable while TLS & Funnel propagate. Verifying connection with token…',
       tunnelTitle: 'Tunnel & Exposure',
+      tmOpenTunnel: 'OpenTunnel',
       tmTailscale: 'Tailscale Funnel',
       tmCloudflare: 'Cloudflare',
       tmLocalhost: 'Localhost',
@@ -615,6 +649,19 @@ __CUSTOM_CLI_MODAL_HTML__
       isoNet: 'With network',
       remoteControlTitle: 'Remote Control',
       remoteControlSub: 'Allow cabinet / MCP to change switches remotely',
+      hidDriverLabel: 'Virtual Peripheral (HID) Driver',
+      hidRefresh: 'Check',
+      hidModeAuto: 'Auto',
+      hidModeOs: 'OS API',
+      hidModeDriver: 'HID only',
+      hidElevatedTitle: 'Allow Admin / Elevated Windows',
+      hidElevatedSub: 'Local-only · Permits HID input into elevated windows when driver is active',
+      hidBadgeActive: 'HID Active',
+      hidBadgeFallback: 'OS API Fallback',
+      hidBadgeUnavailable: 'HID Unavailable',
+      hidDetailReady: 'Broker connected · hardware-level HID input active',
+      hidDetailFallback: 'Driver/broker not running · using OS API fallback',
+      hidDetailOsOnly: 'Forced to OS API by local setting',
       mcpTitle: 'MCP Connection & QR',
       authModeBearer: 'bearer',
       authModeNoAuth: 'no-auth',
@@ -748,6 +795,8 @@ __CUSTOM_CLI_MODAL_HTML__
       onboardTitle: 'Choose Connection Mode',
       onboardSub: 'Pick how your AI clients will reach this computer.',
       onboardRecommended: 'Recommended',
+      onboardOtTitle: 'OpenTunnel (E2EE)',
+      onboardOtDesc: 'Permanent end-to-end encrypted HTTPS URL, no account required. Ready in ~15 seconds.',
       onboardTsTitle: 'Tailscale Funnel',
       onboardTsDesc: 'Permanent HTTPS domain, zero-config auth & automatic Funnel/HTTPS check. Browser opens automatically for sign-in.',
       onboardCfTitle: 'Cloudflare Quick Tunnel',
@@ -776,6 +825,8 @@ __CUSTOM_CLI_MODAL_HTML__
       tunnelStoppedUrl: 'Node stopped',
       cfConnectingTitle: 'Connecting Cloudflare Quick Tunnel',
       cfConnectingDesc: 'Establishing encrypted QUIC tunnel… Your MCP endpoint, Bearer token, and QR code will appear once verified.',
+      otConnectingTitle: 'Connecting OpenTunnel (E2EE)',
+      otConnectingDesc: 'Provisioning end-to-end encrypted TLS certificate and bridge… First setup takes ~15 seconds. Your MCP endpoint, Bearer token, and QR code will appear automatically.',
       orchNotFoundInPath: 'Not found in PATH',
       mcpConnectHelpTitle: 'How to connect MCP client',
       connectModalTitle: 'Connect MCP Client',
@@ -922,6 +973,7 @@ __CUSTOM_CLI_MODAL_HTML__
       tailscaleFunnelBtn: 'Включить Funnel в Tailscale',
       tunnelWarmupText: 'Ссылка создана, но может заработать в течение 10 минут (выпуск TLS-сертификата и активация Funnel). Проверяем связь с токеном…',
       tunnelTitle: 'Туннель и доступ',
+      tmOpenTunnel: 'OpenTunnel',
       tmTailscale: 'Tailscale Funnel',
       tmCloudflare: 'Cloudflare',
       tmLocalhost: 'Локально',
@@ -947,6 +999,19 @@ __CUSTOM_CLI_MODAL_HTML__
       isoNet: 'С сетью',
       remoteControlTitle: 'Удалённое управление',
       remoteControlSub: 'Разрешить MCP-клиенту менять переключатели удалённо',
+      hidDriverLabel: 'Драйвер виртуальной периферии (HID)',
+      hidRefresh: 'Проверить',
+      hidModeAuto: 'Авто',
+      hidModeOs: 'OS API',
+      hidModeDriver: 'Только HID',
+      hidElevatedTitle: 'Ввод в окна администратора (UAC)',
+      hidElevatedSub: 'Только локально · Разрешает HID-ввод в elevated-окна при активном драйвере',
+      hidBadgeActive: 'HID активен',
+      hidBadgeFallback: 'Откат на OS API',
+      hidBadgeUnavailable: 'HID недоступен',
+      hidDetailReady: 'Брокер подключён · активен аппаратный HID-ввод',
+      hidDetailFallback: 'Драйвер/брокер не запущен · используется OS API',
+      hidDetailOsOnly: 'Принудительно выбран OS API в локальных настройках',
       mcpTitle: 'Подключение MCP и QR',
       authModeBearer: 'токен',
       authModeNoAuth: 'без токена',
@@ -1080,6 +1145,8 @@ __CUSTOM_CLI_MODAL_HTML__
       onboardTitle: 'Выберите режим подключения',
       onboardSub: 'Выберите, как ИИ-клиенты будут подключаться к этому компьютеру.',
       onboardRecommended: 'Рекомендуется',
+      onboardOtTitle: 'OpenTunnel (E2EE)',
+      onboardOtDesc: 'Постоянный HTTPS-адрес со сквозным шифрованием, аккаунт не требуется. Готов примерно за 15 секунд.',
       onboardTsTitle: 'Tailscale Funnel',
       onboardTsDesc: 'Постоянный HTTPS-домен, автонастройка входа и проверка Funnel/HTTPS. Браузер откроется автоматически.',
       onboardCfTitle: 'Cloudflare Quick Tunnel',
@@ -1108,6 +1175,8 @@ __CUSTOM_CLI_MODAL_HTML__
       tunnelStoppedUrl: 'Узел остановлен',
       cfConnectingTitle: 'Подключение Cloudflare Quick Tunnel',
       cfConnectingDesc: 'Устанавливаем защищённый QUIC-туннель… MCP-эндпоинт, токен и QR-код появятся после проверки.',
+      otConnectingTitle: 'Подключение OpenTunnel (E2EE)',
+      otConnectingDesc: 'Выпускаем TLS-сертификат и поднимаем сквозной зашифрованный мост… Первый запуск занимает ~15 секунд. MCP-эндпоинт, токен и QR-код появятся автоматически.',
       orchNotFoundInPath: 'Не найден в PATH',
       mcpConnectHelpTitle: 'Как подключить MCP-клиент',
       connectModalTitle: 'Подключить MCP-клиент',
@@ -3477,7 +3546,7 @@ __SHARED_UI_JS__
       !credsReady &&
       (next.status === 'starting' || next.status === 'error');
     const showCfPending =
-      next.tunnel_mode === 'cloudflare' &&
+      (next.tunnel_mode === 'cloudflare' || next.tunnel_mode === 'opentunnel') &&
       !credsReady &&
       next.status === 'starting';
 
@@ -3485,7 +3554,22 @@ __SHARED_UI_JS__
     if (showTailscaleSetup) {
       renderTailscaleSetupCard(next);
     }
-    document.getElementById('tunnelPendingCard').classList.toggle('hidden', !showCfPending);
+    const pendingCard = document.getElementById('tunnelPendingCard');
+    pendingCard.classList.toggle('hidden', !showCfPending);
+    if (showCfPending) {
+      const pendingTitle = document.getElementById('tunnelPendingTitle');
+      const pendingDesc = document.getElementById('tunnelPendingDesc');
+      const pendingBadge = document.getElementById('tunnelPendingBadge');
+      if (next.tunnel_mode === 'opentunnel') {
+        pendingTitle.textContent = t('otConnectingTitle');
+        pendingDesc.textContent = t('otConnectingDesc');
+        pendingBadge.textContent = next.opentunnel_state || t('status_starting');
+      } else {
+        pendingTitle.textContent = t('cfConnectingTitle');
+        pendingDesc.textContent = t('cfConnectingDesc');
+        pendingBadge.textContent = t('status_starting');
+      }
+    }
 
     // Hide hero auth/warmup banners when the unified 3-step Tailscale setup panel is active
     const authBanner = document.getElementById('tailscaleAuthBanner');
@@ -3515,6 +3599,7 @@ __SHARED_UI_JS__
     warmupBanner.classList.toggle('hidden', !showWarmup);
 
     // Tunnel Card
+    document.getElementById('tm-opentunnel').classList.toggle('active', next.tunnel_mode === 'opentunnel');
     document.getElementById('tm-tailscale').classList.toggle('active', next.tunnel_mode === 'tailscale_funnel');
     document.getElementById('tm-cloudflare').classList.toggle('active', next.tunnel_mode === 'cloudflare');
     document.getElementById('tm-localhost').classList.toggle('active', next.tunnel_mode === 'localhost');
@@ -3522,7 +3607,17 @@ __SHARED_UI_JS__
     const tunnelBadge = document.getElementById('tunnelBadge');
     let tunnelBadgeText = t('tunnelBadgeLocalhost');
     let tunnelBadgeClass = 'brand-tag';
-    if (next.tunnel_mode === 'tailscale_funnel') {
+    if (next.tunnel_mode === 'opentunnel') {
+      if (next.tunnel_verified) {
+        tunnelBadgeText = 'OpenTunnel E2EE';
+        tunnelBadgeClass = 'brand-tag online';
+      } else {
+        tunnelBadgeText = next.opentunnel_state || 'OpenTunnel';
+        if (isRunning || next.opentunnel_state) {
+          tunnelBadgeClass = 'brand-tag warn';
+        }
+      }
+    } else if (next.tunnel_mode === 'tailscale_funnel') {
       if (next.tunnel_verified) {
         tunnelBadgeText = t('tunnelBadgeFunnelOn');
         tunnelBadgeClass = 'brand-tag online';
@@ -3582,6 +3677,33 @@ __SHARED_UI_JS__
     document.getElementById('iso-net').classList.toggle('active', next.isolation === 'with_network');
 
     document.getElementById('chkRemoteControl').checked = !!next.remote_control;
+
+    // Virtual Peripheral (HID) Driver controls
+    const hidPref = next.hid_backend || 'auto';
+    document.getElementById('hid-auto').classList.toggle('active', hidPref === 'auto');
+    document.getElementById('hid-os').classList.toggle('active', hidPref === 'os_api_only');
+    document.getElementById('hid-only').classList.toggle('active', hidPref === 'hid_driver_only');
+    document.getElementById('chkAllowElevatedInput').checked = !!next.allow_elevated_input;
+    const hidBadge = document.getElementById('hidStatusBadge');
+    const hidDetail = document.getElementById('hidStatusDetail');
+    const hid = next.hid_driver || {};
+    const dict = I18N[currentLang] || I18N.en;
+    if (hid.active_backend === 'hid_driver') {
+      hidBadge.textContent = dict.hidBadgeActive || 'HID Active';
+      hidBadge.className = 'brand-tag ok';
+      const modeTag = hid.broker_mode ? ` (${hid.broker_mode})` : '';
+      hidDetail.textContent = `${dict.hidDetailReady || 'HID active'}${modeTag}`;
+    } else if (hid.active_backend === 'unavailable') {
+      hidBadge.textContent = dict.hidBadgeUnavailable || 'HID Unavailable';
+      hidBadge.className = 'brand-tag warn';
+      hidDetail.textContent = hid.detail || dict.hidDetailFallback || 'HID unavailable';
+    } else {
+      hidBadge.textContent = dict.hidBadgeFallback || 'OS API Fallback';
+      hidBadge.className = 'brand-tag';
+      hidDetail.textContent = hidPref === 'os_api_only'
+        ? (dict.hidDetailOsOnly || 'OS API only')
+        : (dict.hidDetailFallback || 'Using OS API fallback');
+    }
 
     // MCP & QR Card — strictly gated on credentials_ready
     renderMcpCredentials(next);
@@ -3656,9 +3778,11 @@ __SHARED_UI_JS__
 
     // Orchestrator
     renderOrchestrator(next);
-    const tunnelLabel = next.tunnel_mode === 'tailscale_funnel'
-      ? 'Tailscale Funnel'
-      : (next.tunnel_mode === 'cloudflare' ? 'Cloudflare' : 'Localhost');
+    const tunnelLabel = next.tunnel_mode === 'opentunnel'
+      ? 'OpenTunnel'
+      : (next.tunnel_mode === 'tailscale_funnel'
+        ? 'Tailscale Funnel'
+        : (next.tunnel_mode === 'cloudflare' ? 'Cloudflare' : 'Localhost'));
     if (typeof window.renderToolsHub === 'function') {
       window.renderToolsHub(next.tools_hub, tunnelLabel, true);
     }

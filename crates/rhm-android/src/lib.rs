@@ -31,6 +31,7 @@ pub struct AndroidNodeConfig {
     pub server_name: Option<String>,
     pub funnel: bool,
     pub cloudflare: bool,
+    pub opentunnel: bool,
     pub token_file: String,
     pub state_dir: Option<String>,
     pub allow_device_actions: bool,
@@ -50,6 +51,17 @@ pub enum AndroidNodeEvent {
         url: String,
         mcp_url: String,
         edge: String,
+    },
+    OpenTunnelStarting,
+    OpenTunnelState {
+        state: String,
+    },
+    OpenTunnelReady {
+        url: String,
+        mcp_url: String,
+    },
+    OpenTunnelError {
+        message: String,
     },
     TailscaleStarting {
         hostname: String,
@@ -120,6 +132,14 @@ fn try_into_android_event(event: NodeEvent) -> Option<AndroidNodeEvent> {
         }),
         NodeEvent::CloudflareReady { url, mcp_url, edge } => {
             Some(AndroidNodeEvent::CloudflareReady { url, mcp_url, edge })
+        }
+        NodeEvent::OpenTunnelStarting => Some(AndroidNodeEvent::OpenTunnelStarting),
+        NodeEvent::OpenTunnelState { state } => Some(AndroidNodeEvent::OpenTunnelState { state }),
+        NodeEvent::OpenTunnelReady { url, mcp_url } => {
+            Some(AndroidNodeEvent::OpenTunnelReady { url, mcp_url })
+        }
+        NodeEvent::OpenTunnelError { message } => {
+            Some(AndroidNodeEvent::OpenTunnelError { message })
         }
         NodeEvent::TailscaleStarting { hostname, port } => {
             Some(AndroidNodeEvent::TailscaleStarting { hostname, port })
@@ -338,6 +358,7 @@ impl RhmAndroidRuntime {
             server_name: config.server_name,
             funnel: config.funnel,
             cloudflare: config.cloudflare,
+            opentunnel: config.opentunnel,
             token_file: PathBuf::from(config.token_file),
             state_dir: config.state_dir.map(PathBuf::from),
         };
@@ -423,6 +444,7 @@ mod tests {
             server_name: Some("rhm-android-test".to_string()),
             funnel: false,
             cloudflare: false,
+            opentunnel: false,
             token_file: token_file.to_string_lossy().into_owned(),
             state_dir: None,
             allow_device_actions: false,

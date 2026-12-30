@@ -26,6 +26,7 @@ import java.util.Date
 import java.util.Locale
 
 enum class TunnelMode(val label: String) {
+    OPENTUNNEL("OpenTunnel"),
     CLOUDFLARE("Cloudflare Quick"),
     TAILSCALE("Tailscale Funnel"),
 }
@@ -322,6 +323,8 @@ object RhmEngineBridge {
         val workspaceDir = Environment.getExternalStorageDirectory()?.absolutePath
             ?: appContext.filesDir.absolutePath
         val isCloudflare = current.tunnelMode == TunnelMode.CLOUDFLARE
+        val isOpenTunnel = current.tunnelMode == TunnelMode.OPENTUNNEL
+        val isTailscale = current.tunnelMode == TunnelMode.TAILSCALE
 
         _state.update {
             it.copy(
@@ -352,8 +355,9 @@ object RhmEngineBridge {
             token = null,
             noAuth = false,
             serverName = current.serverName.ifBlank { null },
-            funnel = !isCloudflare,
+            funnel = isTailscale,
             cloudflare = isCloudflare,
+            opentunnel = isOpenTunnel,
             tokenFile = tokenFile.absolutePath,
             stateDir = stateDir.absolutePath,
             allowDeviceActions = current.allowDeviceActions,
@@ -484,6 +488,18 @@ object RhmEngineBridge {
                     )
                 }
                 appendLog("INFO", "Cloudflare Quick Tunnel active (${event.edge}): ${event.mcpUrl}")
+            }
+            is AndroidNodeEvent.OpenTunnelStarting -> {
+                appendLog("INFO", "Starting OpenTunnel blind TLS bridge...")
+            }
+            is AndroidNodeEvent.OpenTunnelState -> {
+                appendLog("INFO", "OpenTunnel: ${event.state}")
+            }
+            is AndroidNodeEvent.OpenTunnelReady -> {
+                onTunnelReady(event.url, _state.value.bearerToken)
+            }
+            is AndroidNodeEvent.OpenTunnelError -> {
+                onEngineError("OpenTunnel: ${event.message}")
             }
             is AndroidNodeEvent.TailscaleStarting -> {
                 _state.update { it.copy(tailscaleState = "Starting") }
