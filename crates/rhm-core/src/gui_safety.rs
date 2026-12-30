@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
