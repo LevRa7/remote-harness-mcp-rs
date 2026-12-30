@@ -434,6 +434,7 @@
     _rhmBindConnectLinks();
     const pairs = [
       ['stepsGemini', 'stepsGemini'],
+      ['stepsChatgpt', 'stepsChatgpt'],
       ['stepsClaude', 'stepsClaude'],
       ['stepsCursor', 'stepsCursor']
     ];
@@ -472,6 +473,7 @@
     };
 
     setVal('connectGeminiUrl', httpUrl);
+    setVal('connectChatgptUrl', httpUrl);
     setVal('connectClaudeUrl', httpUrl);
     setVal('connectRawHttp', httpUrl);
     setVal('connectRawSse', sseUrl);
@@ -536,7 +538,7 @@
     document.querySelectorAll('.client-tab').forEach(function (btn) {
       btn.classList.toggle('active', btn.getAttribute('data-client') === client);
     });
-    ['gemini', 'claude', 'cursor', 'raw'].forEach(function (name) {
+    ['gemini', 'chatgpt', 'claude', 'cursor', 'raw'].forEach(function (name) {
       const panel = document.getElementById('connect-panel-' + name);
       if (panel) panel.classList.toggle('hidden', name !== client);
     });

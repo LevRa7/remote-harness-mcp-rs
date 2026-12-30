@@ -1210,6 +1210,7 @@ __CUSTOM_CLI_MODAL_HTML__
       connect2faBody: "Use <code>&lt;token&gt;:&lt;password&gt;</code> in the URL/Bearer token or send the <code>X-RHM-Password</code> header.",
       tabRawJson: "Raw JSON & URL",
       labelSseUrl: "MCP Endpoint URL (Gemini)",
+      labelChatgptUrl: "Streamable HTTP URL (ChatGPT Web)",
       labelHttpUrl: "Streamable HTTP URL (Claude Web / Connectors)",
       labelRawJson: "Raw MCP Client JSON",
       loginHeadingDefault: "Sign in to Device Dashboard",
@@ -1246,6 +1247,10 @@ __CUSTOM_CLI_MODAL_HTML__
       stepsGemini: [
         'Open <a href="https://gemini.google.com/customize/connectors" target="_blank" rel="noreferrer">Gemini Settings → Connectors</a>.',
         'Click <strong>Add connector</strong> and paste the <em>MCP</em> URL below.'
+      ],
+      stepsChatgpt: [
+        'Open <a href="https://chatgpt.com/#settings/Connectors" target="_blank" rel="noreferrer">ChatGPT Settings → Connectors</a> and enable <strong>Developer Mode</strong>.',
+        'Click <strong>Add custom connector</strong> (or <strong>Create</strong>) and paste the <em>Streamable HTTP</em> URL below.'
       ],
       stepsClaude: [
         'For Claude Web, open <a href="https://claude.ai/settings/connectors" target="_blank" rel="noreferrer">Settings → Connectors</a> → <strong>Add custom connector</strong> and paste the Streamable HTTP URL.',
@@ -1486,6 +1491,7 @@ __CUSTOM_CLI_MODAL_HTML__
       connect2faBody: "Используйте <code>&lt;token&gt;:&lt;password&gt;</code> в URL/Bearer-токене или передавайте заголовок <code>X-RHM-Password</code>.",
       tabRawJson: "Raw JSON и URL",
       labelSseUrl: "MCP-адрес (Gemini)",
+      labelChatgptUrl: "Streamable HTTP-ссылка (ChatGPT Web)",
       labelHttpUrl: "Streamable HTTP (Claude Web / Коннекторы)",
       labelRawJson: "Raw JSON для MCP-клиента",
       loginHeadingDefault: "Вход в панель устройства",
@@ -1522,6 +1528,10 @@ __CUSTOM_CLI_MODAL_HTML__
       stepsGemini: [
         'Откройте <a href="https://gemini.google.com/customize/connectors" target="_blank" rel="noreferrer">Настройки Gemini → Коннекторы</a>.',
         'Нажмите <strong>Добавить коннектор</strong> и вставьте <em>MCP</em>-ссылку ниже.'
+      ],
+      stepsChatgpt: [
+        'Откройте <a href="https://chatgpt.com/#settings/Connectors" target="_blank" rel="noreferrer">Настройки ChatGPT → Коннекторы</a> и включите <strong>Режим разработчика</strong> (Developer Mode).',
+        'Нажмите <strong>Add custom connector</strong> (или <strong>Create</strong>) и вставьте <em>Streamable HTTP</em>-ссылку ниже.'
       ],
       stepsClaude: [
         'Для Claude Web откройте <a href="https://claude.ai/settings/connectors" target="_blank" rel="noreferrer">Settings → Connectors</a> → <strong>Add custom connector</strong> и вставьте Streamable HTTP-ссылку.',

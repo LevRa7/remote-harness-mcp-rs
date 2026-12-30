@@ -18,6 +18,7 @@
 
     <div class="client-tabs" role="tablist">
       <button type="button" class="client-tab active" data-client="gemini" onclick="switchConnectClient('gemini')">Gemini</button>
+      <button type="button" class="client-tab" data-client="chatgpt" onclick="switchConnectClient('chatgpt')">ChatGPT (Web)</button>
       <button type="button" class="client-tab" data-client="claude" onclick="switchConnectClient('claude')">Claude Desktop</button>
       <button type="button" class="client-tab" data-client="cursor" onclick="switchConnectClient('cursor')">Cursor</button>
       <button type="button" class="client-tab" data-client="raw" onclick="switchConnectClient('raw')" data-i18n="tabRawJson">Raw JSON &amp; URL</button>
@@ -32,6 +33,18 @@
           <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectGeminiUrl', this)" data-i18n="btnCopy">Copy</button>
         </div>
         <input id="connectGeminiUrl" class="input input-mono" readonly value="__CONNECT_HTTP_URL__">
+      </div>
+    </div>
+
+    <!-- ChatGPT (Web) Panel -->
+    <div id="connect-panel-chatgpt" class="connect-panel hidden">
+      <ol class="steps" id="stepsChatgpt"></ol>
+      <div class="copy-box">
+        <div class="copy-box-head">
+          <span class="copy-box-label" data-i18n="labelChatgptUrl">Streamable HTTP URL (ChatGPT Web)</span>
+          <button type="button" class="btn btn-sm btn-tonal" onclick="copyById('connectChatgptUrl', this)" data-i18n="btnCopy">Copy</button>
+        </div>
+        <input id="connectChatgptUrl" class="input input-mono" readonly value="__CONNECT_HTTP_URL__">
       </div>
     </div>
 
