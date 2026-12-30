@@ -1,0 +1,8 @@
+name = "rhm-gdrive-oauth-proxy"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# Do NOT put GOOGLE_CLIENT_ID or GOOGLE_CLIENT_SECRET here.
+# Set them as encrypted Cloudflare Worker secrets:
+#   npx wrangler secret put GOOGLE_CLIENT_ID
+#   npx wrangler secret put GOOGLE_CLIENT_SECRET
