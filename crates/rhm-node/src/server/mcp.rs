@@ -321,7 +321,11 @@ pub(super) fn dispatch_rpc(
                 );
             }
             let started = Instant::now();
+            let gui_rev_before = rhm_core::gui_agent::state_revision();
             let result = tools::call_tool_with_policy_lock(state.policy.as_ref(), name, &arguments);
+            if rhm_core::gui_agent::state_revision() != gui_rev_before {
+                state.notify_tools_list_changed();
+            }
             finish_tool_call(
                 state,
                 id,

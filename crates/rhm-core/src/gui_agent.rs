@@ -301,15 +301,30 @@ pub struct SanitizedApiBackend {
     pub orchestrator_endpoint_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LiveHealthSnapshot {
+    pub verified: bool,
+    pub fallback_active: bool,
+    pub consecutive_failures: u32,
+    pub failure_threshold: u32,
+    pub last_error_code: Option<String>,
+    pub last_error: Option<String>,
+    pub last_checked_unix_sec: Option<u64>,
+    pub checked_model: Option<String>,
+    pub checked_base_url: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GuiAgentSnapshot {
     pub schema_version: u32,
     pub enabled: bool,
     pub configured: bool,
     pub active: bool,
+    pub live_tool_active: bool,
     pub backend: GuiAgentBackend,
     pub local: LocalHfConfig,
     pub api: SanitizedApiBackend,
+    pub live_health: LiveHealthSnapshot,
     pub default_max_steps: u32,
     pub confirm_destructive: bool,
     pub kill_switch_enabled: bool,
@@ -871,29 +886,235 @@ pub fn save_config(cfg: &GuiAgentConfig) -> Result<(), String> {
     Ok(())
 }
 
+pub const LIVE_FAILURE_THRESHOLD: u32 = 3;
+
+static LIVE_HEALTH: OnceLock<Mutex<LiveHealthSnapshot>> = OnceLock::new();
+
+fn live_health_lock() -> &'static Mutex<LiveHealthSnapshot> {
+    LIVE_HEALTH.get_or_init(|| {
+        Mutex::new(LiveHealthSnapshot {
+            failure_threshold: LIVE_FAILURE_THRESHOLD,
+            ..Default::default()
+        })
+    })
+}
+
+pub fn live_health_snapshot() -> LiveHealthSnapshot {
+    let mut snap = live_health_lock()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    snap.failure_threshold = LIVE_FAILURE_THRESHOLD;
+    snap
+}
+
+/// Extract a concise, user-facing error code from a Live API/WS failure string.
+pub fn classify_live_error_code(err: &str) -> String {
+    let trimmed = err.trim();
+    if let Some(pos) = trimmed.find("HTTP ") {
+        let rest = &trimmed[pos + 5..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.len() == 3 {
+            return format!("HTTP_{digits}");
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("direct tls websocket") || lower.contains("wss://") {
+        return "WS_TLS_UNSUPPORTED".to_string();
+    }
+    if lower.contains("401 unauthorized") || lower.contains("unauthorized") {
+        return "HTTP_401".to_string();
+    }
+    if lower.contains("403 forbidden") || lower.contains("forbidden") {
+        return "HTTP_403".to_string();
+    }
+    if lower.contains("404 not found") || lower.contains("not found") {
+        return "HTTP_404".to_string();
+    }
+    if lower.contains("429") || lower.contains("rate limit") || lower.contains("quota") {
+        return "HTTP_429".to_string();
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "TIMEOUT".to_string();
+    }
+    if lower.contains("refused") || lower.contains("10061") {
+        return "CONNECTION_REFUSED".to_string();
+    }
+    if lower.contains("dns") || lower.contains("no such host") || lower.contains("failed to lookup")
+    {
+        return "DNS_ERROR".to_string();
+    }
+    if lower.contains("handshake") {
+        return "WS_HANDSHAKE_FAILED".to_string();
+    }
+    if lower.contains("live ws") || lower.contains("websocket") {
+        return "WS_CONNECT_ERROR".to_string();
+    }
+    if lower.contains("missing base_url") || lower.contains("must not be empty") {
+        return "INVALID_CONFIG".to_string();
+    }
+    "LIVE_CONNECT_ERROR".to_string()
+}
+
+fn mark_live_verified(base_url: &str, model: &str) {
+    let mut guard = live_health_lock().lock().unwrap_or_else(|p| p.into_inner());
+    guard.verified = true;
+    guard.fallback_active = false;
+    guard.consecutive_failures = 0;
+    guard.failure_threshold = LIVE_FAILURE_THRESHOLD;
+    guard.last_error_code = None;
+    guard.last_error = None;
+    guard.last_checked_unix_sec = Some(now_unix_sec());
+    guard.checked_base_url = Some(base_url.trim().trim_end_matches('/').to_string());
+    guard.checked_model = Some(model.trim().to_string());
+    drop(guard);
+    bump_revision();
+}
+
+pub fn reset_live_health() {
+    let mut guard = live_health_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let had_state = guard.verified
+        || guard.fallback_active
+        || guard.consecutive_failures > 0
+        || guard.last_error.is_some();
+    *guard = LiveHealthSnapshot {
+        failure_threshold: LIVE_FAILURE_THRESHOLD,
+        ..Default::default()
+    };
+    drop(guard);
+    if had_state {
+        bump_revision();
+    }
+}
+
+fn record_live_probe_failure(base_url: &str, model: &str, err: &str) -> LiveHealthSnapshot {
+    let code = classify_live_error_code(err);
+    let mut guard = live_health_lock().lock().unwrap_or_else(|p| p.into_inner());
+    guard.verified = false;
+    guard.fallback_active = true;
+    guard.consecutive_failures = LIVE_FAILURE_THRESHOLD;
+    guard.failure_threshold = LIVE_FAILURE_THRESHOLD;
+    guard.last_error_code = Some(code);
+    guard.last_error = Some(err.to_string());
+    guard.last_checked_unix_sec = Some(now_unix_sec());
+    guard.checked_base_url = Some(base_url.trim().trim_end_matches('/').to_string());
+    guard.checked_model = Some(model.trim().to_string());
+    let snap = guard.clone();
+    drop(guard);
+    bump_revision();
+    snap
+}
+
+/// Record a runtime Live connection error during `gui_live_navigate`.
+/// Returns `(tripped_to_fallback, updated_snapshot)`.
+pub fn record_live_runtime_connection_error(
+    base_url: &str,
+    model: &str,
+    err: &str,
+) -> (bool, LiveHealthSnapshot) {
+    let code = classify_live_error_code(err);
+    let mut guard = live_health_lock().lock().unwrap_or_else(|p| p.into_inner());
+    guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+    guard.failure_threshold = LIVE_FAILURE_THRESHOLD;
+    guard.last_error_code = Some(code);
+    guard.last_error = Some(err.to_string());
+    guard.last_checked_unix_sec = Some(now_unix_sec());
+    guard.checked_base_url = Some(base_url.trim().trim_end_matches('/').to_string());
+    guard.checked_model = Some(model.trim().to_string());
+    let tripped = guard.consecutive_failures >= LIVE_FAILURE_THRESHOLD;
+    if tripped {
+        guard.verified = false;
+        guard.fallback_active = true;
+    }
+    let snap = guard.clone();
+    drop(guard);
+    bump_revision();
+    (tripped, snap)
+}
+
+fn record_live_runtime_success(base_url: &str, model: &str) {
+    let needs_update = {
+        let guard = live_health_lock().lock().unwrap_or_else(|p| p.into_inner());
+        !guard.verified
+            || guard.fallback_active
+            || guard.consecutive_failures > 0
+            || guard.last_error.is_some()
+    };
+    if needs_update {
+        mark_live_verified(base_url, model);
+    }
+}
+
+/// Probe the configured Live model endpoint and update Live health state.
+pub fn verify_live_model_availability(cfg: &GuiAgentConfig) -> Result<Value, String> {
+    let res = test_api_endpoint_with_mode(
+        &cfg.api.base_url,
+        cfg.api.api_key.as_deref(),
+        Some(cfg.api.model.as_str()),
+        cfg.api.transport_mode,
+    );
+    match res {
+        Ok(val) => {
+            mark_live_verified(&cfg.api.base_url, &cfg.api.model);
+            Ok(val)
+        }
+        Err(err) => {
+            record_live_probe_failure(&cfg.api.base_url, &cfg.api.model, &err);
+            Err(err)
+        }
+    }
+}
+
+/// Spawn a non-blocking startup probe when GUI Agent is already enabled in Live API mode.
+pub fn probe_live_on_startup_if_needed() {
+    let cfg = load_config();
+    if cfg.is_active() && cfg.backend == GuiAgentBackend::Api && cfg.api.uses_live_stream() {
+        let _ = thread::Builder::new()
+            .name("rhm-gui-live-probe".to_string())
+            .spawn(move || {
+                let _ = verify_live_model_availability(&cfg);
+            });
+    }
+}
+
 pub fn is_enabled() -> bool {
     load_config().is_active()
 }
 
 /// Returns true when GUI Agent is enabled, configured with the API backend,
-/// and using a real-time Live Video Stream protocol (Gemini Live Bidi or OpenAI Realtime).
+/// using a Live Video Stream protocol, AND verified reachable (not tripped into fallback).
 pub fn is_live_api_active() -> bool {
     let cfg = load_config();
-    cfg.is_active() && cfg.backend == GuiAgentBackend::Api && cfg.api.uses_live_stream()
+    let health = live_health_snapshot();
+    is_live_api_active_for(&cfg, &health)
+}
+
+pub fn is_live_api_active_for(cfg: &GuiAgentConfig, health: &LiveHealthSnapshot) -> bool {
+    cfg.is_active()
+        && cfg.backend == GuiAgentBackend::Api
+        && cfg.api.uses_live_stream()
+        && health.verified
+        && !health.fallback_active
+        && health.checked_base_url.as_deref() == Some(cfg.api.base_url.trim().trim_end_matches('/'))
+        && health.checked_model.as_deref() == Some(cfg.api.model.trim())
 }
 
 /// Build concise MCP `initialize.instructions` for GUI Agent when enabled.
 /// Returns `None` when GUI Agent is disabled/unconfigured so no instructions leak.
 pub fn build_initialize_instructions() -> Option<String> {
     let cfg = load_config();
-    build_initialize_instructions_for(&cfg)
+    let health = live_health_snapshot();
+    build_initialize_instructions_for(&cfg, &health)
 }
 
-pub fn build_initialize_instructions_for(cfg: &GuiAgentConfig) -> Option<String> {
+pub fn build_initialize_instructions_for(
+    cfg: &GuiAgentConfig,
+    health: &LiveHealthSnapshot,
+) -> Option<String> {
     if !cfg.is_active() {
         return None;
     }
-    if cfg.backend == GuiAgentBackend::Api && cfg.api.uses_live_stream() {
+    if is_live_api_active_for(cfg, health) {
         let proto = match cfg.api.effective_protocol() {
             "gemini_bidi" => "Gemini Live (Bidi WS)",
             "openai_realtime" => "GPT Realtime (WS)",
@@ -907,15 +1128,18 @@ pub fn build_initialize_instructions_for(cfg: &GuiAgentConfig) -> Option<String>
         };
         return Some(format!(
             "GUI Agent Live Mode is ON ({proto}{model_note}).\n\
-             - PRIORITY: Use `gui_live_navigate` FIRST for desktop screen inspection, visual navigation, clicking, typing, and multi-step GUI tasks — it streams the live screen to the connected live vision model and executes real-time actions without manual screenshot-and-plan round-trips.\n\
-             - Fall back to `gui_agent` (screenshot `observe`/`plan`) or `screen_capture` + `desktop_input` only if `gui_live_navigate` fails, needs deterministic step-by-step verification, or is unavailable."
+             - Use `gui_live_navigate` for desktop screen inspection, visual navigation, clicking, typing, and multi-step GUI tasks — it streams the live screen to the connected live vision model and executes real-time actions directly."
         ));
     }
 
-    let mode_label = match cfg.backend {
-        GuiAgentBackend::FastNative => "fast_native (UIA + OCR + screenshots)",
-        GuiAgentBackend::Api => "screenshot_http (Vision API + screenshots)",
-        GuiAgentBackend::LocalHf => "local_hf (local VLM + screenshots)",
+    let mode_label = if cfg.backend == GuiAgentBackend::Api && cfg.api.uses_live_stream() {
+        "standard screenshot/plan fallback (Live model unavailable)"
+    } else {
+        match cfg.backend {
+            GuiAgentBackend::FastNative => "fast_native (UIA + OCR + screenshots)",
+            GuiAgentBackend::Api => "screenshot_http (Vision API + screenshots)",
+            GuiAgentBackend::LocalHf => "local_hf (local VLM + screenshots)",
+        }
     };
     Some(format!(
         "GUI Agent is ON (standard screenshot/plan mode: {mode_label}).\n\
@@ -926,11 +1150,14 @@ pub fn build_initialize_instructions_for(cfg: &GuiAgentConfig) -> Option<String>
 pub fn snapshot() -> GuiAgentSnapshot {
     let cfg = load_config();
     let hw = detect_hardware_profile();
+    let live_health = live_health_snapshot();
+    let live_tool_active = is_live_api_active_for(&cfg, &live_health);
     GuiAgentSnapshot {
         schema_version: cfg.schema_version,
         enabled: cfg.enabled,
         configured: cfg.is_configured(),
         active: cfg.is_active(),
+        live_tool_active,
         backend: cfg.backend,
         local: cfg.local.clone(),
         api: SanitizedApiBackend {
@@ -942,6 +1169,7 @@ pub fn snapshot() -> GuiAgentSnapshot {
             detected_protocol: cfg.api.effective_protocol().to_string(),
             orchestrator_endpoint_id: cfg.api.orchestrator_endpoint_id.clone(),
         },
+        live_health,
         default_max_steps: cfg.default_max_steps,
         confirm_destructive: cfg.confirm_destructive,
         kill_switch_enabled: cfg.kill_switch_enabled,
@@ -2203,11 +2431,11 @@ pub fn gui_agent_tool_definitions() -> Vec<ToolDefinition> {
 }
 
 /// Dedicated priority MCP tool exposed only when GUI Agent is enabled with a
-/// Live Vision WebSocket API model (Gemini Live Bidi / GPT Realtime).
+/// verified Live Vision WebSocket API model (Gemini Live Bidi / GPT Realtime).
 pub fn gui_live_navigate_tool_definitions() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: "gui_live_navigate",
-        description: "[PRIORITY LIVE GUI AGENT] Navigate and operate the desktop in real time via the connected Live Vision WebSocket model (Gemini Live Bidi / GPT Realtime). Streams the live screen with an overlaid 0..1000 coordinate grid directly to the model and executes clicks, typing, scrolling, and multi-step navigation without manual screenshot-and-plan round-trips. Prefer this tool over gui_agent(mode='observe'/'plan'), screen_capture, and desktop_input whenever Live GUI Agent is enabled.",
+        description: "Navigate and operate the desktop in real time via the connected Live Vision WebSocket model (Gemini Live Bidi / GPT Realtime). Streams the live screen with an overlaid 0..1000 coordinate grid directly to the model and executes clicks, typing, scrolling, and multi-step navigation without manual screenshot-and-plan round-trips.",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -2257,6 +2485,11 @@ fn resolve_vision_endpoint(cfg: &GuiAgentConfig) -> Result<VisionEndpoint, Strin
         GuiAgentBackend::Api => {
             if cfg.api.base_url.trim().is_empty() || cfg.api.model.trim().is_empty() {
                 return Err("GUI Agent API backend is missing base_url or model".to_string());
+            }
+            if cfg.api.uses_live_stream() && !is_live_api_active_for(cfg, &live_health_snapshot()) {
+                return Err(
+                    "FAST_NATIVE_NO_VLM: Live API model is unavailable; automatically using standard screenshot/plan mode.".to_string(),
+                );
             }
             let base = cfg.api.base_url.trim().trim_end_matches('/');
             let url = if base.ends_with("/chat/completions") {
@@ -3097,9 +3330,10 @@ fn execute_parsed_action(policy: &NodePolicy, action: &ParsedGuiAction) -> Resul
 /// Entry point for the dedicated `gui_live_navigate` MCP tool (Gemini Live Bidi / GPT Realtime).
 pub fn tool_gui_live_navigate(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let cfg = load_config();
-    if !cfg.is_active() || cfg.backend != GuiAgentBackend::Api || !cfg.api.uses_live_stream() {
+    let health = live_health_snapshot();
+    if !is_live_api_active_for(&cfg, &health) {
         return Err(
-            "gui_live_navigate requires GUI Agent to be enabled with a Live API model (Gemini Live / GPT Realtime). Use gui_agent or screen_capture + desktop_input instead."
+            "gui_live_navigate is unavailable (Live model is disabled, unverified, or switched to standard fallback after connection errors). Use `gui_agent` instead."
                 .to_string(),
         );
     }
@@ -3155,7 +3389,7 @@ pub fn tool_gui_live_navigate(policy: &NodePolicy, args: &Value) -> Result<Value
         ..
     } = resolve_vision_endpoint(&cfg)?;
 
-    run_live_stream_agent(
+    match run_live_stream_agent(
         policy,
         &cfg,
         &url,
@@ -3166,7 +3400,34 @@ pub fn tool_gui_live_navigate(policy: &NodePolicy, args: &Value) -> Result<Value
         max_steps,
         confirm_destructive,
         window_hint,
-    )
+    ) {
+        Ok(val) => {
+            record_live_runtime_success(&cfg.api.base_url, &cfg.api.model);
+            Ok(val)
+        }
+        Err(err) => {
+            if err.starts_with("ABORTED_BY_USER:") {
+                return Err(err);
+            }
+            let (tripped, updated) =
+                record_live_runtime_connection_error(&cfg.api.base_url, &cfg.api.model, &err);
+            let code = updated
+                .last_error_code
+                .as_deref()
+                .unwrap_or("LIVE_CONNECT_ERROR");
+            if tripped {
+                Err(format!(
+                    "LIVE_MODEL_FALLBACK [{code}]: {err} (Live GUI Agent disabled after {} consecutive connection errors; switched automatically to standard `gui_agent` tool.)",
+                    updated.consecutive_failures
+                ))
+            } else {
+                Err(format!(
+                    "LIVE_CONNECT_ERROR [{code}] ({}/{}): {err}",
+                    updated.consecutive_failures, updated.failure_threshold
+                ))
+            }
+        }
+    }
 }
 
 /// Entry point for the `gui_agent` MCP tool.
@@ -4218,6 +4479,11 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
             let mut cfg = load_config();
             cfg.enabled = enabled;
             save_config(&cfg)?;
+            if !enabled {
+                reset_live_health();
+            } else if cfg.backend == GuiAgentBackend::Api && cfg.api.uses_live_stream() {
+                let _ = verify_live_model_availability(&cfg);
+            }
             serde_json::to_value(ui_payload())
                 .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
         }
@@ -4241,6 +4507,12 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
                 cfg.enabled = activate;
             }
             save_config(&cfg)?;
+            if cfg.is_active() && cfg.backend == GuiAgentBackend::Api && cfg.api.uses_live_stream()
+            {
+                let _ = verify_live_model_availability(&cfg);
+            } else {
+                reset_live_health();
+            }
             serde_json::to_value(ui_payload())
                 .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
         }
@@ -4339,6 +4611,11 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
                 cfg.enabled = true;
             }
             save_config(&cfg)?;
+            if cfg.is_active() && cfg.api.uses_live_stream() {
+                let _ = verify_live_model_availability(&cfg);
+            } else {
+                reset_live_health();
+            }
             serde_json::to_value(ui_payload())
                 .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
         }
@@ -4367,7 +4644,21 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
                 Some(raw) => ApiTransportMode::parse(raw)?,
                 None => cfg.api.transport_mode,
             };
-            test_api_endpoint_with_mode(base, key, model, transport_mode)
+            let res = test_api_endpoint_with_mode(base, key, model, transport_mode);
+            let matches_saved_live = cfg.backend == GuiAgentBackend::Api
+                && cfg.api.uses_live_stream()
+                && base.trim().trim_end_matches('/')
+                    == cfg.api.base_url.trim().trim_end_matches('/')
+                && model.unwrap_or("").trim() == cfg.api.model.trim();
+            if matches_saved_live {
+                match &res {
+                    Ok(_) => mark_live_verified(&cfg.api.base_url, &cfg.api.model),
+                    Err(err) => {
+                        let _ = record_live_probe_failure(&cfg.api.base_url, &cfg.api.model, err);
+                    }
+                }
+            }
+            res
         }
         "stop_runtime" => {
             stop_local_runtime()?;
@@ -4633,30 +4924,99 @@ mod tests {
     #[test]
     fn build_initialize_instructions_for_reflects_live_and_standard_modes() {
         let mut cfg = GuiAgentConfig::default();
-        assert!(build_initialize_instructions_for(&cfg).is_none());
+        let mut health = LiveHealthSnapshot::default();
+        assert!(build_initialize_instructions_for(&cfg, &health).is_none());
 
         cfg.enabled = true;
         cfg.backend = GuiAgentBackend::FastNative;
-        let fast_instr =
-            build_initialize_instructions_for(&cfg).expect("fast_native instructions when enabled");
+        let fast_instr = build_initialize_instructions_for(&cfg, &health)
+            .expect("fast_native instructions when enabled");
         assert!(fast_instr.contains("standard screenshot/plan mode"));
         assert!(!fast_instr.contains("gui_live_navigate"));
 
         cfg.backend = GuiAgentBackend::Api;
-        cfg.api.base_url = "https://generativelanguage.googleapis.com".to_string();
+        cfg.api.base_url = "http://127.0.0.1:2048/v1".to_string();
         cfg.api.model = "gemini-3.1-flash-live-preview".to_string();
         cfg.api.transport_mode = ApiTransportMode::LiveGemini;
-        let live_instr =
-            build_initialize_instructions_for(&cfg).expect("live API instructions when enabled");
+
+        // Unverified Live API must fall back to standard instructions.
+        let unverified_instr = build_initialize_instructions_for(&cfg, &health)
+            .expect("fallback instructions when unverified");
+        assert!(unverified_instr.contains("standard screenshot/plan mode"));
+        assert!(!unverified_instr.contains("gui_live_navigate"));
+
+        // Verified Live API switches instructions to gui_live_navigate.
+        health.verified = true;
+        health.fallback_active = false;
+        health.checked_base_url = Some("http://127.0.0.1:2048/v1".to_string());
+        health.checked_model = Some("gemini-3.1-flash-live-preview".to_string());
+        let live_instr = build_initialize_instructions_for(&cfg, &health)
+            .expect("live API instructions when verified");
         assert!(live_instr.contains("Gemini Live (Bidi WS)"));
         assert!(live_instr.contains("gui_live_navigate"));
-        assert!(live_instr.contains("PRIORITY"));
+
+        // Tripped fallback switches back to standard instructions.
+        health.fallback_active = true;
+        let fallback_instr = build_initialize_instructions_for(&cfg, &health)
+            .expect("fallback instructions when tripped");
+        assert!(fallback_instr.contains("standard screenshot/plan mode"));
+        assert!(!fallback_instr.contains("gui_live_navigate"));
 
         cfg.api.transport_mode = ApiTransportMode::ScreenshotHttp;
-        let http_instr = build_initialize_instructions_for(&cfg)
+        let http_instr = build_initialize_instructions_for(&cfg, &health)
             .expect("screenshot_http instructions when enabled");
         assert!(http_instr.contains("screenshot_http"));
         assert!(!http_instr.contains("gui_live_navigate"));
+    }
+
+    #[test]
+    fn classify_live_error_code_and_circuit_breaker_threshold() {
+        assert_eq!(
+            classify_live_error_code("API endpoint returned HTTP 503 Service Unavailable (12ms)"),
+            "HTTP_503"
+        );
+        assert_eq!(
+            classify_live_error_code("Direct TLS WebSocket (wss:// / https://) is not supported"),
+            "WS_TLS_UNSUPPORTED"
+        );
+        assert_eq!(
+            classify_live_error_code(
+                "Live WS connect to 127.0.0.1:2048 failed: connection refused"
+            ),
+            "CONNECTION_REFUSED"
+        );
+
+        reset_live_health();
+        mark_live_verified("http://127.0.0.1:2048/v1", "gemini-3.1-flash-live-preview");
+        let (t1, h1) = record_live_runtime_connection_error(
+            "http://127.0.0.1:2048/v1",
+            "gemini-3.1-flash-live-preview",
+            "Live WS connect failed: connection refused",
+        );
+        assert!(!t1);
+        assert!(!h1.fallback_active);
+        assert_eq!(h1.consecutive_failures, 1);
+
+        let (t2, h2) = record_live_runtime_connection_error(
+            "http://127.0.0.1:2048/v1",
+            "gemini-3.1-flash-live-preview",
+            "Live WS connect failed: connection refused",
+        );
+        assert!(!t2);
+        assert!(!h2.fallback_active);
+        assert_eq!(h2.consecutive_failures, 2);
+
+        let (t3, h3) = record_live_runtime_connection_error(
+            "http://127.0.0.1:2048/v1",
+            "gemini-3.1-flash-live-preview",
+            "Live WS connect failed: connection refused",
+        );
+        assert!(t3);
+        assert!(h3.fallback_active);
+        assert!(!h3.verified);
+        assert_eq!(h3.consecutive_failures, 3);
+        assert_eq!(h3.last_error_code.as_deref(), Some("CONNECTION_REFUSED"));
+        reset_live_health();
     }
 
     #[test]

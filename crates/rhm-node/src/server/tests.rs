@@ -1556,29 +1556,105 @@ fn tools_list_and_initialize_refresh_dynamically_for_gui_agent_modes() {
     assert!(fast_instr.contains("standard screenshot/plan mode"));
     assert!(!fast_instr.contains("gui_live_navigate"));
 
-    // 3) Enabled with Gemini Live API: gui_live_navigate added as priority tool + instructions.
-    rhm_core::gui_agent::handle_control_action(&json!({
+    // 3) Live API probe FAILS (HTTP 503): gui_live_navigate must NOT activate;
+    //    live_health records the error code and tools/list automatically falls back to gui_agent.
+    let fail_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock 503 server");
+    let fail_addr = fail_listener.local_addr().expect("local addr");
+    let fail_srv = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = fail_listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+        }
+    });
+    let fail_res = rhm_core::gui_agent::handle_control_action(&json!({
         "op": "configure_api",
-        "base_url": "https://generativelanguage.googleapis.com",
+        "base_url": format!("http://127.0.0.1:{}/v1", fail_addr.port()),
         "model": "gemini-3.1-flash-live-preview",
         "transport_mode": "live_gemini",
         "activate": true
     }))
-    .expect("configure live_gemini");
+    .expect("configure failing live_gemini");
+    let _ = fail_srv.join();
+    assert_eq!(fail_res["snapshot"]["live_tool_active"], json!(false));
+    assert_eq!(
+        fail_res["snapshot"]["live_health"]["fallback_active"],
+        json!(true)
+    );
+    assert_eq!(
+        fail_res["snapshot"]["live_health"]["last_error_code"],
+        json!("HTTP_503")
+    );
+    let tools_fallback = list_tools();
+    assert!(!tools_fallback
+        .iter()
+        .any(|t| t["name"] == "gui_live_navigate"));
+    assert!(tools_fallback.iter().any(|t| t["name"] == "gui_agent"));
+
+    // 4) Live API probe SUCCEEDS (HTTP 200): gui_live_navigate replaces gui_agent cleanly
+    //    with no noisy prefixes on desktop_input.
+    let ok_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock 200 server");
+    let ok_addr = ok_listener.local_addr().expect("local addr");
+    let ok_srv = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = ok_listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}",
+            );
+        }
+    });
+    let live_base = format!("http://127.0.0.1:{}/v1", ok_addr.port());
+    let ok_res = rhm_core::gui_agent::handle_control_action(&json!({
+        "op": "configure_api",
+        "base_url": &live_base,
+        "model": "gemini-3.1-flash-live-preview",
+        "transport_mode": "live_gemini",
+        "activate": true
+    }))
+    .expect("configure healthy live_gemini");
+    let _ = ok_srv.join();
+    assert_eq!(ok_res["snapshot"]["live_tool_active"], json!(true));
+    assert_eq!(ok_res["snapshot"]["live_health"]["verified"], json!(true));
+    assert_eq!(
+        ok_res["snapshot"]["live_health"]["fallback_active"],
+        json!(false)
+    );
+
     let tools_live = list_tools();
     assert!(tools_live.iter().any(|t| t["name"] == "gui_live_navigate"));
-    assert!(tools_live.iter().any(|t| t["name"] == "gui_agent"));
+    assert!(!tools_live.iter().any(|t| t["name"] == "gui_agent"));
     let desktop_desc = tools_live
         .iter()
         .find(|t| t["name"] == "desktop_input")
         .and_then(|t| t["description"].as_str())
         .expect("desktop_input description");
-    assert!(desktop_desc.contains("prefer gui_live_navigate FIRST"));
+    assert!(!desktop_desc.contains("prefer gui_live_navigate FIRST"));
     let live_instr = init_instructions().expect("instructions in live mode");
-    assert!(live_instr.contains("PRIORITY"));
     assert!(live_instr.contains("gui_live_navigate"));
 
-    // 4) Disabled again: cache must invalidate so both GUI tools disappear immediately.
+    // 5) After 3 consecutive Live connection errors: auto-disable gui_live_navigate and
+    //    switch tools/list back to standard gui_agent.
+    for _ in 0..rhm_core::gui_agent::LIVE_FAILURE_THRESHOLD {
+        let _ = rhm_core::gui_agent::record_live_runtime_connection_error(
+            &live_base,
+            "gemini-3.1-flash-live-preview",
+            "Live WS connect failed: connection refused",
+        );
+    }
+    let tools_after_trip = list_tools();
+    assert!(!tools_after_trip
+        .iter()
+        .any(|t| t["name"] == "gui_live_navigate"));
+    assert!(tools_after_trip.iter().any(|t| t["name"] == "gui_agent"));
+    let trip_instr = init_instructions().expect("instructions after live fallback");
+    assert!(trip_instr.contains("standard screenshot/plan mode"));
+
+    // 6) Disabled again: cache must invalidate so both GUI tools disappear immediately.
     rhm_core::gui_agent::handle_control_action(&json!({ "op": "set_enabled", "enabled": false }))
         .expect("disable gui_agent again");
     let tools_off_again = list_tools();

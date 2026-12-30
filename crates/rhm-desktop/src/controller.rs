@@ -2254,7 +2254,10 @@ impl NodeController {
                                     "GUI Agent API OK ({proto}, {ms}ms)"
                                 ));
                             } else if live_fallback
-                                && matches!(op.as_str(), "configure_api" | "set_enabled" | "set_backend")
+                                && matches!(
+                                    op.as_str(),
+                                    "configure_api" | "set_enabled" | "set_backend"
+                                )
                             {
                                 ctrl.push_log(
                                     "WARN",
