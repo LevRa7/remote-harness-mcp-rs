@@ -460,11 +460,14 @@ pub fn detect_hardware_profile() -> HardwareProfile {
     let mut sys = System::new();
     sys.refresh_memory();
     let total_ram_gb = round1(sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0));
+    #[allow(unused_mut)]
     let mut available_ram_gb = round1(sys.available_memory() as f64 / (1024.0 * 1024.0 * 1024.0));
+    #[allow(unused_mut)]
     let mut available_commit_gb = round1(
         (sys.available_memory().saturating_add(sys.free_swap())) as f64
             / (1024.0 * 1024.0 * 1024.0),
     );
+    #[allow(unused_mut)]
     let mut total_commit_gb = round1(
         (sys.total_memory().saturating_add(sys.total_swap())) as f64 / (1024.0 * 1024.0 * 1024.0),
     );
@@ -1321,6 +1324,7 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
     let win_job = crate::shell_tools::WinJobObject::new()
         .map_err(|e| format!("failed to create Windows Job Object for llama-server: {e}"))?;
 
+    #[allow(unused_mut)]
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch llama-server ({}): {e}", binary.display()))?;
@@ -3439,7 +3443,7 @@ pub fn download_llama_server() -> Result<PathBuf, String> {
         if !keep {
             continue;
         }
-        let dest = dir.join(fname);
+        let dest = dir.join(&fname);
         let mut f = fs::File::create(&dest)
             .map_err(|e| format!("failed to extract {}: {e}", dest.display()))?;
         std::io::copy(&mut entry, &mut f)

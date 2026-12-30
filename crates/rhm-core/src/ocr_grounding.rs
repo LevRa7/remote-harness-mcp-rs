@@ -7,6 +7,7 @@
 //! directly on an in-memory screenshot (zero disk I/O, zero external model files,
 //! ~100-250 ms end-to-end).
 
+#[cfg(windows)]
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
