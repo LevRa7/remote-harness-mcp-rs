@@ -151,6 +151,8 @@ mod win_gui {
             create_shortcuts: bool,
             autostart_tray: bool,
             launch_after: bool,
+            #[serde(default)]
+            install_hid_driver: bool,
         },
         StartUninstall {
             install_dir: String,
@@ -172,6 +174,7 @@ mod win_gui {
         create_shortcuts: bool,
         autostart_tray: bool,
         launch_after: bool,
+        install_hid_driver: bool,
         #[serde(rename = "initialLang")]
         initial_lang: String,
     }
@@ -302,6 +305,7 @@ mod win_gui {
                     create_shortcuts: !cli.no_shortcuts,
                     autostart_tray: !cli.no_autostart,
                     launch_after: !cli.no_launch,
+                    install_hid_driver: cli.install_hid_driver,
                     initial_lang: super::detect_initial_lang().to_string(),
                 };
                 if let Ok(json) = serde_json::to_string(&payload) {
@@ -353,6 +357,7 @@ mod win_gui {
                 create_shortcuts,
                 autostart_tray,
                 launch_after,
+                install_hid_driver,
             } => {
                 let proxy = proxy.clone();
                 let options = InstallOptions {
@@ -361,6 +366,7 @@ mod win_gui {
                     create_shortcuts,
                     autostart_tray,
                     launch_after,
+                    install_hid_driver,
                     source_dir: cli.source_dir.clone(),
                     allow_download: !cli.offline,
                 };

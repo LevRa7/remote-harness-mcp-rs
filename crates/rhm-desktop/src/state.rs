@@ -124,6 +124,10 @@ pub struct DesktopStateSnapshot {
     pub last_worktree_diff: Option<WorktreeDiffPreview>,
     pub tools_hub: rhm_core::tools_hub::ToolsHubSnapshot,
     pub update: rhm_core::updater::UpdateStatusSnapshot,
+    pub hid_driver: rhm_core::hid_input::HidDriverStatus,
+    pub hid_backend: rhm_core::hid_input::InputBackendPreference,
+    pub allow_elevated_input: bool,
+    pub hid_elevated_audit_count: usize,
 }
 
 #[cfg(test)]

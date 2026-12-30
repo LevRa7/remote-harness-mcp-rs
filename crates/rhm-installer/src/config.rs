@@ -16,7 +16,7 @@ pub const CLI_SHIM_FILENAME: &str = "rhm.cmd";
 
 /// Binaries managed by the installer. `rhm-node.exe` is required; the rest are optional companions.
 pub const PRIMARY_BINARY: &str = "rhm-node.exe";
-pub const OPTIONAL_BINARIES: &[&str] = &["tsfunnel.dll", "rhm-desktop.exe"];
+pub const OPTIONAL_BINARIES: &[&str] = &["tsfunnel.dll", "rhm-desktop.exe", "rhm-input-broker.exe"];
 
 /// High-level installer operation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +117,7 @@ pub struct InstallOptions {
     pub create_shortcuts: bool,
     pub autostart_tray: bool,
     pub launch_after: bool,
+    pub install_hid_driver: bool,
     pub source_dir: Option<PathBuf>,
     pub allow_download: bool,
 }
@@ -129,6 +130,7 @@ impl InstallOptions {
             create_shortcuts: !cli.no_shortcuts,
             autostart_tray: !cli.no_autostart,
             launch_after: !cli.no_launch && !cli.silent,
+            install_hid_driver: cli.install_hid_driver,
             source_dir: cli.source_dir.clone(),
             allow_download: !cli.offline,
         }
@@ -141,6 +143,8 @@ pub struct ExistingInstall {
     pub install_dir: PathBuf,
     pub version: String,
     pub installed_files: Vec<String>,
+    #[serde(default)]
+    pub installed_hid_driver: bool,
 }
 
 /// Persisted manifest written to `<install_dir>/.rhm-install-manifest.json`.
@@ -153,6 +157,8 @@ pub struct InstallManifest {
     pub added_to_path: bool,
     pub created_shortcuts: bool,
     pub registered_autostart: bool,
+    #[serde(default)]
+    pub installed_hid_driver: bool,
 }
 
 /// Concrete step inside an install or uninstall execution plan.
@@ -208,6 +214,7 @@ pub fn detect_existing_install(dir: &Path) -> Option<ExistingInstall> {
                     install_dir: dir.to_path_buf(),
                     version: manifest.version,
                     installed_files: manifest.installed_files,
+                    installed_hid_driver: manifest.installed_hid_driver,
                 });
             }
         }
@@ -225,6 +232,7 @@ pub fn detect_existing_install(dir: &Path) -> Option<ExistingInstall> {
             install_dir: dir.to_path_buf(),
             version: "unknown".to_string(),
             installed_files: files,
+            installed_hid_driver: false,
         });
     }
 
@@ -264,6 +272,11 @@ pub fn build_install_plan(
             enabled: options.create_shortcuts,
         },
         PlanStep {
+            id: "hid_driver".to_string(),
+            label: "Installing virtual peripheral (HID) driver & broker service".to_string(),
+            enabled: options.install_hid_driver,
+        },
+        PlanStep {
             id: "register".to_string(),
             label: "Registering Windows Uninstaller & Tray autostart".to_string(),
             enabled: true,
@@ -286,6 +299,11 @@ pub fn build_uninstall_plan(install_dir: &Path) -> UninstallPlan {
             PlanStep {
                 id: "stop_processes".to_string(),
                 label: "Stopping running Remote Harness processes".to_string(),
+                enabled: true,
+            },
+            PlanStep {
+                id: "hid_driver".to_string(),
+                label: "Removing virtual peripheral (HID) driver & broker service".to_string(),
                 enabled: true,
             },
             PlanStep {
@@ -324,20 +342,23 @@ mod tests {
             create_shortcuts: true,
             autostart_tray: true,
             launch_after: true,
+            install_hid_driver: false,
             source_dir: None,
             allow_download: false,
         };
 
         let fresh = build_install_plan(&opts, None);
         assert_eq!(fresh.mode, InstallMode::Install);
-        assert_eq!(fresh.steps.len(), 5);
+        assert_eq!(fresh.steps.len(), 6);
         assert!(!fresh.steps[2].enabled); // PATH disabled
         assert!(fresh.steps[3].enabled); // Shortcuts enabled
+        assert!(!fresh.steps[4].enabled); // HID driver opt-in disabled by default
 
         let existing = ExistingInstall {
             install_dir: opts.install_dir.clone(),
             version: "0.1.0".to_string(),
             installed_files: vec![PRIMARY_BINARY.to_string()],
+            installed_hid_driver: false,
         };
         let repair = build_install_plan(&opts, Some(&existing));
         assert_eq!(repair.mode, InstallMode::Repair);
@@ -387,9 +408,9 @@ mod tests {
     }
 
     #[test]
-    fn uninstall_plan_contains_all_five_steps() {
+    fn uninstall_plan_contains_all_six_steps() {
         let plan = build_uninstall_plan(Path::new(r"C:\Temp\RHM"));
-        assert_eq!(plan.steps.len(), 5);
+        assert_eq!(plan.steps.len(), 6);
         assert!(plan.steps.iter().all(|s| s.enabled));
     }
 }

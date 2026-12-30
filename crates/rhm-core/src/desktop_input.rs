@@ -155,9 +155,26 @@ pub fn desktop_input(policy: &NodePolicy, args: &Value) -> Result<Value, String>
         ));
     }
 
-    match action.as_str() {
+    let _lease = if matches!(action.as_str(), "get_cursor" | "get_tree" | "wait") {
+        None
+    } else {
+        Some(crate::gui_safety::acquire_desktop_lease(
+            "desktop_input",
+            Duration::from_secs(5),
+        )?)
+    };
+
+    dispatch_desktop_input_unlocked(policy, &action, args)
+}
+
+fn dispatch_desktop_input_unlocked(
+    policy: &NodePolicy,
+    action: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    match action {
         "wait" => handle_wait(args),
-        "sequence" => handle_sequence(policy, args),
+        "sequence" => handle_sequence_unlocked(policy, args),
         other => {
             // Validate the common arguments here so malformed requests are
             // rejected consistently on every platform (and before a backend
@@ -341,21 +358,33 @@ fn sequence_steps(args: &Value) -> Result<&[Value], String> {
     Ok(steps)
 }
 
-fn handle_sequence(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
+fn handle_sequence_unlocked(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let steps = sequence_steps(args)?;
     let mut results = Vec::with_capacity(steps.len());
 
     for (index, step) in steps.iter().enumerate() {
-        match desktop_input(policy, step) {
+        let step_action = requested_action(step)?;
+        match dispatch_desktop_input_unlocked(policy, &step_action, step) {
             Ok(result) => results.push(result),
             Err(error) => {
                 let completed = results.len();
+                let halted_steps: Vec<Value> = ((index + 1)..steps.len())
+                    .map(|skipped_idx| {
+                        json!({
+                            "step": skipped_idx,
+                            "status": "halted",
+                            "reason": "Not executed: an earlier action in this batch failed."
+                        })
+                    })
+                    .collect();
                 return Ok(json!({
                     "ok": false,
                     "action": "sequence",
                     "completed": completed,
                     "failed_step": index,
                     "error": error,
+                    "halted_reason": "Not executed: an earlier action in this batch failed.",
+                    "halted_steps": halted_steps,
                     "results": results
                 }));
             }
@@ -536,23 +565,25 @@ mod windows_backend {
     use super::*;
 
     use windows::core::IUnknown;
+    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RPC_E_CHANGED_MODE};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
-    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, TreeScope_Descendants};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, CUIAutomation8, IUIAutomation, TreeScope_Descendants,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-        MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+        MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowTextLengthW,
-        GetWindowTextW, IsWindowVisible, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        EnumWindows, FindWindowExW, GetCursorPos, GetForegroundWindow, GetWindowTextLengthW,
+        GetWindowTextW, IsWindowVisible,
     };
 
     const WHEEL_DELTA: i64 = 120;
@@ -608,7 +639,7 @@ mod windows_backend {
                     .to_string(),
             );
         }
-        let _dpi_guard = ThreadDpiGuard::enter();
+        let _dpi_guard = crate::gui_safety::DpiAwarenessGuard::enter();
 
         match action {
             "get_cursor" => get_cursor(),
@@ -623,29 +654,118 @@ mod windows_backend {
         }
     }
 
+    fn enforce_uipi(
+        action: &str,
+        check: crate::gui_safety::IntegrityCheck,
+        using_hid: bool,
+    ) -> Result<(), String> {
+        let allow_elevated = crate::hid_input::active_hid_config().allow_elevated_input;
+        crate::hid_input::evaluate_uipi_gate(action, check, using_hid, allow_elevated)
+    }
+
+    fn active_hid_transport() -> Result<Option<crate::hid_input::WinNamedPipeTransport>, String> {
+        let cfg = crate::hid_input::active_hid_config();
+        let transport = crate::hid_input::WinNamedPipeTransport::new(cfg.resolved_pipe_name());
+        match crate::hid_input::resolve_backend_with_transport(&cfg, &transport)? {
+            crate::hid_input::ResolvedBackend::HidDriver => Ok(Some(transport)),
+            crate::hid_input::ResolvedBackend::OsApi => Ok(None),
+        }
+    }
+
+    fn hid_send(
+        transport: &dyn crate::hid_input::HidTransport,
+        cmd: &crate::hid_input::HidBrokerCommand,
+    ) -> Result<(), String> {
+        let resp = transport.send(cmd)?;
+        if resp.ok {
+            Ok(())
+        } else {
+            Err(resp
+                .error
+                .unwrap_or_else(|| "HID broker rejected command".to_string()))
+        }
+    }
+
+    fn hid_mouse_button(button: MouseButton) -> crate::hid_input::HidMouseButton {
+        match button {
+            MouseButton::Left => crate::hid_input::HidMouseButton::Left,
+            MouseButton::Right => crate::hid_input::HidMouseButton::Right,
+            MouseButton::Middle => crate::hid_input::HidMouseButton::Middle,
+        }
+    }
+
+    fn hid_move(
+        transport: &dyn crate::hid_input::HidTransport,
+        x: i32,
+        y: i32,
+    ) -> Result<(), String> {
+        let bounds = crate::gui_safety::virtual_desktop_bounds();
+        let (hx, hy) = crate::hid_input::pixel_to_hid_abs(x, y, bounds);
+        hid_send(
+            transport,
+            &crate::hid_input::HidBrokerCommand::MoveAbs { x: hx, y: hy },
+        )
+    }
+
+    fn move_mouse_event(x: i32, y: i32) -> INPUT {
+        let bounds = crate::gui_safety::virtual_desktop_bounds();
+        let (ax, ay) = crate::gui_safety::pixel_to_virtual_absolute(x, y, bounds);
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: ax,
+                    dy: ay,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
     fn get_cursor() -> Result<Value, String> {
-        let mut point = POINT::default();
-        unsafe { GetCursorPos(&mut point) }
-            .map_err(|error| format!("GetCursorPos failed: {error}"))?;
-        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
-        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        let (x, y) = if let Some((px, py)) = crate::gui_safety::physical_cursor_pos() {
+            (px, py)
+        } else {
+            let mut point = POINT::default();
+            unsafe { GetCursorPos(&mut point) }
+                .map_err(|error| format!("GetCursorPos failed: {error}"))?;
+            (point.x, point.y)
+        };
+        let bounds = crate::gui_safety::virtual_desktop_bounds();
         Ok(json!({
             "ok": true,
             "action": "get_cursor",
-            "x": point.x,
-            "y": point.y,
-            "virtual_screen": { "x": vx, "y": vy, "width": vw, "height": vh }
+            "x": x,
+            "y": y,
+            "virtual_screen": {
+                "x": bounds.left,
+                "y": bounds.top,
+                "width": bounds.width,
+                "height": bounds.height
+            }
         }))
     }
 
     fn move_pointer(args: &Value) -> Result<Value, String> {
         let x = required_i32(args, "x")?;
         let y = required_i32(args, "y")?;
-        unsafe { SetCursorPos(x, y) }
-            .map_err(|error| format!("SetCursorPos({x}, {y}) failed: {error}"))?;
-        Ok(json!({ "ok": true, "action": "move", "x": x, "y": y }))
+        let hid = active_hid_transport()?;
+        enforce_uipi(
+            "move",
+            crate::gui_safety::check_uipi_at_point(x, y),
+            hid.is_some(),
+        )?;
+        let backend = if let Some(transport) = hid.as_ref() {
+            hid_move(transport, x, y)?;
+            "hid_driver"
+        } else {
+            send_inputs(&[move_mouse_event(x, y)])?;
+            "os_api"
+        };
+        Ok(json!({ "ok": true, "action": "move", "x": x, "y": y, "backend": backend }))
     }
 
     fn click(args: &Value) -> Result<Value, String> {
@@ -655,15 +775,48 @@ mod windows_backend {
         let count = click_count(args)?;
         let (down, up) = button_flags(button);
 
-        unsafe { SetCursorPos(x, y) }
-            .map_err(|error| format!("SetCursorPos({x}, {y}) failed: {error}"))?;
+        let hid = active_hid_transport()?;
+        enforce_uipi(
+            "click",
+            crate::gui_safety::check_uipi_at_point(x, y),
+            hid.is_some(),
+        )?;
 
-        let mut events = Vec::with_capacity(count as usize * 2);
-        for _ in 0..count {
-            events.push(mouse_event(down, 0));
-            events.push(mouse_event(up, 0));
-        }
-        send_inputs(&events)?;
+        let backend = if let Some(transport) = hid.as_ref() {
+            let hbtn = hid_mouse_button(button);
+            hid_move(transport, x, y)?;
+            for _ in 0..count {
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::MouseButton {
+                        button: hbtn,
+                        down: true,
+                    },
+                )?;
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::MouseButton {
+                        button: hbtn,
+                        down: false,
+                    },
+                )?;
+            }
+            "hid_driver"
+        } else {
+            // Split MOVE -> DOWN -> UP with short dwell so Win32/WinForms/WPF/Electron
+            // message loops process WM_MOUSEMOVE/WM_NCHITTEST and mouse capture reliably.
+            send_inputs(&[move_mouse_event(x, y)])?;
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            for idx in 0..count {
+                send_inputs(&[mouse_event(down, 0)])?;
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                send_inputs(&[mouse_event(up, 0)])?;
+                if idx + 1 < count {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            "os_api"
+        };
 
         Ok(json!({
             "ok": true,
@@ -671,7 +824,8 @@ mod windows_backend {
             "x": x,
             "y": y,
             "button": button.as_str(),
-            "count": count
+            "count": count,
+            "backend": backend
         }))
     }
 
@@ -683,16 +837,53 @@ mod windows_backend {
         let button = mouse_button(args)?;
         let (down, up) = button_flags(button);
 
-        unsafe { SetCursorPos(x, y) }
-            .map_err(|error| format!("SetCursorPos({x}, {y}) failed: {error}"))?;
-        send_inputs(&[mouse_event(down, 0)])?;
-        std::thread::sleep(Duration::from_millis(50));
+        let hid = active_hid_transport()?;
+        enforce_uipi(
+            "drag",
+            crate::gui_safety::check_uipi_at_point(x, y),
+            hid.is_some(),
+        )?;
 
-        if let Err(error) = unsafe { SetCursorPos(to_x, to_y) } {
-            let _ = send_inputs(&[mouse_event(up, 0)]);
-            return Err(format!("SetCursorPos({to_x}, {to_y}) failed: {error}"));
-        }
-        send_inputs(&[mouse_event(up, 0)])?;
+        let backend = if let Some(transport) = hid.as_ref() {
+            let hbtn = hid_mouse_button(button);
+            hid_move(transport, x, y)?;
+            hid_send(
+                transport,
+                &crate::hid_input::HidBrokerCommand::MouseButton {
+                    button: hbtn,
+                    down: true,
+                },
+            )?;
+            std::thread::sleep(Duration::from_millis(50));
+            if let Err(error) = hid_move(transport, to_x, to_y) {
+                let _ = hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::MouseButton {
+                        button: hbtn,
+                        down: false,
+                    },
+                );
+                return Err(format!("drag move({to_x}, {to_y}) failed: {error}"));
+            }
+            hid_send(
+                transport,
+                &crate::hid_input::HidBrokerCommand::MouseButton {
+                    button: hbtn,
+                    down: false,
+                },
+            )?;
+            "hid_driver"
+        } else {
+            send_inputs(&[move_mouse_event(x, y), mouse_event(down, 0)])?;
+            std::thread::sleep(Duration::from_millis(50));
+
+            if let Err(error) = send_inputs(&[move_mouse_event(to_x, to_y)]) {
+                let _ = send_inputs(&[mouse_event(up, 0)]);
+                return Err(format!("drag move({to_x}, {to_y}) failed: {error}"));
+            }
+            send_inputs(&[mouse_event(up, 0)])?;
+            "os_api"
+        };
 
         Ok(json!({
             "ok": true,
@@ -701,7 +892,8 @@ mod windows_backend {
             "y": y,
             "to_x": to_x,
             "to_y": to_y,
-            "button": button.as_str()
+            "button": button.as_str(),
+            "backend": backend
         }))
     }
 
@@ -712,33 +904,124 @@ mod windows_backend {
             return Err("scroll requires non-zero delta_y or delta_x".to_string());
         }
 
-        if let (Some(x), Some(y)) = (optional_i32(args, "x")?, optional_i32(args, "y")?) {
-            unsafe { SetCursorPos(x, y) }
-                .map_err(|error| format!("SetCursorPos({x}, {y}) failed: {error}"))?;
-        }
+        let hid = active_hid_transport()?;
+        let target_point = match (optional_i32(args, "x")?, optional_i32(args, "y")?) {
+            (Some(x), Some(y)) => {
+                enforce_uipi(
+                    "scroll",
+                    crate::gui_safety::check_uipi_at_point(x, y),
+                    hid.is_some(),
+                )?;
+                Some((x, y))
+            }
+            _ => {
+                enforce_uipi(
+                    "scroll",
+                    crate::gui_safety::check_uipi_foreground(),
+                    hid.is_some(),
+                )?;
+                None
+            }
+        };
 
-        let mut events = Vec::new();
-        if delta_y != 0 {
-            let data = delta_y.wrapping_mul(WHEEL_DELTA) as u32;
-            events.push(mouse_event(MOUSEEVENTF_WHEEL, data));
-        }
-        if delta_x != 0 {
-            let data = delta_x.wrapping_mul(WHEEL_DELTA) as u32;
-            events.push(mouse_event(MOUSEEVENTF_HWHEEL, data));
-        }
-        send_inputs(&events)?;
+        let backend = if let Some(transport) = hid.as_ref() {
+            if let Some((x, y)) = target_point {
+                hid_move(transport, x, y)?;
+            }
+            let dy = delta_y.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+            let dx = delta_x.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+            hid_send(
+                transport,
+                &crate::hid_input::HidBrokerCommand::Wheel {
+                    delta_y: dy,
+                    delta_x: dx,
+                },
+            )?;
+            "hid_driver"
+        } else {
+            if let Some((x, y)) = target_point {
+                send_inputs(&[move_mouse_event(x, y)])?;
+            }
+            let mut events = Vec::new();
+            if delta_y != 0 {
+                let data = delta_y.wrapping_mul(WHEEL_DELTA) as u32;
+                events.push(mouse_event(MOUSEEVENTF_WHEEL, data));
+            }
+            if delta_x != 0 {
+                let data = delta_x.wrapping_mul(WHEEL_DELTA) as u32;
+                events.push(mouse_event(MOUSEEVENTF_HWHEEL, data));
+            }
+            send_inputs(&events)?;
+            "os_api"
+        };
 
         Ok(json!({
             "ok": true,
             "action": "scroll",
             "delta_y": delta_y,
-            "delta_x": delta_x
+            "delta_x": delta_x,
+            "backend": backend
         }))
     }
 
     fn type_text(args: &Value) -> Result<Value, String> {
+        let hid = active_hid_transport()?;
+        enforce_uipi(
+            "type_text",
+            crate::gui_safety::check_uipi_foreground(),
+            hid.is_some(),
+        )?;
         let text = required_text(args)?;
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+
+        if let Some(transport) = hid.as_ref() {
+            if let Some(hid_steps) = map_text_to_hid_usages(&normalized) {
+                for (usage, shift) in hid_steps {
+                    if shift {
+                        hid_send(
+                            transport,
+                            &crate::hid_input::HidBrokerCommand::Key {
+                                usage: 0xE1,
+                                down: true,
+                            },
+                        )?;
+                    }
+                    hid_send(
+                        transport,
+                        &crate::hid_input::HidBrokerCommand::Key { usage, down: true },
+                    )?;
+                    hid_send(
+                        transport,
+                        &crate::hid_input::HidBrokerCommand::Key { usage, down: false },
+                    )?;
+                    if shift {
+                        hid_send(
+                            transport,
+                            &crate::hid_input::HidBrokerCommand::Key {
+                                usage: 0xE1,
+                                down: false,
+                            },
+                        )?;
+                    }
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "action": "type_text",
+                    "chars": text.chars().count(),
+                    "backend": "hid_driver"
+                }));
+            }
+            // Non-ASCII / unmappable characters fall back to Unicode SendInput when allowed.
+            if crate::hid_input::active_hid_config().preference
+                == crate::hid_input::InputBackendPreference::HidDriverOnly
+            {
+                return Err(
+                    "hid_driver_only: text contains characters not mappable to US HID scan codes"
+                        .to_string(),
+                );
+            }
+        }
+
         let mut events = Vec::new();
 
         let mut segments = normalized.split('\n').peekable();
@@ -776,11 +1059,38 @@ mod windows_backend {
         Ok(json!({
             "ok": true,
             "action": "type_text",
-            "chars": text.chars().count()
+            "chars": text.chars().count(),
+            "backend": "os_api"
         }))
     }
 
+    fn map_text_to_hid_usages(text: &str) -> Option<Vec<(u8, bool)>> {
+        let mut out = Vec::with_capacity(text.len());
+        for ch in text.chars() {
+            let (vk, shift) = match ch {
+                '\n' => (0x0D, false),
+                '\t' => (0x09, false),
+                ' ' => (0x20, false),
+                c if c.is_ascii() => {
+                    let mut buf = [0u8; 4];
+                    let s = c.encode_utf8(&mut buf);
+                    resolve_key_with_shift(s)?
+                }
+                _ => return None,
+            };
+            let usage = crate::hid_input::vk_to_hid_usage(vk)?;
+            out.push((usage, shift));
+        }
+        Some(out)
+    }
+
     fn key_press(args: &Value) -> Result<Value, String> {
+        let hid = active_hid_transport()?;
+        enforce_uipi(
+            "key_press",
+            crate::gui_safety::check_uipi_foreground(),
+            hid.is_some(),
+        )?;
         let names = split_key_names(args)?;
         let mut tokens = Vec::with_capacity(names.len());
         for name in &names {
@@ -796,40 +1106,94 @@ mod windows_backend {
         let explicit_shift = tokens
             .iter()
             .any(|token| matches!(token.vk, 0x10 | 0xA0 | 0xA1));
-        let mut events = Vec::new();
 
-        for token in tokens.iter().filter(|token| token.modifier) {
-            events.push(key_event(token.vk, 0, extended_flags(token.vk)));
-        }
-        for token in tokens.iter().filter(|token| !token.modifier) {
-            let auto_shift = token.needs_shift && !explicit_shift;
-            if auto_shift {
-                events.push(key_event(SHIFT_VK, 0, extended_flags(SHIFT_VK)));
+        let backend = if let Some(transport) = hid.as_ref() {
+            let mut usages = Vec::with_capacity(tokens.len());
+            for token in &tokens {
+                let usage = crate::hid_input::vk_to_hid_usage(token.vk).ok_or_else(|| {
+                    format!("key VK 0x{:02x} has no USB HID usage mapping", token.vk)
+                })?;
+                usages.push((usage, token.needs_shift, token.modifier));
             }
-            events.push(key_event(token.vk, 0, extended_flags(token.vk)));
-            events.push(key_event(
-                token.vk,
-                0,
-                extended_flags(token.vk) | KEYEVENTF_KEYUP,
-            ));
-            if auto_shift {
+            for &(usage, _, _) in usages.iter().filter(|t| t.2) {
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key { usage, down: true },
+                )?;
+            }
+            for &(usage, needs_shift, _) in usages.iter().filter(|t| !t.2) {
+                let auto_shift = needs_shift && !explicit_shift;
+                if auto_shift {
+                    hid_send(
+                        transport,
+                        &crate::hid_input::HidBrokerCommand::Key {
+                            usage: 0xE1,
+                            down: true,
+                        },
+                    )?;
+                }
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key { usage, down: true },
+                )?;
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key { usage, down: false },
+                )?;
+                if auto_shift {
+                    hid_send(
+                        transport,
+                        &crate::hid_input::HidBrokerCommand::Key {
+                            usage: 0xE1,
+                            down: false,
+                        },
+                    )?;
+                }
+            }
+            for &(usage, _, _) in usages.iter().filter(|t| t.2).rev() {
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key { usage, down: false },
+                )?;
+            }
+            "hid_driver"
+        } else {
+            let mut events = Vec::new();
+
+            for token in tokens.iter().filter(|token| token.modifier) {
+                events.push(key_event(token.vk, 0, extended_flags(token.vk)));
+            }
+            for token in tokens.iter().filter(|token| !token.modifier) {
+                let auto_shift = token.needs_shift && !explicit_shift;
+                if auto_shift {
+                    events.push(key_event(SHIFT_VK, 0, extended_flags(SHIFT_VK)));
+                }
+                events.push(key_event(token.vk, 0, extended_flags(token.vk)));
                 events.push(key_event(
-                    SHIFT_VK,
+                    token.vk,
                     0,
-                    extended_flags(SHIFT_VK) | KEYEVENTF_KEYUP,
+                    extended_flags(token.vk) | KEYEVENTF_KEYUP,
+                ));
+                if auto_shift {
+                    events.push(key_event(
+                        SHIFT_VK,
+                        0,
+                        extended_flags(SHIFT_VK) | KEYEVENTF_KEYUP,
+                    ));
+                }
+            }
+            for token in tokens.iter().filter(|token| token.modifier).rev() {
+                events.push(key_event(
+                    token.vk,
+                    0,
+                    extended_flags(token.vk) | KEYEVENTF_KEYUP,
                 ));
             }
-        }
-        for token in tokens.iter().filter(|token| token.modifier).rev() {
-            events.push(key_event(
-                token.vk,
-                0,
-                extended_flags(token.vk) | KEYEVENTF_KEYUP,
-            ));
-        }
-        send_inputs(&events)?;
+            send_inputs(&events)?;
+            "os_api"
+        };
 
-        Ok(json!({ "ok": true, "action": "key_press", "keys": names }))
+        Ok(json!({ "ok": true, "action": "key_press", "keys": names, "backend": backend }))
     }
 
     struct KeyToken {
@@ -1085,7 +1449,7 @@ mod windows_backend {
 
     struct WindowSearch {
         needle: String,
-        found: Option<HWND>,
+        found: Vec<HWND>,
     }
 
     unsafe extern "system" fn enum_window_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -1096,21 +1460,20 @@ mod windows_backend {
         if IsWindowVisible(hwnd).as_bool() {
             let title = window_title(hwnd);
             if !title.is_empty() && title.to_lowercase().contains(&search.needle) {
-                search.found = Some(hwnd);
-                return BOOL(0);
+                search.found.push(hwnd);
             }
         }
         BOOL(1)
     }
 
-    fn find_window_by_title(needle: &str) -> Option<HWND> {
+    fn find_windows_by_title(needle: &str) -> Vec<HWND> {
         let needle = needle.trim();
         if needle.is_empty() {
-            return None;
+            return Vec::new();
         }
         let mut search = WindowSearch {
             needle: needle.to_lowercase(),
-            found: None,
+            found: Vec::new(),
         };
         unsafe {
             let _ = EnumWindows(
@@ -1143,24 +1506,126 @@ mod windows_backend {
         let window_filter = arg_string(args, "window");
 
         let _com = ComGuard::new()?;
-        let uia: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None::<&IUnknown>, CLSCTX_INPROC_SERVER) }
-                .map_err(|error| format!("CoCreateInstance(CUIAutomation) failed: {error}"))?;
+        let uia: IUIAutomation = unsafe {
+            CoCreateInstance(&CUIAutomation8, None::<&IUnknown>, CLSCTX_INPROC_SERVER).or_else(
+                |_| CoCreateInstance(&CUIAutomation, None::<&IUnknown>, CLSCTX_INPROC_SERVER),
+            )
+        }
+        .map_err(|error| {
+            format!("CoCreateInstance(CUIAutomation8/CUIAutomation) failed: {error}")
+        })?;
 
-        let hwnd = find_window_by_title(&window_filter)
-            .unwrap_or_else(|| unsafe { GetForegroundWindow() });
-        if hwnd.is_invalid() {
+        let mut candidate_hwnds = find_windows_by_title(&window_filter);
+        if candidate_hwnds.is_empty() {
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.is_invalid() {
+                candidate_hwnds.push(fg);
+            }
+        }
+        if candidate_hwnds.is_empty() {
             return Err("no active window found".to_string());
         }
 
-        let mut selected = unsafe { uia.ElementFromHandle(hwnd) }.ok();
-        if selected.is_none() {
-            selected = unsafe { uia.GetFocusedElement() }.ok();
+        let condition = unsafe { uia.CreateTrueCondition() }
+            .map_err(|error| format!("CreateTrueCondition failed: {error}"))?;
+
+        let walker = unsafe { uia.ControlViewWalker() }.ok();
+
+        let walk_descendants =
+            |root: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+             limit: usize|
+             -> Vec<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+                let mut out = Vec::new();
+                if let Some(ref w) = walker {
+                    let mut queue = std::collections::VecDeque::new();
+                    queue.push_back(root.clone());
+                    while let Some(curr) = queue.pop_front() {
+                        let mut child = unsafe { w.GetFirstChildElement(&curr) }.ok();
+                        while let Some(c) = child {
+                            out.push(c.clone());
+                            if out.len() >= limit {
+                                return out;
+                            }
+                            queue.push_back(c.clone());
+                            child = unsafe { w.GetNextSiblingElement(&c) }.ok();
+                        }
+                    }
+                }
+                if out.len() <= 1 {
+                    if let Ok(arr) = unsafe { root.FindAll(TreeScope_Descendants, &condition) } {
+                        let len = unsafe { arr.Length() }.unwrap_or(0).max(0) as usize;
+                        if len > out.len() {
+                            out.clear();
+                            for idx in 0..len.min(limit) {
+                                if let Ok(el) = unsafe { arr.GetElement(idx as i32) } {
+                                    out.push(el);
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            };
+
+        // Expand UWP ApplicationFrameWindow candidates with their child
+        // `Windows.UI.Core.CoreWindow` HWND so COM UIA can traverse XAML descendants
+        // directly across the ApplicationFrameHost/AppContainer boundary.
+        let core_class_wide: Vec<u16> = "Windows.UI.Core.CoreWindow\0".encode_utf16().collect();
+        let mut expanded_hwnds: Vec<HWND> = Vec::with_capacity(candidate_hwnds.len() * 2);
+        for cand in &candidate_hwnds {
+            if cand.is_invalid() {
+                continue;
+            }
+            expanded_hwnds.push(*cand);
+            let core_hwnd = unsafe {
+                FindWindowExW(
+                    *cand,
+                    HWND::default(),
+                    PCWSTR(core_class_wide.as_ptr()),
+                    PCWSTR::null(),
+                )
+            };
+            if let Ok(ch) = core_hwnd {
+                if !ch.is_invalid() {
+                    expanded_hwnds.push(ch);
+                }
+            }
         }
-        if selected.is_none() {
-            selected = unsafe { uia.GetRootElement() }.ok();
+
+        let scan_limit = (max_items * 6).clamp(256, 2000);
+        let mut chosen: Option<(
+            HWND,
+            windows::Win32::UI::Accessibility::IUIAutomationElement,
+            Vec<windows::Win32::UI::Accessibility::IUIAutomationElement>,
+        )> = None;
+        for cand in &expanded_hwnds {
+            if cand.is_invalid() {
+                continue;
+            }
+            let Ok(elem) = (unsafe { uia.ElementFromHandle(*cand) }) else {
+                continue;
+            };
+            let nodes = walk_descendants(&elem, scan_limit);
+            if nodes.len() > 1 {
+                chosen = Some((*cand, elem, nodes));
+                break;
+            }
+            if chosen.is_none() {
+                chosen = Some((*cand, elem, nodes));
+            }
         }
-        let root_element = selected.ok_or_else(|| "no active window found".to_string())?;
+
+        let (hwnd, root_element, raw_nodes) = match chosen {
+            Some(c) => c,
+            None => {
+                let fallback_hwnd = candidate_hwnds[0];
+                let root = unsafe { uia.GetFocusedElement() }
+                    .or_else(|_| unsafe { uia.GetRootElement() })
+                    .map_err(|_| "no active window found".to_string())?;
+                let nodes = walk_descendants(&root, scan_limit);
+                (fallback_hwnd, root, nodes)
+            }
+        };
 
         let window_name = unsafe { root_element.CurrentName() }
             .ok()
@@ -1168,20 +1633,11 @@ mod windows_backend {
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| window_title(hwnd));
 
-        let condition = unsafe { uia.CreateTrueCondition() }
-            .map_err(|error| format!("CreateTrueCondition failed: {error}"))?;
-        let array = unsafe { root_element.FindAll(TreeScope_Descendants, &condition) }
-            .map_err(|error| format!("UIA FindAll failed: {error}"))?;
-        let length = unsafe { array.Length() }.unwrap_or(0).max(0);
-
         let mut elements = Vec::new();
-        for index in 0..length {
+        for element in raw_nodes {
             if elements.len() >= max_items {
                 break;
             }
-            let Ok(element) = (unsafe { array.GetElement(index) }) else {
-                continue;
-            };
             if unsafe { element.CurrentIsOffscreen() }
                 .map(|value| value.as_bool())
                 .unwrap_or(false)
@@ -1282,57 +1738,6 @@ mod windows_backend {
             50037 => "TitleBar",
             50038 => "Separator",
             _ => "Unknown",
-        }
-    }
-
-    /// Thread-scoped DPI awareness RAII guard so desktop_input calls get
-    /// physical coordinates without mutating the host process DPI mode.
-    struct ThreadDpiGuard {
-        prev: isize,
-        restore_fn: Option<unsafe extern "system" fn(isize) -> isize>,
-    }
-
-    impl ThreadDpiGuard {
-        fn enter() -> Self {
-            unsafe {
-                type SetThreadDpiContext = unsafe extern "system" fn(isize) -> isize;
-                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4.
-                let user32 = GetModuleHandleW(windows::core::w!("user32.dll").as_ptr());
-                if user32.is_null() {
-                    return Self {
-                        prev: 0,
-                        restore_fn: None,
-                    };
-                }
-                let proc = GetProcAddress(
-                    user32,
-                    c"SetThreadDpiAwarenessContext".as_ptr().cast::<u8>(),
-                );
-                if proc.is_null() {
-                    return Self {
-                        prev: 0,
-                        restore_fn: None,
-                    };
-                }
-                let set_thread: SetThreadDpiContext = std::mem::transmute(proc);
-                let prev = set_thread(-4);
-                Self {
-                    prev,
-                    restore_fn: if prev != 0 { Some(set_thread) } else { None },
-                }
-            }
-        }
-    }
-
-    impl Drop for ThreadDpiGuard {
-        fn drop(&mut self) {
-            if let Some(restore) = self.restore_fn {
-                if self.prev != 0 {
-                    unsafe {
-                        let _ = restore(self.prev);
-                    }
-                }
-            }
         }
     }
 }
@@ -1646,101 +2051,69 @@ mod macos_backend {
         }))
     }
 
+    fn active_hid_transport() -> Result<Option<crate::hid_macos::MacOsHidTransport>, String> {
+        let cfg = crate::hid_input::active_hid_config();
+        let transport = crate::hid_macos::MacOsHidTransport::new(
+            crate::hid_macos::resolve_macos_socket_path(&cfg),
+        );
+        match crate::hid_input::resolve_backend_with_transport(&cfg, &transport)? {
+            crate::hid_input::ResolvedBackend::HidDriver => Ok(Some(transport)),
+            crate::hid_input::ResolvedBackend::OsApi => Ok(None),
+        }
+    }
+
+    fn hid_send(
+        transport: &dyn crate::hid_input::HidTransport,
+        cmd: &crate::hid_input::HidBrokerCommand,
+    ) -> Result<(), String> {
+        let resp = transport.send(cmd)?;
+        if resp.ok {
+            Ok(())
+        } else {
+            Err(resp
+                .error
+                .unwrap_or_else(|| "macOS HID broker rejected command".to_string()))
+        }
+    }
+
+    fn hid_mouse_button(button: MouseButton) -> crate::hid_input::HidMouseButton {
+        match button {
+            MouseButton::Left => crate::hid_input::HidMouseButton::Left,
+            MouseButton::Right => crate::hid_input::HidMouseButton::Right,
+            MouseButton::Middle => crate::hid_input::HidMouseButton::Middle,
+        }
+    }
+
+    fn hid_move(
+        transport: &dyn crate::hid_input::HidTransport,
+        x: i32,
+        y: i32,
+    ) -> Result<(), String> {
+        let display_id = ensure_gui_session()?;
+        let width = unsafe { CGDisplayPixelsWide(display_id) }.max(1) as i32;
+        let height = unsafe { CGDisplayPixelsHigh(display_id) }.max(1) as i32;
+        let bounds = crate::gui_safety::VirtualDesktopBounds {
+            left: 0,
+            top: 0,
+            width,
+            height,
+        };
+        let (hx, hy) = crate::hid_input::pixel_to_hid_abs(x, y, bounds);
+        hid_send(
+            transport,
+            &crate::hid_input::HidBrokerCommand::MoveAbs { x: hx, y: hy },
+        )
+    }
+
     fn move_pointer(args: &Value) -> Result<Value, String> {
         let x = required_i32(args, "x")?;
         let y = required_i32(args, "y")?;
-        ensure_post_event_access()?;
-
-        post_mouse_event(
-            K_CG_EVENT_MOUSE_MOVED,
-            CGPoint {
-                x: f64::from(x),
-                y: f64::from(y),
-            },
-            K_CG_MOUSE_BUTTON_LEFT,
-            None,
-        )?;
-        Ok(json!({ "ok": true, "action": "move", "x": x, "y": y }))
-    }
-
-    fn click(args: &Value) -> Result<Value, String> {
-        let x = required_i32(args, "x")?;
-        let y = required_i32(args, "y")?;
-        let button = mouse_button(args)?;
-        let count = click_count(args)?;
-        ensure_post_event_access()?;
-
-        let point = CGPoint {
-            x: f64::from(x),
-            y: f64::from(y),
-        };
-        let (down_type, up_type, _, cg_button) = mouse_button_mapping(button);
-
-        post_mouse_event(K_CG_EVENT_MOUSE_MOVED, point, K_CG_MOUSE_BUTTON_LEFT, None)?;
-        for click_num in 1..=count {
-            let click_state = Some(i64::from(click_num));
-            post_mouse_event(down_type, point, cg_button, click_state)?;
-            post_mouse_event(up_type, point, cg_button, click_state)?;
-        }
-
-        Ok(json!({
-            "ok": true,
-            "action": "click",
-            "x": x,
-            "y": y,
-            "button": button.as_str(),
-            "count": count
-        }))
-    }
-
-    fn drag(args: &Value) -> Result<Value, String> {
-        let x = required_i32(args, "x")?;
-        let y = required_i32(args, "y")?;
-        let to_x = required_i32(args, "to_x")?;
-        let to_y = required_i32(args, "to_y")?;
-        let button = mouse_button(args)?;
-        ensure_post_event_access()?;
-
-        let start = CGPoint {
-            x: f64::from(x),
-            y: f64::from(y),
-        };
-        let end = CGPoint {
-            x: f64::from(to_x),
-            y: f64::from(to_y),
-        };
-        let (down_type, up_type, drag_type, cg_button) = mouse_button_mapping(button);
-
-        post_mouse_event(K_CG_EVENT_MOUSE_MOVED, start, K_CG_MOUSE_BUTTON_LEFT, None)?;
-        post_mouse_event(down_type, start, cg_button, Some(1))?;
-        std::thread::sleep(Duration::from_millis(50));
-
-        if let Err(error) = post_mouse_event(drag_type, end, cg_button, Some(1)) {
-            let _ = post_mouse_event(up_type, end, cg_button, Some(1));
-            return Err(error);
-        }
-        post_mouse_event(up_type, end, cg_button, Some(1))?;
-
-        Ok(json!({
-            "ok": true,
-            "action": "drag",
-            "x": x,
-            "y": y,
-            "to_x": to_x,
-            "to_y": to_y,
-            "button": button.as_str()
-        }))
-    }
-
-    fn scroll(args: &Value) -> Result<Value, String> {
-        let delta_y = optional_i64(args, "delta_y")?.unwrap_or(0);
-        let delta_x = optional_i64(args, "delta_x")?.unwrap_or(0);
-        if delta_y == 0 && delta_x == 0 {
-            return Err("scroll requires non-zero delta_y or delta_x".to_string());
-        }
-        ensure_post_event_access()?;
-
-        if let (Some(x), Some(y)) = (optional_i32(args, "x")?, optional_i32(args, "y")?) {
+        let hid = active_hid_transport()?;
+        let backend = if let Some(transport) = hid.as_ref() {
+            hid_move(transport, x, y)?;
+            "hid_driver"
+        } else {
+            ensure_post_event_access()?;
             post_mouse_event(
                 K_CG_EVENT_MOUSE_MOVED,
                 CGPoint {
@@ -1750,28 +2123,198 @@ mod macos_backend {
                 K_CG_MOUSE_BUTTON_LEFT,
                 None,
             )?;
-        }
+            "os_api"
+        };
+        Ok(json!({ "ok": true, "action": "move", "x": x, "y": y, "backend": backend }))
+    }
 
-        let (wheel_y, wheel_x) = scroll_wheel_axes(delta_y, delta_x);
+    fn click(args: &Value) -> Result<Value, String> {
+        let x = required_i32(args, "x")?;
+        let y = required_i32(args, "y")?;
+        let button = mouse_button(args)?;
+        let count = click_count(args)?;
+        let hid = active_hid_transport()?;
 
-        let event = unsafe {
-            OwnedCF::from_raw(CGEventCreateScrollWheelEvent2(
-                std::ptr::null(),
-                K_CG_SCROLL_EVENT_UNIT_LINE,
-                2,
-                wheel_y,
-                wheel_x,
-                0,
-            ) as CFTypeRef)
+        let backend = if let Some(transport) = hid.as_ref() {
+            let hbtn = hid_mouse_button(button);
+            hid_move(transport, x, y)?;
+            for _ in 0..count {
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::MouseButton {
+                        button: hbtn,
+                        down: true,
+                    },
+                )?;
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::MouseButton {
+                        button: hbtn,
+                        down: false,
+                    },
+                )?;
+            }
+            "hid_driver"
+        } else {
+            ensure_post_event_access()?;
+            let point = CGPoint {
+                x: f64::from(x),
+                y: f64::from(y),
+            };
+            let (down_type, up_type, _, cg_button) = mouse_button_mapping(button);
+
+            post_mouse_event(K_CG_EVENT_MOUSE_MOVED, point, K_CG_MOUSE_BUTTON_LEFT, None)?;
+            for click_num in 1..=count {
+                let click_state = Some(i64::from(click_num));
+                post_mouse_event(down_type, point, cg_button, click_state)?;
+                post_mouse_event(up_type, point, cg_button, click_state)?;
+            }
+            "os_api"
+        };
+
+        Ok(json!({
+            "ok": true,
+            "action": "click",
+            "x": x,
+            "y": y,
+            "button": button.as_str(),
+            "count": count,
+            "backend": backend
+        }))
+    }
+
+    fn drag(args: &Value) -> Result<Value, String> {
+        let x = required_i32(args, "x")?;
+        let y = required_i32(args, "y")?;
+        let to_x = required_i32(args, "to_x")?;
+        let to_y = required_i32(args, "to_y")?;
+        let button = mouse_button(args)?;
+        let hid = active_hid_transport()?;
+
+        let backend = if let Some(transport) = hid.as_ref() {
+            let hbtn = hid_mouse_button(button);
+            hid_move(transport, x, y)?;
+            hid_send(
+                transport,
+                &crate::hid_input::HidBrokerCommand::MouseButton {
+                    button: hbtn,
+                    down: true,
+                },
+            )?;
+            std::thread::sleep(Duration::from_millis(50));
+            if let Err(error) = hid_move(transport, to_x, to_y) {
+                let _ = hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::MouseButton {
+                        button: hbtn,
+                        down: false,
+                    },
+                );
+                return Err(error);
+            }
+            hid_send(
+                transport,
+                &crate::hid_input::HidBrokerCommand::MouseButton {
+                    button: hbtn,
+                    down: false,
+                },
+            )?;
+            "hid_driver"
+        } else {
+            ensure_post_event_access()?;
+            let start = CGPoint {
+                x: f64::from(x),
+                y: f64::from(y),
+            };
+            let end = CGPoint {
+                x: f64::from(to_x),
+                y: f64::from(to_y),
+            };
+            let (down_type, up_type, drag_type, cg_button) = mouse_button_mapping(button);
+
+            post_mouse_event(K_CG_EVENT_MOUSE_MOVED, start, K_CG_MOUSE_BUTTON_LEFT, None)?;
+            post_mouse_event(down_type, start, cg_button, Some(1))?;
+            std::thread::sleep(Duration::from_millis(50));
+
+            if let Err(error) = post_mouse_event(drag_type, end, cg_button, Some(1)) {
+                let _ = post_mouse_event(up_type, end, cg_button, Some(1));
+                return Err(error);
+            }
+            post_mouse_event(up_type, end, cg_button, Some(1))?;
+            "os_api"
+        };
+
+        Ok(json!({
+            "ok": true,
+            "action": "drag",
+            "x": x,
+            "y": y,
+            "to_x": to_x,
+            "to_y": to_y,
+            "button": button.as_str(),
+            "backend": backend
+        }))
+    }
+
+    fn scroll(args: &Value) -> Result<Value, String> {
+        let delta_y = optional_i64(args, "delta_y")?.unwrap_or(0);
+        let delta_x = optional_i64(args, "delta_x")?.unwrap_or(0);
+        if delta_y == 0 && delta_x == 0 {
+            return Err("scroll requires non-zero delta_y or delta_x".to_string());
         }
-        .ok_or_else(|| "CGEventCreateScrollWheelEvent2 returned null".to_string())?;
-        unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event.as_ptr() as CGEventRef) };
+        let hid = active_hid_transport()?;
+
+        let backend = if let Some(transport) = hid.as_ref() {
+            if let (Some(x), Some(y)) = (optional_i32(args, "x")?, optional_i32(args, "y")?) {
+                hid_move(transport, x, y)?;
+            }
+            let dy = delta_y.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+            let dx = delta_x.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+            hid_send(
+                transport,
+                &crate::hid_input::HidBrokerCommand::Wheel {
+                    delta_y: dy,
+                    delta_x: dx,
+                },
+            )?;
+            "hid_driver"
+        } else {
+            ensure_post_event_access()?;
+            if let (Some(x), Some(y)) = (optional_i32(args, "x")?, optional_i32(args, "y")?) {
+                post_mouse_event(
+                    K_CG_EVENT_MOUSE_MOVED,
+                    CGPoint {
+                        x: f64::from(x),
+                        y: f64::from(y),
+                    },
+                    K_CG_MOUSE_BUTTON_LEFT,
+                    None,
+                )?;
+            }
+
+            let (wheel_y, wheel_x) = scroll_wheel_axes(delta_y, delta_x);
+
+            let event = unsafe {
+                OwnedCF::from_raw(CGEventCreateScrollWheelEvent2(
+                    std::ptr::null(),
+                    K_CG_SCROLL_EVENT_UNIT_LINE,
+                    2,
+                    wheel_y,
+                    wheel_x,
+                    0,
+                ) as CFTypeRef)
+            }
+            .ok_or_else(|| "CGEventCreateScrollWheelEvent2 returned null".to_string())?;
+            unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event.as_ptr() as CGEventRef) };
+            "os_api"
+        };
 
         Ok(json!({
             "ok": true,
             "action": "scroll",
             "delta_y": delta_y,
-            "delta_x": delta_x
+            "delta_x": delta_x,
+            "backend": backend
         }))
     }
 
@@ -1835,8 +2378,61 @@ mod macos_backend {
 
     fn type_text(args: &Value) -> Result<Value, String> {
         let text = required_text(args)?;
-        ensure_post_event_access()?;
+        let hid = active_hid_transport()?;
 
+        if let Some(transport) = hid.as_ref() {
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let mapped: Option<Vec<(u8, bool)>> = normalized
+                .chars()
+                .map(crate::hid_linux::ascii_char_to_hid_usage)
+                .collect();
+            if let Some(steps) = mapped {
+                for (usage, shift) in steps {
+                    if shift {
+                        hid_send(
+                            transport,
+                            &crate::hid_input::HidBrokerCommand::Key {
+                                usage: 0xE1,
+                                down: true,
+                            },
+                        )?;
+                    }
+                    hid_send(
+                        transport,
+                        &crate::hid_input::HidBrokerCommand::Key { usage, down: true },
+                    )?;
+                    hid_send(
+                        transport,
+                        &crate::hid_input::HidBrokerCommand::Key { usage, down: false },
+                    )?;
+                    if shift {
+                        hid_send(
+                            transport,
+                            &crate::hid_input::HidBrokerCommand::Key {
+                                usage: 0xE1,
+                                down: false,
+                            },
+                        )?;
+                    }
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "action": "type_text",
+                    "chars": text.chars().count(),
+                    "backend": "hid_driver"
+                }));
+            }
+            if crate::hid_input::active_hid_config().preference
+                == crate::hid_input::InputBackendPreference::HidDriverOnly
+            {
+                return Err(
+                    "hid_driver_only: text contains characters not mappable to US HID scan codes"
+                        .to_string(),
+                );
+            }
+        }
+
+        ensure_post_event_access()?;
         for segment in build_type_segments(&text) {
             match segment {
                 TypeSegment::Unicode(chunk) => post_unicode_chunk(&chunk)?,
@@ -1847,7 +2443,8 @@ mod macos_backend {
         Ok(json!({
             "ok": true,
             "action": "type_text",
-            "chars": text.chars().count()
+            "chars": text.chars().count(),
+            "backend": "os_api"
         }))
     }
 
@@ -1874,6 +2471,62 @@ mod macos_backend {
 
     fn key_press(args: &Value) -> Result<Value, String> {
         let names = split_key_names(args)?;
+        let hid = active_hid_transport()?;
+
+        if let Some(transport) = hid.as_ref() {
+            let mut mods = Vec::new();
+            let mut keys = Vec::new();
+            for name in &names {
+                let usage = crate::hid_linux::key_name_to_hid_usage(name)
+                    .ok_or_else(|| format!("unknown key name for HID: {name:?}"))?;
+                if (0xE0..=0xE7).contains(&usage) {
+                    mods.push(usage);
+                } else {
+                    keys.push(usage);
+                }
+            }
+            for &m in &mods {
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key {
+                        usage: m,
+                        down: true,
+                    },
+                )?;
+            }
+            for &k in &keys {
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key {
+                        usage: k,
+                        down: true,
+                    },
+                )?;
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key {
+                        usage: k,
+                        down: false,
+                    },
+                )?;
+            }
+            for &m in mods.iter().rev() {
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key {
+                        usage: m,
+                        down: false,
+                    },
+                )?;
+            }
+            return Ok(json!({
+                "ok": true,
+                "action": "key_press",
+                "keys": names,
+                "backend": "hid_driver"
+            }));
+        }
+
         ensure_post_event_access()?;
 
         let mut modifiers = Vec::new();
@@ -1905,7 +2558,7 @@ mod macos_backend {
             post_key_event(mod_keycode, false, remaining_flags)?;
         }
 
-        Ok(json!({ "ok": true, "action": "key_press", "keys": names }))
+        Ok(json!({ "ok": true, "action": "key_press", "keys": names, "backend": "os_api" }))
     }
 
     fn mouse_button_mapping(
@@ -2635,13 +3288,82 @@ mod linux_backend {
         }))
     }
 
+    fn active_hid_transport() -> Result<Option<crate::hid_linux::LinuxUinputTransport>, String> {
+        let cfg = crate::hid_input::active_hid_config();
+        let transport = crate::hid_linux::LinuxUinputTransport::new(
+            crate::hid_linux::resolve_uinput_path(&cfg),
+        );
+        match crate::hid_input::resolve_backend_with_transport(&cfg, &transport)? {
+            crate::hid_input::ResolvedBackend::HidDriver => Ok(Some(transport)),
+            crate::hid_input::ResolvedBackend::OsApi => Ok(None),
+        }
+    }
+
+    fn hid_send(
+        transport: &dyn crate::hid_input::HidTransport,
+        cmd: &crate::hid_input::HidBrokerCommand,
+    ) -> Result<(), String> {
+        let resp = transport.send(cmd)?;
+        if resp.ok {
+            Ok(())
+        } else {
+            Err(resp
+                .error
+                .unwrap_or_else(|| "Linux uinput HID backend rejected command".to_string()))
+        }
+    }
+
+    fn hid_mouse_button(button: MouseButton) -> crate::hid_input::HidMouseButton {
+        match button {
+            MouseButton::Left => crate::hid_input::HidMouseButton::Left,
+            MouseButton::Right => crate::hid_input::HidMouseButton::Right,
+            MouseButton::Middle => crate::hid_input::HidMouseButton::Middle,
+        }
+    }
+
+    fn hid_move(
+        transport: &dyn crate::hid_input::HidTransport,
+        x: i32,
+        y: i32,
+    ) -> Result<(), String> {
+        let (width, height) = connect()
+            .ok()
+            .and_then(|(conn, screen_num)| {
+                conn.setup().roots.get(screen_num).map(|s| {
+                    (
+                        i32::from(s.width_in_pixels).max(1),
+                        i32::from(s.height_in_pixels).max(1),
+                    )
+                })
+            })
+            .unwrap_or((1920, 1080));
+        let bounds = crate::gui_safety::VirtualDesktopBounds {
+            left: 0,
+            top: 0,
+            width,
+            height,
+        };
+        let (hx, hy) = crate::hid_input::pixel_to_hid_abs(x, y, bounds);
+        hid_send(
+            transport,
+            &crate::hid_input::HidBrokerCommand::MoveAbs { x: hx, y: hy },
+        )
+    }
+
     fn move_pointer_action(args: &Value) -> Result<Value, String> {
         let x = required_i32(args, "x")?;
         let y = required_i32(args, "y")?;
-        let (conn, screen_num) = connect()?;
-        let root = root_window(&conn, screen_num)?;
-        move_pointer(&conn, root, x, y)?;
-        Ok(json!({ "ok": true, "action": "move", "x": x, "y": y }))
+        let hid = active_hid_transport()?;
+        let backend = if let Some(transport) = hid.as_ref() {
+            hid_move(transport, x, y)?;
+            "hid_driver"
+        } else {
+            let (conn, screen_num) = connect()?;
+            let root = root_window(&conn, screen_num)?;
+            move_pointer(&conn, root, x, y)?;
+            "os_api"
+        };
+        Ok(json!({ "ok": true, "action": "move", "x": x, "y": y, "backend": backend }))
     }
 
     fn move_pointer(conn: &RustConnection, root: Window, x: i32, y: i32) -> Result<(), String> {
@@ -2672,15 +3394,39 @@ mod linux_backend {
         let button = mouse_button(args)?;
         let count = click_count(args)?;
 
-        let (conn, screen_num) = connect()?;
-        let root = root_window(&conn, screen_num)?;
-        move_pointer(&conn, root, x, y)?;
-        for _ in 0..count {
-            button_event(&conn, root, button, true)?;
-            button_event(&conn, root, button, false)?;
-        }
-        conn.sync()
-            .map_err(|error| format!("X11 sync failed: {error}"))?;
+        let hid = active_hid_transport()?;
+        let backend = if let Some(transport) = hid.as_ref() {
+            let hbtn = hid_mouse_button(button);
+            hid_move(transport, x, y)?;
+            for _ in 0..count {
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::MouseButton {
+                        button: hbtn,
+                        down: true,
+                    },
+                )?;
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::MouseButton {
+                        button: hbtn,
+                        down: false,
+                    },
+                )?;
+            }
+            "hid_driver"
+        } else {
+            let (conn, screen_num) = connect()?;
+            let root = root_window(&conn, screen_num)?;
+            move_pointer(&conn, root, x, y)?;
+            for _ in 0..count {
+                button_event(&conn, root, button, true)?;
+                button_event(&conn, root, button, false)?;
+            }
+            conn.sync()
+                .map_err(|error| format!("X11 sync failed: {error}"))?;
+            "os_api"
+        };
 
         Ok(json!({
             "ok": true,
@@ -2688,7 +3434,8 @@ mod linux_backend {
             "x": x,
             "y": y,
             "button": button.as_str(),
-            "count": count
+            "count": count,
+            "backend": backend
         }))
     }
 
@@ -2699,22 +3446,55 @@ mod linux_backend {
         let to_y = required_i32(args, "to_y")?;
         let button = mouse_button(args)?;
 
-        let (conn, screen_num) = connect()?;
-        let root = root_window(&conn, screen_num)?;
-        move_pointer(&conn, root, x, y)?;
-        button_event(&conn, root, button, true)?;
-        conn.sync()
-            .map_err(|error| format!("X11 sync failed: {error}"))?;
-        std::thread::sleep(Duration::from_millis(50));
+        let hid = active_hid_transport()?;
+        let backend = if let Some(transport) = hid.as_ref() {
+            let hbtn = hid_mouse_button(button);
+            hid_move(transport, x, y)?;
+            hid_send(
+                transport,
+                &crate::hid_input::HidBrokerCommand::MouseButton {
+                    button: hbtn,
+                    down: true,
+                },
+            )?;
+            std::thread::sleep(Duration::from_millis(50));
+            if let Err(error) = hid_move(transport, to_x, to_y) {
+                let _ = hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::MouseButton {
+                        button: hbtn,
+                        down: false,
+                    },
+                );
+                return Err(error);
+            }
+            hid_send(
+                transport,
+                &crate::hid_input::HidBrokerCommand::MouseButton {
+                    button: hbtn,
+                    down: false,
+                },
+            )?;
+            "hid_driver"
+        } else {
+            let (conn, screen_num) = connect()?;
+            let root = root_window(&conn, screen_num)?;
+            move_pointer(&conn, root, x, y)?;
+            button_event(&conn, root, button, true)?;
+            conn.sync()
+                .map_err(|error| format!("X11 sync failed: {error}"))?;
+            std::thread::sleep(Duration::from_millis(50));
 
-        if let Err(error) = move_pointer(&conn, root, to_x, to_y) {
-            let _ = button_event(&conn, root, button, false);
-            let _ = conn.flush();
-            return Err(error);
-        }
-        button_event(&conn, root, button, false)?;
-        conn.sync()
-            .map_err(|error| format!("X11 sync failed: {error}"))?;
+            if let Err(error) = move_pointer(&conn, root, to_x, to_y) {
+                let _ = button_event(&conn, root, button, false);
+                let _ = conn.flush();
+                return Err(error);
+            }
+            button_event(&conn, root, button, false)?;
+            conn.sync()
+                .map_err(|error| format!("X11 sync failed: {error}"))?;
+            "os_api"
+        };
 
         Ok(json!({
             "ok": true,
@@ -2723,7 +3503,8 @@ mod linux_backend {
             "y": y,
             "to_x": to_x,
             "to_y": to_y,
-            "button": button.as_str()
+            "button": button.as_str(),
+            "backend": backend
         }))
     }
 
@@ -2734,31 +3515,50 @@ mod linux_backend {
             return Err("scroll requires non-zero delta_y or delta_x".to_string());
         }
 
-        let (conn, screen_num) = connect()?;
-        let root = root_window(&conn, screen_num)?;
-        if let (Some(x), Some(y)) = (optional_i32(args, "x")?, optional_i32(args, "y")?) {
-            move_pointer(&conn, root, x, y)?;
-        }
+        let hid = active_hid_transport()?;
+        let backend = if let Some(transport) = hid.as_ref() {
+            if let (Some(x), Some(y)) = (optional_i32(args, "x")?, optional_i32(args, "y")?) {
+                hid_move(transport, x, y)?;
+            }
+            let dy = delta_y.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+            let dx = delta_x.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+            hid_send(
+                transport,
+                &crate::hid_input::HidBrokerCommand::Wheel {
+                    delta_y: dy,
+                    delta_x: dx,
+                },
+            )?;
+            "hid_driver"
+        } else {
+            let (conn, screen_num) = connect()?;
+            let root = root_window(&conn, screen_num)?;
+            if let (Some(x), Some(y)) = (optional_i32(args, "x")?, optional_i32(args, "y")?) {
+                move_pointer(&conn, root, x, y)?;
+            }
 
-        // X11 wheel buttons: 4/5 vertical, 6/7 horizontal.
-        let vertical_button: u8 = if delta_y > 0 { 4 } else { 5 };
-        let horizontal_button: u8 = if delta_x > 0 { 7 } else { 6 };
-        for _ in 0..delta_y.unsigned_abs().min(1000) {
-            fake_button(&conn, root, vertical_button, true)?;
-            fake_button(&conn, root, vertical_button, false)?;
-        }
-        for _ in 0..delta_x.unsigned_abs().min(1000) {
-            fake_button(&conn, root, horizontal_button, true)?;
-            fake_button(&conn, root, horizontal_button, false)?;
-        }
-        conn.sync()
-            .map_err(|error| format!("X11 sync failed: {error}"))?;
+            // X11 wheel buttons: 4/5 vertical, 6/7 horizontal.
+            let vertical_button: u8 = if delta_y > 0 { 4 } else { 5 };
+            let horizontal_button: u8 = if delta_x > 0 { 7 } else { 6 };
+            for _ in 0..delta_y.unsigned_abs().min(1000) {
+                fake_button(&conn, root, vertical_button, true)?;
+                fake_button(&conn, root, vertical_button, false)?;
+            }
+            for _ in 0..delta_x.unsigned_abs().min(1000) {
+                fake_button(&conn, root, horizontal_button, true)?;
+                fake_button(&conn, root, horizontal_button, false)?;
+            }
+            conn.sync()
+                .map_err(|error| format!("X11 sync failed: {error}"))?;
+            "os_api"
+        };
 
         Ok(json!({
             "ok": true,
             "action": "scroll",
             "delta_y": delta_y,
-            "delta_x": delta_x
+            "delta_x": delta_x,
+            "backend": backend
         }))
     }
 
@@ -2795,6 +3595,58 @@ mod linux_backend {
     fn type_text(args: &Value) -> Result<Value, String> {
         let text = required_text(args)?;
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let hid = active_hid_transport()?;
+
+        if let Some(transport) = hid.as_ref() {
+            let mapped: Option<Vec<(u8, bool)>> = normalized
+                .chars()
+                .map(crate::hid_linux::ascii_char_to_hid_usage)
+                .collect();
+            if let Some(steps) = mapped {
+                for (usage, shift) in steps {
+                    if shift {
+                        hid_send(
+                            transport,
+                            &crate::hid_input::HidBrokerCommand::Key {
+                                usage: 0xE1,
+                                down: true,
+                            },
+                        )?;
+                    }
+                    hid_send(
+                        transport,
+                        &crate::hid_input::HidBrokerCommand::Key { usage, down: true },
+                    )?;
+                    hid_send(
+                        transport,
+                        &crate::hid_input::HidBrokerCommand::Key { usage, down: false },
+                    )?;
+                    if shift {
+                        hid_send(
+                            transport,
+                            &crate::hid_input::HidBrokerCommand::Key {
+                                usage: 0xE1,
+                                down: false,
+                            },
+                        )?;
+                    }
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "action": "type_text",
+                    "chars": text.chars().count(),
+                    "backend": "hid_driver"
+                }));
+            }
+            if crate::hid_input::active_hid_config().preference
+                == crate::hid_input::InputBackendPreference::HidDriverOnly
+            {
+                return Err(
+                    "hid_driver_only: text contains characters not mappable to US HID scan codes"
+                        .to_string(),
+                );
+            }
+        }
 
         let (conn, screen_num) = connect()?;
         let root = root_window(&conn, screen_num)?;
@@ -2838,12 +3690,69 @@ mod linux_backend {
         Ok(json!({
             "ok": true,
             "action": "type_text",
-            "chars": text.chars().count()
+            "chars": text.chars().count(),
+            "backend": "os_api"
         }))
     }
 
     fn key_press(args: &Value) -> Result<Value, String> {
         let names = split_key_names(args)?;
+        let hid = active_hid_transport()?;
+
+        if let Some(transport) = hid.as_ref() {
+            let mut mods = Vec::new();
+            let mut keys = Vec::new();
+            for name in &names {
+                let usage = crate::hid_linux::key_name_to_hid_usage(name)
+                    .ok_or_else(|| format!("unknown key name for HID: {name:?}"))?;
+                if (0xE0..=0xE7).contains(&usage) {
+                    mods.push(usage);
+                } else {
+                    keys.push(usage);
+                }
+            }
+            for &m in &mods {
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key {
+                        usage: m,
+                        down: true,
+                    },
+                )?;
+            }
+            for &k in &keys {
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key {
+                        usage: k,
+                        down: true,
+                    },
+                )?;
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key {
+                        usage: k,
+                        down: false,
+                    },
+                )?;
+            }
+            for &m in mods.iter().rev() {
+                hid_send(
+                    transport,
+                    &crate::hid_input::HidBrokerCommand::Key {
+                        usage: m,
+                        down: false,
+                    },
+                )?;
+            }
+            return Ok(json!({
+                "ok": true,
+                "action": "key_press",
+                "keys": names,
+                "backend": "hid_driver"
+            }));
+        }
+
         let (conn, screen_num) = connect()?;
         let root = root_window(&conn, screen_num)?;
         let keyboard = KeyboardMap::load(&conn)?;
@@ -2913,7 +3822,7 @@ mod linux_backend {
         conn.sync()
             .map_err(|error| format!("X11 sync failed: {error}"))?;
 
-        Ok(json!({ "ok": true, "action": "key_press", "keys": names }))
+        Ok(json!({ "ok": true, "action": "key_press", "keys": names, "backend": "os_api" }))
     }
 
     struct KeyToken {

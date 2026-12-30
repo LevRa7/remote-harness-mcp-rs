@@ -213,6 +213,95 @@ impl SystemHooks for RealSystemHooks {
             .spawn();
         Ok(())
     }
+
+    fn install_hid_driver(&self, install_dir: &Path) -> Result<()> {
+        let broker_exe = install_dir.join("rhm-input-broker.exe");
+        let driver_inf = install_dir.join("driver").join("rhm-vhid.inf");
+        let script = build_hid_install_script(&broker_exe, &driver_inf);
+        run_elevated_powershell(&script).context(
+            "Failed to install HID peripheral driver & broker service (UAC may have been declined)",
+        )
+    }
+
+    fn uninstall_hid_driver(&self, install_dir: &Path) -> Result<bool> {
+        let driver_inf = install_dir.join("driver").join("rhm-vhid.inf");
+        let script = build_hid_uninstall_script(&driver_inf);
+        run_elevated_powershell(&script).context(
+            "Failed to remove HID peripheral driver & broker service (UAC may have been declined)",
+        )?;
+        Ok(true)
+    }
+}
+
+/// Build a PowerShell script (executed elevated via UAC) that registers the
+/// `RhmInputBroker` Windows service and installs `rhm-vhid.inf` via `pnputil`
+/// when present.
+fn build_hid_install_script(broker_exe: &Path, driver_inf: &Path) -> String {
+    let broker_q = ps_single_quote(&broker_exe.display().to_string());
+    let inf_q = ps_single_quote(&driver_inf.display().to_string());
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         if (Test-Path -LiteralPath {inf_q}) {{\n\
+           & pnputil.exe /add-driver {inf_q} /install | Out-Null\n\
+         }}\n\
+         if (Test-Path -LiteralPath {broker_q}) {{\n\
+           $svc = Get-Service -Name 'RhmInputBroker' -ErrorAction SilentlyContinue\n\
+           if ($svc) {{\n\
+             Stop-Service -Name 'RhmInputBroker' -Force -ErrorAction SilentlyContinue\n\
+             & sc.exe delete RhmInputBroker | Out-Null\n\
+             Start-Sleep -Milliseconds 500\n\
+           }}\n\
+           $binArg = '\"' + {broker_q} + '\"'\n\
+           & sc.exe create RhmInputBroker binPath= $binArg start= auto DisplayName= 'Remote Harness MCP Input Broker' | Out-Null\n\
+           & sc.exe start RhmInputBroker | Out-Null\n\
+         }}\n"
+    )
+}
+
+/// Build an elevated PowerShell script that stops/removes `RhmInputBroker` and
+/// removes any staged `rhm-vhid` OEM INF from the driver store.
+fn build_hid_uninstall_script(driver_inf: &Path) -> String {
+    let inf_q = ps_single_quote(&driver_inf.display().to_string());
+    format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\n\
+         Stop-Service -Name 'RhmInputBroker' -Force\n\
+         & sc.exe delete RhmInputBroker | Out-Null\n\
+         if (Test-Path -LiteralPath {inf_q}) {{\n\
+           & pnputil.exe /delete-driver {inf_q} /uninstall /force | Out-Null\n\
+         }}\n"
+    )
+}
+
+/// Launch an elevated PowerShell process via UAC (`Start-Process -Verb RunAs -Wait`)
+/// using `-EncodedCommand` so no paths are shell-interpolated.
+fn run_elevated_powershell(inner_script: &str) -> Result<()> {
+    let inner_encoded = encode_powershell_command(inner_script);
+    let wrapper = format!(
+        "$p = Start-Process -FilePath {} -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
+         -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-EncodedCommand','{inner_encoded}')\n\
+         exit $p.ExitCode\n",
+        ps_single_quote(&powershell_exe().display().to_string()),
+    );
+    let wrapper_encoded = encode_powershell_command(&wrapper);
+    let status = Command::new(powershell_exe())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &wrapper_encoded,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .context("Failed to launch elevated PowerShell helper")?;
+    if !status.success() {
+        anyhow::bail!(
+            "Elevated driver setup exited with status {}",
+            status.code().unwrap_or(-1)
+        );
+    }
+    Ok(())
 }
 
 /// Build a self-deletion PowerShell script for `install_dir`.

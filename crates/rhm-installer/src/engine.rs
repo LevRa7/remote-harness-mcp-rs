@@ -50,6 +50,7 @@ pub struct InstallResult {
     pub added_to_path: bool,
     pub created_shortcuts: bool,
     pub registered_autostart: bool,
+    pub installed_hid_driver: bool,
     pub downloaded_from_release: bool,
 }
 
@@ -60,6 +61,7 @@ pub struct UninstallResult {
     pub removed_from_path: bool,
     pub removed_shortcuts: bool,
     pub removed_registry: bool,
+    pub removed_hid_driver: bool,
 }
 
 /// Platform integration boundary so core install/uninstall logic can be tested
@@ -81,6 +83,8 @@ pub trait SystemHooks {
     fn stop_running_processes(&self) -> Result<()>;
     fn launch_installed_app(&self, install_dir: &Path) -> Result<()>;
     fn schedule_self_cleanup(&self, install_dir: &Path) -> Result<()>;
+    fn install_hid_driver(&self, install_dir: &Path) -> Result<()>;
+    fn uninstall_hid_driver(&self, install_dir: &Path) -> Result<bool>;
 }
 
 /// No-op hooks used on non-Windows platforms and as a base for tests.
@@ -123,6 +127,12 @@ impl SystemHooks for NoopSystemHooks {
     }
     fn schedule_self_cleanup(&self, _install_dir: &Path) -> Result<()> {
         Ok(())
+    }
+    fn install_hid_driver(&self, _install_dir: &Path) -> Result<()> {
+        Ok(())
+    }
+    fn uninstall_hid_driver(&self, _install_dir: &Path) -> Result<bool> {
+        Ok(false)
     }
 }
 
@@ -300,13 +310,45 @@ where
         false
     };
 
-    // Step 5: Register Uninstaller, Autostart & Manifest
+    // Step 5: Optional Virtual Peripheral (HID) Driver & Broker Service
+    let installed_hid_driver = if options.install_hid_driver {
+        emit(
+            &mut on_progress,
+            "hid_driver",
+            "Installing virtual peripheral (HID) driver & broker service",
+            StepStatus::Running,
+            88,
+            None,
+        );
+        hooks.install_hid_driver(&options.install_dir)?;
+        emit(
+            &mut on_progress,
+            "hid_driver",
+            "Installing virtual peripheral (HID) driver & broker service",
+            StepStatus::Done,
+            92,
+            None,
+        );
+        true
+    } else {
+        emit(
+            &mut on_progress,
+            "hid_driver",
+            "Installing virtual peripheral (HID) driver & broker service",
+            StepStatus::Skipped,
+            92,
+            Some("Skipped by user option".to_string()),
+        );
+        false
+    };
+
+    // Step 6: Register Uninstaller, Autostart & Manifest
     emit(
         &mut on_progress,
         "register",
         "Registering Windows Uninstaller & Tray autostart",
         StepStatus::Running,
-        92,
+        95,
         None,
     );
     hooks.set_autostart(options.autostart_tray, &launch_exe)?;
@@ -327,6 +369,7 @@ where
         added_to_path,
         created_shortcuts,
         registered_autostart: options.autostart_tray,
+        installed_hid_driver,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)?;
     fs::write(options.install_dir.join(MANIFEST_FILENAME), manifest_json)?;
@@ -347,6 +390,7 @@ where
         added_to_path,
         created_shortcuts,
         registered_autostart: options.autostart_tray,
+        installed_hid_driver,
         downloaded_from_release,
     })
 }
@@ -381,7 +425,43 @@ where
         None,
     );
 
-    // Step 2: Remove shortcuts
+    // Step 2: Remove optional HID driver & broker service if installed
+    let existing_before_uninstall = detect_existing_install(install_dir);
+    let had_hid_driver = existing_before_uninstall
+        .as_ref()
+        .is_some_and(|e| e.installed_hid_driver);
+    let removed_hid_driver = if had_hid_driver {
+        emit(
+            &mut on_progress,
+            "hid_driver",
+            "Removing virtual peripheral (HID) driver & broker service",
+            StepStatus::Running,
+            28,
+            None,
+        );
+        let removed = hooks.uninstall_hid_driver(install_dir)?;
+        emit(
+            &mut on_progress,
+            "hid_driver",
+            "Removing virtual peripheral (HID) driver & broker service",
+            StepStatus::Done,
+            32,
+            None,
+        );
+        removed
+    } else {
+        emit(
+            &mut on_progress,
+            "hid_driver",
+            "Removing virtual peripheral (HID) driver & broker service",
+            StepStatus::Skipped,
+            32,
+            Some("Not installed".to_string()),
+        );
+        false
+    };
+
+    // Step 3: Remove shortcuts
     emit(
         &mut on_progress,
         "shortcuts",
@@ -517,6 +597,7 @@ where
         removed_from_path,
         removed_shortcuts: true,
         removed_registry: true,
+        removed_hid_driver,
     })
 }
 
@@ -1029,6 +1110,8 @@ mod tests {
         autostart_state: Mutex<Option<bool>>,
         uninstaller_registered: Mutex<bool>,
         uninstaller_removed: Mutex<bool>,
+        hid_driver_installed: Mutex<bool>,
+        hid_driver_uninstalled: Mutex<bool>,
     }
 
     impl SystemHooks for MockHooks {
@@ -1075,6 +1158,14 @@ mod tests {
         fn schedule_self_cleanup(&self, _install_dir: &Path) -> Result<()> {
             Ok(())
         }
+        fn install_hid_driver(&self, _install_dir: &Path) -> Result<()> {
+            *self.hid_driver_installed.lock().unwrap() = true;
+            Ok(())
+        }
+        fn uninstall_hid_driver(&self, _install_dir: &Path) -> Result<bool> {
+            *self.hid_driver_uninstalled.lock().unwrap() = true;
+            Ok(true)
+        }
     }
 
     #[test]
@@ -1093,6 +1184,7 @@ mod tests {
             create_shortcuts: true,
             autostart_tray: true,
             launch_after: false,
+            install_hid_driver: false,
             source_dir: Some(src_dir),
             allow_download: false,
         };
@@ -1105,6 +1197,8 @@ mod tests {
         assert!(res.added_to_path);
         assert!(res.created_shortcuts);
         assert!(res.registered_autostart);
+        assert!(!res.installed_hid_driver);
+        assert!(!*hooks.hid_driver_installed.lock().unwrap());
         assert!(dst_dir.join("rhm-node.exe").is_file());
         assert!(dst_dir.join("tsfunnel.dll").is_file());
         assert!(dst_dir.join("rhm-desktop.exe").is_file());
@@ -1137,6 +1231,8 @@ mod tests {
         assert!(un_res.removed_from_path);
         assert!(un_res.removed_shortcuts);
         assert!(un_res.removed_registry);
+        assert!(!un_res.removed_hid_driver);
+        assert!(!*hooks.hid_driver_uninstalled.lock().unwrap());
         assert!(!dst_dir.join("rhm-node.exe").exists());
         assert!(!dst_dir.join("tsfunnel.dll").exists());
         assert!(!dst_dir.join("rhm-desktop.exe").exists());
@@ -1154,6 +1250,41 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_hid_driver_installs_and_uninstalls_via_hooks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("install");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("rhm-node.exe"), b"fake-node-binary").unwrap();
+        fs::write(src_dir.join("rhm-input-broker.exe"), b"fake-broker-binary").unwrap();
+
+        let opts = InstallOptions {
+            install_dir: dst_dir.clone(),
+            add_to_path: false,
+            create_shortcuts: false,
+            autostart_tray: false,
+            launch_after: false,
+            install_hid_driver: true,
+            source_dir: Some(src_dir),
+            allow_download: false,
+        };
+
+        let hooks = MockHooks::default();
+        let res = run_install(&opts, &hooks, |_| {}).unwrap();
+        assert!(res.installed_hid_driver);
+        assert!(*hooks.hid_driver_installed.lock().unwrap());
+        assert!(dst_dir.join("rhm-input-broker.exe").is_file());
+
+        let detected = detect_existing_install(&dst_dir).expect("should detect manifest");
+        assert!(detected.installed_hid_driver);
+
+        let un_res = run_uninstall(&dst_dir, &hooks, |_| {}).unwrap();
+        assert!(un_res.removed_hid_driver);
+        assert!(*hooks.hid_driver_uninstalled.lock().unwrap());
+        assert!(!dst_dir.join("rhm-input-broker.exe").exists());
+    }
+
+    #[test]
     fn offline_install_fails_cleanly_when_primary_binary_missing() {
         let tmp = tempfile::tempdir().unwrap();
         let src_dir = tmp.path().join("empty_src");
@@ -1166,6 +1297,7 @@ mod tests {
             create_shortcuts: false,
             autostart_tray: false,
             launch_after: false,
+            install_hid_driver: false,
             source_dir: Some(src_dir),
             allow_download: false,
         };
@@ -1304,6 +1436,7 @@ mod tests {
             added_to_path: false,
             created_shortcuts: false,
             registered_autostart: false,
+            installed_hid_driver: false,
         };
         fs::write(
             install_dir.join(MANIFEST_FILENAME),

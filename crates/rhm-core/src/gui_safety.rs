@@ -750,6 +750,7 @@ impl KillSwitchMonitor {
         actual_cursor: Option<(i32, i32)>,
     ) -> Option<KillSwitchReason> {
         if self.is_escape_triggered() {
+            crate::hid_input::try_release_all();
             return Some(KillSwitchReason::EscapePressed);
         }
 

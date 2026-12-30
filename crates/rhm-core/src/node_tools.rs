@@ -793,6 +793,7 @@ pub fn mesh_status(args: &Value) -> Result<Value, String> {
         "node_version": env!("CARGO_PKG_VERSION"),
         "paused": state.paused,
         "access_mode": if state.policy.read_only { "read_only" } else { "full" },
+        "hid_driver": crate::hid_input::current_hid_status(),
         "schedule": schedule,
     }))
 }

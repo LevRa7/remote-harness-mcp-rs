@@ -115,6 +115,11 @@ pub struct NodeController {
 impl NodeController {
     pub fn new(mut config: DesktopConfig, config_path: PathBuf) -> anyhow::Result<Arc<Self>> {
         config.language = normalize_language(&config.language);
+        rhm_core::hid_input::set_hid_config(rhm_core::hid_input::HidInputConfig {
+            preference: config.hid_backend,
+            allow_elevated_input: config.allow_elevated_input,
+            broker_endpoint: None,
+        });
         let effective_no_auth = config.no_auth && config.tunnel_mode == TunnelMode::Cloudflare;
         if !effective_no_auth {
             let _ = config.ensure_token();
@@ -1275,6 +1280,45 @@ impl NodeController {
                 self.notify_changed();
                 CommandOutcome::Handled
             }
+            UiCommand::SetHidBackend { preference } => {
+                {
+                    let mut cfg = lock(&self.config);
+                    cfg.hid_backend = preference;
+                    self.persist_config(&cfg);
+                }
+                rhm_core::hid_input::set_input_backend_preference(preference);
+                self.push_log(
+                    "INFO",
+                    format!(
+                        "HID input backend preference set to {}",
+                        preference.as_str()
+                    ),
+                );
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::SetAllowElevatedInput { enabled } => {
+                {
+                    let mut cfg = lock(&self.config);
+                    cfg.allow_elevated_input = enabled;
+                    self.persist_config(&cfg);
+                }
+                rhm_core::hid_input::set_allow_elevated_input(enabled);
+                self.push_log(
+                    if enabled { "WARN" } else { "INFO" },
+                    if enabled {
+                        "Local policy: elevated window input via HID driver ENABLED"
+                    } else {
+                        "Local policy: elevated window input via HID driver disabled"
+                    },
+                );
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
+            UiCommand::RefreshHidStatus => {
+                self.notify_changed();
+                CommandOutcome::Handled
+            }
             UiCommand::SetTunnelMode { mode } => {
                 let is_running = lock(&self.handle).is_some();
                 {
@@ -2244,6 +2288,10 @@ impl NodeController {
             },
             update: rhm_core::updater::live_update_snapshot(),
             gui_agent: rhm_core::gui_agent::ui_payload(),
+            hid_driver: rhm_core::hid_input::current_hid_status(),
+            hid_backend: cfg.hid_backend,
+            allow_elevated_input: cfg.allow_elevated_input,
+            hid_elevated_audit_count: rhm_core::hid_input::recent_elevated_audit_entries(200).len(),
         }
     }
 }
@@ -2600,11 +2648,27 @@ mod tests {
             ctrl.handle_command(UiCommand::SetRemoteControl { enabled: false }),
             CommandOutcome::Handled
         );
+        assert_eq!(
+            ctrl.handle_command(UiCommand::SetHidBackend {
+                preference: rhm_core::hid_input::InputBackendPreference::OsApiOnly
+            }),
+            CommandOutcome::Handled
+        );
+        assert_eq!(
+            ctrl.handle_command(UiCommand::SetAllowElevatedInput { enabled: true }),
+            CommandOutcome::Handled
+        );
 
         let snap = ctrl.snapshot();
         assert!(snap.read_only);
         assert_eq!(snap.isolation, IsolationMode::Strict);
         assert!(!snap.remote_control);
+        assert_eq!(
+            snap.hid_backend,
+            rhm_core::hid_input::InputBackendPreference::OsApiOnly
+        );
+        assert!(snap.allow_elevated_input);
+        assert_eq!(snap.hid_driver.active_backend, "os_api");
         assert!(snap.qr_url_svg.contains("<svg"));
         assert!(snap.qr_json_svg.contains("<svg"));
 
@@ -2612,6 +2676,11 @@ mod tests {
         assert!(saved.read_only);
         assert_eq!(saved.isolation, IsolationMode::Strict);
         assert!(!saved.remote_control);
+        assert_eq!(
+            saved.hid_backend,
+            rhm_core::hid_input::InputBackendPreference::OsApiOnly
+        );
+        assert!(saved.allow_elevated_input);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

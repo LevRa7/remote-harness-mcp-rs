@@ -4437,6 +4437,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhm-input-broker"
+version = "0.4.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rhm-core",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "rhm-installer"
 version = "0.4.2"
 dependencies = [

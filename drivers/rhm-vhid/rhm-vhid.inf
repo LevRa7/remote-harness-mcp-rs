@@ -1,0 +1,79 @@
+;
+; rhm-vhid.inf — Remote Harness MCP Virtual Peripheral (HID) UMDF2 + VHF Driver
+;
+
+[Version]
+Signature="$Windows NT$"
+Class=HIDClass
+ClassGuid={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider=%ManufacturerName%
+CatalogFile=rhm-vhid.cat
+DriverVer=12/30/2026,0.4.1.0
+PnpLockdown=1
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64,NTARM64
+
+[Standard.NTamd64]
+%DeviceName%=RhmVhid_Device, Root\RhmVhid
+
+[Standard.NTARM64]
+%DeviceName%=RhmVhid_Device, Root\RhmVhid
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rhm-vhid.dll = 1
+
+[DestinationDirs]
+UMDriverCopy = 13 ; Driver Store
+
+[UMDriverCopy]
+rhm-vhid.dll
+
+[RhmVhid_Device.NT]
+CopyFiles=UMDriverCopy
+
+[RhmVhid_Device.NT.HW]
+AddReg=RhmVhid_HW_AddReg
+; Restrict device node access strictly to LocalSystem (SY) and Built-in Administrators (BA)
+Security="D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[RhmVhid_HW_AddReg]
+HKR,,"LowerFilters",0x00010008,"vhf"
+
+[RhmVhid_Device.NT.Services]
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+AddService=vhf,0x00000000,Vhf_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName = %WudfRdDisplayName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[Vhf_ServiceInstall]
+DisplayName = %VhfDisplayName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\drivers\vhf.sys
+
+[RhmVhid_Device.NT.Wdf]
+UmdfService=RhmVhid,RhmVhid_Install
+UmdfServiceOrder=RhmVhid
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfHostProcessSharing=ProcessSharingDisabled
+
+[RhmVhid_Install]
+UmdfLibraryVersion=2.15.0
+ServiceBinary=%13%\rhm-vhid.dll
+
+[Strings]
+ManufacturerName="LevRa7"
+DiskName="Remote Harness MCP Virtual HID Installation Disk"
+DeviceName="Remote Harness MCP Virtual HID Peripheral"
+WudfRdDisplayName="Windows Driver Foundation - User-mode Driver Framework Reflector"
+VhfDisplayName="Virtual HID Framework (VHF) Driver"
