@@ -7,6 +7,7 @@
 //! directly on an in-memory screenshot (zero disk I/O, zero external model files,
 //! ~100-250 ms end-to-end).
 
+#[cfg(windows)]
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -29,6 +30,7 @@ pub struct GroundingMatch {
     pub screen_h: i64,
 }
 
+#[allow(dead_code)]
 const OCR_MATCH_THRESHOLD: f64 = 0.62;
 
 /// Try to locate a UI element by visible text using native OS OCR + fuzzy/semantic scoring.
@@ -482,6 +484,162 @@ fn locate_via_windows_ocr(
         m.ocr_ms = started.elapsed().as_millis() as u64;
     }
     Ok(best_match)
+}
+
+/// Fast WinRT OCR pass returning line-level `(text, x_0_1000, y_0_1000)` anchors directly
+/// from an already-downscaled screen image (e.g. 1024x680) in ~60-120 ms.
+/// When `goal` is provided, lines matching goal tokens are prioritized first so dense UIs
+/// (like Telegram chat lists or web pages) never crowd out target menu/button labels.
+pub fn extract_ocr_lines_norm1000(
+    img: &image::DynamicImage,
+    max_lines: usize,
+    prefer_cyrillic: bool,
+    goal: &str,
+) -> Vec<(String, i64, i64)> {
+    #[cfg(windows)]
+    {
+        extract_ocr_lines_norm1000_windows(img, max_lines, prefer_cyrillic, goal)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (img, max_lines, prefer_cyrillic, goal);
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+fn extract_ocr_lines_norm1000_windows(
+    img: &image::DynamicImage,
+    max_lines: usize,
+    prefer_cyrillic: bool,
+    goal: &str,
+) -> Vec<(String, i64, i64)> {
+    use windows::core::HSTRING;
+    use windows::Globalization::Language;
+    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::Streams::DataWriter;
+
+    let w = img.width() as f64;
+    let h = img.height() as f64;
+    if w <= 1.0 || h <= 1.0 || max_lines == 0 {
+        return Vec::new();
+    }
+
+    let rgba = img.to_rgba8();
+    let Ok(writer) = DataWriter::new() else {
+        return Vec::new();
+    };
+    if writer.WriteBytes(rgba.as_raw()).is_err() {
+        return Vec::new();
+    }
+    let Ok(buffer) = writer.DetachBuffer() else {
+        return Vec::new();
+    };
+    let Ok(bitmap) = SoftwareBitmap::CreateCopyFromBuffer(
+        &buffer,
+        BitmapPixelFormat::Rgba8,
+        img.width() as i32,
+        img.height() as i32,
+    ) else {
+        return Vec::new();
+    };
+
+    let lang_tag = if prefer_cyrillic { "ru" } else { "en-US" };
+    let engine = Language::CreateLanguage(&HSTRING::from(lang_tag))
+        .ok()
+        .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang).ok())
+        .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok());
+    let Some(engine) = engine else {
+        return Vec::new();
+    };
+    let Ok(result) = engine.RecognizeAsync(&bitmap).and_then(|op| op.get()) else {
+        return Vec::new();
+    };
+    let Ok(lines) = result.Lines() else {
+        return Vec::new();
+    };
+
+    let goal_tokens: Vec<String> = extract_core_tokens(&normalize_text(goal))
+        .into_iter()
+        .filter(|t| t.chars().count() >= 3)
+        .collect();
+
+    let mut all_lines: Vec<(u8, String, i64, i64)> = Vec::new();
+    let count = lines.Size().unwrap_or(0);
+    for li in 0..count {
+        let Ok(line) = lines.GetAt(li) else {
+            continue;
+        };
+        let Ok(words) = line.Words() else {
+            continue;
+        };
+        let wc = words.Size().unwrap_or(0);
+        if wc == 0 {
+            continue;
+        }
+        let mut text = String::new();
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for wi in 0..wc {
+            let Ok(word) = words.GetAt(wi) else {
+                continue;
+            };
+            let Ok(wt) = word.Text() else {
+                continue;
+            };
+            let s = wt.to_string();
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(rect) = word.BoundingRect() {
+                min_x = min_x.min(rect.X);
+                min_y = min_y.min(rect.Y);
+                max_x = max_x.max(rect.X + rect.Width);
+                max_y = max_y.max(rect.Y + rect.Height);
+            }
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(trimmed);
+        }
+        let clean = text.trim();
+        let char_len = clean.chars().count();
+        if !(2..=42).contains(&char_len) || min_x >= max_x {
+            continue;
+        }
+        let cx = ((min_x + max_x) as f64 * 0.5 / w * 1000.0).round() as i64;
+        let cy = ((min_y + max_y) as f64 * 0.5 / h * 1000.0).round() as i64;
+
+        let norm = normalize_text(clean);
+        let priority = if !goal_tokens.is_empty()
+            && goal_tokens.iter().any(|gt| {
+                norm.split_whitespace()
+                    .any(|lt| token_similarity(gt, lt) >= 0.84)
+            }) {
+            0u8
+        } else if char_len <= 24 {
+            1u8
+        } else {
+            2u8
+        };
+        all_lines.push((
+            priority,
+            clean.to_string(),
+            cx.clamp(0, 1000),
+            cy.clamp(0, 1000),
+        ));
+    }
+
+    all_lines.sort_by_key(|(prio, _, _, _)| *prio);
+    all_lines
+        .into_iter()
+        .take(max_lines)
+        .map(|(_, text, x, y)| (text, x, y))
+        .collect()
 }
 
 #[cfg(windows)]

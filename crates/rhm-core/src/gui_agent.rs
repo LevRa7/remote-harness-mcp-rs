@@ -42,7 +42,7 @@ pub const MIN_SYSTEM_DRIVE_FREE_GB: f64 = 2.0;
 pub const MIN_DOWNLOAD_HEADROOM_GB: f64 = 2.0;
 pub const DEFAULT_MAX_STEPS: u32 = 12;
 pub const MAX_STEPS_CAP: u32 = 30;
-const KILL_SWITCH_DRIFT_PX: i64 = 40;
+pub const MAX_PLANNED_BATCH_STEPS: usize = 16;
 
 // ---------------------------------------------------------------------------
 // Configuration & Sanitized Snapshot
@@ -461,11 +461,14 @@ pub fn detect_hardware_profile() -> HardwareProfile {
     let mut sys = System::new();
     sys.refresh_memory();
     let total_ram_gb = round1(sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0));
+    #[allow(unused_mut)]
     let mut available_ram_gb = round1(sys.available_memory() as f64 / (1024.0 * 1024.0 * 1024.0));
+    #[allow(unused_mut)]
     let mut available_commit_gb = round1(
         (sys.available_memory().saturating_add(sys.free_swap())) as f64
             / (1024.0 * 1024.0 * 1024.0),
     );
+    #[allow(unused_mut)]
     let mut total_commit_gb = round1(
         (sys.total_memory().saturating_add(sys.total_swap())) as f64 / (1024.0 * 1024.0 * 1024.0),
     );
@@ -1322,6 +1325,7 @@ pub fn ensure_local_runtime_started(cfg: &GuiAgentConfig) -> Result<String, Stri
     let win_job = crate::shell_tools::WinJobObject::new()
         .map_err(|e| format!("failed to create Windows Job Object for llama-server: {e}"))?;
 
+    #[allow(unused_mut)]
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch llama-server ({}): {e}", binary.display()))?;
@@ -1745,12 +1749,30 @@ fn parse_json_step(val: &Value, screen_w: i64, screen_h: i64) -> Result<ParsedMo
             let ms = json_i64(val, "ms").unwrap_or(500).clamp(50, 5000) as u64;
             ParsedGuiAction::Wait { ms }
         }
-        "sequence" => {
-            let steps = json_param(val, "steps")
+        "sequence" | "plan" | "batch" => {
+            let raw_steps = json_param(val, "steps")
+                .or_else(|| json_param(val, "actions"))
                 .and_then(Value::as_array)
-                .ok_or("sequence missing 'steps'")?
-                .clone();
-            ParsedGuiAction::Sequence { steps }
+                .ok_or("sequence missing 'steps'")?;
+            if raw_steps.is_empty() {
+                return Err("sequence 'steps' must not be empty".to_string());
+            }
+            let mut normalized_steps =
+                Vec::with_capacity(raw_steps.len().min(MAX_PLANNED_BATCH_STEPS));
+            for step in raw_steps.iter().take(MAX_PLANNED_BATCH_STEPS) {
+                let mut step_val = step.clone();
+                if norm {
+                    if let Some(obj) = step_val.as_object_mut() {
+                        obj.entry("coord_space".to_string())
+                            .or_insert_with(|| json!("normalized_1000"));
+                    }
+                }
+                let parsed_sub = parse_json_step(&step_val, screen_w, screen_h)?;
+                normalized_steps.push(parsed_action_to_desktop_step(&parsed_sub.action));
+            }
+            ParsedGuiAction::Sequence {
+                steps: normalized_steps,
+            }
         }
         "done" | "finished" => {
             let summary = json_param(val, "summary")
@@ -1778,6 +1800,42 @@ fn parse_json_step(val: &Value, screen_w: i64, screen_h: i64) -> Result<ParsedMo
     };
 
     Ok(ParsedModelStep { thought, action })
+}
+
+fn parsed_action_to_desktop_step(action: &ParsedGuiAction) -> Value {
+    match action {
+        ParsedGuiAction::Click {
+            x,
+            y,
+            button,
+            count,
+        } => json!({ "action": "click", "x": x, "y": y, "button": button, "count": count }),
+        ParsedGuiAction::Move { x, y } => json!({ "action": "move", "x": x, "y": y }),
+        ParsedGuiAction::Drag { x, y, to_x, to_y } => {
+            json!({ "action": "drag", "x": x, "y": y, "to_x": to_x, "to_y": to_y })
+        }
+        ParsedGuiAction::TypeText { text } => json!({ "action": "type_text", "text": text }),
+        ParsedGuiAction::KeyPress { keys } => json!({ "action": "key_press", "keys": keys }),
+        ParsedGuiAction::Scroll { x, y, delta_y } => {
+            let mut v = json!({ "action": "scroll", "delta_y": delta_y });
+            if let (Some(cx), Some(cy)) = (x, y) {
+                v["x"] = json!(cx);
+                v["y"] = json!(cy);
+            }
+            v
+        }
+        ParsedGuiAction::Wait { ms } => json!({ "action": "wait", "ms": ms }),
+        ParsedGuiAction::Sequence { steps } => json!({ "action": "sequence", "steps": steps }),
+        ParsedGuiAction::Done { summary } => json!({ "action": "done", "summary": summary }),
+        ParsedGuiAction::NeedsConfirmation {
+            reason,
+            proposed_action,
+        } => json!({
+            "action": "needs_confirmation",
+            "reason": reason,
+            "proposed_action": proposed_action
+        }),
+    }
 }
 
 fn parse_ui_tars_step(raw: &str, screen_w: i64, screen_h: i64) -> Result<ParsedModelStep, String> {
@@ -1902,19 +1960,31 @@ fn extract_quoted_arg(line: &str, key: &str) -> Option<String> {
 pub fn gui_agent_tool_definitions() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
         name: "gui_agent",
-        description: "Delegate a visual desktop GUI task to the fast desktop grounding agent. Runs in fast_native (0 MB RAM UIA + WinRT OCR) by default and escalates unresolved visual targets with status='needs_vision_from_planner', or uses a configured local/API vision model. Supports mode='plan' for speculative multi-step local execution with fast post-condition verification and user mouse-move kill-switch.",
+        description: "Delegate a visual desktop GUI task to the desktop grounding agent. Supports fast_native (0 MB RAM UIA + WinRT OCR + @s<rev>:e<idx> refs, escalating unresolved visual targets with status='needs_vision_from_planner') and two vision execution schemes: (1) Classic Screenshot + Multi-Step Planning (HTTP Vision API / Local GGUF: plans up to 16 moves per screenshot via action='sequence'), and (2) Live Video Stream (Gemini Live Bidi / GPT Realtime WebSocket: continuous background screen stream with zero turn-based screenshot overhead, where the model emits coordinates/actions directly in real time until done). Supports mode='observe', mode='locate', mode='zoom' (400x260 @ 2.0x), mode='act', and mode='plan'.",
         input_schema: json!({
             "type": "object",
             "properties": {
                 "goal": {
                     "type": "string",
-                    "description": "Natural-language visual task or target element description. Required for mode='act', 'locate', and 'observe'; optional when mode='plan'."
+                    "description": "Natural-language visual task or target element description. Required for mode='act', 'locate', and 'observe' (unless 'ref' is provided); optional for mode='plan' and mode='zoom'."
                 },
                 "mode": {
                     "type": "string",
-                    "enum": ["act", "locate", "observe", "plan"],
+                    "enum": ["act", "locate", "observe", "zoom", "plan"],
                     "default": "act",
-                    "description": "'act' runs the full local loop, 'locate' returns coordinates without clicking, 'observe' summarizes current screen state (or returns a live UIA snapshot + needs_vision_from_planner in fast_native), 'plan' executes a speculative multi-step plan with fast local post-condition verification and returns 'needs_replan' on mismatch."
+                    "description": "'act' runs the full local/vision loop (or clicks a snapshot 'ref' directly), 'locate' returns coordinates without clicking, 'observe' returns skeleton UIA tree with @s<rev>:e<idx> refs + 1280x720 ruler screenshot + monitor metadata, 'zoom' returns a 400x260 @ 2.0x GDI crop centered on (x, y) with preserved physical coordinate ruler, 'plan' executes a speculative multi-step plan with fast local post-condition verification."
+                },
+                "ref": {
+                    "type": "string",
+                    "description": "Snapshot-scoped UIA ref (e.g. '@s1:e4') from a prior 'observe' call. Strictly separated from pixel coordinates; outdated revisions fail fast with status='stale_ref'."
+                },
+                "x": {
+                    "type": "integer",
+                    "description": "Physical pixel X coordinate (used by mode='zoom'). Supports negative multi-monitor coordinates."
+                },
+                "y": {
+                    "type": "integer",
+                    "description": "Physical pixel Y coordinate (used by mode='zoom'). Supports negative multi-monitor coordinates."
                 },
                 "steps": {
                     "type": "array",
@@ -2136,36 +2206,711 @@ pub fn call_vision_model(
         .ok_or_else(|| format!("vision API response missing choices[0].message.content: {body}"))
 }
 
+/// Fast in-memory screen capture -> Triangle downscale -> JPEG base64 (zero disk I/O).
+/// Fast in-memory screen capture -> Triangle downscale -> JPEG base64 (zero disk I/O).
+/// Returns `(base64_jpeg, desktop_width, desktop_height)` in the EXACT coordinate space
+/// expected by `desktop_input` (`virtual_desktop_bounds()`), eliminating HiDPI drift.
 fn capture_frame_jpeg(
-    policy: &NodePolicy,
+    _policy: &NodePolicy,
     max_side: u32,
     quality: u32,
 ) -> Result<(String, i64, i64), String> {
-    let cap = media::screen_capture(
-        policy,
-        &json!({ "format": "jpeg", "max_side": max_side, "quality": quality }),
-    )?;
-    if cap.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("screen_capture failed: {cap}"));
-    }
-    let path_str = cap
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or("screen_capture missing path")?;
-    let width = cap.get("width").and_then(Value::as_i64).unwrap_or(1280);
-    let height = cap.get("height").and_then(Value::as_i64).unwrap_or(720);
-    let bytes =
-        fs::read(path_str).map_err(|e| format!("failed to read captured frame {path_str}: {e}"))?;
-    let _ = fs::remove_file(path_str);
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Ok((b64, width, height))
+    let raw_img = media::capture_primary_screen_image()?;
+    let bounds = crate::gui_safety::virtual_desktop_bounds();
+    let desk_w = bounds.width.max(1) as i64;
+    let desk_h = bounds.height.max(1) as i64;
+    let capped = crate::gui_vision_overlay::cap_to_bounds(&raw_img, max_side, max_side);
+    let jpeg_bytes = encode_dynamic_image_jpeg(&capped, quality.clamp(30, 95) as u8)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+    Ok((b64, desk_w, desk_h))
 }
 
-fn current_cursor(policy: &NodePolicy) -> Option<(i64, i64)> {
+/// Capture primary screen in memory, cap to <= 1280x720, wrap with external zero-occlusion
+/// coordinate ruler (aligned 1:1 with `virtual_desktop_bounds()`), and encode to JPEG base64.
+fn capture_ruled_frame_jpeg(
+    quality: u8,
+) -> Result<(image::DynamicImage, String, i64, i64), String> {
+    let raw_img = media::capture_primary_screen_image()?;
+    let bounds = crate::gui_safety::virtual_desktop_bounds();
+    let desk_w = bounds.width.max(1) as u32;
+    let desk_h = bounds.height.max(1) as u32;
+    let capped = crate::gui_vision_overlay::cap_for_vlm(&raw_img);
+    let region = crate::gui_vision_overlay::PhysicalRegion {
+        origin_x: bounds.left,
+        origin_y: bounds.top,
+        width_px: desk_w,
+        height_px: desk_h,
+    };
+    let ruled = crate::gui_vision_overlay::add_external_coordinate_ruler(&capped, region);
+    let jpeg_bytes = encode_dynamic_image_jpeg(&ruled, quality)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+    Ok((raw_img, b64, desk_w as i64, desk_h as i64))
+}
+
+fn encode_dynamic_image_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
+    let rgb = img.to_rgb8();
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    enc.encode(
+        rgb.as_raw(),
+        rgb.width(),
+        rgb.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(out)
+}
+
+fn save_temp_gui_image(prefix: &str, bytes: &[u8], ext: &str) -> Result<String, String> {
+    let dir = std::env::temp_dir().join("rhm-gui-agent");
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create temp gui dir: {e}"))?;
+    let name = format!("{prefix}_{}.{ext}", uuid::Uuid::new_v4().simple());
+    let path = dir.join(name);
+    fs::write(&path, bytes).map_err(|e| format!("failed to write temp gui image: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn run_zoom_mode(args: &Value) -> Result<Value, String> {
+    let x = args
+        .get("x")
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+        .ok_or("gui_agent mode='zoom' requires integer 'x'")? as i32;
+    let y = args
+        .get("y")
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+        .ok_or("gui_agent mode='zoom' requires integer 'y'")? as i32;
+
+    let bounds = crate::gui_safety::virtual_desktop_bounds();
+    let half_w = (crate::gui_vision_overlay::ZOOM_CROP_WIDTH / 2) as i32;
+    let half_h = (crate::gui_vision_overlay::ZOOM_CROP_HEIGHT / 2) as i32;
+    let crop_x = (x - half_w).clamp(
+        bounds.left,
+        (bounds.left + bounds.width - crate::gui_vision_overlay::ZOOM_CROP_WIDTH as i32)
+            .max(bounds.left),
+    );
+    let crop_y = (y - half_h).clamp(
+        bounds.top,
+        (bounds.top + bounds.height - crate::gui_vision_overlay::ZOOM_CROP_HEIGHT as i32)
+            .max(bounds.top),
+    );
+
+    let t0 = Instant::now();
+    let region_img = media::capture_region_image(
+        crop_x,
+        crop_y,
+        crate::gui_vision_overlay::ZOOM_CROP_WIDTH,
+        crate::gui_vision_overlay::ZOOM_CROP_HEIGHT,
+    )?;
+    let (zoomed, meta) =
+        crate::gui_vision_overlay::build_center_zoom(&region_img, crop_x, crop_y, x, y);
+    let jpeg_bytes = encode_dynamic_image_jpeg(&zoomed, 85)?;
+    let screenshot_path = save_temp_gui_image("zoom", &jpeg_bytes, "jpg")?;
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    let monitor_id = crate::gui_safety::monitor_for_point(x, y);
+
+    Ok(json!({
+        "ok": true,
+        "mode": "zoom",
+        "status": "completed",
+        "backend_used": "fast_native",
+        "steps_taken": 0,
+        "elapsed_ms": elapsed_ms,
+        "coordinates": {
+            "x": x,
+            "y": y,
+            "monitor_id": monitor_id,
+        },
+        "crop_region": meta.crop_region,
+        "scale": meta.scale,
+        "output_width": meta.output_width,
+        "output_height": meta.output_height,
+        "ruler_margin_px": meta.ruler_margin_px,
+        "screenshot_path": screenshot_path,
+        "summary": format!(
+            "Captured {}x{} @ {}x center-zoom around ({x}, {y}) with physical coordinate ruler in {elapsed_ms}ms",
+            meta.crop_region.width_px, meta.crop_region.height_px, meta.scale
+        ),
+    }))
+}
+
+/// Fast in-memory screen capture -> Triangle downscale -> borderless 0..1000 coordinate grid
+/// with bold 2x-scaled labels + optional red '+' crosshair at `last_click_norm` -> JPEG base64.
+/// Returns `(base64_jpeg, desktop_width, desktop_height)` in `virtual_desktop_bounds()` space.
+fn capture_live_grid_frame_jpeg(
+    max_w: u32,
+    max_h: u32,
+    quality: u8,
+    last_click_norm: Option<(i32, i32)>,
+) -> Result<(String, i64, i64), String> {
+    let (b64, desk_w, desk_h, _) =
+        capture_live_grid_frame_with_ocr(max_w, max_h, quality, last_click_norm, false, false, "")?;
+    Ok((b64, desk_w, desk_h))
+}
+
+/// Same as `capture_live_grid_frame_jpeg`, optionally running a fast in-memory WinRT OCR pass
+/// on the clean downscaled image (BEFORE drawing the grid) to return compact `OCR(0..1000)`
+/// line anchors for Qt/Web UIs (Telegram, Chrome) without taking a second screenshot.
+fn capture_live_grid_frame_with_ocr(
+    max_w: u32,
+    max_h: u32,
+    quality: u8,
+    last_click_norm: Option<(i32, i32)>,
+    with_ocr: bool,
+    prefer_cyrillic: bool,
+    goal: &str,
+) -> Result<(String, i64, i64, Option<String>), String> {
+    let raw_img = media::capture_primary_screen_image()?;
+    let bounds = crate::gui_safety::virtual_desktop_bounds();
+    let desk_w = bounds.width.max(1) as i64;
+    let desk_h = bounds.height.max(1) as i64;
+    let scaled = crate::gui_vision_overlay::cap_to_bounds(&raw_img, max_w, max_h);
+    let ocr_anchors = if with_ocr {
+        let lines =
+            crate::ocr_grounding::extract_ocr_lines_norm1000(&scaled, 45, prefer_cyrillic, goal);
+        if lines.is_empty() {
+            None
+        } else {
+            Some(
+                lines
+                    .into_iter()
+                    .map(|(t, x, y)| format!("\"{t}\"@({x},{y})"))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+            )
+        }
+    } else {
+        None
+    };
+    let gridded =
+        crate::gui_vision_overlay::add_normalized_1000_live_grid(&scaled, last_click_norm);
+    let jpeg_bytes = encode_dynamic_image_jpeg(&gridded, quality.clamp(35, 95))?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+    Ok((b64, desk_w, desk_h, ocr_anchors))
+}
+
+/// Background screen video streamer for Live/Realtime models (Gemini Live / GPT Realtime).
+/// Continuously feeds crisp JPEG frames (1280x800 + coordinate grid & ruler + last-click
+/// crosshair, q72) into the WebSocket without blocking the reactive action loop.
+struct LiveScreenStreamer {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    nudge: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    last_click: std::sync::Arc<std::sync::Mutex<Option<(i32, i32)>>>,
+    frames_sent: std::sync::Arc<AtomicU64>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl LiveScreenStreamer {
+    fn start(sender: crate::gui_live_ws::LiveFrameSender, interval_ms: u64) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let nudge = std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
+        let last_click = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let frames_sent = std::sync::Arc::new(AtomicU64::new(0));
+
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let nudge_bg = std::sync::Arc::clone(&nudge);
+        let click_bg = std::sync::Arc::clone(&last_click);
+        let sent_bg = std::sync::Arc::clone(&frames_sent);
+
+        let handle = thread::spawn(move || {
+            let mut last_seq = 0u64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let marker = click_bg.lock().ok().and_then(|g| *g);
+                if let Ok((b64, _, _)) = capture_live_grid_frame_jpeg(1024, 680, 72, marker) {
+                    if sender.send_video_frame(&b64, "image/jpeg").is_err() {
+                        break;
+                    }
+                    sent_bg.fetch_add(1, Ordering::Relaxed);
+                }
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (lock, cvar) = &*nudge_bg;
+                if let Ok(guard) = lock.lock() {
+                    if *guard == last_seq {
+                        let (g, _) = cvar
+                            .wait_timeout(guard, Duration::from_millis(interval_ms))
+                            .unwrap_or_else(|p| p.into_inner());
+                        last_seq = *g;
+                    } else {
+                        last_seq = *guard;
+                    }
+                }
+            }
+        });
+
+        Self {
+            stop,
+            nudge,
+            last_click,
+            frames_sent,
+            handle: Some(handle),
+        }
+    }
+
+    fn set_last_click(&self, pt: Option<(i32, i32)>) {
+        if let Ok(mut g) = self.last_click.lock() {
+            *g = pt;
+        }
+    }
+
+    fn nudge_frame(&self) {
+        let (lock, cvar) = &*self.nudge;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    fn record_sync_frame(&self) {
+        self.frames_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn frames_sent(&self) -> u64 {
+        self.frames_sent.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for LiveScreenStreamer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.nudge_frame();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Collects a compact 1-line list of visible UIA elements in the active window, converted
+/// into the exact `0..1000` normalized coordinate space matching the live visual grid.
+/// Keeps Live stream accuracy at ±1px for native controls while remaining tiny and fast.
+fn compact_uia_anchors_norm1000(
+    policy: &NodePolicy,
+    window_hint: Option<&str>,
+    desk_w: i64,
+    desk_h: i64,
+) -> Option<String> {
+    let tree = desktop_input::desktop_input(
+        policy,
+        &json!({ "action": "get_tree", "window": window_hint, "max_items": 35 }),
+    )
+    .ok()?;
+    let elems = tree.get("elements").and_then(Value::as_array)?;
+    let w = desk_w.max(1) as f64;
+    let h = desk_h.max(1) as f64;
+    let mut parts = Vec::new();
+    for e in elems.iter().take(35) {
+        let name = e.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        if name.is_empty() || name.chars().count() > 48 {
+            continue;
+        }
+        let cx = e
+            .get("x")
+            .or_else(|| e.get("center_x"))
+            .and_then(Value::as_i64);
+        let cy = e
+            .get("y")
+            .or_else(|| e.get("center_y"))
+            .and_then(Value::as_i64);
+        if let (Some(x), Some(y)) = (cx, cy) {
+            if x >= 0 && y >= 0 && x <= desk_w && y <= desk_h {
+                let nx = ((x as f64 / w) * 1000.0).round() as i64;
+                let ny = ((y as f64 / h) * 1000.0).round() as i64;
+                parts.push(format!("\"{name}\"@({nx},{ny})"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" | "))
+    }
+}
+
+/// Scheme 2: True Realtime Live Video Stream (Gemini Live Bidi / OpenAI GPT Realtime).
+/// Streams live screen frames asynchronously in the background while the main loop
+/// only receives coordinate/action tool calls, executes them immediately, and replies
+/// with `toolResponse` — zero synchronous screenshot-wait loops, zero UIA blocking.
+#[allow(clippy::too_many_arguments)]
+fn run_live_stream_agent(
+    policy: &NodePolicy,
+    cfg: &GuiAgentConfig,
+    endpoint_url: &str,
+    model: &str,
+    api_key: &str,
+    mode: &str,
+    goal: &str,
+    max_steps: u32,
+    confirm_destructive: bool,
+    _window_hint: Option<&str>,
+) -> Result<Value, String> {
+    let t_total = Instant::now();
+
+    let system_prompt = format!(
+        "You are an ultra-fast Windows desktop GUI agent watching a continuous live video stream \
+         of the user's screen. Do NOT wait for screenshots — the screen is streamed to you live. \
+         Every video frame has a borderless 0..1000 cyan coordinate grid overlaid directly on the \
+         screen with large bold yellow labels: X from 0 (left) to 1000 (right) along the top edge, \
+         Y from 0 (top) to 1000 (bottom) along the left edge, and 'x,y' badges at 200/400/600/800 \
+         intersections. A bright red '+' crosshair shows where your previous click landed — if a \
+         click missed, immediately adjust (x, y) using the grid. \
+         ALWAYS read (x, y) in 0..1000 directly from the overlaid grid and pass \
+         coord_space='normalized_1000'. \
+         ALWAYS respond immediately by calling the `gui_action` tool. \
+         CRITICAL RULE: Emit ONE click at a time whenever opening a menu, sidebar, modal, or new \
+         web page — NEVER guess coordinates of elements that are not yet visible on screen! \
+         When UI/OCR anchor lists `UI(0..1000)` or `OCR(0..1000)` are provided in the prompt/result, \
+         ALWAYS prefer their exact (x, y) coordinates for matching buttons, menu items, or links; \
+         otherwise read (x, y) carefully from the 0..1000 visual grid. \
+         Only use sequence(steps) for clicking an ALREADY-VISIBLE text box + type_text + key_press(enter). \
+         NEVER call gui_action(action='done') until you VISUALLY CONFIRM on the latest frame that \
+         ALL requested steps succeeded and the final target page/panel is open! \
+         Available actions: click(x,y), double_click(x,y), right_click(x,y), move(x,y), \
+         drag(x,y,to_x,to_y), type_text(text), key_press(keys), scroll(x?,y?,delta_y), \
+         wait(ms), sequence(steps), done(summary), needs_confirmation(reason,proposed_action). \
+         As soon as the goal is visibly achieved on the live screen, call gui_action(action='done', summary='...'). \
+         {}",
+        if confirm_destructive {
+            "Before financial transactions, deleting data, sending messages, or accepting legal terms, call gui_action(action='needs_confirmation', reason='...', proposed_action='...')."
+        } else {
+            ""
+        }
+    );
+
+    let mut session = crate::gui_live_ws::GeminiLiveSession::connect(
+        endpoint_url,
+        api_key,
+        model,
+        &system_prompt,
+        Duration::from_secs(30),
+    )?;
+    let protocol_name = session.protocol().as_str().to_string();
+    let frame_sender = session.clone_frame_sender();
+
+    // Fast single-frame path for observe / locate (with borderless 0..1000 coordinate grid)
+    if mode == "observe" || mode == "locate" {
+        let (b64, fw, fh) = capture_live_grid_frame_jpeg(1024, 680, 72, None)?;
+        if mode == "observe" {
+            let prompt = format!(
+                "Observe the screen and answer concisely via gui_action(action='done', summary='...'): {goal}"
+            );
+            let reply = session.send_initial_frame(&b64, "image/jpeg", &prompt)?;
+            let summary = reply
+                .args
+                .get("summary")
+                .or_else(|| reply.args.get("reason"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or(reply.raw_transcript)
+                .unwrap_or_else(|| reply.args.to_string());
+            session.close();
+            return Ok(json!({
+                "ok": true,
+                "mode": "observe",
+                "execution_scheme": "live_stream",
+                "protocol": protocol_name,
+                "status": "completed",
+                "backend_used": "gemini_live",
+                "model": model,
+                "latency_ms": reply.latency_ms,
+                "total_ms": t_total.elapsed().as_millis() as u64,
+                "summary": summary,
+                "screen": { "width": fw, "height": fh },
+            }));
+        }
+
+        let prompt = format!(
+            "Locate the UI element for: {goal}. Read (x, y) in 0..1000 from the overlaid coordinate grid, then call gui_action(action='click', x=<0..1000>, y=<0..1000>, coord_space='normalized_1000', reason='...')."
+        );
+        let reply = session.send_initial_frame(&b64, "image/jpeg", &prompt)?;
+        let mut args_for_locate = reply.args.clone();
+        if let Some(obj) = args_for_locate.as_object_mut() {
+            obj.insert("coord_space".to_string(), json!("normalized_1000"));
+        }
+        let parsed = parse_json_step(&args_for_locate, fw, fh)?;
+        session.close();
+        let (x, y) = match parsed.action {
+            ParsedGuiAction::Click { x, y, .. } | ParsedGuiAction::Move { x, y } => (x, y),
+            other => {
+                return Err(format!(
+                    "live locate expected click/move coordinates, got {other:?}"
+                ));
+            }
+        };
+        return Ok(json!({
+            "ok": true,
+            "mode": "locate",
+            "execution_scheme": "live_stream",
+            "protocol": protocol_name,
+            "status": "completed",
+            "backend_used": "gemini_live",
+            "grounding_source": "live_stream_ws",
+            "model": model,
+            "latency_ms": reply.latency_ms,
+            "total_ms": t_total.elapsed().as_millis() as u64,
+            "coordinates": {
+                "x": x,
+                "y": y,
+                "monitor_id": crate::gui_safety::monitor_for_point(x as i32, y as i32),
+            },
+            "thought": parsed.thought.or_else(|| reply.args.get("reason").and_then(Value::as_str).map(ToOwned::to_owned)),
+            "screen": { "width": fw, "height": fh },
+        }));
+    }
+
+    // Start continuous background video streamer (~1.25 FPS) AND push an immediate fresh
+    // gridded frame (with red crosshair at the last click + WinRT OCR anchors) right after
+    // each action so the model always sees the post-action UI state and ±1px text coordinates.
+    let prefer_cyrillic = goal.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+    let (init_b64, phys_w, phys_h, init_ocr) =
+        capture_live_grid_frame_with_ocr(1024, 680, 72, None, true, prefer_cyrillic, goal)?;
+    let _ = frame_sender.send_video_frame(&init_b64, "image/jpeg");
+    let frame_sender_sync = frame_sender.clone();
+    let streamer = LiveScreenStreamer::start(frame_sender, 800);
+    let kill_switch = crate::gui_safety::KillSwitchMonitor::start(cfg.kill_switch_enabled);
+
+    let mut history: Vec<Value> = Vec::new();
+    let mut last_expected_cursor: Option<(i32, i32)> = None;
+    let mut last_call_id: Option<String> = None;
+    let mut last_result_summary = String::new();
+    let mut prev_click_pt: Option<(i32, i32)> = None;
+    let mut prev_frame_b64 = init_b64;
+
+    for step_idx in 1..=max_steps {
+        if let Some(reason) = kill_switch.check(last_expected_cursor, current_cursor(policy)) {
+            let frames = streamer.frames_sent() + 1;
+            drop(streamer);
+            session.close();
+            return Ok(json!({
+                "ok": true,
+                "mode": "act",
+                "execution_scheme": "live_stream",
+                "protocol": protocol_name,
+                "status": "aborted_by_user",
+                "backend_used": "gemini_live",
+                "model": model,
+                "steps_taken": step_idx - 1,
+                "frames_streamed": frames,
+                "total_ms": t_total.elapsed().as_millis() as u64,
+                "summary": reason.message(),
+                "history": history,
+            }));
+        }
+
+        let reply = if step_idx == 1 {
+            let mut goal_prompt = format!(
+                "Goal: {goal}\nThe live screen stream with 0..1000 coordinate grid is active now. Immediately emit gui_action calls with 0..1000 coordinates (coord_space='normalized_1000') until the goal is complete, then call gui_action(action='done', summary='...')."
+            );
+            if let Some(anchors) =
+                compact_uia_anchors_norm1000(policy, _window_hint, phys_w, phys_h)
+            {
+                goal_prompt.push_str("\nUI(0..1000): ");
+                goal_prompt.push_str(&anchors);
+            }
+            if let Some(ref ocr) = init_ocr {
+                goal_prompt.push_str("\nOCR(0..1000): ");
+                goal_prompt.push_str(ocr);
+            }
+            session.send_goal_text(&goal_prompt)?
+        } else {
+            session.send_tool_result_only(last_call_id.as_deref(), &last_result_summary)?
+        };
+        last_call_id = reply.call_id.clone();
+
+        // Force normalized_1000 because the live stream overlays a borderless 0..1000 grid.
+        let mut args_for_parse = reply.args.clone();
+        if let Some(obj) = args_for_parse.as_object_mut() {
+            obj.insert("coord_space".to_string(), json!("normalized_1000"));
+        }
+
+        let parsed = parse_json_step(&args_for_parse, phys_w, phys_h)?;
+        match &parsed.action {
+            ParsedGuiAction::Done { summary } => {
+                let frames = streamer.frames_sent() + 1;
+                drop(streamer);
+                session.close();
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "act",
+                    "execution_scheme": "live_stream",
+                    "protocol": protocol_name,
+                    "status": "completed",
+                    "backend_used": "gemini_live",
+                    "model": model,
+                    "steps_taken": step_idx,
+                    "frames_streamed": frames,
+                    "total_ms": t_total.elapsed().as_millis() as u64,
+                    "summary": summary,
+                    "history": history,
+                }));
+            }
+            ParsedGuiAction::NeedsConfirmation {
+                reason,
+                proposed_action,
+            } => {
+                let frames = streamer.frames_sent() + 1;
+                drop(streamer);
+                session.close();
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "act",
+                    "execution_scheme": "live_stream",
+                    "protocol": protocol_name,
+                    "status": "needs_confirmation",
+                    "backend_used": "gemini_live",
+                    "model": model,
+                    "steps_taken": step_idx,
+                    "frames_streamed": frames,
+                    "total_ms": t_total.elapsed().as_millis() as u64,
+                    "reason": reason,
+                    "proposed_action": proposed_action,
+                    "history": history,
+                }));
+            }
+            _ => {
+                let click_norm = match &parsed.action {
+                    ParsedGuiAction::Click { x, y, .. } | ParsedGuiAction::Move { x, y } => Some((
+                        ((*x as f64 / phys_w.max(1) as f64) * 1000.0).round() as i32,
+                        ((*y as f64 / phys_h.max(1) as f64) * 1000.0).round() as i32,
+                    )),
+                    ParsedGuiAction::Drag { to_x, to_y, .. } => Some((
+                        ((*to_x as f64 / phys_w.max(1) as f64) * 1000.0).round() as i32,
+                        ((*to_y as f64 / phys_h.max(1) as f64) * 1000.0).round() as i32,
+                    )),
+                    _ => None,
+                };
+                let exec_res = execute_parsed_action_with_kill_switch(
+                    policy,
+                    &parsed.action,
+                    &kill_switch,
+                    &mut last_expected_cursor,
+                )?;
+                streamer.set_last_click(click_norm);
+                let ok_flag = exec_res.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                last_result_summary = format!("{:?} -> ok={ok_flag}", parsed.action);
+                history.push(json!({
+                    "step": step_idx,
+                    "action": format!("{:?}", parsed.action),
+                    "latency_ms": reply.latency_ms,
+                    "ok": ok_flag,
+                }));
+                let repeated_click = match (prev_click_pt, click_norm) {
+                    (Some((px, py)), Some((cx, cy))) => {
+                        (px - cx).abs() <= 10 && (py - cy).abs() <= 10
+                    }
+                    _ => false,
+                };
+                prev_click_pt = click_norm;
+
+                // Wait briefly for UI repaint, then push a fresh gridded frame (with red
+                // crosshair at click_norm) + fresh OCR/UIA 0..1000 anchors BEFORE sending
+                // toolResponse so the model always sees the exact post-action state.
+                thread::sleep(Duration::from_millis(240));
+                let mut frame_unchanged = false;
+                let mut fresh_ocr: Option<String> = None;
+                if let Ok((fresh_b64, _, _, ocr_opt)) = capture_live_grid_frame_with_ocr(
+                    1024,
+                    680,
+                    72,
+                    click_norm,
+                    true,
+                    prefer_cyrillic,
+                    goal,
+                ) {
+                    fresh_ocr = ocr_opt;
+                    frame_unchanged = fresh_b64 == prev_frame_b64;
+                    prev_frame_b64 = fresh_b64.clone();
+                    if frame_sender_sync
+                        .send_video_frame(&fresh_b64, "image/jpeg")
+                        .is_ok()
+                    {
+                        streamer.record_sync_frame();
+                    }
+                }
+                if repeated_click || frame_unchanged {
+                    last_result_summary.push_str(
+                        " | WARNING: previous click repeated or screen did not change! Look at the red '+' crosshair on the latest frame and pick DIFFERENT coordinates or a keyboard shortcut (e.g. Ctrl+L for address bar, Alt+Left for Back).",
+                    );
+                }
+                if let Some(anchors) =
+                    compact_uia_anchors_norm1000(policy, _window_hint, phys_w, phys_h)
+                {
+                    last_result_summary.push_str(" | UI(0..1000): ");
+                    last_result_summary.push_str(&anchors);
+                }
+                if let Some(ocr) = fresh_ocr {
+                    last_result_summary.push_str(" | OCR(0..1000): ");
+                    last_result_summary.push_str(&ocr);
+                }
+            }
+        }
+    }
+
+    let frames = streamer.frames_sent() + 1;
+    drop(streamer);
+    session.close();
+    Ok(json!({
+        "ok": true,
+        "mode": "act",
+        "execution_scheme": "live_stream",
+        "protocol": protocol_name,
+        "status": "max_steps_reached",
+        "backend_used": "gemini_live",
+        "model": model,
+        "steps_taken": max_steps,
+        "frames_streamed": frames,
+        "total_ms": t_total.elapsed().as_millis() as u64,
+        "summary": "Reached max_steps before Live model reported completion.",
+        "history": history,
+    }))
+}
+
+fn current_cursor(policy: &NodePolicy) -> Option<(i32, i32)> {
+    if let Some(pos) = crate::gui_safety::physical_cursor_pos() {
+        return Some(pos);
+    }
     let res = desktop_input::desktop_input(policy, &json!({ "action": "get_cursor" })).ok()?;
-    let x = res.get("x").and_then(Value::as_i64)?;
-    let y = res.get("y").and_then(Value::as_i64)?;
+    let x = res.get("x").and_then(Value::as_i64)? as i32;
+    let y = res.get("y").and_then(Value::as_i64)? as i32;
     Some((x, y))
+}
+
+fn execute_parsed_action_with_kill_switch(
+    policy: &NodePolicy,
+    action: &ParsedGuiAction,
+    kill_switch: &crate::gui_safety::KillSwitchMonitor,
+    last_expected_cursor: &mut Option<(i32, i32)>,
+) -> Result<Value, String> {
+    if let ParsedGuiAction::Sequence { steps } = action {
+        let mut results = Vec::with_capacity(steps.len());
+        for (idx, step) in steps.iter().take(MAX_PLANNED_BATCH_STEPS).enumerate() {
+            if let Some(reason) = kill_switch.check(*last_expected_cursor, current_cursor(policy)) {
+                return Err(format!("ABORTED_BY_USER: {}", reason.message()));
+            }
+            let res = desktop_input::desktop_input(policy, step)?;
+            *last_expected_cursor = current_cursor(policy);
+            let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            results.push(res);
+            if !ok {
+                return Ok(json!({
+                    "ok": false,
+                    "completed_steps": idx,
+                    "failed_step": idx + 1,
+                    "results": results,
+                }));
+            }
+            if idx + 1 < steps.len() {
+                thread::sleep(Duration::from_millis(35));
+            }
+        }
+        return Ok(json!({
+            "ok": true,
+            "completed_steps": results.len(),
+            "results": results,
+        }));
+    }
+    let res = execute_parsed_action(policy, action)?;
+    *last_expected_cursor = current_cursor(policy);
+    Ok(res)
 }
 
 fn execute_parsed_action(policy: &NodePolicy, action: &ParsedGuiAction) -> Result<Value, String> {
@@ -2227,13 +2972,115 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
         .and_then(Value::as_str)
         .unwrap_or("act")
         .to_ascii_lowercase();
-    if !matches!(mode.as_str(), "act" | "locate" | "observe" | "plan") {
+    if !matches!(
+        mode.as_str(),
+        "act" | "locate" | "observe" | "zoom" | "plan"
+    ) {
         return Err(format!(
-            "invalid mode '{mode}'; expected 'act', 'locate', 'observe', or 'plan'"
+            "invalid mode '{mode}'; expected 'act', 'locate', 'observe', 'zoom', or 'plan'"
         ));
     }
     if mode == "plan" {
         return crate::plan_runner::execute_plan(policy, args);
+    }
+    if mode == "zoom" {
+        return run_zoom_mode(args);
+    }
+
+    let confirm_destructive = args
+        .get("confirm_destructive")
+        .and_then(Value::as_bool)
+        .unwrap_or(cfg.confirm_destructive);
+
+    // Direct snapshot-scoped ref execution/lookup (@s<rev>:e<idx>) — strictly separated
+    // from pixel coordinates, enforcing STALE_REF and observation-must-be-delivered.
+    if let Some(ref_id) = args
+        .get("ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let resolved = match crate::uia_snapshot::resolve_ref(ref_id) {
+            Ok(el) => el,
+            Err(err) => {
+                let status = match err {
+                    crate::uia_snapshot::RefLookupError::StaleRef { .. } => "stale_ref",
+                    _ => "error",
+                };
+                return Ok(json!({
+                    "ok": false,
+                    "mode": mode,
+                    "status": status,
+                    "error_code": err.code(),
+                    "summary": err.message(),
+                    "latest_snapshot_rev": crate::uia_snapshot::latest_snapshot_rev(),
+                }));
+            }
+        };
+        if mode == "locate" {
+            return Ok(json!({
+                "ok": true,
+                "mode": "locate",
+                "status": "completed",
+                "backend_used": "fast_native",
+                "grounding_source": "uia_snapshot_ref",
+                "coordinates": {
+                    "x": resolved.x,
+                    "y": resolved.y,
+                    "ref": resolved.ref_id,
+                    "monitor_id": crate::gui_safety::monitor_for_point(resolved.x, resolved.y),
+                },
+                "matched_text": resolved.name,
+                "control_type": resolved.control_type,
+                "confidence": 1.0,
+            }));
+        }
+        if confirm_destructive {
+            let check_text = format!(
+                "{} {}",
+                args.get("goal").and_then(Value::as_str).unwrap_or(""),
+                resolved.name
+            );
+            if let Some(decision) = crate::gui_safety::classify_consequential_action(&check_text) {
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "act",
+                    "status": "needs_confirmation",
+                    "backend_used": "fast_native",
+                    "steps_taken": 0,
+                    "safety_category": decision.category.code(),
+                    "reason": decision.reason,
+                    "proposed_action": format!("click {} ('{}') at ({}, {})", resolved.ref_id, resolved.name, resolved.x, resolved.y),
+                    "coordinates": {
+                        "x": resolved.x,
+                        "y": resolved.y,
+                        "ref": resolved.ref_id,
+                        "monitor_id": crate::gui_safety::monitor_for_point(resolved.x, resolved.y),
+                    },
+                }));
+            }
+        }
+        let click_res = desktop_input::desktop_input(
+            policy,
+            &json!({ "action": "click", "x": resolved.x, "y": resolved.y, "button": "left", "count": 1 }),
+        )?;
+        return Ok(json!({
+            "ok": true,
+            "mode": "act",
+            "status": "completed",
+            "backend_used": "fast_native",
+            "grounding_source": "uia_snapshot_ref",
+            "steps_taken": 1,
+            "coordinates": {
+                "x": resolved.x,
+                "y": resolved.y,
+                "ref": resolved.ref_id,
+                "monitor_id": crate::gui_safety::monitor_for_point(resolved.x, resolved.y),
+            },
+            "matched_text": resolved.name,
+            "click_result": click_res,
+            "summary": format!("Clicked snapshot ref {} ('{}') at ({}, {})", resolved.ref_id, resolved.name, resolved.x, resolved.y),
+        }));
     }
 
     let goal = args
@@ -2241,18 +3088,30 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("gui_agent requires a non-empty 'goal' string")?;
+        .or_else(|| (mode == "observe").then_some("Observe current screen state"))
+        .ok_or("gui_agent requires a non-empty 'goal' string (or 'ref')")?;
 
     let max_steps = args
         .get("max_steps")
         .and_then(Value::as_u64)
         .map(|v| (v as u32).clamp(1, MAX_STEPS_CAP))
         .unwrap_or(cfg.default_max_steps);
-    let confirm_destructive = args
-        .get("confirm_destructive")
-        .and_then(Value::as_bool)
-        .unwrap_or(cfg.confirm_destructive);
     let window_hint = args.get("window").and_then(Value::as_str);
+
+    // Pre-execution safety ladder check for act mode before any fast-path click.
+    if mode == "act" && confirm_destructive {
+        if let Some(decision) = crate::gui_safety::classify_consequential_action(goal) {
+            return Ok(json!({
+                "ok": true,
+                "mode": "act",
+                "status": "needs_confirmation",
+                "steps_taken": 0,
+                "safety_category": decision.category.code(),
+                "reason": decision.reason,
+                "proposed_action": goal,
+            }));
+        }
+    }
 
     // Tier-0 (UIA) + Tier-1 (Native OS OCR + semantic/fuzzy matcher) fast path for 'locate'
     // and straightforward single-click 'act' goals: resolves visible UI controls and text in
@@ -2458,29 +3317,72 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                 || err.starts_with("FAST_NATIVE_NO_VLM:") =>
         {
             if mode == "observe" {
-                let uia_tree = desktop_input::desktop_input(
+                let raw_tree = desktop_input::desktop_input(
                     policy,
-                    &json!({ "action": "get_tree", "window": window_hint, "max_items": 80 }),
-                )
-                .unwrap_or_else(|e| json!({ "ok": false, "error": e }));
+                    &json!({ "action": "get_tree", "window": window_hint, "max_items": 160 }),
+                );
+                let raw_elems = raw_tree
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v.get("elements").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                let snap = crate::uia_snapshot::create_snapshot(
+                    &raw_elems,
+                    window_hint.map(ToOwned::to_owned),
+                    80,
+                    None,
+                    true,
+                );
+                let screenshot_path =
+                    capture_ruled_frame_jpeg(75)
+                        .ok()
+                        .and_then(|(_, b64, _, _)| {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(b64)
+                                .ok()
+                                .and_then(|bytes| {
+                                    save_temp_gui_image("observe_ruler", &bytes, "jpg").ok()
+                                })
+                        });
+                let monitors = crate::gui_safety::enumerate_monitors();
                 return Ok(json!({
                     "ok": true,
                     "mode": "observe",
                     "status": "needs_vision_from_planner",
                     "backend_used": "fast_native",
                     "steps_taken": 0,
-                    "uia_tree": uia_tree,
-                    "summary": "Captured live UI Automation tree snapshot in fast_native (0 MB RAM) mode. For visual/image inspection, call screen_capture in the outer planner or configure Cloud API / Local GGUF.",
+                    "snapshot_rev": snap.rev,
+                    "is_sparse_tree": snap.is_sparse_tree,
+                    "raw_count": snap.raw_count,
+                    "pruned_count": snap.pruned_count,
+                    "interactive_count": snap.interactive_count,
+                    "elements": snap.elements,
+                    "monitors": monitors,
+                    "screenshot_path": screenshot_path,
+                    "summary": format!(
+                        "Captured skeleton UIA snapshot rev {} ({} elements, {} interactive, pruned from {}) + 1280x720 physical-ruler screenshot in fast_native (0 MB RAM) mode.",
+                        snap.rev, snap.elements.len(), snap.interactive_count, snap.raw_count
+                    ),
                     "reason": err,
                 }));
             }
+            let screenshot_path = capture_ruled_frame_jpeg(75)
+                .ok()
+                .and_then(|(_, b64, _, _)| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .ok()
+                        .and_then(|bytes| save_temp_gui_image("escalate_ruler", &bytes, "jpg").ok())
+                });
             return Ok(json!({
                 "ok": true,
                 "mode": mode,
                 "status": "needs_vision_from_planner",
                 "backend_used": "fast_native",
                 "steps_taken": 0,
-                "summary": "Deterministic Tier-0 UIA and Tier-1 OCR did not resolve the target in fast_native (0 MB RAM) mode. Call screen_capture and handle visual grounding in the outer planner, or configure Cloud API / Local GGUF.",
+                "screenshot_path": screenshot_path,
+                "monitors": crate::gui_safety::enumerate_monitors(),
+                "summary": "Deterministic Tier-0 UIA and Tier-1 OCR did not resolve the target in fast_native (0 MB RAM) mode. Inspect screenshot_path (1280x720 with external physical coordinate ruler) in the outer planner or configure Cloud API / Gemini Live / Local GGUF.",
                 "reason": err,
             }));
         }
@@ -2512,10 +3414,27 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
     } = vision_endpoint;
 
     let mut vlm_result: Value = (|| -> Result<Value, String> {
+        // Scheme 2: True Live Video Stream path (Gemini Live Bidi or OpenAI GPT Realtime).
+        if crate::gui_live_ws::is_live_stream_model(&model) {
+            return run_live_stream_agent(
+                policy,
+                &cfg,
+                &url,
+                &model,
+                api_key.as_deref().unwrap_or(""),
+                &mode,
+                goal,
+                max_steps,
+                confirm_destructive,
+                window_hint,
+            );
+        }
+
+        // Scheme 1: Classic Screenshot + Multi-Step Planned Batching (up to 16 moves per screenshot).
         let (cap_side, cap_quality) = if mode == "observe" {
-            (960, 75)
+            (1280, 75)
         } else {
-            (768, 65)
+            (1024, 65)
         };
         let (b64, width, height) = capture_frame_jpeg(policy, cap_side, cap_quality)?;
 
@@ -2533,6 +3452,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             return Ok(json!({
                 "ok": true,
                 "mode": "observe",
+                "execution_scheme": "screenshot_planned_batch",
                 "status": "completed",
                 "summary": content,
                 "screen": { "width": width, "height": height },
@@ -2559,6 +3479,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             return Ok(json!({
                 "ok": true,
                 "mode": "locate",
+                "execution_scheme": "screenshot_planned_batch",
                 "status": "completed",
                 "grounding_source": "vlm",
                 "coordinates": { "x": x, "y": y },
@@ -2567,24 +3488,31 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             }));
         }
 
-        // Full 'act' loop
-        let uia_hint = desktop_input::desktop_input(
-            policy,
-            &json!({ "action": "get_tree", "window": window_hint, "max_items": 25 }),
-        )
-        .ok()
-        .and_then(|v| serde_json::to_string(&v).ok())
-        .map(|s| s.chars().take(800).collect::<String>());
+        // Full 'act' loop with Phase 2 KillSwitchMonitor (<10ms Esc + corner + mouse drift)
+        // and multi-step planning (up to MAX_PLANNED_BATCH_STEPS = 16 moves per screenshot).
+        let kill_switch = crate::gui_safety::KillSwitchMonitor::start(cfg.kill_switch_enabled);
+        let uia_hint = window_hint.and_then(|_| {
+            desktop_input::desktop_input(
+                policy,
+                &json!({ "action": "get_tree", "window": window_hint, "max_items": 25 }),
+            )
+            .ok()
+            .and_then(|v| serde_json::to_string(&v).ok())
+            .map(|s| s.chars().take(800).collect::<String>())
+        });
 
         let system_prompt = format!(
             "You are a fast desktop GUI automation agent. Screen size is {width}x{height}. \
-             Respond ONLY with a single flat JSON object (no nested 'action parameters'). Examples: \
-             {{\"thought\":\"...\",\"action\":\"click\",\"x\":500,\"y\":300,\"coord_space\":\"normalized_1000\"}} or \
-             {{\"thought\":\"...\",\"action\":\"key_press\",\"keys\":[\"ctrl\",\"h\"]}} or \
-             {{\"thought\":\"...\",\"action\":\"type_text\",\"text\":\"hello\"}} or \
-             {{\"thought\":\"...\",\"action\":\"done\",\"summary\":\"...\"}}. \
+             PLAN AHEAD: whenever multiple deterministic steps are visible on the current screenshot \
+             (e.g. click search -> type text -> press enter, or clicking multiple buttons/fields), \
+             return a SINGLE batched `sequence` of up to {MAX_PLANNED_BATCH_STEPS} moves in one response \
+             to minimize screenshot round-trips! \
+             Respond ONLY with a single flat JSON object. Examples: \
+             {{\"thought\":\"...\",\"action\":\"sequence\",\"coord_space\":\"normalized_1000\",\"steps\":[{{\"action\":\"click\",\"x\":200,\"y\":120}},{{\"action\":\"type_text\",\"text\":\"hello\"}},{{\"action\":\"key_press\",\"keys\":[\"enter\"]}}]}} \
+             or single step {{\"thought\":\"...\",\"action\":\"click\",\"x\":500,\"y\":300,\"coord_space\":\"normalized_1000\"}} \
+             or {{\"thought\":\"...\",\"action\":\"done\",\"summary\":\"...\"}}. \
              Allowed actions: click(x,y,button?,count?), move(x,y), drag(x,y,to_x,to_y), \
-             type_text(text), key_press(keys), scroll(x?,y?,delta_y), wait(ms), sequence(steps), \
+             type_text(text), key_press(keys), scroll(x?,y?,delta_y), wait(ms), sequence(steps[1..={MAX_PLANNED_BATCH_STEPS}]), \
              done(summary), needs_confirmation(reason,proposed_action). \
              Use coord_space='normalized_1000' (0..1000) or exact pixels. \
              {}",
@@ -2596,33 +3524,25 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
         );
 
         let mut history: Vec<String> = Vec::new();
-        let mut last_expected_cursor: Option<(i64, i64)> = None;
+        let mut last_expected_cursor: Option<(i32, i32)> = None;
         let mut current_frame = (b64, width, height);
 
         for step_idx in 1..=max_steps {
-            // Kill-switch: abort if physical mouse moved unexpectedly since our last action.
-            if cfg.kill_switch_enabled {
-                if let (Some((ex, ey)), Some((cx, cy))) =
-                    (last_expected_cursor, current_cursor(policy))
-                {
-                    if (cx - ex).abs() > KILL_SWITCH_DRIFT_PX
-                        || (cy - ey).abs() > KILL_SWITCH_DRIFT_PX
-                    {
-                        return Ok(json!({
-                            "ok": true,
-                            "mode": "act",
-                            "status": "aborted_by_user",
-                            "steps_taken": step_idx - 1,
-                            "summary": "Aborted immediately because physical mouse movement was detected.",
-                            "history": history,
-                        }));
-                    }
-                }
+            if let Some(reason) = kill_switch.check(last_expected_cursor, current_cursor(policy)) {
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "act",
+                    "execution_scheme": "screenshot_planned_batch",
+                    "status": "aborted_by_user",
+                    "steps_taken": step_idx - 1,
+                    "summary": reason.message(),
+                    "history": history,
+                }));
             }
 
-            let mut user_prompt = format!("Goal: {goal}\nStep: {step_idx}/{max_steps}");
+            let mut user_prompt = format!("Goal: {goal}\nTurn: {step_idx}/{max_steps}");
             if !history.is_empty() {
-                user_prompt.push_str("\nPrevious steps:\n");
+                user_prompt.push_str("\nPrevious turns:\n");
                 for h in &history {
                     user_prompt.push_str("- ");
                     user_prompt.push_str(h);
@@ -2644,7 +3564,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                 &system_prompt,
                 &user_prompt,
                 &current_frame.0,
-                160,
+                768,
             )?;
             let parsed = parse_model_step(&raw, current_frame.1, current_frame.2)?;
 
@@ -2653,6 +3573,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                     return Ok(json!({
                         "ok": true,
                         "mode": "act",
+                        "execution_scheme": "screenshot_planned_batch",
                         "status": "completed",
                         "steps_taken": step_idx,
                         "summary": summary,
@@ -2666,6 +3587,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                     return Ok(json!({
                         "ok": true,
                         "mode": "act",
+                        "execution_scheme": "screenshot_planned_batch",
                         "status": "needs_confirmation",
                         "steps_taken": step_idx,
                         "reason": reason,
@@ -2674,10 +3596,28 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                     }));
                 }
                 _ => {
-                    let exec_res = execute_parsed_action(policy, &parsed.action)?;
-                    last_expected_cursor = current_cursor(policy);
+                    let exec_res = match execute_parsed_action_with_kill_switch(
+                        policy,
+                        &parsed.action,
+                        &kill_switch,
+                        &mut last_expected_cursor,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) if e.starts_with("ABORTED_BY_USER:") => {
+                            return Ok(json!({
+                                "ok": true,
+                                "mode": "act",
+                                "execution_scheme": "screenshot_planned_batch",
+                                "status": "aborted_by_user",
+                                "steps_taken": step_idx,
+                                "summary": e,
+                                "history": history,
+                            }));
+                        }
+                        Err(e) => return Err(e),
+                    };
                     history.push(format!(
-                        "step {step_idx}: {:?} -> ok={}",
+                        "turn {step_idx}: {:?} -> ok={}",
                         parsed.action,
                         exec_res.get("ok").and_then(Value::as_bool).unwrap_or(true)
                     ));
@@ -2685,14 +3625,15 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             }
 
             if step_idx < max_steps {
-                thread::sleep(Duration::from_millis(250));
-                current_frame = capture_frame_jpeg(policy, 768, 65)?;
+                thread::sleep(Duration::from_millis(180));
+                current_frame = capture_frame_jpeg(policy, 1024, 65)?;
             }
         }
 
         Ok(json!({
             "ok": true,
             "mode": "act",
+            "execution_scheme": "screenshot_planned_batch",
             "status": "max_steps_reached",
             "steps_taken": max_steps,
             "summary": "Reached max_steps before model reported completion.",
@@ -2881,7 +3822,7 @@ pub fn download_llama_server() -> Result<PathBuf, String> {
         if !keep {
             continue;
         }
-        let dest = dir.join(fname);
+        let dest = dir.join(&fname);
         let mut f = fs::File::create(&dest)
             .map_err(|e| format!("failed to extract {}: {e}", dest.display()))?;
         std::io::copy(&mut entry, &mut f)
@@ -3429,6 +4370,33 @@ mod tests {
                 assert_eq!(y, scale_coord(109, 1280, true));
             }
             other => panic!("expected Click, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_planned_sequence_scales_normalized_coords_and_caps_at_16() {
+        let mut raw_steps = Vec::new();
+        for i in 0..20 {
+            raw_steps.push(json!({
+                "action": "click",
+                "x": 500,
+                "y": 250 + i
+            }));
+        }
+        let payload = json!({
+            "action": "sequence",
+            "coord_space": "normalized_1000",
+            "steps": raw_steps
+        });
+        let step = parse_json_step(&payload, 2000, 1000).expect("parse 16-step sequence");
+        match step.action {
+            ParsedGuiAction::Sequence { steps } => {
+                assert_eq!(steps.len(), MAX_PLANNED_BATCH_STEPS);
+                assert_eq!(steps[0]["action"], "click");
+                assert_eq!(steps[0]["x"], scale_coord(500, 2000, true));
+                assert_eq!(steps[0]["y"], scale_coord(250, 1000, true));
+            }
+            other => panic!("expected Sequence, got {other:?}"),
         }
     }
 

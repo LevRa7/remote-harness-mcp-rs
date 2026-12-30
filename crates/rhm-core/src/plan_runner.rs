@@ -34,18 +34,63 @@ pub fn execute_plan(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
     }
 
     let default_window = args.get("window").and_then(Value::as_str);
+    let confirm_destructive = args
+        .get("confirm_destructive")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let kill_switch_enabled = args
+        .get("kill_switch_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let kill_switch = crate::gui_safety::KillSwitchMonitor::start(kill_switch_enabled);
+    let mut last_expected_cursor: Option<(i32, i32)> = None;
     let t_plan = Instant::now();
     let mut trace: Vec<Value> = Vec::with_capacity(steps.len());
 
     for (idx, step) in steps.iter().enumerate() {
         let step_num = idx + 1;
         let t_step = Instant::now();
+        if let Some(reason) = kill_switch.check(
+            last_expected_cursor,
+            crate::gui_safety::physical_cursor_pos(),
+        ) {
+            return Ok(json!({
+                "ok": true,
+                "mode": "plan",
+                "status": "aborted_by_user",
+                "steps_taken": trace.len(),
+                "total_ms": t_plan.elapsed().as_millis() as u64,
+                "trace": trace,
+                "summary": reason.message(),
+            }));
+        }
         let action = step
             .get("action")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("")
             .to_ascii_lowercase();
+        if confirm_destructive && action != "wait" {
+            let check_text = format!(
+                "{} {} {}",
+                step.get("query").and_then(Value::as_str).unwrap_or(""),
+                step.get("goal").and_then(Value::as_str).unwrap_or(""),
+                step.get("text").and_then(Value::as_str).unwrap_or("")
+            );
+            if let Some(decision) = crate::gui_safety::classify_consequential_action(&check_text) {
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "plan",
+                    "status": "needs_confirmation",
+                    "steps_taken": trace.len(),
+                    "failed_step": step_num,
+                    "safety_category": decision.category.code(),
+                    "reason": decision.reason,
+                    "proposed_action": step,
+                    "trace": trace,
+                }));
+            }
+        }
         let step_window = step
             .get("window")
             .and_then(Value::as_str)
@@ -131,7 +176,12 @@ pub fn execute_plan(policy: &NodePolicy, args: &Value) -> Result<Value, String> 
         };
 
         let detail = match exec_res {
-            Ok(d) => d,
+            Ok(d) => {
+                if action == "click" {
+                    last_expected_cursor = crate::gui_safety::physical_cursor_pos();
+                }
+                d
+            }
             Err(reason) => {
                 return Ok(build_replan_payload(
                     policy,
@@ -537,6 +587,7 @@ fn win32_focus_matching_window(
     type Bool = i32;
 
     #[link(name = "user32")]
+    #[allow(clashing_extern_declarations)]
     extern "system" {
         fn EnumWindows(cb: extern "system" fn(Hwnd, isize) -> Bool, lparam: isize) -> Bool;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;

@@ -204,6 +204,7 @@ fn get_engine() -> Result<&'static Mutex<NeuralEngine>, String> {
         }
 
         let mut provider: &'static str = "cpu";
+        #[cfg(windows)]
         let use_dml = std::env::var("RHM_NEURAL_DIRECTML")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
