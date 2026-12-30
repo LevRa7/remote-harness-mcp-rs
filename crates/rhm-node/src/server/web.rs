@@ -26,7 +26,7 @@ use super::auth::{
 use super::local_control::{dispatch_control_action, ControlOrigin};
 use super::{
     lock_lang, lock_policy, lock_public_url, lock_recent_logs, lock_sessions,
-    public_base_from_request, AppState, WEB_SESSION_COOKIE_NAME,
+    public_base_for_state, AppState, WEB_SESSION_COOKIE_NAME,
 };
 
 /// Content-Security-Policy for the built-in Web UI. The page renders inline
@@ -72,13 +72,7 @@ pub(super) fn web_app_response_with_peer(
     auto_open_connect: bool,
     peer_addr: Option<SocketAddr>,
 ) -> Response {
-    let public_base = public_base_from_request(
-        headers,
-        peer_addr,
-        state.trust_tailscale_headers,
-        state.trust_cf_headers,
-        state.bound_port.load(Ordering::Relaxed),
-    );
+    let public_base = public_base_for_state(state, headers, peer_addr);
     let lang = lock_lang(&state.landing_lang).clone();
     let server_name = lock_policy(&state.policy).server_name.clone();
     let two_factor_enabled = state.password_store.is_enabled();
@@ -775,13 +769,7 @@ pub(super) async fn web_state(
     let bound_port = state.bound_port.load(Ordering::Relaxed);
     let requested_port = state.requested_port.load(Ordering::Relaxed);
     let port_drifted = requested_port != 0 && bound_port != 0 && bound_port != requested_port;
-    let public_url = public_base_from_request(
-        &headers,
-        peer_addr,
-        state.trust_tailscale_headers,
-        state.trust_cf_headers,
-        bound_port,
-    );
+    let public_url = public_base_for_state(&state, &headers, peer_addr);
     let mcp_url = format!("{public_url}/mcp");
     let effective_token = state.token.as_deref().filter(|_| !state.no_auth);
     let mcp_endpoint = rhm_core::qr::build_mcp_endpoint_url(&public_url, effective_token);

@@ -1106,6 +1106,38 @@ fn public_base_from_headers_infers_scheme_and_host() {
         "https://mcp.example.com"
     );
 
+    let mut ot_headers = HeaderMap::new();
+    ot_headers.insert(
+        header::HOST,
+        HeaderValue::from_static("rhm.kccwvvedzijc.opentunnel.xyz"),
+    );
+    assert_eq!(
+        public_base_from_headers(&ot_headers, 18096),
+        "https://rhm.kccwvvedzijc.opentunnel.xyz"
+    );
+
+    // Self-hosted OpenTunnel relay (custom domain) upgrades to https:// when
+    // state.public_url advertises https:// for the matching host, while local
+    // loopback stays http://.
+    let state = AppState::new(NodePolicy::default(), Some("tok".to_string()), false);
+    state.bound_port.store(18096, Ordering::Relaxed);
+    *lock_public_url(&state.public_url) = Some("https://rhm.abc123.myrelay.example".to_string());
+    let mut custom_ot_headers = HeaderMap::new();
+    custom_ot_headers.insert(
+        header::HOST,
+        HeaderValue::from_static("rhm.abc123.myrelay.example"),
+    );
+    assert_eq!(
+        public_base_for_state(&state, &custom_ot_headers, Some(loopback)),
+        "https://rhm.abc123.myrelay.example"
+    );
+    let mut local_headers = HeaderMap::new();
+    local_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18096"));
+    assert_eq!(
+        public_base_for_state(&state, &local_headers, Some(loopback)),
+        "http://127.0.0.1:18096"
+    );
+
     assert_eq!(
         public_base_from_headers(&HeaderMap::new(), 19000),
         "http://127.0.0.1:19000"

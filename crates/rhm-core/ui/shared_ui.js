@@ -383,8 +383,17 @@
 
   function _rhmNormalizeConnectState() {
     if (typeof appState !== 'undefined' && appState) {
+      let base = String(appState.baseUrl || window.location.origin).replace(/\/+$/, '');
+      if (
+        typeof window !== 'undefined' &&
+        window.location &&
+        window.location.protocol === 'https:' &&
+        base.toLowerCase() === ('http://' + window.location.host).toLowerCase()
+      ) {
+        base = 'https://' + window.location.host;
+      }
       return {
-        base: String(appState.baseUrl || window.location.origin).replace(/\/+$/, ''),
+        base,
         serverName: appState.serverName || 'remote-harness',
         twoFactor: Boolean(appState.twoFactorEnabled),
         noAuth: Boolean(appState.noAuth),

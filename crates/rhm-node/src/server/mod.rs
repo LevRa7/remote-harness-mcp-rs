@@ -908,6 +908,7 @@ pub(super) fn public_base_from_request(
         .to_ascii_lowercase();
     let default_proto = if host_without_port.ends_with(".ts.net")
         || host_without_port.ends_with(".trycloudflare.com")
+        || host_without_port.ends_with(".opentunnel.xyz")
     {
         "https"
     } else {
@@ -922,6 +923,40 @@ pub(super) fn public_base_from_request(
         default_proto.to_string()
     };
     format!("{proto}://{host}")
+}
+
+/// Resolve the public base URL for a request against the live `AppState`.
+///
+/// In addition to well-known HTTPS tunnel suffixes (`.ts.net`, `.trycloudflare.com`,
+/// `.opentunnel.xyz`), upgrades `http://` to `https://` when the request `Host`
+/// matches an actively advertised `https://` `state.public_url` (e.g. a
+/// self-hosted OpenTunnel relay via `OPENTUNNEL_API`), while leaving direct
+/// loopback requests on `http://`.
+pub(super) fn public_base_for_state(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> String {
+    let base = public_base_from_request(
+        headers,
+        peer_addr,
+        state.trust_tailscale_headers,
+        state.trust_cf_headers,
+        state.bound_port.load(Ordering::Relaxed),
+    );
+    if let Some(rest) = base.strip_prefix("http://") {
+        if let Some(configured) = lock_public_url(&state.public_url).as_deref() {
+            if let Some(configured_host) = configured
+                .strip_prefix("https://")
+                .map(|s| s.split('/').next().unwrap_or(s))
+            {
+                if configured_host.eq_ignore_ascii_case(rest) {
+                    return format!("https://{rest}");
+                }
+            }
+        }
+    }
+    base
 }
 
 #[cfg(test)]

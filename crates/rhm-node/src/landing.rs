@@ -5511,10 +5511,12 @@ __SHARED_UI_JS__
     renderRuns();
     renderLogs(force);
     if (typeof window.renderToolsHub === "function") {
-      const pubUrl = String(appState.publicUrl || "");
+      const pubUrl = String(appState.publicUrl || appState.baseUrl || "");
       const tLabel = pubUrl.includes(".ts.net")
         ? "Tailscale Funnel"
-        : (pubUrl.includes("trycloudflare.com") ? "Cloudflare" : "Localhost");
+        : pubUrl.includes(".opentunnel.xyz")
+          ? "OpenTunnel"
+          : (pubUrl.includes("trycloudflare.com") ? "Cloudflare" : "Localhost");
       window.renderToolsHub(appState.toolsHub, tLabel, false);
     }
   }
