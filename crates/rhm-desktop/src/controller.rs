@@ -103,6 +103,7 @@ struct RuntimeView {
 pub struct NodeController {
     rt: Runtime,
     config: Mutex<DesktopConfig>,
+    config_io_lock: Mutex<()>,
     config_path: PathBuf,
     runtime: Mutex<RuntimeView>,
     handle: Mutex<Option<NodeHandle>>,
@@ -139,6 +140,7 @@ impl NodeController {
         let controller = Arc::new(Self {
             rt,
             config: Mutex::new(config),
+            config_io_lock: Mutex::new(()),
             config_path,
             runtime: Mutex::new(RuntimeView {
                 status: NodeStatus::Stopped,
@@ -179,6 +181,7 @@ impl NodeController {
                 orchestrator::maybe_refresh_stale_models_async();
             }
         }
+        rhm_core::gui_agent::probe_live_on_startup_if_needed();
 
         Ok(controller)
     }
@@ -296,6 +299,7 @@ impl NodeController {
     }
 
     fn persist_config(&self, cfg: &DesktopConfig) {
+        let _io_guard = lock(&self.config_io_lock);
         if let Err(err) = cfg.save_to(&self.config_path) {
             self.push_log("WARN", format!("Failed to save config: {err}"));
         }
@@ -795,11 +799,20 @@ impl NodeController {
                 .as_str(),
             "downloading_runtime" | "downloading_model" | "starting"
         );
+        let mut gui_rev_changed = false;
         {
             let mut view = lock(&self.runtime);
             if view.last_gui_agent_revision != gui_rev || gui_busy {
+                if view.last_gui_agent_revision != gui_rev {
+                    gui_rev_changed = true;
+                }
                 view.last_gui_agent_revision = gui_rev;
                 changed = true;
+            }
+        }
+        if gui_rev_changed {
+            if let Some(handle) = lock(&self.handle).as_ref() {
+                handle.notify_tools_list_changed();
             }
         }
         let has_active_runs = has_active_runs_in_summary(&orchestrator::health_summary());
@@ -1343,6 +1356,29 @@ impl NodeController {
                 CommandOutcome::Handled
             }
             UiCommand::RefreshHidStatus => {
+                let status = rhm_core::hid_input::current_hid_status();
+                let pref = lock(&self.config).hid_backend;
+                let msg = if status.active_backend == "hid_driver" {
+                    if status.broker_mode.as_deref() == Some("elevated_sendinput") {
+                        "HID Check: Elevated Broker Active (UAC/Admin windows supported)"
+                            .to_string()
+                    } else {
+                        "HID Check: Hardware HID Driver Active".to_string()
+                    }
+                } else if status.active_backend == "unavailable" {
+                    format!(
+                        "HID Check: Unavailable — {}",
+                        status
+                            .detail
+                            .as_deref()
+                            .unwrap_or("driver/broker not reachable")
+                    )
+                } else if pref == rhm_core::hid_input::InputBackendPreference::OsApiOnly {
+                    "HID Check: OS API Only (forced by local setting)".to_string()
+                } else {
+                    "HID Check: Not Installed (using OS API fallback)".to_string()
+                };
+                self.push_orchestrator_toast(msg);
                 self.notify_changed();
                 CommandOutcome::Handled
             }
@@ -1477,10 +1513,22 @@ impl NodeController {
             }
             UiCommand::SetTheme { theme } => {
                 if theme.is_object() {
-                    let mut cfg = lock(&self.config);
-                    cfg.theme = Some(theme);
-                    self.persist_config(&cfg);
-                    self.notify_changed();
+                    let should_save = {
+                        let mut cfg = lock(&self.config);
+                        if cfg.theme.as_ref() == Some(&theme) {
+                            false
+                        } else {
+                            cfg.theme = Some(theme);
+                            true
+                        }
+                    };
+                    if should_save {
+                        let ctrl = Arc::clone(self);
+                        self.rt.spawn_blocking(move || {
+                            let cfg = lock(&ctrl.config).clone();
+                            ctrl.persist_config(&cfg);
+                        });
+                    }
                 }
                 CommandOutcome::Handled
             }
@@ -2176,13 +2224,24 @@ impl NodeController {
                     .to_string();
                 let ctrl = Arc::clone(self);
                 std::thread::spawn(move || {
+                    let gui_rev_before = rhm_core::gui_agent::state_revision();
                     match rhm_core::gui_agent::handle_control_action(&payload) {
                         Ok(res) => {
-                            if !matches!(op.as_str(), "status" | "test_api") {
+                            let gui_rev_changed =
+                                rhm_core::gui_agent::state_revision() != gui_rev_before;
+                            if !matches!(op.as_str(), "status" | "test_api") || gui_rev_changed {
                                 if let Some(handle) = lock(&ctrl.handle).as_ref() {
                                     handle.notify_tools_list_changed();
                                 }
                             }
+                            let live_fallback = res
+                                .pointer("/snapshot/live_health/fallback_active")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let live_err_code = res
+                                .pointer("/snapshot/live_health/last_error_code")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("LIVE_CONNECT_ERROR");
                             ctrl.push_log("GUI", format!("GUI Agent action '{op}' succeeded"));
                             if op == "test_api" {
                                 let proto = res
@@ -2194,6 +2253,18 @@ impl NodeController {
                                 ctrl.push_orchestrator_toast(format!(
                                     "GUI Agent API OK ({proto}, {ms}ms)"
                                 ));
+                            } else if live_fallback
+                                && matches!(op.as_str(), "configure_api" | "set_enabled" | "set_backend")
+                            {
+                                ctrl.push_log(
+                                    "WARN",
+                                    format!(
+                                        "[GUI] Live model unavailable ({live_err_code}) — switched to standard gui_agent"
+                                    ),
+                                );
+                                ctrl.push_orchestrator_toast(format!(
+                                    "Live model unavailable ({live_err_code}) — switched to standard gui_agent"
+                                ));
                             } else if op == "configure_api" {
                                 ctrl.push_orchestrator_toast("GUI Agent API saved & activated");
                             } else if op == "set_backend" {
@@ -2203,6 +2274,11 @@ impl NodeController {
                             }
                         }
                         Err(err) => {
+                            if rhm_core::gui_agent::state_revision() != gui_rev_before {
+                                if let Some(handle) = lock(&ctrl.handle).as_ref() {
+                                    handle.notify_tools_list_changed();
+                                }
+                            }
                             ctrl.push_log("WARN", format!("[GUI] action '{op}' failed: {err}"));
                             ctrl.push_orchestrator_toast(err);
                         }

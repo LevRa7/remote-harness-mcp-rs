@@ -271,6 +271,11 @@
     background: rgba(34, 197, 94, 0.14);
     border-color: rgba(34, 197, 94, 0.3);
   }
+  .brand-tag.error {
+    color: #F87171;
+    background: rgba(239, 68, 68, 0.16);
+    border-color: rgba(239, 68, 68, 0.4);
+  }
 
   .topbar-right {
     display: flex;
@@ -324,6 +329,10 @@
   .tab-badge.on {
     background: rgba(34, 197, 94, 0.18);
     color: #86EFAC;
+  }
+  .tab-badge.error {
+    background: rgba(239, 68, 68, 0.22);
+    color: #FCA5A5;
   }
 
   /* Language Pill Switcher */
@@ -1453,23 +1462,6 @@
     flex-wrap: wrap;
   }
 
-  .qr-expand-btn {
-    background: transparent;
-    border: 1px solid var(--border);
-    color: var(--text-muted);
-    font-size: 11px;
-    font-weight: 500;
-    padding: 2px 8px;
-    border-radius: 999px;
-    cursor: pointer;
-    transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
-  }
-
-  .qr-expand-btn:hover {
-    color: var(--text);
-    border-color: color-mix(in srgb, var(--primary) 55%, transparent);
-    background: color-mix(in srgb, var(--primary) 10%, transparent);
-  }
 
   .qr-hint {
     font-size: 11px;
@@ -4017,6 +4009,11 @@ a:focus-visible,
   background: var(--warn-bg);
   border-color: var(--warn-border);
 }
+.brand-tag.error {
+  color: var(--error-text);
+  background: var(--error-bg);
+  border-color: var(--error-border);
+}
 
 .status-pill.online,
 .pill.online,
@@ -4070,6 +4067,10 @@ a:focus-visible,
 .tab-badge.on {
   background: var(--online-bg);
   color: var(--online-text);
+}
+.tab-badge.error {
+  background: var(--error-bg);
+  color: var(--error-text);
 }
 
 .usage-chip {

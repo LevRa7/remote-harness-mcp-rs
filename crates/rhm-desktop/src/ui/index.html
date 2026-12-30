@@ -61,7 +61,6 @@ __SHARED_CSS__
     <div class="brand">
       <span id="topDot" class="status-dot"></span>
       <span class="brand-title">Remote Harness MCP</span>
-      <span class="brand-tag">rhm</span>
     </div>
     <div class="topbar-right">
       <div class="nav-tabs" role="tablist">
@@ -223,7 +222,7 @@ __SHARED_CSS__
               <div style="display:flex; align-items:center; gap:5px;">
                 <span id="hidStatusBadge" class="brand-tag warn">Not Installed</span>
                 <button id="btnHidInstallStart" type="button" class="btn btn-primary btn-sm" style="padding:2px 9px; font-size:11px;" data-i18n="hidStartInstall" onclick="send({cmd:'install_or_start_hid_driver'})">Install &amp; Enable</button>
-                <button type="button" class="btn btn-outlined btn-sm" style="padding:2px 8px; font-size:11px;" data-i18n="hidRefresh" onclick="send({cmd:'refresh_hid_status'})">Check</button>
+                <button id="btnHidCheck" type="button" class="btn btn-outlined btn-sm" style="padding:2px 8px; font-size:11px;" data-i18n="hidRefresh" onclick="checkHidStatus()">Check</button>
               </div>
             </div>
             <div id="hidStatusDetail" class="toggle-sub" style="margin-bottom:6px;">Fallback: OS API (SendInput)</div>
@@ -422,6 +421,13 @@ __TOOLS_HTML__
           <div class="field-group" style="margin-top:8px;">
             <label class="field-label" for="guiLiveModel" data-i18n="guiLiveModel">Live Model ID</label>
             <input id="guiLiveModel" class="input input-mono" type="text" placeholder="gemini-3.1-flash-live-preview / gpt-realtime" oninput="updateGuiLiveProtocolPreview()" />
+            <div id="guiLiveErrorBox" class="banner banner-error hidden" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span id="guiLiveErrorCode" class="brand-tag error">LIVE_CONNECT_ERROR</span>
+                <span id="guiLiveErrorTitle" style="font-weight:600;font-size:12px;">Live model unavailable — switched to standard gui_agent</span>
+              </div>
+              <div id="guiLiveErrorDetail" class="input-mono" style="font-size:11.5px;opacity:0.95;word-break:break-word;"></div>
+            </div>
           </div>
           <div class="banner" style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <span class="toggle-sub" data-i18n="guiLiveHint">Continuous WebSocket screen stream with 0..1000 coordinate grid &amp; OCR grounding.</span>
@@ -654,6 +660,7 @@ __CUSTOM_CLI_MODAL_HTML__
       hidDriverLabel: 'Virtual Peripheral (HID) Driver',
       hidStartInstall: 'Install & Enable',
       hidRefresh: 'Check',
+      hidChecking: 'Checking…',
       hidModeAuto: 'Auto',
       hidModeOs: 'OS API',
       hidModeDriver: 'HID only',
@@ -1002,6 +1009,7 @@ __CUSTOM_CLI_MODAL_HTML__
       hidDriverLabel: 'Драйвер виртуальной периферии (HID)',
       hidStartInstall: 'Установить и включить',
       hidRefresh: 'Проверить',
+      hidChecking: 'Проверка…',
       hidModeAuto: 'Авто',
       hidModeOs: 'OS API',
       hidModeDriver: 'Только HID',
@@ -1328,6 +1336,33 @@ __CUSTOM_CLI_MODAL_HTML__
     el.classList.add('show');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  let hidCheckTimer = null;
+  function checkHidStatus() {
+    const btn = document.getElementById('btnHidCheck');
+    const badge = document.getElementById('hidStatusBadge');
+    const dict = I18N[currentLang] || I18N.en;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = dict.hidChecking || 'Checking…';
+    }
+    if (badge) {
+      badge.style.transition = 'opacity 0.15s ease';
+      badge.style.opacity = '0.45';
+    }
+    send({ cmd: 'refresh_hid_status' });
+    clearTimeout(hidCheckTimer);
+    hidCheckTimer = setTimeout(() => {
+      if (btn) {
+        btn.disabled = false;
+        const d = I18N[currentLang] || I18N.en;
+        btn.textContent = d.hidRefresh || 'Check';
+      }
+      if (badge) {
+        badge.style.opacity = '1';
+      }
+    }, 450);
   }
 
   function switchTab(tab) {
@@ -4001,11 +4036,22 @@ __SHARED_UI_JS__
     if (!payload || !payload.snapshot) return;
     const snap = payload.snapshot;
     const api = snap.api || {};
+    const liveHealth = snap.live_health || {};
+    const isLiveConfigured =
+      snap.backend === 'api' &&
+      (api.detected_protocol === 'gemini_bidi' || api.detected_protocol === 'openai_realtime');
+    const isLiveError = isLiveConfigured && !!liveHealth.fallback_active && !!liveHealth.last_error_code;
+    const isLiveToolActive = !!snap.live_tool_active;
 
     const tabBadge = document.getElementById('guiTabBadge');
     if (tabBadge) {
-      tabBadge.textContent = snap.active ? 'ON' : 'OFF';
-      tabBadge.classList.toggle('online', !!snap.active);
+      if (isLiveError) {
+        tabBadge.textContent = 'ERR';
+        tabBadge.className = 'tab-badge error';
+      } else {
+        tabBadge.textContent = snap.active ? 'ON' : 'OFF';
+        tabBadge.className = 'tab-badge' + (snap.active ? ' on' : '');
+      }
     }
 
     const chk = document.getElementById('chkGuiEnabled');
@@ -4013,23 +4059,63 @@ __SHARED_UI_JS__
 
     const statusBadge = document.getElementById('guiStatusBadge');
     if (statusBadge) {
-      const label = snap.active ? 'ACTIVE' : (snap.configured ? 'DISABLED' : 'NOT CONFIGURED');
-      statusBadge.textContent = label;
-      statusBadge.className = 'brand-tag' + (snap.active ? ' online' : '');
+      if (isLiveError) {
+        statusBadge.textContent = currentLang === 'ru' ? 'LIVE ОШИБКА' : 'LIVE ERROR';
+        statusBadge.className = 'brand-tag error';
+      } else {
+        const label = snap.active ? 'ACTIVE' : (snap.configured ? 'DISABLED' : 'NOT CONFIGURED');
+        statusBadge.textContent = label;
+        statusBadge.className = 'brand-tag' + (snap.active ? ' online' : '');
+      }
     }
 
-    const isLiveApi =
-      snap.active &&
-      snap.backend === 'api' &&
-      (api.detected_protocol === 'gemini_bidi' || api.detected_protocol === 'openai_realtime');
     const toolBadge = document.getElementById('guiToolBadge');
     if (toolBadge) {
-      toolBadge.textContent = isLiveApi
-        ? 'MCP tools: gui_live_navigate (priority) + gui_agent'
-        : snap.active
-          ? 'MCP tool: gui_agent ON'
-          : 'MCP tool: hidden';
-      toolBadge.className = 'brand-tag' + (snap.active ? ' online' : '');
+      if (isLiveToolActive) {
+        toolBadge.textContent = 'MCP tool: gui_live_navigate';
+        toolBadge.className = 'brand-tag online';
+      } else if (snap.active && isLiveError) {
+        toolBadge.textContent = 'MCP tool: gui_agent (fallback)';
+        toolBadge.className = 'brand-tag warn';
+      } else if (snap.active) {
+        toolBadge.textContent = 'MCP tool: gui_agent ON';
+        toolBadge.className = 'brand-tag online';
+      } else {
+        toolBadge.textContent = 'MCP tool: hidden';
+        toolBadge.className = 'brand-tag';
+      }
+    }
+
+    const liveErrBox = document.getElementById('guiLiveErrorBox');
+    if (liveErrBox) {
+      const showLiveErr = isLiveConfigured && !!liveHealth.last_error_code && (!!liveHealth.fallback_active || (liveHealth.consecutive_failures || 0) > 0);
+      liveErrBox.classList.toggle('hidden', !showLiveErr);
+      if (showLiveErr) {
+        const codeEl = document.getElementById('guiLiveErrorCode');
+        const titleEl = document.getElementById('guiLiveErrorTitle');
+        const detailEl = document.getElementById('guiLiveErrorDetail');
+        const fails = liveHealth.consecutive_failures || 0;
+        const limit = liveHealth.failure_threshold || 3;
+        if (codeEl) {
+          codeEl.textContent = liveHealth.fallback_active
+            ? `${liveHealth.last_error_code}`
+            : `${liveHealth.last_error_code} (${fails}/${limit})`;
+        }
+        if (titleEl) {
+          if (liveHealth.fallback_active) {
+            titleEl.textContent = currentLang === 'ru'
+              ? 'Live-модель недоступна — инструмент переключён на стандартный gui_agent'
+              : 'Live model unavailable — switched automatically to standard gui_agent';
+          } else {
+            titleEl.textContent = currentLang === 'ru'
+              ? `Ошибка подключения к Live-модели (${fails}/${limit})`
+              : `Live model connection error (${fails}/${limit})`;
+          }
+        }
+        if (detailEl) {
+          detailEl.textContent = liveHealth.last_error || '';
+        }
+      }
     }
 
     const serverModeKey = guiServerModeKey(snap);
@@ -4155,8 +4241,21 @@ __SHARED_UI_JS__
   };
 
   let lastAppliedThemeKey = '';
+  let hasHydratedThemeFromBackend = false;
+  let themePersistGuardUntil = 0;
+
+  function canonicalThemeKey(theme) {
+    if (typeof window.__rhmThemeKey === 'function') {
+      return window.__rhmThemeKey(theme);
+    }
+    try { return JSON.stringify(theme || {}); } catch (_) { return ''; }
+  }
+
   window.__rhmPersistTheme = function(cfg) {
-    try { lastAppliedThemeKey = JSON.stringify(cfg); } catch (_) {}
+    const key = canonicalThemeKey(cfg);
+    lastAppliedThemeKey = key;
+    hasHydratedThemeFromBackend = true;
+    themePersistGuardUntil = Date.now() + 2000;
     send({ cmd: 'set_theme', theme: cfg });
   };
 
@@ -4167,8 +4266,16 @@ __SHARED_UI_JS__
       applyLanguage(nextLang);
     }
     if (next.theme && typeof next.theme === 'object' && typeof window.__rhmApplyPersistedTheme === 'function') {
-      const nextThemeKey = JSON.stringify(next.theme);
-      if (nextThemeKey !== lastAppliedThemeKey) {
+      const nextThemeKey = canonicalThemeKey(next.theme);
+      const editingPending = typeof window.__rhmHasPendingThemeSave === 'function' && window.__rhmHasPendingThemeSave();
+      if (nextThemeKey === lastAppliedThemeKey) {
+        themePersistGuardUntil = 0;
+        hasHydratedThemeFromBackend = true;
+      } else if (!hasHydratedThemeFromBackend && !editingPending) {
+        lastAppliedThemeKey = nextThemeKey;
+        hasHydratedThemeFromBackend = true;
+        window.__rhmApplyPersistedTheme(next.theme);
+      } else if (!editingPending && Date.now() >= themePersistGuardUntil) {
         lastAppliedThemeKey = nextThemeKey;
         window.__rhmApplyPersistedTheme(next.theme);
       }
