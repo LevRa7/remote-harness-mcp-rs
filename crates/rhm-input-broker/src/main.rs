@@ -5,8 +5,11 @@
 //! mock sink in `--mock` mode for local/CI verification).
 
 use std::collections::BTreeSet;
+#[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use anyhow::Result;
 use clap::Parser;
