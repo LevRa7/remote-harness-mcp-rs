@@ -560,15 +560,36 @@ __CUSTOM_CLI_MODAL_HTML__
       resultLabel: 'Result',
       tabLogs: 'Logs',
       themeModalTitle: 'Appearance & Themes',
-      themeModalSub: 'Customize light/dark mode, color scheme, surface tint, and corners.',
+      themeModalSub: 'Customize light/dark mode, color scheme, background texture, and corners.',
       themeModeLabel: 'Color Mode',
       themeModeSystem: 'System',
       themeModeLight: 'Light',
       themeModeDark: 'Dark',
       themePresetLabel: 'Color Scheme',
-      themeCustomAccentLabel: 'Custom Accent',
-      themeExportBtn: 'Export',
-      themeImportBtn: 'Import',
+      themeSavedLabel: 'My Themes',
+      themeCustomAccentLabel: 'Custom Accent & Save Theme',
+      themeSaveNamePlaceholder: 'Theme name...',
+      themeSaveBtn: 'Save',
+      themeDeleteBtn: 'Delete theme',
+      themeNameRequired: 'Enter a theme name',
+      themeSavedToast: 'Theme saved',
+      themeDeletedToast: 'Theme deleted',
+      themeResetToast: 'Theme reset',
+      themeTextureLabel: 'Background Texture',
+      themeUploadImageBtn: 'Upload Image',
+      themeTexNone: 'None',
+      themeTexAurora: 'Aurora',
+      themeTexDots: 'Dots',
+      themeTexGrid: 'Grid',
+      themeTexDiagonal: 'Lines',
+      themeTexWaves: 'Waves',
+      themeTexHex: 'Hex',
+      themeTexCustom: 'Photo',
+      themeOpacityLabel: 'Opacity',
+      themeBlurLabel: 'Blur',
+      themeSurfaceOpacityLabel: 'Panel Opacity',
+      themeInvalidImage: 'Please choose a valid image file',
+      themeImageApplied: 'Background image applied',
       themeSurfaceLabel: 'Surface Style',
       themeSurfaceNeutral: 'Neutral',
       themeSurfaceTinted: 'Tinted',
@@ -909,15 +930,36 @@ __CUSTOM_CLI_MODAL_HTML__
       resultLabel: 'Результат',
       tabLogs: 'Логи',
       themeModalTitle: 'Оформление и темы',
-      themeModalSub: 'Настройте светлую или тёмную тему, цветовую схему, оттенок фона и скругления.',
+      themeModalSub: 'Настройте светлую или тёмную тему, цветовую схему, текстуру фона и скругления.',
       themeModeLabel: 'Режим темы',
       themeModeSystem: 'Системная',
       themeModeLight: 'Светлая',
       themeModeDark: 'Тёмная',
       themePresetLabel: 'Цветовая схема',
-      themeCustomAccentLabel: 'Свой акцент',
-      themeExportBtn: 'Экспорт',
-      themeImportBtn: 'Импорт',
+      themeSavedLabel: 'Мои темы',
+      themeCustomAccentLabel: 'Свой акцент и сохранение темы',
+      themeSaveNamePlaceholder: 'Название темы...',
+      themeSaveBtn: 'Сохранить',
+      themeDeleteBtn: 'Удалить тему',
+      themeNameRequired: 'Введите название темы',
+      themeSavedToast: 'Тема сохранена',
+      themeDeletedToast: 'Тема удалена',
+      themeResetToast: 'Тема сброшена',
+      themeTextureLabel: 'Текстура фона',
+      themeUploadImageBtn: 'Своё фото',
+      themeTexNone: 'Нет',
+      themeTexAurora: 'Аврора',
+      themeTexDots: 'Точки',
+      themeTexGrid: 'Сетка',
+      themeTexDiagonal: 'Линии',
+      themeTexWaves: 'Волны',
+      themeTexHex: 'Соты',
+      themeTexCustom: 'Фото',
+      themeOpacityLabel: 'Прозрачность',
+      themeBlurLabel: 'Размытие',
+      themeSurfaceOpacityLabel: 'Прозрачность панелей',
+      themeInvalidImage: 'Выберите корректный файл изображения',
+      themeImageApplied: 'Фоновое изображение установлено',
       themeSurfaceLabel: 'Стиль поверхностей',
       themeSurfaceNeutral: 'Нейтральный',
       themeSurfaceTinted: 'С оттенком',
@@ -3543,29 +3585,37 @@ __SHARED_UI_JS__
   }
 
   function renderDynamicState(next) {
-    const isRunning = next.status === 'online' || next.status === 'paused' || next.status === 'starting';
+    if (!next || typeof next !== 'object') return;
+    const status = next.status || 'stopped';
+    const nodeName = (typeof next.node_name === 'string' && next.node_name.trim()) ? next.node_name : '—';
+    const port = (next.port !== undefined && next.port !== null && next.port !== '') ? next.port : 8090;
+    const isRunning = status === 'online' || status === 'paused' || status === 'starting';
     const credsReady = !!next.credentials_ready;
 
     // First-launch onboarding chooser card
-    const showOnboarding = !next.onboarding_completed && next.status === 'stopped';
+    const showOnboarding = !next.onboarding_completed && status === 'stopped';
     document.getElementById('onboardingCard').classList.toggle('hidden', !showOnboarding);
 
     // Top bar & Hero status
     const dot = document.getElementById('topDot');
-    dot.className = 'status-dot ' + next.status;
+    dot.className = 'status-dot ' + status;
 
     const pill = document.getElementById('statusPill');
-    pill.className = 'status-pill ' + next.status;
-    if (next.status === 'starting' && next.public_url && !next.tunnel_verified) {
+    pill.className = 'status-pill ' + status;
+    if (status === 'starting' && next.public_url && !next.tunnel_verified) {
       pill.textContent = t('status_verifying');
     } else {
-      pill.textContent = t('status_' + next.status) || next.status_label;
+      const statusKey = 'status_' + status;
+      const translatedStatus = t(statusKey);
+      pill.textContent = (translatedStatus && translatedStatus !== statusKey)
+        ? translatedStatus
+        : (next.status_label || status);
     }
 
-    document.getElementById('heroNodeName').textContent = next.node_name;
+    document.getElementById('heroNodeName').textContent = nodeName;
     document.getElementById('heroSubtitle').textContent =
-      (credsReady && next.public_url ? next.public_url + '  •  ' : '') + '127.0.0.1:' + next.port;
-    document.getElementById('usageChip').textContent = formatCallsToday(next.usage_today);
+      (credsReady && next.public_url ? next.public_url + '  •  ' : '') + '127.0.0.1:' + port;
+    document.getElementById('usageChip').textContent = formatCallsToday(Number(next.usage_today) || 0);
 
     const btnStartStop = document.getElementById('btnStartStop');
     btnStartStop.textContent = isRunning ? t('stop') : t('start');
@@ -3693,11 +3743,11 @@ __SHARED_UI_JS__
     }
 
     const nameInput = document.getElementById('inputServerName');
-    if (document.activeElement !== nameInput) nameInput.value = next.node_name;
+    if (document.activeElement !== nameInput) nameInput.value = next.node_name || '';
     nameInput.disabled = isRunning;
 
     const portInput = document.getElementById('inputPort');
-    if (document.activeElement !== portInput) portInput.value = next.port;
+    if (document.activeElement !== portInput) portInput.value = port;
     portInput.disabled = isRunning;
 
     const noAuthRow = document.getElementById('noAuthRow');
@@ -4260,7 +4310,9 @@ __SHARED_UI_JS__
   };
 
   window.__rhmUpdateState = function(next) {
-    state = next;
+    if (!next || typeof next !== 'object') return;
+    state = Object.assign({}, state || {}, next);
+    next = state;
     const nextLang = next.language || 'en';
     if (nextLang !== lastAppliedLanguage) {
       applyLanguage(nextLang);

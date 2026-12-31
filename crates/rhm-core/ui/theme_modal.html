@@ -4,13 +4,14 @@
     <div class="theme-modal-head">
       <div>
         <div id="themeModalTitle" class="modal-title" data-i18n="themeModalTitle">Appearance &amp; Themes</div>
-        <div class="theme-modal-sub" data-i18n="themeModalSub">Customize light/dark mode, color scheme, surface tint, and corners.</div>
+        <div class="theme-modal-sub" data-i18n="themeModalSub">Customize light/dark mode, color scheme, background texture, and corners.</div>
       </div>
       <button type="button" class="btn btn-icon btn-sm" aria-label="Close" onclick="closeThemeModal()">✕</button>
     </div>
 
     <!-- Live Mini Preview (Telegram-style instant preview) -->
     <div class="theme-preview-card" aria-hidden="true">
+      <div class="theme-preview-bg" id="themePreviewBg"></div>
       <div class="theme-preview-top">
         <div class="theme-preview-meta">
           <span class="status-pill online">ONLINE</span>
@@ -37,7 +38,7 @@
       </div>
     </div>
 
-    <!-- 2. Telegram-style Color Scheme Presets -->
+    <!-- 2. Color Scheme Presets + User Saved Themes -->
     <div class="theme-section">
       <div class="theme-section-row">
         <span class="field-label" data-i18n="themePresetLabel">Color Scheme</span>
@@ -73,23 +74,95 @@
           <span class="theme-swatch-name">Violet</span>
         </button>
       </div>
-    </div>
-
-    <!-- 3. Custom Accent Color -->
-    <div class="theme-section">
-      <span class="field-label" data-i18n="themeCustomAccentLabel">Custom Accent</span>
-      <div class="theme-custom-row">
-        <label class="theme-color-picker-wrap" title="Pick custom accent color">
-          <input id="themeCustomColorInput" type="color" value="#14B8A6" oninput="setThemeCustomAccent(this.value)" aria-label="Custom accent color picker" />
-          <span id="themeCustomColorPreview" class="theme-color-chip"></span>
-        </label>
-        <input id="themeCustomHexInput" class="input input-mono theme-hex-input" type="text" maxlength="7" placeholder="#2481CC" onchange="setThemeCustomAccent(this.value)" aria-label="Custom accent hex code" />
-        <button type="button" class="btn btn-outlined btn-sm" onclick="copyThemeJson()" data-i18n="themeExportBtn">Export</button>
-        <button type="button" class="btn btn-outlined btn-sm" onclick="importThemeJson()" data-i18n="themeImportBtn">Import</button>
+      <div id="themeSavedWrap" class="theme-saved-wrap hidden">
+        <span class="field-label theme-sub-label" data-i18n="themeSavedLabel">My Themes</span>
+        <div id="themeSavedGrid" class="theme-preset-grid" role="group" aria-label="My Themes"></div>
       </div>
     </div>
 
-    <!-- 4. Surface Tint & Corner Geometry -->
+    <!-- 3. Custom Accent Color & Save Custom Theme -->
+    <div class="theme-section">
+      <span class="field-label" data-i18n="themeCustomAccentLabel">Custom Accent &amp; Save Theme</span>
+      <div class="theme-custom-row">
+        <label class="theme-color-picker-wrap" title="Pick custom accent color">
+          <input id="themeCustomColorInput" type="color" value="#14B8A6" oninput="previewThemeCustomAccent(this.value, 'picker')" onchange="setThemeCustomAccent(this.value)" aria-label="Custom accent color picker" />
+          <span id="themeCustomColorPreview" class="theme-color-chip"></span>
+        </label>
+        <input id="themeCustomHexInput" class="input input-mono theme-hex-input" type="text" maxlength="7" placeholder="#2481CC" oninput="previewThemeCustomAccent(this.value, 'hex')" onchange="setThemeCustomAccent(this.value)" aria-label="Custom accent hex code" />
+        <input id="themeSaveNameInput" class="input theme-name-input" type="text" maxlength="28" data-i18n-placeholder="themeSaveNamePlaceholder" placeholder="Theme name..." onkeydown="if(event.key==='Enter'){event.preventDefault();saveCurrentTheme();}" aria-label="Custom theme name" />
+        <button type="button" class="btn btn-outlined btn-sm" onclick="saveCurrentTheme()" data-i18n="themeSaveBtn">Save</button>
+      </div>
+    </div>
+
+    <!-- 4. Background Texture & Custom Image -->
+    <div class="theme-section">
+      <div class="theme-section-row">
+        <span class="field-label" data-i18n="themeTextureLabel">Background Texture</span>
+        <div class="theme-texture-actions">
+          <button type="button" class="btn btn-outlined btn-xs" onclick="triggerThemeBgUpload()" data-i18n="themeUploadImageBtn">Upload Image</button>
+          <input id="themeBgFileInput" type="file" accept="image/*" class="hidden" onchange="handleThemeBgFile(this)" />
+        </div>
+      </div>
+      <div id="themeTextureGrid" class="theme-texture-grid" role="radiogroup" aria-label="Background Texture">
+        <button type="button" class="theme-tex-btn" data-texture="none" onclick="setThemeTexture('none')">
+          <span class="theme-tex-thumb tex-none"></span>
+          <span class="theme-tex-name" data-i18n="themeTexNone">None</span>
+        </button>
+        <button type="button" class="theme-tex-btn" data-texture="aurora" onclick="setThemeTexture('aurora')">
+          <span class="theme-tex-thumb tex-aurora"></span>
+          <span class="theme-tex-name" data-i18n="themeTexAurora">Aurora</span>
+        </button>
+        <button type="button" class="theme-tex-btn" data-texture="dots" onclick="setThemeTexture('dots')">
+          <span class="theme-tex-thumb tex-dots"></span>
+          <span class="theme-tex-name" data-i18n="themeTexDots">Dots</span>
+        </button>
+        <button type="button" class="theme-tex-btn" data-texture="grid" onclick="setThemeTexture('grid')">
+          <span class="theme-tex-thumb tex-grid"></span>
+          <span class="theme-tex-name" data-i18n="themeTexGrid">Grid</span>
+        </button>
+        <button type="button" class="theme-tex-btn" data-texture="diagonal" onclick="setThemeTexture('diagonal')">
+          <span class="theme-tex-thumb tex-diagonal"></span>
+          <span class="theme-tex-name" data-i18n="themeTexDiagonal">Lines</span>
+        </button>
+        <button type="button" class="theme-tex-btn" data-texture="waves" onclick="setThemeTexture('waves')">
+          <span class="theme-tex-thumb tex-waves"></span>
+          <span class="theme-tex-name" data-i18n="themeTexWaves">Waves</span>
+        </button>
+        <button type="button" class="theme-tex-btn" data-texture="hex" onclick="setThemeTexture('hex')">
+          <span class="theme-tex-thumb tex-hex"></span>
+          <span class="theme-tex-name" data-i18n="themeTexHex">Hex</span>
+        </button>
+        <button type="button" class="theme-tex-btn" data-texture="custom" onclick="selectCustomTextureTile()">
+          <span id="themeCustomImgThumb" class="theme-tex-thumb tex-custom"></span>
+          <span class="theme-tex-name" data-i18n="themeTexCustom">Photo</span>
+        </button>
+      </div>
+      <div id="themeTextureSliders" class="theme-sliders-grid">
+        <label class="theme-slider-field">
+          <span class="theme-slider-head">
+            <span data-i18n="themeOpacityLabel">Opacity</span>
+            <span id="themeTextureOpacityVal" class="theme-slider-val">35%</span>
+          </span>
+          <input id="themeTextureOpacity" class="theme-range" type="range" min="0" max="100" step="1" value="35" oninput="previewThemeTextureOpacity(this.value)" onchange="commitThemeTextureAdjustments()" aria-label="Texture opacity" />
+        </label>
+        <label class="theme-slider-field">
+          <span class="theme-slider-head">
+            <span data-i18n="themeBlurLabel">Blur</span>
+            <span id="themeTextureBlurVal" class="theme-slider-val">0px</span>
+          </span>
+          <input id="themeTextureBlur" class="theme-range" type="range" min="0" max="24" step="1" value="0" oninput="previewThemeTextureBlur(this.value)" onchange="commitThemeTextureAdjustments()" aria-label="Texture blur" />
+        </label>
+        <label class="theme-slider-field span-full">
+          <span class="theme-slider-head">
+            <span data-i18n="themeSurfaceOpacityLabel">Panel Opacity</span>
+            <span id="themeSurfaceOpacityVal" class="theme-slider-val">72%</span>
+          </span>
+          <input id="themeSurfaceOpacity" class="theme-range" type="range" min="15" max="100" step="1" value="72" oninput="previewThemeSurfaceOpacity(this.value)" onchange="commitThemeTextureAdjustments()" aria-label="Panel opacity" />
+        </label>
+      </div>
+    </div>
+
+    <!-- 5. Surface Tint & Corner Geometry -->
     <div class="theme-grid-2">
       <div class="theme-section">
         <span class="field-label" data-i18n="themeSurfaceLabel">Surface Style</span>
