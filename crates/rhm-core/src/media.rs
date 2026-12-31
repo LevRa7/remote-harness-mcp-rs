@@ -336,10 +336,18 @@ pub fn screen_capture(policy: &NodePolicy, args: &Value) -> Result<Value, String
         };
         #[cfg(target_os = "linux")]
         let captured: Result<(DynamicImage, Option<Value>), String> =
-            capture_primary_screen().map(|img| (img, None));
+            if request.window.is_some() || request.pid.is_some() {
+                Err("window/pid capture is currently supported on Windows".to_string())
+            } else {
+                capture_primary_screen().map(|img| (img, None))
+            };
         #[cfg(target_os = "macos")]
         let captured: Result<(DynamicImage, Option<Value>), String> =
-            capture_primary_screen().map(|img| (img, None));
+            if request.window.is_some() || request.pid.is_some() {
+                Err("window/pid capture is currently supported on Windows".to_string())
+            } else {
+                capture_primary_screen().map(|img| (img, None))
+            };
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let captured: Result<(DynamicImage, Option<Value>), String> =
             Err("screen capture is not implemented on this platform".to_string());
