@@ -6,12 +6,17 @@
 //! `gemini-3.1-flash-live-preview`, etc.) only support `bidiGenerateContent` over
 //! WebSocket rather than `/v1/chat/completions`.
 
-use std::io::{BufReader, Read, Write};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{json, Value};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -65,21 +70,18 @@ pub fn detect_live_protocol(model: &str, base_url: &str) -> LiveProtocol {
     }
 }
 
-/// Derive the `ws://` OpenAI Realtime URL from a base URL and model name.
+/// Derive the `ws://` or `wss://` OpenAI Realtime URL from a base URL and model name.
 pub fn build_openai_realtime_ws_url(base_url: &str, model: &str) -> Result<String, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("Realtime base_url is empty".to_string());
     }
-    if trimmed.starts_with("wss://") || trimmed.starts_with("https://") {
-        return Err(
-            "Direct TLS WebSocket (wss:// / https://) is not supported by the built-in \
-             ws:// client; point GUI Agent API base_url to a local proxy (e.g. http://127.0.0.1:2048/v1)."
-                .to_string(),
-        );
-    }
     let m = model.trim();
-    if let Some(rest) = trimmed.strip_prefix("ws://") {
+    if let Some((scheme, rest)) = trimmed
+        .strip_prefix("wss://")
+        .map(|r| ("wss", r))
+        .or_else(|| trimmed.strip_prefix("ws://").map(|r| ("ws", r)))
+    {
         if rest.contains("/realtime") {
             if m.is_empty() || trimmed.contains("model=") {
                 return Ok(trimmed.to_string());
@@ -89,43 +91,42 @@ pub fn build_openai_realtime_ws_url(base_url: &str, model: &str) -> Result<Strin
         }
         let authority = rest.split('/').next().unwrap_or("");
         if authority.is_empty() {
-            return Err(format!("invalid ws:// base_url: {base_url}"));
+            return Err(format!("invalid {scheme}:// base_url: {base_url}"));
         }
         return Ok(format!(
-            "ws://{authority}{OPENAI_REALTIME_WS_PATH}?model={m}"
+            "{scheme}://{authority}{OPENAI_REALTIME_WS_PATH}?model={m}"
         ));
     }
-    let authority = trimmed
-        .strip_prefix("http://")
-        .unwrap_or(trimmed)
-        .split('/')
-        .next()
-        .unwrap_or("");
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("wss", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("ws", r)
+    } else {
+        ("ws", trimmed)
+    };
+    let authority = rest.split('/').next().unwrap_or("");
     if authority.is_empty() {
         return Err(format!("invalid base_url: {base_url}"));
     }
     Ok(format!(
-        "ws://{authority}{OPENAI_REALTIME_WS_PATH}?model={m}"
+        "{scheme}://{authority}{OPENAI_REALTIME_WS_PATH}?model={m}"
     ))
 }
 
-/// Derive the `ws://` `BidiGenerateContent` URL from an OpenAI-style `base_url`
-/// (e.g. `http://127.0.0.1:2048/v1` -> `ws://127.0.0.1:2048/ws/...BidiGenerateContent?key=...`).
+/// Derive the `ws://` or `wss://` `BidiGenerateContent` URL from an OpenAI-style `base_url`
+/// (e.g. `http://127.0.0.1:2048/v1` -> `ws://127.0.0.1:2048/ws/...BidiGenerateContent?key=...`
+/// or `https://generativelanguage.googleapis.com` -> `wss://generativelanguage.googleapis.com/ws/...`).
 pub fn build_live_ws_url(base_url: &str, api_key: &str) -> Result<String, String> {
     let trimmed = base_url.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("Gemini Live base_url is empty".to_string());
     }
 
-    if trimmed.starts_with("wss://") || trimmed.starts_with("https://") {
-        return Err(
-            "Direct TLS WebSocket (wss:// / https://) is not supported by the built-in \
-             ws:// client; point GUI Agent API base_url to a local proxy (e.g. http://127.0.0.1:2048/v1)."
-                .to_string(),
-        );
-    }
-
-    if let Some(rest) = trimmed.strip_prefix("ws://") {
+    if let Some((scheme, rest)) = trimmed
+        .strip_prefix("wss://")
+        .map(|r| ("wss", r))
+        .or_else(|| trimmed.strip_prefix("ws://").map(|r| ("ws", r)))
+    {
         if rest.contains("BidiGenerateContent") || rest.contains("/v1/live") {
             if api_key.trim().is_empty() || trimmed.contains("key=") {
                 return Ok(trimmed.to_string());
@@ -135,9 +136,17 @@ pub fn build_live_ws_url(base_url: &str, api_key: &str) -> Result<String, String
         }
         let authority = rest.split('/').next().unwrap_or("");
         if authority.is_empty() {
-            return Err(format!("invalid ws:// base_url: {base_url}"));
+            return Err(format!("invalid {scheme}:// base_url: {base_url}"));
         }
-        return Ok(format_ws_url(authority, api_key));
+        return Ok(format_ws_url(scheme, authority, api_key));
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        if authority.is_empty() {
+            return Err(format!("invalid https:// base_url: {base_url}"));
+        }
+        return Ok(format_ws_url("wss", authority, api_key));
     }
 
     if let Some(rest) = trimmed.strip_prefix("http://") {
@@ -145,7 +154,7 @@ pub fn build_live_ws_url(base_url: &str, api_key: &str) -> Result<String, String
         if authority.is_empty() {
             return Err(format!("invalid http:// base_url: {base_url}"));
         }
-        return Ok(format_ws_url(authority, api_key));
+        return Ok(format_ws_url("ws", authority, api_key));
     }
 
     // Bare host:port fallback
@@ -153,15 +162,15 @@ pub fn build_live_ws_url(base_url: &str, api_key: &str) -> Result<String, String
     if authority.is_empty() {
         return Err(format!("invalid base_url: {base_url}"));
     }
-    Ok(format_ws_url(authority, api_key))
+    Ok(format_ws_url("ws", authority, api_key))
 }
 
-fn format_ws_url(authority: &str, api_key: &str) -> String {
+fn format_ws_url(scheme: &str, authority: &str, api_key: &str) -> String {
     let key = api_key.trim();
     if key.is_empty() {
-        format!("ws://{authority}{BIDI_WS_PATH}")
+        format!("{scheme}://{authority}{BIDI_WS_PATH}")
     } else {
-        format!("ws://{authority}{BIDI_WS_PATH}?key={key}")
+        format!("{scheme}://{authority}{BIDI_WS_PATH}?key={key}")
     }
 }
 
@@ -174,12 +183,119 @@ pub struct LiveActionReply {
     pub raw_transcript: Option<String>,
 }
 
+#[derive(Clone)]
+enum WsWriter {
+    Plain(Arc<Mutex<TcpStream>>),
+    Tls(Arc<Mutex<StreamOwned<ClientConnection, TcpStream>>>),
+}
+
+impl WsWriter {
+    fn write_all_flushed(&self, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Plain(m) => {
+                let mut stream = m
+                    .lock()
+                    .map_err(|_| "WS writer mutex poisoned".to_string())?;
+                stream
+                    .write_all(bytes)
+                    .map_err(|e| format!("WS write failed: {e}"))?;
+                stream
+                    .flush()
+                    .map_err(|e| format!("WS flush failed: {e}"))?;
+                Ok(())
+            }
+            Self::Tls(m) => {
+                let mut stream = m
+                    .lock()
+                    .map_err(|_| "WS TLS writer mutex poisoned".to_string())?;
+                stream
+                    .write_all(bytes)
+                    .map_err(|e| format!("WS TLS write failed: {e}"))?;
+                stream
+                    .flush()
+                    .map_err(|e| format!("WS TLS flush failed: {e}"))?;
+                Ok(())
+            }
+        }
+    }
+}
+
+enum WsReader {
+    Plain(TcpStream),
+    Tls(Arc<Mutex<StreamOwned<ClientConnection, TcpStream>>>),
+}
+
+impl WsReader {
+    fn set_plain_read_timeout(&self, timeout: Duration) {
+        if let Self::Plain(stream) = self {
+            let _ = stream.set_read_timeout(Some(timeout));
+        }
+    }
+
+    fn read_exact_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> Result<(), String> {
+        match self {
+            Self::Plain(stream) => stream
+                .read_exact(buf)
+                .map_err(|e| format!("WS read failed: {e}")),
+            Self::Tls(shared) => {
+                let deadline = Instant::now() + timeout;
+                let mut offset = 0;
+                while offset < buf.len() {
+                    let res = {
+                        let mut tls = shared
+                            .lock()
+                            .map_err(|_| "WS TLS reader mutex poisoned".to_string())?;
+                        tls.read(&mut buf[offset..])
+                    };
+                    match res {
+                        Ok(0) => return Err("WS TLS stream closed (EOF)".to_string()),
+                        Ok(n) => offset += n,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            if Instant::now() >= deadline {
+                                return Err(format!("WS TLS read timed out: {e}"));
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(e) => return Err(format!("WS TLS read failed: {e}")),
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn tls_client_config() -> Result<Arc<ClientConfig>, String> {
+    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let roots = RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let cfg = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("rustls protocol config failed: {e}"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(Arc::new(cfg))
+        })
+        .clone()
+}
+
 /// Thread-safe handle for streaming live screen video frames into an active
 /// `GeminiLiveSession` from a background capture thread without blocking the
 /// reactive action loop.
 #[derive(Clone)]
 pub struct LiveFrameSender {
-    writer: Arc<Mutex<TcpStream>>,
+    writer: WsWriter,
     protocol: LiveProtocol,
 }
 
@@ -214,11 +330,14 @@ impl LiveFrameSender {
 /// Persistent full-duplex RFC 6455 WebSocket session speaking Gemini Live
 /// (`BidiGenerateContent`) or OpenAI Realtime (`/v1/realtime`).
 pub struct GeminiLiveSession {
-    reader: TcpStream,
-    writer: Arc<Mutex<TcpStream>>,
+    reader: WsReader,
+    writer: WsWriter,
     protocol: LiveProtocol,
     timeout: Duration,
+    is_tls: bool,
     closed: bool,
+    was_reused: bool,
+    pending_drain: bool,
 }
 
 impl GeminiLiveSession {
@@ -236,24 +355,52 @@ impl GeminiLiveSession {
             LiveProtocol::GeminiBidi => build_live_ws_url(base_url, api_key)?,
             LiveProtocol::OpenAiRealtime => build_openai_realtime_ws_url(base_url, model)?,
         };
-        let (host, port, path_and_query) = parse_ws_url(&ws_url)?;
+        let (host, port, path_and_query, is_tls) = parse_ws_url(&ws_url)?;
 
         let addr = format!("{host}:{port}");
-        let reader = TcpStream::connect(&addr)
-            .map_err(|e| format!("Live WS connect to {addr} failed: {e}"))?;
-        let _ = reader.set_nodelay(true);
-        let _ = reader.set_read_timeout(Some(timeout));
-        let _ = reader.set_write_timeout(Some(timeout));
-        let writer_stream = reader
-            .try_clone()
-            .map_err(|e| format!("Live WS stream clone failed: {e}"))?;
+        let connect_timeout = timeout.min(Duration::from_secs(5));
+        let tcp = match std::net::ToSocketAddrs::to_socket_addrs(&addr)
+            .ok()
+            .and_then(|mut it| it.next())
+        {
+            Some(sock_addr) => TcpStream::connect_timeout(&sock_addr, connect_timeout),
+            None => TcpStream::connect(&addr),
+        }
+        .map_err(|e| format!("Live WS connect to {addr} failed: {e}"))?;
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_write_timeout(Some(timeout));
+
+        let (reader, writer) = if is_tls {
+            // Short read slice on TLS so background LiveFrameSender is never starved
+            // while recv_message_text waits for a model response.
+            let _ = tcp.set_read_timeout(Some(Duration::from_millis(50)));
+            let tls_cfg = tls_client_config()?;
+            let server_name = ServerName::try_from(host.clone())
+                .map_err(|e| format!("invalid TLS server name '{host}': {e}"))?;
+            let conn = ClientConnection::new(tls_cfg, server_name)
+                .map_err(|e| format!("TLS client init failed: {e}"))?;
+            let shared = Arc::new(Mutex::new(StreamOwned::new(conn, tcp)));
+            (WsReader::Tls(Arc::clone(&shared)), WsWriter::Tls(shared))
+        } else {
+            let _ = tcp.set_read_timeout(Some(timeout));
+            let writer_stream = tcp
+                .try_clone()
+                .map_err(|e| format!("Live WS stream clone failed: {e}"))?;
+            (
+                WsReader::Plain(tcp),
+                WsWriter::Plain(Arc::new(Mutex::new(writer_stream))),
+            )
+        };
 
         let mut session = Self {
             reader,
-            writer: Arc::new(Mutex::new(writer_stream)),
+            writer,
             protocol,
             timeout,
+            is_tls,
             closed: false,
+            was_reused: false,
+            pending_drain: false,
         };
         session.perform_handshake(&host, port, &path_and_query, api_key)?;
 
@@ -397,17 +544,74 @@ impl GeminiLiveSession {
         self.protocol
     }
 
+    /// Returns `true` if the session is still open and eligible for warm pool reuse.
+    pub fn is_alive(&self) -> bool {
+        !self.closed
+    }
+
+    /// Returns `true` if this session was taken from the warm `LiveSessionPool`
+    /// rather than freshly connected.
+    pub fn was_reused(&self) -> bool {
+        self.was_reused
+    }
+
     /// Clone a thread-safe video frame sender for background screen streaming.
     pub fn clone_frame_sender(&self) -> LiveFrameSender {
         LiveFrameSender {
-            writer: Arc::clone(&self.writer),
+            writer: self.writer.clone(),
             protocol: self.protocol,
         }
+    }
+
+    /// Drain any pending post-`toolResponse` model turn (`serverContent.turnComplete`)
+    /// left over from a prior pooled call before sending a new user turn.
+    pub fn ensure_synced(&mut self) -> Result<(), String> {
+        if !self.pending_drain {
+            return Ok(());
+        }
+        self.pending_drain = false;
+        let prev_timeout = self.timeout;
+        let drain_timeout = prev_timeout.min(Duration::from_millis(1200));
+        self.timeout = drain_timeout;
+        self.reader.set_plain_read_timeout(drain_timeout);
+
+        let deadline = Instant::now() + drain_timeout;
+        let res = loop {
+            if Instant::now() >= deadline {
+                break Err("timed out draining pooled Live session turnComplete".to_string());
+            }
+            let text = match self.recv_message_text() {
+                Ok(t) => t,
+                Err(e) => break Err(format!("drain read failed: {e}")),
+            };
+            let val: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if let Some(err) = val.get("error") {
+                break Err(format!("Live session error during drain: {err}"));
+            }
+            if val.get("toolCall").is_some() {
+                break Err("unexpected toolCall while draining pooled Live session".to_string());
+            }
+            if val
+                .pointer("/serverContent/turnComplete")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                break Ok(());
+            }
+        };
+
+        self.timeout = prev_timeout;
+        self.reader.set_plain_read_timeout(prev_timeout);
+        res
     }
 
     /// Send the goal text turn when the screen is already being streamed continuously
     /// via `LiveFrameSender` (no synchronous screenshot attached to the turn).
     pub fn send_goal_text(&mut self, prompt: &str) -> Result<LiveActionReply, String> {
+        self.ensure_synced()?;
         let started = Instant::now();
         match self.protocol {
             LiveProtocol::GeminiBidi => {
@@ -498,6 +702,7 @@ impl GeminiLiveSession {
         mime_type: &str,
         prompt: &str,
     ) -> Result<LiveActionReply, String> {
+        self.ensure_synced()?;
         let started = Instant::now();
         match self.protocol {
             LiveProtocol::GeminiBidi => {
@@ -536,6 +741,24 @@ impl GeminiLiveSession {
         self.wait_for_action_reply(started)
     }
 
+    /// Acknowledge a `toolCall` (e.g. a terminal `done` / `observe` / `locate` call)
+    /// without waiting for a model reply or triggering a new response turn.
+    /// Call this before returning a session to `LiveSessionPool` so the next
+    /// `clientContent` turn is not rejected for leaving an unanswered call ID.
+    pub fn send_tool_response_only(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        result_json: Value,
+    ) -> Result<(), String> {
+        let msg = build_tool_response_only_message(self.protocol, call_id, name, result_json);
+        self.send_json(&msg)?;
+        if self.protocol == LiveProtocol::GeminiBidi {
+            self.pending_drain = true;
+        }
+        Ok(())
+    }
+
     /// Send a fresh post-action screenshot and the `toolResponse` for the prior `gui_action` call,
     /// then wait for the next `gui_action` tool call in the same persistent Live session.
     pub fn send_tool_result_and_frame(
@@ -547,46 +770,76 @@ impl GeminiLiveSession {
         next_prompt: &str,
     ) -> Result<LiveActionReply, String> {
         let started = Instant::now();
-        // Stream the updated screen frame via realtimeInput so it enters the Live
-        // model's visual buffer without colliding with the pending toolCall turn,
-        // then send toolResponse with both the action outcome and next-step guidance.
-        let media_frame = json!({
-            "realtimeInput": {
-                "mediaChunks": [{
-                    "mimeType": mime_type,
-                    "data": image_b64
-                }]
-            }
-        });
-        self.send_json(&media_frame)?;
+        match self.protocol {
+            LiveProtocol::GeminiBidi => {
+                // Stream the updated screen frame via realtimeInput so it enters the Live
+                // model's visual buffer without colliding with the pending toolCall turn,
+                // then send toolResponse with both the action outcome and next-step guidance.
+                let media_frame = json!({
+                    "realtimeInput": {
+                        "mediaChunks": [{
+                            "mimeType": mime_type,
+                            "data": image_b64
+                        }]
+                    }
+                });
+                self.send_json(&media_frame)?;
 
-        if let Some(id) = call_id.filter(|s| !s.is_empty()) {
-            let tool_resp = json!({
-                "toolResponse": {
-                    "functionResponses": [{
-                        "id": id,
-                        "name": "gui_action",
-                        "response": {
-                            "result": result_summary,
-                            "next_instruction": next_prompt,
-                            "reminder": "Inspect the updated live screen frame. If the goal is NOT yet complete, immediately call gui_action for the next step. Only call gui_action(action='done') once the goal is visibly achieved."
+                if let Some(id) = call_id.filter(|s| !s.is_empty()) {
+                    let tool_resp = json!({
+                        "toolResponse": {
+                            "functionResponses": [{
+                                "id": id,
+                                "name": "gui_action",
+                                "response": {
+                                    "result": result_summary,
+                                    "next_instruction": next_prompt,
+                                    "reminder": "Inspect the updated live screen frame. If the goal is NOT yet complete, immediately call gui_action for the next step. Only call gui_action(action='done') once the goal is visibly achieved."
+                                }
+                            }]
                         }
-                    }]
+                    });
+                    self.send_json(&tool_resp)?;
+                } else {
+                    // Fallback if previous turn did not return a toolCall id.
+                    let finish_turn = json!({
+                        "clientContent": {
+                            "turns": [{
+                                "role": "user",
+                                "parts": [{ "text": format!("Previous action result: {result_summary}. Continue and call gui_action.") }]
+                            }],
+                            "turnComplete": true
+                        }
+                    });
+                    self.send_json(&finish_turn)?;
                 }
-            });
-            self.send_json(&tool_resp)?;
-        } else {
-            // Fallback if previous turn did not return a toolCall id.
-            let finish_turn = json!({
-                "clientContent": {
-                    "turns": [{
+            }
+            LiveProtocol::OpenAiRealtime => {
+                if let Some(id) = call_id.filter(|s| !s.is_empty()) {
+                    let output_msg = build_tool_response_only_message(
+                        LiveProtocol::OpenAiRealtime,
+                        id,
+                        "gui_action",
+                        json!(result_summary),
+                    );
+                    self.send_json(&output_msg)?;
+                }
+                self.send_json(&json!({
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
                         "role": "user",
-                        "parts": [{ "text": format!("Previous action result: {result_summary}. Continue and call gui_action.") }]
-                    }],
-                    "turnComplete": true
-                }
-            });
-            self.send_json(&finish_turn)?;
+                        "content": [
+                            {
+                                "type": "input_image",
+                                "image_url": format!("data:{mime_type};base64,{image_b64}")
+                            },
+                            { "type": "input_text", "text": next_prompt }
+                        ]
+                    }
+                }))?;
+                self.send_json(&json!({ "type": "response.create" }))?;
+            }
         }
 
         self.wait_for_action_reply(started)
@@ -611,7 +864,8 @@ impl GeminiLiveSession {
         let ws_key = base64::engine::general_purpose::STANDARD.encode(nonce_bytes);
         let expected_accept = compute_ws_accept(&ws_key);
 
-        let host_header = if port == 80 {
+        let is_default_port = (self.is_tls && port == 443) || (!self.is_tls && port == 80);
+        let host_header = if is_default_port {
             host.to_string()
         } else {
             format!("{host}:{port}")
@@ -633,20 +887,11 @@ impl GeminiLiveSession {
         }
         req.push_str("\r\n");
 
-        {
-            let mut writer = self
-                .writer
-                .lock()
-                .map_err(|_| "WS writer mutex poisoned".to_string())?;
-            writer
-                .write_all(req.as_bytes())
-                .map_err(|e| format!("WS handshake write failed: {e}"))?;
-            writer
-                .flush()
-                .map_err(|e| format!("WS handshake flush failed: {e}"))?;
-        }
+        self.writer
+            .write_all_flushed(req.as_bytes())
+            .map_err(|e| format!("WS handshake write failed: {e}"))?;
 
-        let header_bytes = read_http_headers(&mut self.reader)?;
+        let header_bytes = read_http_headers_ws(&mut self.reader, self.timeout)?;
         let header_str = String::from_utf8_lossy(&header_bytes);
         let mut lines = header_str.lines();
         let status_line = lines.next().unwrap_or("");
@@ -726,6 +971,27 @@ impl GeminiLiveSession {
                         .and_then(Value::as_array)
                     {
                         if let Some(first) = calls.first() {
+                            // Auto-acknowledge any extra calls in single-action mode so
+                            // the Gemini Live session never stalls waiting on unanswered IDs.
+                            for extra in calls.iter().skip(1) {
+                                if let Some(extra_id) = extra
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let extra_name = extra
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("gui_action");
+                                    let ack = build_tool_response_only_message(
+                                        LiveProtocol::GeminiBidi,
+                                        extra_id,
+                                        extra_name,
+                                        json!({"status": "skipped_single_action_mode"}),
+                                    );
+                                    let _ = self.send_json(&ack);
+                                }
+                            }
                             let call_id = first
                                 .get("id")
                                 .and_then(Value::as_str)
@@ -899,13 +1165,18 @@ impl GeminiLiveSession {
     }
 
     fn recv_message_text(&mut self) -> Result<String, String> {
+        let deadline = Instant::now() + self.timeout;
         let mut assembled: Vec<u8> = Vec::new();
         let mut in_fragment = false;
 
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("WS read timed out waiting for frame".to_string());
+            }
             let mut hdr = [0u8; 2];
             self.reader
-                .read_exact(&mut hdr)
+                .read_exact_timeout(&mut hdr, remaining)
                 .map_err(|e| format!("WS frame header read failed: {e}"))?;
             let fin = (hdr[0] & 0x80) != 0;
             let opcode = hdr[0] & 0x0F;
@@ -914,14 +1185,16 @@ impl GeminiLiveSession {
 
             if len == 126 {
                 let mut ext = [0u8; 2];
+                let rem = deadline.saturating_duration_since(Instant::now());
                 self.reader
-                    .read_exact(&mut ext)
+                    .read_exact_timeout(&mut ext, rem)
                     .map_err(|e| format!("WS ext16 read failed: {e}"))?;
                 len = u16::from_be_bytes(ext) as u64;
             } else if len == 127 {
                 let mut ext = [0u8; 8];
+                let rem = deadline.saturating_duration_since(Instant::now());
                 self.reader
-                    .read_exact(&mut ext)
+                    .read_exact_timeout(&mut ext, rem)
                     .map_err(|e| format!("WS ext64 read failed: {e}"))?;
                 len = u64::from_be_bytes(ext);
             }
@@ -932,8 +1205,9 @@ impl GeminiLiveSession {
 
             let mask_key = if masked {
                 let mut k = [0u8; 4];
+                let rem = deadline.saturating_duration_since(Instant::now());
                 self.reader
-                    .read_exact(&mut k)
+                    .read_exact_timeout(&mut k, rem)
                     .map_err(|e| format!("WS mask read failed: {e}"))?;
                 Some(k)
             } else {
@@ -942,8 +1216,9 @@ impl GeminiLiveSession {
 
             let mut payload = vec![0u8; len as usize];
             if !payload.is_empty() {
+                let rem = deadline.saturating_duration_since(Instant::now());
                 self.reader
-                    .read_exact(&mut payload)
+                    .read_exact_timeout(&mut payload, rem)
                     .map_err(|e| format!("WS payload read failed: {e}"))?;
             }
             if let Some(mask) = mask_key {
@@ -1009,17 +1284,46 @@ impl Drop for GeminiLiveSession {
     }
 }
 
-fn send_json_locked(writer: &Arc<Mutex<TcpStream>>, value: &Value) -> Result<(), String> {
+fn build_tool_response_only_message(
+    protocol: LiveProtocol,
+    call_id: &str,
+    name: &str,
+    result_json: Value,
+) -> Value {
+    match protocol {
+        LiveProtocol::GeminiBidi => json!({
+            "toolResponse": {
+                "functionResponses": [{
+                    "id": call_id,
+                    "name": name,
+                    "response": result_json
+                }]
+            }
+        }),
+        LiveProtocol::OpenAiRealtime => {
+            let output = match result_json {
+                Value::String(s) => s,
+                other => other.to_string(),
+            };
+            json!({
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": output
+                }
+            })
+        }
+    }
+}
+
+fn send_json_locked(writer: &WsWriter, value: &Value) -> Result<(), String> {
     let payload =
         serde_json::to_vec(value).map_err(|e| format!("WS JSON serialize failed: {e}"))?;
     send_frame_locked(writer, 0x1, &payload)
 }
 
-fn send_frame_locked(
-    writer: &Arc<Mutex<TcpStream>>,
-    opcode: u8,
-    payload: &[u8],
-) -> Result<(), String> {
+fn send_frame_locked(writer: &WsWriter, opcode: u8, payload: &[u8]) -> Result<(), String> {
     let mut frame = Vec::with_capacity(payload.len() + 14);
     frame.push(0x80 | (opcode & 0x0F));
 
@@ -1042,22 +1346,19 @@ fn send_frame_locked(
         frame.push(b ^ mask[i & 3]);
     }
 
-    let mut stream = writer
-        .lock()
-        .map_err(|_| "WS writer mutex poisoned".to_string())?;
-    stream
-        .write_all(&frame)
-        .map_err(|e| format!("WS frame write failed: {e}"))?;
-    stream
-        .flush()
-        .map_err(|e| format!("WS frame flush failed: {e}"))?;
-    Ok(())
+    writer
+        .write_all_flushed(&frame)
+        .map_err(|e| format!("WS frame write failed: {e}"))
 }
 
-fn parse_ws_url(url: &str) -> Result<(String, u16, String), String> {
-    let rest = url
-        .strip_prefix("ws://")
-        .ok_or_else(|| format!("expected ws:// URL, got {url}"))?;
+fn parse_ws_url(url: &str) -> Result<(String, u16, String, bool), String> {
+    let (is_tls, default_port, rest) = if let Some(r) = url.strip_prefix("wss://") {
+        (true, 443u16, r)
+    } else if let Some(r) = url.strip_prefix("ws://") {
+        (false, 80u16, r)
+    } else {
+        return Err(format!("expected ws:// or wss:// URL, got {url}"));
+    };
     let (authority, path_and_query) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
@@ -1069,14 +1370,69 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, String), String> {
                 .map_err(|_| format!("invalid port '{p}' in {url}"))?;
             (h.to_string(), port_num)
         }
-        None => (authority.to_string(), 80),
+        None => (authority.to_string(), default_port),
     };
     if host.is_empty() {
         return Err(format!("empty host in {url}"));
     }
-    Ok((host, port, path_and_query.to_string()))
+    Ok((host, port, path_and_query.to_string(), is_tls))
 }
 
+fn read_http_headers_ws(reader: &mut WsReader, timeout: Duration) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + timeout;
+    let mut buf = Vec::with_capacity(512);
+    // Use TcpStream::peek for plain sockets to read headers in chunks without
+    // consuming any WebSocket frame bytes that may follow `\r\n\r\n`.
+    if let WsReader::Plain(stream) = reader {
+        let mut peek_buf = [0u8; 4096];
+        while buf.len() < 16384 {
+            let n = stream
+                .peek(&mut peek_buf)
+                .map_err(|e| format!("WS handshake response peek failed: {e}"))?;
+            if n == 0 {
+                return Err("WS handshake response read failed: unexpected EOF".to_string());
+            }
+            let prev_len = buf.len();
+            let mut probe = Vec::with_capacity(prev_len + n);
+            probe.extend_from_slice(&buf);
+            probe.extend_from_slice(&peek_buf[..n]);
+            if let Some(pos) = probe.windows(4).position(|w| w == b"\r\n\r\n") {
+                let to_consume = (pos + 4).saturating_sub(prev_len);
+                let mut exact = vec![0u8; to_consume];
+                stream
+                    .read_exact(&mut exact)
+                    .map_err(|e| format!("WS handshake response read failed: {e}"))?;
+                buf.extend_from_slice(&exact);
+                return Ok(buf);
+            }
+            let to_consume = n.min(16384 - prev_len);
+            let mut exact = vec![0u8; to_consume];
+            stream
+                .read_exact(&mut exact)
+                .map_err(|e| format!("WS handshake response read failed: {e}"))?;
+            buf.extend_from_slice(&exact);
+        }
+        return Err("WS handshake response headers exceeded 16 KiB".to_string());
+    }
+
+    let mut byte = [0u8; 1];
+    while buf.len() < 16384 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("WS handshake response timed out".to_string());
+        }
+        reader
+            .read_exact_timeout(&mut byte, remaining)
+            .map_err(|e| format!("WS handshake response read failed: {e}"))?;
+        buf.push(byte[0]);
+        if buf.len() >= 4 && &buf[buf.len() - 4..] == b"\r\n\r\n" {
+            return Ok(buf);
+        }
+    }
+    Err("WS handshake response headers exceeded 16 KiB".to_string())
+}
+
+#[allow(dead_code)]
 fn read_http_headers(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::with_capacity(512);
@@ -1091,6 +1447,166 @@ fn read_http_headers(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
         }
     }
     Err("WS handshake response headers exceeded 16 KiB".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Warm WebSocket Session Pool (zero handshake overhead on consecutive turns)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_LIVE_POOL_IDLE_TTL: Duration = Duration::from_secs(90);
+
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LivePoolKey {
+    protocol: u8,
+    endpoint_url: String,
+    model: String,
+    system_prompt_hash: u64,
+    api_key_hash: u64,
+}
+
+impl LivePoolKey {
+    fn new(
+        protocol: LiveProtocol,
+        base_url: &str,
+        model: &str,
+        system_prompt: &str,
+        api_key: &str,
+    ) -> Self {
+        Self {
+            protocol: match protocol {
+                LiveProtocol::GeminiBidi => 1,
+                LiveProtocol::OpenAiRealtime => 2,
+            },
+            endpoint_url: base_url.trim().trim_end_matches('/').to_string(),
+            model: model.trim().to_string(),
+            system_prompt_hash: hash_str(system_prompt),
+            api_key_hash: hash_str(api_key.trim()),
+        }
+    }
+}
+
+struct PooledLiveSession {
+    session: GeminiLiveSession,
+    returned_at: Instant,
+}
+
+pub struct LiveSessionPool {
+    entries: Mutex<HashMap<LivePoolKey, PooledLiveSession>>,
+    idle_ttl: Duration,
+}
+
+impl LiveSessionPool {
+    pub fn new(idle_ttl: Duration) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            idle_ttl,
+        }
+    }
+
+    pub fn take(
+        &self,
+        base_url: &str,
+        model: &str,
+        system_prompt: &str,
+        api_key: &str,
+    ) -> Option<GeminiLiveSession> {
+        let protocol = detect_live_protocol(model, base_url);
+        let key = LivePoolKey::new(protocol, base_url, model, system_prompt, api_key);
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, v| v.returned_at.elapsed() <= self.idle_ttl && v.session.is_alive());
+        guard.remove(&key).map(|mut entry| {
+            entry.session.was_reused = true;
+            entry.session
+        })
+    }
+
+    pub fn put(
+        &self,
+        base_url: &str,
+        model: &str,
+        system_prompt: &str,
+        api_key: &str,
+        session: GeminiLiveSession,
+    ) {
+        if !session.is_alive() {
+            return;
+        }
+        let protocol = session.protocol();
+        let key = LivePoolKey::new(protocol, base_url, model, system_prompt, api_key);
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, v| v.returned_at.elapsed() <= self.idle_ttl && v.session.is_alive());
+        guard.insert(
+            key,
+            PooledLiveSession {
+                session,
+                returned_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.retain(|_, v| v.returned_at.elapsed() <= self.idle_ttl && v.session.is_alive());
+        guard.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+fn live_session_pool() -> &'static LiveSessionPool {
+    static POOL: OnceLock<LiveSessionPool> = OnceLock::new();
+    POOL.get_or_init(|| LiveSessionPool::new(DEFAULT_LIVE_POOL_IDLE_TTL))
+}
+
+/// Take a warm pooled `GeminiLiveSession` for `(base_url, model, system_prompt, api_key)`
+/// if one is alive and within the 90s idle TTL, or establish a fresh session otherwise.
+/// Returns `(session, reused_from_pool)`.
+pub fn take_or_connect_live_session(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    system_prompt: &str,
+    timeout: Duration,
+) -> Result<(GeminiLiveSession, bool), String> {
+    if let Some(session) = live_session_pool().take(base_url, model, system_prompt, api_key) {
+        return Ok((session, true));
+    }
+    let session = GeminiLiveSession::connect(base_url, api_key, model, system_prompt, timeout)?;
+    Ok((session, false))
+}
+
+/// Return a healthy `GeminiLiveSession` to the warm pool for zero-handshake reuse.
+pub fn return_live_session(
+    base_url: &str,
+    model: &str,
+    system_prompt: &str,
+    api_key: &str,
+    session: GeminiLiveSession,
+) {
+    live_session_pool().put(base_url, model, system_prompt, api_key, session);
+}
+
+/// Drop all warm pooled Live sessions.
+pub fn clear_live_session_pool() {
+    live_session_pool().clear();
+}
+
+/// Return the number of warm pooled Live sessions currently alive.
+pub fn live_session_pool_len() -> usize {
+    live_session_pool().len()
 }
 
 /// Compute RFC 6455 `Sec-WebSocket-Accept` = `base64(SHA1(key + GUID))`.
@@ -1238,7 +1754,25 @@ mod tests {
             build_live_ws_url("ws://127.0.0.1:2048/v1/live", "sk-test").unwrap(),
             "ws://127.0.0.1:2048/v1/live?key=sk-test"
         );
-        assert!(build_live_ws_url("https://example.com/v1", "sk").is_err());
+        assert_eq!(
+            build_live_ws_url("https://generativelanguage.googleapis.com/v1", "AIza-test")
+                .unwrap(),
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=AIza-test"
+        );
+        assert_eq!(
+            build_openai_realtime_ws_url("https://api.openai.com/v1", "gpt-realtime").unwrap(),
+            "wss://api.openai.com/v1/realtime?model=gpt-realtime"
+        );
+        let (h, p, pq, tls) = parse_ws_url("wss://example.com/ws/test?k=1").unwrap();
+        assert_eq!(
+            (h.as_str(), p, pq.as_str(), tls),
+            ("example.com", 443, "/ws/test?k=1", true)
+        );
+        let (h2, p2, pq2, tls2) = parse_ws_url("ws://127.0.0.1:2048/ws").unwrap();
+        assert_eq!(
+            (h2.as_str(), p2, pq2.as_str(), tls2),
+            ("127.0.0.1", 2048, "/ws", false)
+        );
     }
 
     #[test]
@@ -1517,8 +2051,85 @@ mod tests {
         assert_eq!(r2.call_id.as_deref(), Some("call_rt_2"));
         assert_eq!(r2.args["action"], "done");
         assert_eq!(r2.args["summary"], "Realtime task finished");
+        assert!(!session.was_reused());
 
         session.close();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn live_pool_key_differentiates_system_prompt_and_api_key() {
+        let base = LivePoolKey::new(
+            LiveProtocol::GeminiBidi,
+            "http://127.0.0.1:2048/v1",
+            "gemini-3.8-live",
+            "Prompt A",
+            "sk-1",
+        );
+        let same = LivePoolKey::new(
+            LiveProtocol::GeminiBidi,
+            "http://127.0.0.1:2048/v1/",
+            "gemini-3.8-live",
+            "Prompt A",
+            " sk-1 ",
+        );
+        let diff_prompt = LivePoolKey::new(
+            LiveProtocol::GeminiBidi,
+            "http://127.0.0.1:2048/v1",
+            "gemini-3.8-live",
+            "Prompt B",
+            "sk-1",
+        );
+        let diff_key = LivePoolKey::new(
+            LiveProtocol::GeminiBidi,
+            "http://127.0.0.1:2048/v1",
+            "gemini-3.8-live",
+            "Prompt A",
+            "sk-2",
+        );
+        assert_eq!(base, same);
+        assert_ne!(base, diff_prompt);
+        assert_ne!(base, diff_key);
+    }
+
+    #[test]
+    fn openai_realtime_tool_response_json_format() {
+        let msg = build_tool_response_only_message(
+            LiveProtocol::OpenAiRealtime,
+            "call_123",
+            "gui_action",
+            json!({ "status": "ok" }),
+        );
+        assert_eq!(msg["type"], "conversation.item.create");
+        assert_eq!(msg["item"]["type"], "function_call_output");
+        assert_eq!(msg["item"]["call_id"], "call_123");
+        assert_eq!(msg["item"]["output"], r#"{"status":"ok"}"#);
+
+        let str_msg = build_tool_response_only_message(
+            LiveProtocol::OpenAiRealtime,
+            "call_456",
+            "gui_action",
+            json!("done"),
+        );
+        assert_eq!(str_msg["item"]["output"], "done");
+    }
+
+    #[test]
+    fn gemini_bidi_tool_response_json_format() {
+        let msg = build_tool_response_only_message(
+            LiveProtocol::GeminiBidi,
+            "call_g1",
+            "gui_action",
+            json!({ "status": "skipped_single_action_mode" }),
+        );
+        assert_eq!(msg["toolResponse"]["functionResponses"][0]["id"], "call_g1");
+        assert_eq!(
+            msg["toolResponse"]["functionResponses"][0]["name"],
+            "gui_action"
+        );
+        assert_eq!(
+            msg["toolResponse"]["functionResponses"][0]["response"]["status"],
+            "skipped_single_action_mode"
+        );
     }
 }

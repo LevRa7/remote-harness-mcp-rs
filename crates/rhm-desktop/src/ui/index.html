@@ -371,6 +371,19 @@ __TOOLS_HTML__
           </label>
         </div>
         <div class="toggle-sub" data-i18n="guiSubtitle">Let AI clients inspect and operate the desktop via Default screenshot mode (0 API keys), Gemini Live / GPT Realtime streaming, or an HTTP Vision API. The gui_agent MCP tool activates automatically once enabled.</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+          <div>
+            <div style="font-size:13px;font-weight:600;" data-i18n="guiHudTitle">Allow On-Screen Annotations (HUD Overlay)</div>
+            <div class="toggle-sub" data-i18n="guiHudDesc">Let AI draw click-through circles, arrows, callouts, and spotlights on screen (excluded from screen capture, Esc to dismiss).</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <button id="btnGuiClearHud" type="button" class="btn btn-outlined" style="padding:5px 10px;font-size:12px;" onclick="clearGuiHudOverlay()">Clear Overlay</button>
+            <label class="switch">
+              <input id="chkGuiHudAnnotations" type="checkbox" onchange="toggleGuiHudAnnotations(this.checked)" />
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
       </div>
 
       <div class="card" style="margin-top:12px;">
@@ -3943,6 +3956,15 @@ __SHARED_UI_JS__
     send({ cmd: 'gui_agent_action', payload: { op: 'set_enabled', enabled: !!enabled } });
   }
 
+  function toggleGuiHudAnnotations(enabled) {
+    send({ cmd: 'gui_agent_action', payload: { op: 'set_hud_annotations', enabled: !!enabled } });
+  }
+
+  function clearGuiHudOverlay() {
+    send({ cmd: 'gui_agent_action', payload: { op: 'clear_hud_annotations' } });
+    showToast(currentLang === 'ru' ? 'Оверлей очищен' : 'HUD overlay cleared');
+  }
+
   function setGuiLivePresetButtons(preset) {
     guiLivePreset = preset;
     const bG = document.getElementById('guiLivePresetGemini');
@@ -4106,6 +4128,8 @@ __SHARED_UI_JS__
 
     const chk = document.getElementById('chkGuiEnabled');
     if (chk) chk.checked = !!snap.enabled;
+    const chkHud = document.getElementById('chkGuiHudAnnotations');
+    if (chkHud) chkHud.checked = !!payload.hud_annotations_enabled;
 
     const statusBadge = document.getElementById('guiStatusBadge');
     if (statusBadge) {

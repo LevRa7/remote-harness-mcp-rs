@@ -107,6 +107,15 @@ pub fn media_tool_definitions() -> Vec<ToolDefinition> {
                     "path": {
                         "type": "string",
                         "description": "Destination path; a timestamped temp file is used when omitted."
+                    },
+                    "window": {
+                        "type": "string",
+                        "description": "Optional target window title substring, numeric HWND, or 'pid:<id>' for background PrintWindow capture."
+                    },
+                    "pid": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional target process ID for background PrintWindow capture."
                     }
                 },
                 "required": [],
@@ -304,17 +313,37 @@ pub fn screen_capture(policy: &NodePolicy, args: &Value) -> Result<Value, String
         }
 
         #[cfg(windows)]
-        let captured = capture_primary_screen();
+        let captured = if request.window.is_some() || request.pid.is_some() {
+            let query = request.window.as_deref().unwrap_or("");
+            match crate::background_input::capture_window_image_with_pid(query, request.pid) {
+                Ok(win_res) => Ok((
+                    win_res.image,
+                    Some(json!({
+                        "capture_mode": "print_window",
+                        "window": {
+                            "hwnd": win_res.hwnd,
+                            "title": win_res.title,
+                            "width": win_res.width,
+                            "height": win_res.height,
+                            "backend": win_res.backend,
+                        }
+                    })),
+                )),
+                Err(err) => Err(err),
+            }
+        } else {
+            capture_primary_screen().map(|img| (img, None))
+        };
         #[cfg(target_os = "linux")]
-        let captured = capture_primary_screen();
+        let captured = capture_primary_screen().map(|img| (img, None));
         #[cfg(target_os = "macos")]
-        let captured = capture_primary_screen();
+        let captured = capture_primary_screen().map(|img| (img, None));
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-        let captured: Result<DynamicImage, String> =
+        let captured: Result<(DynamicImage, Option<Value>), String> =
             Err("screen capture is not implemented on this platform".to_string());
 
-        let source = match captured {
-            Ok(image) => image,
+        let (source, window_meta) = match captured {
+            Ok(pair) => pair,
             Err(reason) => return Ok(unavailable_answer(reason, started)),
         };
 
@@ -373,7 +402,7 @@ pub fn screen_capture(policy: &NodePolicy, args: &Value) -> Result<Value, String
         } else {
             "image/png"
         };
-        Ok(json!({
+        let mut result = json!({
             "ok": true,
             "path": target.to_string_lossy(),
             "format": request.format,
@@ -382,7 +411,15 @@ pub fn screen_capture(policy: &NodePolicy, args: &Value) -> Result<Value, String
             "height": output.height(),
             "bytes": encoded.len(),
             "elapsed_ms": elapsed_ms(started),
-        }))
+        });
+        if let (Some(meta), Some(obj)) = (window_meta, result.as_object_mut()) {
+            if let Some(meta_obj) = meta.as_object() {
+                for (k, v) in meta_obj {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -489,6 +526,8 @@ struct CaptureRequest {
     max_side: u32,
     quality: u8,
     path: Option<String>,
+    window: Option<String>,
+    pid: Option<u32>,
 }
 
 fn parse_capture_request(args: &Value) -> Result<CaptureRequest, String> {
@@ -525,11 +564,19 @@ fn parse_capture_request(args: &Value) -> Result<CaptureRequest, String> {
         }
     };
 
+    let pid = match optional_u64(args, "pid")? {
+        None => None,
+        Some(0) => return Err("pid must be a positive integer".to_string()),
+        Some(value) => Some(u32::try_from(value).map_err(|_| "pid is too large".to_string())?),
+    };
+
     Ok(CaptureRequest {
         format,
         max_side,
         quality,
         path: optional_string(args, "path")?,
+        window: optional_string(args, "window")?,
+        pid,
     })
 }
 

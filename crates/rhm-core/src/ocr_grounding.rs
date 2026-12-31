@@ -35,7 +35,9 @@ const OCR_MATCH_THRESHOLD: f64 = 0.62;
 
 /// Try to locate a UI element by visible text using native OS OCR + fuzzy/semantic scoring.
 pub fn locate_via_ocr(goal: &str) -> Result<Option<GroundingMatch>, String> {
-    let img = crate::media::capture_primary_screen_image()?;
+    let img = crate::screen_stream::capture_fast_frame()
+        .map(|f| f.image)
+        .or_else(|_| crate::media::capture_primary_screen_image())?;
     locate_via_ocr_in_image(goal, &img)
 }
 
@@ -508,16 +510,40 @@ pub fn extract_ocr_lines_norm1000(
 }
 
 #[cfg(windows)]
+fn cached_ocr_engine(lang_tag: &'static str) -> Option<windows::Media::Ocr::OcrEngine> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use windows::core::HSTRING;
+    use windows::Globalization::Language;
+    use windows::Media::Ocr::OcrEngine;
+
+    thread_local! {
+        static CACHE: RefCell<HashMap<&'static str, Option<OcrEngine>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(entry) = map.get(lang_tag) {
+            return entry.clone();
+        }
+        let engine = Language::CreateLanguage(&HSTRING::from(lang_tag))
+            .ok()
+            .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang).ok())
+            .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok());
+        map.insert(lang_tag, engine.clone());
+        engine
+    })
+}
+
+#[cfg(windows)]
 fn extract_ocr_lines_norm1000_windows(
     img: &image::DynamicImage,
     max_lines: usize,
     prefer_cyrillic: bool,
     goal: &str,
 ) -> Vec<(String, i64, i64)> {
-    use windows::core::HSTRING;
-    use windows::Globalization::Language;
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
-    use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::DataWriter;
 
     let w = img.width() as f64;
@@ -526,11 +552,15 @@ fn extract_ocr_lines_norm1000_windows(
         return Vec::new();
     }
 
-    let rgba = img.to_rgba8();
+    let raw_bytes: std::borrow::Cow<'_, [u8]> = if let Some(rgba) = img.as_rgba8() {
+        std::borrow::Cow::Borrowed(rgba.as_raw())
+    } else {
+        std::borrow::Cow::Owned(img.to_rgba8().into_raw())
+    };
     let Ok(writer) = DataWriter::new() else {
         return Vec::new();
     };
-    if writer.WriteBytes(rgba.as_raw()).is_err() {
+    if writer.WriteBytes(&raw_bytes).is_err() {
         return Vec::new();
     }
     let Ok(buffer) = writer.DetachBuffer() else {
@@ -546,10 +576,7 @@ fn extract_ocr_lines_norm1000_windows(
     };
 
     let lang_tag = if prefer_cyrillic { "ru" } else { "en-US" };
-    let engine = Language::CreateLanguage(&HSTRING::from(lang_tag))
-        .ok()
-        .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang).ok())
-        .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok());
+    let engine = cached_ocr_engine(lang_tag);
     let Some(engine) = engine else {
         return Vec::new();
     };

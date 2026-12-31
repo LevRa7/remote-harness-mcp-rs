@@ -38,6 +38,33 @@ pub enum McpTransport {
     Http,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpExposeMode {
+    #[default]
+    OnDemand,
+    Inline,
+}
+
+impl McpExposeMode {
+    pub fn parse_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "on_demand" | "ondemand" | "on-demand" => Ok(Self::OnDemand),
+            "inline" => Ok(Self::Inline),
+            other => Err(format!(
+                "invalid expose_mode '{other}'; expected 'on_demand' or 'inline'"
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OnDemand => "on_demand",
+            Self::Inline => "inline",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalMcpServer {
     pub id: String,
@@ -46,6 +73,8 @@ pub struct LocalMcpServer {
     pub transport: McpTransport,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub expose_mode: McpExposeMode,
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -88,6 +117,9 @@ pub struct ToolsHubConfig {
     /// Stable per-endpoint API keys generated for imported MCP servers.
     #[serde(default)]
     pub imported_mcp_api_keys: BTreeMap<String, String>,
+    /// Per-server `expose_mode` overrides (applies to imported MCP servers as well as overrides).
+    #[serde(default)]
+    pub mcp_expose_modes: BTreeMap<String, McpExposeMode>,
 }
 
 fn default_schema_version() -> u32 {
@@ -104,6 +136,7 @@ impl Default for ToolsHubConfig {
             imported_harnesses: BTreeSet::new(),
             disabled_mcps: BTreeSet::new(),
             imported_mcp_api_keys: BTreeMap::new(),
+            mcp_expose_modes: BTreeMap::new(),
         }
     }
 }
@@ -129,6 +162,8 @@ pub struct McpServerSnapshot {
     pub name: String,
     pub transport: McpTransport,
     pub enabled: bool,
+    #[serde(default)]
+    pub expose_mode: McpExposeMode,
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -514,23 +549,67 @@ fn scan_skills_recursive(
     }
 }
 
-/// Resolve all effective MCP servers: user-configured native servers plus
-/// dynamically imported servers from harnesses enabled in `cfg.imported_harnesses`.
-pub fn effective_mcp_servers(cfg: &ToolsHubConfig) -> Vec<LocalMcpServer> {
-    let mut out = cfg.mcp_servers.clone();
-    if cfg.imported_harnesses.is_empty() {
-        return out;
-    }
-    let mut seen: BTreeSet<String> = out.iter().map(|s| s.id.clone()).collect();
-    for h in crate::harness_import::discover_all_harnesses() {
-        if !cfg.imported_harnesses.contains(&h.id) {
-            continue;
+/// Normalized backend identity key used to deduplicate identical MCP servers
+/// imported across multiple harnesses (e.g. `blender` in both `opencode` and `antigravity`).
+pub(crate) fn mcp_backend_key(srv: &LocalMcpServer) -> String {
+    match srv.transport {
+        McpTransport::Stdio => {
+            let cmd = srv.command.trim().replace('\\', "/").to_ascii_lowercase();
+            let args: Vec<String> = srv
+                .args
+                .iter()
+                .map(|a| a.trim().replace('\\', "/"))
+                .collect();
+            serde_json::to_string(&("stdio", cmd, args)).unwrap_or_default()
         }
-        for mut srv in h.mcp_servers {
-            if !seen.insert(srv.id.clone()) {
+        McpTransport::Http => {
+            let url = srv
+                .url
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            format!("http:{url}")
+        }
+    }
+}
+
+/// Merge manual servers with discovered imported servers, deduplicating by `id`
+/// and by normalized backend key (manual servers always win).
+pub(crate) fn merge_effective_mcp_servers(
+    cfg: &ToolsHubConfig,
+    imported_batches: Vec<Vec<LocalMcpServer>>,
+) -> Vec<LocalMcpServer> {
+    let mut out: Vec<LocalMcpServer> = cfg
+        .mcp_servers
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            if let Some(&mode) = cfg.mcp_expose_modes.get(&s.id) {
+                s.expose_mode = mode;
+            }
+            s
+        })
+        .collect();
+    let mut seen_ids: BTreeSet<String> = out.iter().map(|s| s.id.clone()).collect();
+    let mut seen_backends: BTreeSet<String> = out.iter().map(mcp_backend_key).collect();
+
+    for batch in imported_batches {
+        for mut srv in batch {
+            if !seen_ids.insert(srv.id.clone()) {
+                continue;
+            }
+            let backend = mcp_backend_key(&srv);
+            if !backend.is_empty() && !seen_backends.insert(backend) {
                 continue;
             }
             srv.enabled = !cfg.disabled_mcps.contains(&srv.id);
+            srv.expose_mode = cfg
+                .mcp_expose_modes
+                .get(&srv.id)
+                .copied()
+                .unwrap_or(McpExposeMode::OnDemand);
             srv.api_key = cfg
                 .imported_mcp_api_keys
                 .get(&srv.id)
@@ -540,6 +619,20 @@ pub fn effective_mcp_servers(cfg: &ToolsHubConfig) -> Vec<LocalMcpServer> {
         }
     }
     out
+}
+
+/// Resolve all effective MCP servers: user-configured native servers plus
+/// dynamically imported servers from harnesses enabled in `cfg.imported_harnesses`.
+pub fn effective_mcp_servers(cfg: &ToolsHubConfig) -> Vec<LocalMcpServer> {
+    if cfg.imported_harnesses.is_empty() {
+        return merge_effective_mcp_servers(cfg, Vec::new());
+    }
+    let batches: Vec<Vec<LocalMcpServer>> = crate::harness_import::discover_all_harnesses()
+        .into_iter()
+        .filter(|h| cfg.imported_harnesses.contains(&h.id))
+        .map(|h| h.mcp_servers)
+        .collect();
+    merge_effective_mcp_servers(cfg, batches)
 }
 
 /// Resolve all effective skills: skills in RHM's configured skills directory
@@ -731,6 +824,7 @@ pub fn build_snapshot(
             name: srv.name.clone(),
             transport: srv.transport,
             enabled: srv.enabled,
+            expose_mode: srv.expose_mode,
             command: srv.command.clone(),
             args: srv.args.clone(),
             env: srv.env.clone(),
@@ -886,6 +980,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                                     name: key.clone(),
                                     transport: McpTransport::Stdio,
                                     enabled: true,
+                                    expose_mode: McpExposeMode::default(),
                                     command: cmd.to_string(),
                                     args,
                                     env,
@@ -901,6 +996,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                                     name: key.clone(),
                                     transport: McpTransport::Http,
                                     enabled: true,
+                                    expose_mode: McpExposeMode::default(),
                                     command: String::new(),
                                     args: Vec::new(),
                                     env: BTreeMap::new(),
@@ -949,6 +1045,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                     name: proj_name,
                     transport: McpTransport::Stdio,
                     enabled: true,
+                    expose_mode: McpExposeMode::default(),
                     command: "uv".to_string(),
                     args: vec![
                         "--directory".to_string(),
@@ -1008,6 +1105,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                         name: display_name,
                         transport: McpTransport::Stdio,
                         enabled: true,
+                        expose_mode: McpExposeMode::default(),
                         command: "node".to_string(),
                         args: vec![entry_str],
                         env: BTreeMap::new(),
@@ -1038,6 +1136,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                     name: pkg_name,
                     transport: McpTransport::Stdio,
                     enabled: true,
+                    expose_mode: McpExposeMode::default(),
                     command: "cargo".to_string(),
                     args: vec![
                         "run".to_string(),
@@ -1070,6 +1169,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
                 name: folder_name,
                 transport: McpTransport::Stdio,
                 enabled: true,
+                expose_mode: McpExposeMode::default(),
                 command: "python".to_string(),
                 args: vec![p
                     .to_string_lossy()
@@ -1092,6 +1192,7 @@ pub fn detect_mcp_from_folder(dir: &Path) -> Result<LocalMcpServer, String> {
             name: folder_name,
             transport: McpTransport::Stdio,
             enabled: true,
+            expose_mode: McpExposeMode::default(),
             command: "node".to_string(),
             args: vec![idx_js
                 .to_string_lossy()
@@ -1157,6 +1258,29 @@ pub fn set_mcp_enabled_in(path: &Path, id: &str, enabled: bool) -> Result<LocalM
         cfg.disabled_mcps.insert(id.to_string());
     }
     imported.enabled = enabled;
+    save_config_to(path, &cfg)?;
+    Ok(imported)
+}
+
+pub fn set_mcp_expose_mode_in(
+    path: &Path,
+    id: &str,
+    expose_mode: McpExposeMode,
+) -> Result<LocalMcpServer, String> {
+    let mut cfg = load_config_from(path);
+    if let Some(srv) = cfg.mcp_servers.iter_mut().find(|s| s.id == id) {
+        srv.expose_mode = expose_mode;
+        cfg.mcp_expose_modes.remove(id);
+        let updated = srv.clone();
+        save_config_to(path, &cfg)?;
+        return Ok(updated);
+    }
+    let mut imported = effective_mcp_servers(&cfg)
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| format!("MCP server '{id}' not found"))?;
+    cfg.mcp_expose_modes.insert(id.to_string(), expose_mode);
+    imported.expose_mode = expose_mode;
     save_config_to(path, &cfg)?;
     Ok(imported)
 }
@@ -1253,6 +1377,9 @@ pub fn upsert_mcp_server(server: LocalMcpServer) -> Result<LocalMcpServer, Strin
 }
 pub fn set_mcp_enabled(id: &str, enabled: bool) -> Result<LocalMcpServer, String> {
     set_mcp_enabled_in(&default_tools_hub_config_path(), id, enabled)
+}
+pub fn set_mcp_expose_mode(id: &str, expose_mode: McpExposeMode) -> Result<LocalMcpServer, String> {
+    set_mcp_expose_mode_in(&default_tools_hub_config_path(), id, expose_mode)
 }
 pub fn delete_mcp_server(id: &str) -> Result<(), String> {
     delete_mcp_server_in(&default_tools_hub_config_path(), id)
@@ -1363,7 +1490,7 @@ pub fn build_tools_hub_instructions_for(cfg: &ToolsHubConfig) -> Option<String> 
     }
     if !enabled_mcps.is_empty() {
         lines.push(format!(
-            "Connected local MCP servers on this host ({}): their tools are exposed natively in `tools/list` as `mcp_<slug>__<tool>` (or inspect/call via `list_local_mcps`, `list_mcp_tools`, `call_mcp_tool`).",
+            "Connected local MCP servers on this host ({}): `on_demand` servers (default) are inspected/invoked via `list_mcp_tools` + `call_mcp_tool`; `inline` servers are also exposed natively in `tools/list` as `mcp_<slug>__<tool>`.",
             enabled_mcps.len()
         ));
         for srv in &enabled_mcps {
@@ -1372,10 +1499,20 @@ pub fn build_tools_hub_instructions_for(cfg: &ToolsHubConfig) -> Option<String> 
                 McpTransport::Http => "http",
             };
             let slug_ns = srv.id.replace('-', "_");
-            lines.push(format!(
-                "- mcp `{}` ({}, {}, tool prefix `mcp_{}__`)",
-                srv.id, srv.name, transport, slug_ns
-            ));
+            match srv.expose_mode {
+                McpExposeMode::OnDemand => {
+                    lines.push(format!(
+                        "- mcp `{}` ({}, {}, on_demand) -> use `list_mcp_tools` / `call_mcp_tool`",
+                        srv.id, srv.name, transport
+                    ));
+                }
+                McpExposeMode::Inline => {
+                    lines.push(format!(
+                        "- mcp `{}` ({}, {}, inline, tool prefix `mcp_{}__`)",
+                        srv.id, srv.name, transport, slug_ns
+                    ));
+                }
+            }
         }
     }
 
@@ -1528,7 +1665,7 @@ pub fn local_mcp_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "list_local_mcps",
-            description: "List enabled local MCP servers connected to this host (id, name, transport, status, standalone endpoint path).",
+            description: "List enabled local MCP servers connected to this host (id, name, transport, expose_mode, status, standalone endpoint path).",
             input_schema: json!({
                 "type": "object",
                 "properties": {}
@@ -1536,13 +1673,30 @@ pub fn local_mcp_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "list_mcp_tools",
-            description: "List available tools from a specific connected local MCP server by its slug/id.",
+            description: "List tools from a connected local MCP server. In default `detail='auto'` mode, servers with <= 15 tools and <= 24 KiB of schemas return full schemas immediately; larger servers return a complete 1-line compact catalog of ALL tools (name, params with `*` for required, summary). Pass `tools=['tool_a', ...]` (up to 20) to fetch full input schemas for selected tools.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "server": {
                         "type": "string",
                         "description": "Local MCP server slug/id as returned by list_local_mcps"
+                    },
+                    "detail": {
+                        "type": "string",
+                        "enum": ["auto", "compact", "full"],
+                        "default": "auto",
+                        "description": "Detail level: 'auto' (full if <= 15 tools and <= 24 KiB, else compact), 'compact' (all tools as name + params + 1-line summary), or 'full' (complete JSON schemas). Ignored when `tools` is supplied."
+                    },
+                    "tools": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 20,
+                        "description": "Optional list of exact tool names (max 20) to fetch full descriptions and inputSchemas for."
+                    },
+                    "refresh": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Bypass cached tool catalog and re-query the upstream MCP server."
                     }
                 },
                 "required": ["server"]
@@ -1550,7 +1704,7 @@ pub fn local_mcp_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "call_mcp_tool",
-            description: "Invoke a tool on a connected local MCP server natively through this host.",
+            description: "Invoke a tool on a connected local MCP server natively through this host. Pass the server's own tool name (without `mcp_<slug>__` prefix); returns `did_you_mean` on unknown tool names and attaches `inputSchema` if required arguments are missing.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1560,7 +1714,7 @@ pub fn local_mcp_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "tool": {
                         "type": "string",
-                        "description": "Tool name on that local MCP server"
+                        "description": "Tool name on that local MCP server (without `mcp_<slug>__` prefix)"
                     },
                     "arguments": {
                         "type": "object",
@@ -1572,7 +1726,7 @@ pub fn local_mcp_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "manage_local_mcp",
-            description: "Install, register, enable/disable, list, or delete local MCP servers on this host via MCP API. Supports cloning a Git/GitHub repo URL (auto-detecting launch command and installing dependencies), registering a local folder, configuring a stdio command (e.g. npx/uvx), or connecting an HTTP/SSE MCP URL. Newly installed servers are immediately exposed natively as `mcp_<slug>__*` tools.",
+            description: "Install, register, enable/disable, configure expose_mode ('on_demand' default or 'inline'), list, or delete local MCP servers on this host via MCP API. Supports cloning a Git/GitHub repo URL (auto-detecting launch command and installing dependencies), registering a local folder, configuring a stdio command (e.g. npx/uvx), or connecting an HTTP/SSE MCP URL.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1640,6 +1794,11 @@ pub fn local_mcp_tool_definitions() -> Vec<ToolDefinition> {
                     "enabled": {
                         "type": "boolean",
                         "description": "Whether the server is enabled (default: true for install/upsert)"
+                    },
+                    "expose_mode": {
+                        "type": "string",
+                        "enum": ["on_demand", "inline"],
+                        "description": "How this server's tools are exposed: 'on_demand' (default, via list_mcp_tools/call_mcp_tool without bloating tools/list) or 'inline' (directly in tools/list as mcp_<slug>__*)"
                     }
                 },
                 "required": ["action"]
@@ -1647,7 +1806,7 @@ pub fn local_mcp_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "manage_harness_imports",
-            description: "Discover locally installed AI coding harnesses (opencode, codex, antigravity, claude_code, dsh, hermes), inspect their MCP servers and skills, and toggle 1-click import on or off. Enabling a harness immediately exposes its MCP servers (as `mcp_<slug>__*` tools and `/mcp/<slug>`) and skills (via `list_skills`/`read_skill`); each imported item can also be toggled individually via `manage_local_mcp` or `manage_skills`.",
+            description: "Discover locally installed AI coding harnesses (opencode, codex, antigravity, claude_code, dsh, hermes), inspect their MCP servers and skills, and toggle 1-click import on or off. Imported MCP servers default to `on_demand` mode (via `list_mcp_tools`/`call_mcp_tool` and `/mcp/<slug>`) and deduplicate identical backends across harnesses; each item can be toggled or switched to `inline` via `manage_local_mcp`.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1699,6 +1858,7 @@ mod tests {
             name: "Blender MCP".to_string(),
             transport: McpTransport::Stdio,
             enabled: true,
+            expose_mode: McpExposeMode::default(),
             command: "uvx".to_string(),
             args: vec!["blender-mcp".to_string()],
             env: BTreeMap::new(),
@@ -1844,6 +2004,7 @@ mod tests {
             name: "Telegram".to_string(),
             transport: McpTransport::Stdio,
             enabled: true,
+            expose_mode: McpExposeMode::default(),
             command: "uv".to_string(),
             args: vec!["run".to_string(), "telegram-mcp".to_string()],
             env: BTreeMap::new(),
@@ -1925,5 +2086,102 @@ mod tests {
         assert!(skills_dir.join("demo-skill").join("SKILL.md").is_file());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn expose_mode_defaults_to_on_demand_and_persists_updates() {
+        let root = temp_dir("rhm_tools_hub_expose_mode");
+        let cfg_path = root.join("tools_hub.json");
+
+        // Legacy JSON without expose_mode deserializes as OnDemand
+        let legacy: LocalMcpServer = serde_json::from_value(json!({
+            "id": "tg",
+            "name": "Telegram",
+            "transport": "stdio",
+            "enabled": true,
+            "command": "uv",
+            "args": ["run", "telegram-mcp"]
+        }))
+        .unwrap();
+        assert_eq!(legacy.expose_mode, McpExposeMode::OnDemand);
+
+        let saved = upsert_mcp_server_in(&cfg_path, legacy).unwrap();
+        assert_eq!(saved.expose_mode, McpExposeMode::OnDemand);
+
+        let updated = set_mcp_expose_mode_in(&cfg_path, "tg", McpExposeMode::Inline).unwrap();
+        assert_eq!(updated.expose_mode, McpExposeMode::Inline);
+
+        let reloaded = load_config_from(&cfg_path);
+        assert_eq!(reloaded.mcp_servers[0].expose_mode, McpExposeMode::Inline);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_mcp_servers_deduplicates_identical_imported_backends_and_prefers_manual() {
+        let make_stdio =
+            |id: &str, cmd: &str, args: &[&str], source: Option<&str>| LocalMcpServer {
+                id: id.to_string(),
+                name: id.to_string(),
+                transport: McpTransport::Stdio,
+                enabled: true,
+                expose_mode: McpExposeMode::OnDemand,
+                command: cmd.to_string(),
+                args: args.iter().map(|s| s.to_string()).collect(),
+                env: BTreeMap::new(),
+                cwd: None,
+                url: None,
+                headers: BTreeMap::new(),
+                api_key: String::new(),
+                source: source.map(str::to_string),
+            };
+
+        let mut cfg = ToolsHubConfig::default();
+        cfg.mcp_servers.push(make_stdio(
+            "manual-tg",
+            "uv",
+            &["run", "telegram-mcp"],
+            None,
+        ));
+        cfg.mcp_expose_modes
+            .insert("opencode-blender".to_string(), McpExposeMode::Inline);
+
+        let batch1 = vec![
+            make_stdio(
+                "opencode-blender",
+                "uvx",
+                &["blender-mcp"],
+                Some("opencode"),
+            ),
+            make_stdio(
+                "opencode-tg",
+                "UV",
+                &["run", "telegram-mcp"],
+                Some("opencode"),
+            ),
+        ];
+        let batch2 = vec![
+            make_stdio(
+                "antigravity-blender",
+                "uvx",
+                &["blender-mcp"],
+                Some("antigravity"),
+            ),
+            make_stdio(
+                "antigravity-unique",
+                "npx",
+                &["-y", "unique-mcp"],
+                Some("antigravity"),
+            ),
+        ];
+
+        let merged = merge_effective_mcp_servers(&cfg, vec![batch1, batch2]);
+        let ids: Vec<&str> = merged.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["manual-tg", "opencode-blender", "antigravity-unique"]
+        );
+        assert_eq!(merged[1].expose_mode, McpExposeMode::Inline);
+        assert_eq!(merged[2].expose_mode, McpExposeMode::OnDemand);
     }
 }

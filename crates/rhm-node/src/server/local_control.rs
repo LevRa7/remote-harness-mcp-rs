@@ -920,11 +920,16 @@ async fn handle_tools_hub_control(
             let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_string);
             let url = args.get("url").and_then(Value::as_str).map(str::to_string);
 
+            let expose_mode = match args.get("expose_mode").and_then(Value::as_str) {
+                Some(raw) => tools_hub::McpExposeMode::parse_str(raw)?,
+                None => tools_hub::McpExposeMode::default(),
+            };
             let saved = tools_hub::upsert_mcp_server(LocalMcpServer {
                 id,
                 name,
                 transport,
                 enabled,
+                expose_mode,
                 command,
                 args: args_vec,
                 env,

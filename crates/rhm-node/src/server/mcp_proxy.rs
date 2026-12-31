@@ -731,7 +731,7 @@ impl McpProxyManager {
         let cfg = tools_hub::load_config();
         let enabled: Vec<LocalMcpServer> = tools_hub::effective_mcp_servers(&cfg)
             .into_iter()
-            .filter(|s| s.enabled)
+            .filter(|s| s.enabled && s.expose_mode == tools_hub::McpExposeMode::Inline)
             .collect();
         if enabled.is_empty() {
             return Vec::new();

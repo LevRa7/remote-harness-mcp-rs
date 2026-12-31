@@ -691,6 +691,7 @@ async fn dispatch_local_mcp_meta_or_namespaced(
                     "id": s.id,
                     "name": s.name,
                     "transport": s.transport,
+                    "expose_mode": s.expose_mode,
                     "status": s.status,
                     "tool_prefix": super::mcp_proxy::namespaced_tool_name(&s.id, ""),
                     "endpoint_url": s.endpoint_url,
@@ -709,6 +710,43 @@ async fn dispatch_local_mcp_meta_or_namespaced(
             Some(s) if !s.trim().is_empty() => s,
             _ => return Some(Err("missing required parameter 'server'".to_string())),
         };
+        let detail = arguments
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto".to_string());
+        if !matches!(detail.as_str(), "auto" | "compact" | "full") {
+            return Some(Err(format!(
+                "invalid 'detail' value '{detail}'; expected 'auto', 'compact', or 'full'"
+            )));
+        }
+        let filter_tools: Option<Vec<String>> = match arguments.get("tools") {
+            Some(Value::Array(arr)) => {
+                let mut names = Vec::with_capacity(arr.len());
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        names.push(s.to_string());
+                    }
+                }
+                if names.len() > 20 {
+                    return Some(Err(
+                        "parameter 'tools' accepts at most 20 tool names per call".to_string(),
+                    ));
+                }
+                if names.is_empty() {
+                    None
+                } else {
+                    Some(names)
+                }
+            }
+            Some(Value::Null) | None => None,
+            _ => {
+                return Some(Err(
+                    "parameter 'tools' must be an array of strings".to_string()
+                ))
+            }
+        };
         let refresh = arguments
             .get("refresh")
             .and_then(Value::as_bool)
@@ -722,12 +760,13 @@ async fn dispatch_local_mcp_meta_or_namespaced(
             .list_server_tools(&srv, refresh)
             .await
             .map(|tools| {
-                json!({
-                    "server": srv.id,
-                    "name": srv.name,
-                    "count": tools.len(),
-                    "tools": tools,
-                })
+                format_list_mcp_tools_response(
+                    &srv.id,
+                    &srv.name,
+                    &tools,
+                    &detail,
+                    filter_tools.as_deref(),
+                )
             });
         return Some(res);
     }
@@ -737,8 +776,8 @@ async fn dispatch_local_mcp_meta_or_namespaced(
             Some(s) if !s.trim().is_empty() => s,
             _ => return Some(Err("missing required parameter 'server'".to_string())),
         };
-        let tool_name = match arguments.get("tool").and_then(Value::as_str) {
-            Some(t) if !t.trim().is_empty() => t,
+        let raw_tool_name = match arguments.get("tool").and_then(Value::as_str) {
+            Some(t) if !t.trim().is_empty() => t.trim(),
             _ => return Some(Err("missing required parameter 'tool'".to_string())),
         };
         let forwarded_args = arguments
@@ -749,12 +788,42 @@ async fn dispatch_local_mcp_meta_or_namespaced(
             Ok(s) => s,
             Err(e) => return Some(Err(e)),
         };
-        return Some(
-            state
-                .mcp_proxy
-                .call_server_tool(&srv, tool_name, forwarded_args)
-                .await,
-        );
+        let tool_name = normalize_remote_tool_name(&srv.id, raw_tool_name);
+
+        // Pre-flight validation against cached tool catalog (non-fatal if upstream listing fails).
+        let mut matched_schema: Option<Value> = None;
+        if let Ok(catalog) = state.mcp_proxy.list_server_tools(&srv, false).await {
+            if let Some(preflight_err) =
+                validate_mcp_tool_call(&srv.id, &tool_name, &forwarded_args, &catalog)
+            {
+                return Some(Ok(preflight_err));
+            }
+            matched_schema = catalog
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some(tool_name.as_str()))
+                .and_then(|t| t.get("inputSchema").cloned());
+        }
+
+        let res = state
+            .mcp_proxy
+            .call_server_tool(&srv, &tool_name, forwarded_args)
+            .await;
+        return Some(match res {
+            Ok(val) => Ok(val),
+            Err(err_msg) => {
+                if let Some(schema) = matched_schema {
+                    Ok(json!({
+                        "error": "upstream_tool_error",
+                        "message": err_msg,
+                        "server": srv.id,
+                        "tool": tool_name,
+                        "inputSchema": schema,
+                    }))
+                } else {
+                    Err(err_msg)
+                }
+            }
+        });
     }
 
     if name == "manage_local_mcp" {
@@ -982,6 +1051,7 @@ async fn handle_manage_local_mcp(state: &AppState, arguments: &Value) -> Result<
                         "name": s.name,
                         "transport": s.transport,
                         "enabled": s.enabled,
+                        "expose_mode": s.expose_mode,
                         "status": s.status,
                         "tool_prefix": super::mcp_proxy::namespaced_tool_name(&s.id, ""),
                         "endpoint_url": s.endpoint_url,
@@ -1005,13 +1075,29 @@ async fn handle_manage_local_mcp(state: &AppState, arguments: &Value) -> Result<
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "missing required parameter 'id'".to_string())?;
-            let enabled = arguments
-                .get("enabled")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| "missing required boolean parameter 'enabled'".to_string())?;
-            let updated = tools_hub::set_mcp_enabled(id, enabled)?;
-            if !enabled {
-                state.mcp_proxy.stop_server(&updated.id).await;
+            let enabled_opt = arguments.get("enabled").and_then(Value::as_bool);
+            let expose_mode_opt = match arguments.get("expose_mode").and_then(Value::as_str) {
+                Some(raw) => Some(tools_hub::McpExposeMode::parse_str(raw)?),
+                None => None,
+            };
+            if enabled_opt.is_none() && expose_mode_opt.is_none() {
+                return Err(
+                    "toggle requires at least one of boolean 'enabled' or string 'expose_mode'"
+                        .to_string(),
+                );
+            }
+            let mut updated = if let Some(enabled) = enabled_opt {
+                let u = tools_hub::set_mcp_enabled(id, enabled)?;
+                if !enabled {
+                    state.mcp_proxy.stop_server(&u.id).await;
+                }
+                u
+            } else {
+                let mode = expose_mode_opt.unwrap();
+                tools_hub::set_mcp_expose_mode(id, mode)?
+            };
+            if let (Some(_), Some(mode)) = (enabled_opt, expose_mode_opt) {
+                updated = tools_hub::set_mcp_expose_mode(&updated.id, mode)?;
             }
             state.notify_tools_list_changed();
             Ok(json!({
@@ -1019,6 +1105,7 @@ async fn handle_manage_local_mcp(state: &AppState, arguments: &Value) -> Result<
                 "id": updated.id,
                 "name": updated.name,
                 "enabled": updated.enabled,
+                "expose_mode": updated.expose_mode,
             }))
         }
         "delete" => {
@@ -1285,12 +1372,17 @@ async fn handle_manage_local_mcp(state: &AppState, arguments: &Value) -> Result<
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let expose_mode = match arguments.get("expose_mode").and_then(Value::as_str) {
+                Some(raw) => tools_hub::McpExposeMode::parse_str(raw)?,
+                None => tools_hub::McpExposeMode::default(),
+            };
 
             let saved = tools_hub::upsert_mcp_server(tools_hub::LocalMcpServer {
                 id,
                 name,
                 transport,
                 enabled,
+                expose_mode,
                 command,
                 args,
                 env,
@@ -1310,7 +1402,12 @@ async fn handle_manage_local_mcp(state: &AppState, arguments: &Value) -> Result<
                         let names: Vec<String> = tools
                             .iter()
                             .filter_map(|t| t.get("name").and_then(Value::as_str))
-                            .map(|t| super::mcp_proxy::namespaced_tool_name(&saved.id, t))
+                            .map(|t| match saved.expose_mode {
+                                tools_hub::McpExposeMode::Inline => {
+                                    super::mcp_proxy::namespaced_tool_name(&saved.id, t)
+                                }
+                                tools_hub::McpExposeMode::OnDemand => t.to_string(),
+                            })
                             .collect();
                         (names, None)
                     }
@@ -1326,6 +1423,7 @@ async fn handle_manage_local_mcp(state: &AppState, arguments: &Value) -> Result<
                 "name": saved.name,
                 "transport": saved.transport,
                 "enabled": saved.enabled,
+                "expose_mode": saved.expose_mode,
                 "command": saved.command,
                 "args": saved.args,
                 "cwd": saved.cwd,
@@ -2247,6 +2345,279 @@ fn summarize_tool_result(tool_name: &str, result: &Result<Value, String>) -> (bo
 ///
 /// Tool implementations return raw structured JSON; the transport is the single
 /// place that turns it into the spec-mandated content block. A tool-level
+const MCP_TOOLS_AUTO_MAX_COUNT: usize = 15;
+const MCP_TOOLS_AUTO_MAX_BYTES: usize = 24_576;
+const COMPACT_SUMMARY_MAX_CHARS: usize = 140;
+const COMPACT_PARAMS_MAX_ITEMS: usize = 8;
+
+/// Strip an accidental `mcp_<slug>__` prefix if the caller passed a namespaced tool name
+/// to `list_mcp_tools(tools=[...])` or `call_mcp_tool(tool=...)`.
+fn normalize_remote_tool_name(server_id: &str, raw_tool: &str) -> String {
+    let trimmed = raw_tool.trim();
+    let expected_prefix = super::mcp_proxy::namespaced_tool_name(server_id, "");
+    if let Some(stripped) = trimmed.strip_prefix(&expected_prefix) {
+        if !stripped.is_empty() {
+            return stripped.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn summarize_tool_description(desc: &str) -> String {
+    let first_para = desc
+        .split("\n\n")
+        .map(str::trim)
+        .find(|p| !p.is_empty())
+        .unwrap_or("");
+    let first_line = first_para
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let collapsed = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= COMPACT_SUMMARY_MAX_CHARS {
+        return collapsed;
+    }
+    let mut cut = String::new();
+    let mut last_space_len = 0usize;
+    for (idx, ch) in collapsed.chars().enumerate() {
+        if idx >= COMPACT_SUMMARY_MAX_CHARS.saturating_sub(3) {
+            break;
+        }
+        if ch.is_whitespace() {
+            last_space_len = cut.len();
+        }
+        cut.push(ch);
+    }
+    if last_space_len > 0 && last_space_len >= cut.len() / 2 {
+        cut.truncate(last_space_len);
+    }
+    format!("{}...", cut.trim_end())
+}
+
+fn compact_tool_params(tool: &Value) -> Vec<String> {
+    let Some(schema) = tool.get("inputSchema").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let required_set: std::collections::BTreeSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut req_names: Vec<String> = Vec::new();
+    let mut opt_names: Vec<String> = Vec::new();
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        for key in keys {
+            if required_set.contains(key) {
+                req_names.push(format!("{key}*"));
+            } else {
+                opt_names.push(key.to_string());
+            }
+        }
+    } else {
+        for key in &required_set {
+            req_names.push(format!("{key}*"));
+        }
+    }
+    let mut combined = req_names;
+    combined.extend(opt_names);
+    if combined.len() > COMPACT_PARAMS_MAX_ITEMS {
+        let remaining = combined.len() - COMPACT_PARAMS_MAX_ITEMS;
+        combined.truncate(COMPACT_PARAMS_MAX_ITEMS);
+        combined.push(format!("+{remaining} more"));
+    }
+    combined
+}
+
+fn format_list_mcp_tools_response(
+    server_id: &str,
+    server_name: &str,
+    tools: &[Value],
+    detail: &str,
+    filter_tools: Option<&[String]>,
+) -> Value {
+    let total_count = tools.len();
+    if let Some(requested) = filter_tools {
+        let mut matched = Vec::new();
+        let mut not_found = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for raw_req in requested {
+            let norm = normalize_remote_tool_name(server_id, raw_req);
+            if !seen.insert(norm.clone()) {
+                continue;
+            }
+            if let Some(tool) = tools
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some(norm.as_str()))
+            {
+                matched.push(tool.clone());
+            } else {
+                not_found.push(raw_req.clone());
+            }
+        }
+        return json!({
+            "server": server_id,
+            "name": server_name,
+            "mode": "full",
+            "total_count": total_count,
+            "returned_count": matched.len(),
+            "not_found": not_found,
+            "tools": matched,
+        });
+    }
+
+    let use_full = match detail {
+        "full" => true,
+        "compact" => false,
+        _ => {
+            if tools.len() > MCP_TOOLS_AUTO_MAX_COUNT {
+                false
+            } else {
+                serde_json::to_vec(tools)
+                    .map(|bytes| bytes.len() <= MCP_TOOLS_AUTO_MAX_BYTES)
+                    .unwrap_or(false)
+            }
+        }
+    };
+
+    if use_full {
+        return json!({
+            "server": server_id,
+            "name": server_name,
+            "mode": "full",
+            "total_count": total_count,
+            "returned_count": total_count,
+            "tools": tools,
+        });
+    }
+
+    let compact_tools: Vec<Value> = tools
+        .iter()
+        .map(|tool| {
+            let name = tool.get("name").and_then(Value::as_str).unwrap_or_default();
+            let desc = tool
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            json!({
+                "name": name,
+                "params": compact_tool_params(tool),
+                "summary": summarize_tool_description(desc),
+            })
+        })
+        .collect();
+
+    json!({
+        "server": server_id,
+        "name": server_name,
+        "mode": "compact",
+        "total_count": total_count,
+        "hint": format!(
+            "Call list_mcp_tools(server='{server_id}', tools=['...']) to load full input schemas for 1-5 tools before calling call_mcp_tool."
+        ),
+        "tools": compact_tools,
+    })
+}
+
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, ac) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn suggest_similar_tools(query: &str, catalog: &[Value], max_suggestions: usize) -> Vec<String> {
+    let q_lower = query.to_ascii_lowercase();
+    let q_tokens: Vec<&str> = q_lower
+        .split(['_', '-', ' '])
+        .filter(|t| t.len() >= 2)
+        .collect();
+
+    let mut scored: Vec<(usize, usize, String)> = catalog
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .map(|name| {
+            let lower = name.to_ascii_lowercase();
+            let substr_bonus = if lower.contains(&q_lower) || q_lower.contains(&lower) {
+                0
+            } else if !q_tokens.is_empty() && q_tokens.iter().any(|tok| lower.contains(tok)) {
+                1
+            } else {
+                2
+            };
+            let dist = levenshtein_distance(&q_lower, &lower);
+            (substr_bonus, dist, name.to_string())
+        })
+        .collect();
+
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    scored
+        .into_iter()
+        .take(max_suggestions)
+        .map(|(_, _, name)| name)
+        .collect()
+}
+
+fn validate_mcp_tool_call(
+    server_id: &str,
+    tool_name: &str,
+    arguments: &Value,
+    catalog: &[Value],
+) -> Option<Value> {
+    let Some(tool_def) = catalog
+        .iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some(tool_name))
+    else {
+        let suggestions = suggest_similar_tools(tool_name, catalog, 5);
+        return Some(json!({
+            "error": "tool_not_found",
+            "message": format!("Tool '{tool_name}' not found on server '{server_id}'"),
+            "server": server_id,
+            "tool": tool_name,
+            "did_you_mean": suggestions,
+        }));
+    };
+
+    if let Some(required) = tool_def
+        .get("inputSchema")
+        .and_then(|s| s.get("required"))
+        .and_then(Value::as_array)
+    {
+        let args_obj = arguments.as_object();
+        let missing: Vec<String> = required
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|req| match args_obj {
+                Some(map) => !map.contains_key(*req) || map.get(*req).is_some_and(Value::is_null),
+                None => true,
+            })
+            .map(str::to_string)
+            .collect();
+        if !missing.is_empty() {
+            return Some(json!({
+                "error": "invalid_arguments",
+                "message": format!("missing required argument(s): {}", missing.join(", ")),
+                "server": server_id,
+                "tool": tool_name,
+                "missing_required": missing,
+                "inputSchema": tool_def.get("inputSchema").cloned().unwrap_or_else(|| json!({})),
+            }));
+        }
+    }
+
+    None
+}
+
 /// `{"error": ...}` value (or a dispatch error) marks the result as `isError`.
 ///
 /// v0.7.6 parity: `job_output` reports killed jobs and non-zero exit codes as
@@ -2256,7 +2627,11 @@ pub(super) fn mcp_call_tool_result_for(tool_name: &str, result: Result<Value, St
     let (value, is_error) = match result {
         Ok(value) => {
             let is_job_output = is_structured_job_payload(tool_name, &value);
-            let is_error = value.get("error").is_some() && !is_job_output;
+            let upstream_is_error = value
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let is_error = upstream_is_error || (value.get("error").is_some() && !is_job_output);
             (value, is_error)
         }
         Err(message) => (json!({ "error": message }), true),
@@ -2384,5 +2759,168 @@ mod tests {
             }
             other => panic!("expected ToolCallStarted event, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn list_mcp_tools_auto_mode_switches_compact_above_count_or_byte_thresholds() {
+        let make_tool = |i: usize, desc: &str| {
+            json!({
+                "name": format!("tool_{i:02}"),
+                "description": desc,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "chat_id": { "type": "string" },
+                        "opt_b": { "type": "string" },
+                        "opt_a": { "type": "string" }
+                    },
+                    "required": ["chat_id"]
+                }
+            })
+        };
+
+        // Small server (<= 15 tools and <= 24 KiB) -> full
+        let small: Vec<Value> = (0..5).map(|i| make_tool(i, "Short description")).collect();
+        let resp_small = format_list_mcp_tools_response("blender", "Blender", &small, "auto", None);
+        assert_eq!(resp_small["mode"], "full");
+        assert_eq!(resp_small["total_count"], 5);
+        assert!(resp_small["tools"][0].get("inputSchema").is_some());
+
+        // Large count (> 15 tools) -> compact with all tools
+        let many: Vec<Value> = (0..16)
+            .map(|i| make_tool(i, "First line summary.\n\nSecond paragraph ignored."))
+            .collect();
+        let resp_many =
+            format_list_mcp_tools_response("telegram-mcp", "Telegram", &many, "auto", None);
+        assert_eq!(resp_many["mode"], "compact");
+        assert_eq!(resp_many["total_count"], 16);
+        assert_eq!(resp_many["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(
+            resp_many["tools"][0]["params"],
+            json!(["chat_id*", "opt_a", "opt_b"])
+        );
+        assert_eq!(resp_many["tools"][0]["summary"], "First line summary.");
+
+        // Small count (<= 15) but > 24 KiB serialized -> compact
+        let huge_desc = "word ".repeat(6000);
+        let heavy = vec![make_tool(0, &huge_desc)];
+        let resp_heavy = format_list_mcp_tools_response("heavy-mcp", "Heavy", &heavy, "auto", None);
+        assert_eq!(resp_heavy["mode"], "compact");
+        assert!(
+            resp_heavy["tools"][0]["summary"].as_str().unwrap().len() <= COMPACT_SUMMARY_MAX_CHARS
+        );
+        assert!(resp_heavy["tools"][0]["summary"]
+            .as_str()
+            .unwrap()
+            .ends_with("..."));
+
+        // Filtered tools returns full schemas + not_found + tolerates mcp_<slug>__ prefix
+        let filter = vec![
+            "mcp_telegram_mcp__tool_02".to_string(),
+            "nonexistent".to_string(),
+        ];
+        let resp_filtered = format_list_mcp_tools_response(
+            "telegram-mcp",
+            "Telegram",
+            &many,
+            "auto",
+            Some(&filter),
+        );
+        assert_eq!(resp_filtered["mode"], "full");
+        assert_eq!(resp_filtered["returned_count"], 1);
+        assert_eq!(resp_filtered["tools"][0]["name"], "tool_02");
+        assert_eq!(resp_filtered["not_found"], json!(["nonexistent"]));
+    }
+
+    #[test]
+    fn compact_params_truncates_beyond_eight_items() {
+        let mut props = serde_json::Map::new();
+        for idx in 0..10 {
+            props.insert(format!("p{idx:02}"), json!({ "type": "string" }));
+        }
+        let tool = json!({
+            "name": "many_params",
+            "inputSchema": {
+                "type": "object",
+                "properties": props,
+                "required": ["p09", "p01"]
+            }
+        });
+        let params = compact_tool_params(&tool);
+        assert_eq!(params.len(), 9);
+        assert_eq!(params[0], "p01*");
+        assert_eq!(params[1], "p09*");
+        assert_eq!(params[8], "+2 more");
+    }
+
+    #[test]
+    fn call_mcp_tool_validation_handles_prefix_suggestions_and_missing_required() {
+        let catalog = vec![
+            json!({
+                "name": "send_message",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "chat_id": { "type": "string" },
+                        "message": { "type": "string" }
+                    },
+                    "required": ["chat_id", "message"]
+                }
+            }),
+            json!({
+                "name": "inspect_document",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+        ];
+
+        assert_eq!(
+            normalize_remote_tool_name("telegram-mcp", "mcp_telegram_mcp__send_message"),
+            "send_message"
+        );
+
+        let unknown = validate_mcp_tool_call("telegram-mcp", "send_msg", &json!({}), &catalog)
+            .expect("unknown tool should error");
+        assert_eq!(unknown["error"], "tool_not_found");
+        assert_eq!(unknown["did_you_mean"][0], "send_message");
+
+        let missing = validate_mcp_tool_call(
+            "telegram-mcp",
+            "send_message",
+            &json!({ "chat_id": "123" }),
+            &catalog,
+        )
+        .expect("missing required arg should error");
+        assert_eq!(missing["error"], "invalid_arguments");
+        assert_eq!(missing["missing_required"], json!(["message"]));
+        assert!(missing["inputSchema"].get("properties").is_some());
+
+        assert!(validate_mcp_tool_call(
+            "telegram-mcp",
+            "send_message",
+            &json!({ "chat_id": "123", "message": "hi" }),
+            &catalog,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn mcp_call_tool_result_preserves_native_image_content_and_is_error() {
+        let upstream = json!({
+            "content": [
+                { "type": "text", "text": "Photo sheet" },
+                { "type": "image", "data": "AAAA", "mimeType": "image/png" }
+            ],
+            "isError": false
+        });
+        let wrapped = mcp_call_tool_result_for("call_mcp_tool", Ok(upstream));
+        assert_eq!(wrapped["isError"], false);
+        assert_eq!(wrapped["content"][1]["type"], "image");
+
+        let upstream_err = json!({
+            "content": [{ "type": "text", "text": "failed" }],
+            "isError": true
+        });
+        let wrapped_err = mcp_call_tool_result_for("call_mcp_tool", Ok(upstream_err));
+        assert_eq!(wrapped_err["isError"], true);
     }
 }

@@ -8,6 +8,9 @@ pub const RULER_MARGIN_PX: u32 = 42;
 pub const ZOOM_CROP_WIDTH: u32 = 400;
 pub const ZOOM_CROP_HEIGHT: u32 = 260;
 pub const ZOOM_SCALE: u32 = 2;
+pub const FRAME_THUMB_WIDTH: usize = 32;
+pub const FRAME_THUMB_HEIGHT: usize = 18;
+pub const FRAME_THUMB_LEN: usize = FRAME_THUMB_WIDTH * FRAME_THUMB_HEIGHT;
 
 const BG_COLOR: Rgba<u8> = Rgba([18, 22, 28, 255]);
 const BORDER_COLOR: Rgba<u8> = Rgba([72, 84, 102, 255]);
@@ -53,7 +56,8 @@ pub fn cap_for_vlm(img: &DynamicImage) -> DynamicImage {
 }
 
 /// Fast downscale helper for both VLM snapshots and continuous Realtime/Live video streams.
-/// Uses `FilterType::Triangle` (~5-10x faster than `Lanczos3` while keeping UI text crisp).
+/// Uses a direct fixed-point bilinear downscale over raw slices for RGBA8/RGB8 images
+/// (much faster than `image::imageops::resize` in debug builds while keeping UI text crisp).
 pub fn cap_to_bounds(img: &DynamicImage, max_w: u32, max_h: u32) -> DynamicImage {
     let (w, h) = img.dimensions();
     if w <= max_w && h <= max_h {
@@ -64,7 +68,93 @@ pub fn cap_to_bounds(img: &DynamicImage, max_w: u32, max_h: u32) -> DynamicImage
     let scale = scale_w.min(scale_h);
     let target_w = ((w as f64 * scale).round() as u32).clamp(1, max_w);
     let target_h = ((h as f64 * scale).round() as u32).clamp(1, max_h);
+
+    if let Some(rgba) = img.as_rgba8() {
+        return DynamicImage::ImageRgba8(fast_bilinear_downscale_bytes(
+            rgba.as_raw(),
+            w,
+            h,
+            4,
+            target_w,
+            target_h,
+        ));
+    }
+    if let Some(rgb) = img.as_rgb8() {
+        return DynamicImage::ImageRgba8(fast_bilinear_downscale_bytes(
+            rgb.as_raw(),
+            w,
+            h,
+            3,
+            target_w,
+            target_h,
+        ));
+    }
     DynamicImage::ImageRgba8(resize(img, target_w, target_h, FilterType::Triangle))
+}
+
+/// Fixed-point bilinear downscale from raw RGB(3) or RGBA(4) bytes directly into an `RgbaImage`.
+/// Avoids generic `GenericImageView::get_pixel` dispatch and float buffer allocations in `imageops::resize`.
+fn fast_bilinear_downscale_bytes(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_channels: usize,
+    dst_w: u32,
+    dst_h: u32,
+) -> RgbaImage {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let src_stride = sw * src_channels;
+    let mut dst = vec![255u8; dw * dh * 4];
+
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+
+    // Precompute horizontal source indices and 8-bit fractional weights once.
+    let mut x_map: Vec<(usize, usize, u32)> = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let fx = ((((dx as u64) * (sw as u64)) << 8) + ((sw as u64) << 7)) / (dw as u64);
+        let fx = fx.saturating_sub(128);
+        let x0 = ((fx >> 8) as usize).min(max_x);
+        let x1 = (x0 + 1).min(max_x);
+        let wx = (fx & 0xff) as u32;
+        x_map.push((x0 * src_channels, x1 * src_channels, wx));
+    }
+
+    for dy in 0..dh {
+        let fy = ((((dy as u64) * (sh as u64)) << 8) + ((sh as u64) << 7)) / (dh as u64);
+        let fy = fy.saturating_sub(128);
+        let y0 = ((fy >> 8) as usize).min(max_y);
+        let y1 = (y0 + 1).min(max_y);
+        let wy = (fy & 0xff) as u32;
+        let inv_wy = 256 - wy;
+
+        let row0 = &src[y0 * src_stride..(y0 + 1) * src_stride];
+        let row1 = &src[y1 * src_stride..(y1 + 1) * src_stride];
+        let dst_row = &mut dst[dy * dw * 4..(dy + 1) * dw * 4];
+
+        for (dx, &(ox0, ox1, wx)) in x_map.iter().enumerate() {
+            let inv_wx = 256 - wx;
+            let w00 = inv_wx * inv_wy;
+            let w10 = wx * inv_wy;
+            let w01 = inv_wx * wy;
+            let w11 = wx * wy;
+            let out = dx * 4;
+            for c in 0..3 {
+                let p00 = row0[ox0 + c] as u32;
+                let p10 = row0[ox1 + c] as u32;
+                let p01 = row1[ox0 + c] as u32;
+                let p11 = row1[ox1 + c] as u32;
+                dst_row[out + c] =
+                    ((p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11 + 32768) >> 16) as u8;
+            }
+            dst_row[out + 3] = 255;
+        }
+    }
+
+    RgbaImage::from_raw(dst_w, dst_h, dst).expect("valid bilinear dst buffer")
 }
 
 pub fn add_external_coordinate_ruler(img: &DynamicImage, region: PhysicalRegion) -> DynamicImage {
@@ -91,7 +181,7 @@ pub fn add_coordinate_grid_and_ruler_with_marker(
         last_click.map(|(x, _)| x),
         last_click.map(|(_, y)| y),
     )
-    .to_rgba8();
+    .into_rgba8();
     let (src_w, src_h) = img.dimensions();
     if src_w == 0 || src_h == 0 {
         return DynamicImage::ImageRgba8(canvas);
@@ -213,7 +303,7 @@ pub fn add_normalized_1000_live_grid(
     img: &DynamicImage,
     last_click_norm: Option<(i32, i32)>,
 ) -> DynamicImage {
-    let mut canvas = img.to_rgba8();
+    let mut canvas = img.as_rgba8().cloned().unwrap_or_else(|| img.to_rgba8());
     let (w, h) = canvas.dimensions();
     if w < 100 || h < 100 {
         return DynamicImage::ImageRgba8(canvas);
@@ -317,11 +407,7 @@ fn draw_pill_text(
     let y0 = y.saturating_sub(2);
     let x1 = (x + lw + 2).min(img.width().saturating_sub(1));
     let y1 = (y + lh + 2).min(img.height().saturating_sub(1));
-    for yy in y0..=y1 {
-        for xx in x0..=x1 {
-            blend_pixel(img, xx, yy, bg);
-        }
-    }
+    blend_rect(img, x0, y0, x1, y1, bg);
     let mut cursor_x = x;
     for ch in text.chars() {
         if let Some(glyph) = glyph_5x7(ch) {
@@ -353,10 +439,38 @@ fn blend_pixel(img: &mut RgbaImage, x: u32, y: u32, fg: Rgba<u8>) {
     let a = fg[3] as u32;
     let inv_a = 255 - a;
     let bg = img.get_pixel_mut(x, y);
-    bg[0] = ((fg[0] as u32 * a + bg[0] as u32 * inv_a) / 255) as u8;
-    bg[1] = ((fg[1] as u32 * a + bg[1] as u32 * inv_a) / 255) as u8;
-    bg[2] = ((fg[2] as u32 * a + bg[2] as u32 * inv_a) / 255) as u8;
+    bg[0] = ((fg[0] as u32 * a + bg[0] as u32 * inv_a) >> 8) as u8;
+    bg[1] = ((fg[1] as u32 * a + bg[1] as u32 * inv_a) >> 8) as u8;
+    bg[2] = ((fg[2] as u32 * a + bg[2] as u32 * inv_a) >> 8) as u8;
     bg[3] = 255;
+}
+
+/// Fast alpha-blend over a rectangle using raw slice access with precomputed alpha terms.
+fn blend_rect(img: &mut RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, fg: Rgba<u8>) {
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 || x0 > x1 || y0 > y1 {
+        return;
+    }
+    let a = fg[3] as u32;
+    let inv_a = 255 - a;
+    let fr = fg[0] as u32 * a;
+    let fg_c = fg[1] as u32 * a;
+    let fb = fg[2] as u32 * a;
+    let stride = w as usize * 4;
+    let raw: &mut [u8] = img.as_mut();
+    let cx1 = x1.min(w - 1) as usize;
+    let cy1 = y1.min(h - 1) as usize;
+    for y in y0 as usize..=cy1 {
+        let row_off = y * stride;
+        for x in x0 as usize..=cx1 {
+            let i = row_off + x * 4;
+            raw[i] = ((fr + raw[i] as u32 * inv_a) >> 8) as u8;
+            raw[i + 1] = ((fg_c + raw[i + 1] as u32 * inv_a) >> 8) as u8;
+            raw[i + 2] = ((fb + raw[i + 2] as u32 * inv_a) >> 8) as u8;
+            raw[i + 3] = 255;
+        }
+    }
 }
 
 fn add_external_coordinate_ruler_with_highlight(
@@ -365,19 +479,29 @@ fn add_external_coordinate_ruler_with_highlight(
     highlight_x: Option<i32>,
     highlight_y: Option<i32>,
 ) -> DynamicImage {
-    let src = img.to_rgba8();
+    let owned_src;
+    let src = if let Some(rgba) = img.as_rgba8() {
+        rgba
+    } else {
+        owned_src = img.to_rgba8();
+        &owned_src
+    };
     let (src_w, src_h) = src.dimensions();
     let out_w = src_w + 2 * RULER_MARGIN_PX;
     let out_h = src_h + 2 * RULER_MARGIN_PX;
 
     let mut canvas = RgbaImage::from_pixel(out_w, out_h, BG_COLOR);
 
-    // Copy screenshot untouched into inner area (zero occlusion).
-    for y in 0..src_h {
-        for x in 0..src_w {
-            let px = *src.get_pixel(x, y);
-            canvas.put_pixel(x + RULER_MARGIN_PX, y + RULER_MARGIN_PX, px);
-        }
+    // Copy screenshot untouched into inner area (zero occlusion) via row slice memcpy.
+    let src_stride = src_w as usize * 4;
+    let dst_stride = out_w as usize * 4;
+    let margin_bytes = RULER_MARGIN_PX as usize * 4;
+    let src_raw = src.as_raw();
+    let dst_raw: &mut [u8] = canvas.as_mut();
+    for y in 0..src_h as usize {
+        let s_off = y * src_stride;
+        let d_off = (y + RULER_MARGIN_PX as usize) * dst_stride + margin_bytes;
+        dst_raw[d_off..d_off + src_stride].copy_from_slice(&src_raw[s_off..s_off + src_stride]);
     }
 
     // 1px border around the inner screenshot.
@@ -605,18 +729,41 @@ pub fn build_center_zoom(
 }
 
 pub fn compute_pixel_diff(before: &DynamicImage, after: &DynamicImage) -> PixelDiffSummary {
-    let a = before.to_rgba8();
-    let b = after.to_rgba8();
+    let owned_a;
+    let owned_b;
+    let a = if let Some(rgba) = before.as_rgba8() {
+        rgba
+    } else {
+        owned_a = before.to_rgba8();
+        &owned_a
+    };
+    let b = if let Some(rgba) = after.as_rgba8() {
+        rgba
+    } else {
+        owned_b = after.to_rgba8();
+        &owned_b
+    };
     let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
     let total_pixels = (w as u64 * h as u64).max(1);
 
     let mut changed_pixels: u64 = 0;
     let mut sum_abs_diff: u64 = 0;
 
-    for y in 0..h {
-        for x in 0..w {
-            let pa = a.get_pixel(x, y);
-            let pb = b.get_pixel(x, y);
+    let stride_a = a.width() as usize * 4;
+    let stride_b = b.width() as usize * 4;
+    let raw_a = a.as_raw();
+    let raw_b = b.as_raw();
+    let row_bytes = w as usize * 4;
+
+    for y in 0..h as usize {
+        let ra = &raw_a[y * stride_a..y * stride_a + row_bytes];
+        let rb = &raw_b[y * stride_b..y * stride_b + row_bytes];
+        for (pa, pb) in ra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rb.as_chunks::<4>().0.iter())
+        {
             let dr = pa[0].abs_diff(pb[0]) as u64;
             let dg = pa[1].abs_diff(pb[1]) as u64;
             let db = pa[2].abs_diff(pb[2]) as u64;
@@ -637,6 +784,105 @@ pub fn compute_pixel_diff(before: &DynamicImage, after: &DynamicImage) -> PixelD
         mean_abs_diff,
         is_zero_diff,
     }
+}
+
+/// Compact 32x18 luma grid sampled directly from a full-resolution screen capture
+/// in <0.2ms without heap allocations, used for event-driven settle and frame dedup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameFingerprint {
+    pub width: u32,
+    pub height: u32,
+    pub luma: [u8; FRAME_THUMB_LEN],
+}
+
+pub fn compute_frame_fingerprint(img: &DynamicImage) -> FrameFingerprint {
+    let (w, h) = img.dimensions();
+    let mut luma = [0u8; FRAME_THUMB_LEN];
+    if w == 0 || h == 0 {
+        return FrameFingerprint {
+            width: w,
+            height: h,
+            luma,
+        };
+    }
+    if let Some(rgba) = img.as_rgba8() {
+        let raw = rgba.as_raw();
+        let stride = (w as usize) * 4;
+        for gy in 0..FRAME_THUMB_HEIGHT {
+            let py = (((gy as u64) * 2 + 1) * (h as u64) / (2 * FRAME_THUMB_HEIGHT as u64))
+                .min((h - 1) as u64) as usize;
+            let row_off = gy * FRAME_THUMB_WIDTH;
+            let row_start = py * stride;
+            for gx in 0..FRAME_THUMB_WIDTH {
+                let px = (((gx as u64) * 2 + 1) * (w as u64) / (2 * FRAME_THUMB_WIDTH as u64))
+                    .min((w - 1) as u64) as usize;
+                let idx = row_start + px * 4;
+                let y = ((77u32 * raw[idx] as u32
+                    + 150u32 * raw[idx + 1] as u32
+                    + 29u32 * raw[idx + 2] as u32)
+                    >> 8) as u8;
+                luma[row_off + gx] = y;
+            }
+        }
+    } else if let Some(rgb) = img.as_rgb8() {
+        let raw = rgb.as_raw();
+        let stride = (w as usize) * 3;
+        for gy in 0..FRAME_THUMB_HEIGHT {
+            let py = (((gy as u64) * 2 + 1) * (h as u64) / (2 * FRAME_THUMB_HEIGHT as u64))
+                .min((h - 1) as u64) as usize;
+            let row_off = gy * FRAME_THUMB_WIDTH;
+            let row_start = py * stride;
+            for gx in 0..FRAME_THUMB_WIDTH {
+                let px = (((gx as u64) * 2 + 1) * (w as u64) / (2 * FRAME_THUMB_WIDTH as u64))
+                    .min((w - 1) as u64) as usize;
+                let idx = row_start + px * 3;
+                let y = ((77u32 * raw[idx] as u32
+                    + 150u32 * raw[idx + 1] as u32
+                    + 29u32 * raw[idx + 2] as u32)
+                    >> 8) as u8;
+                luma[row_off + gx] = y;
+            }
+        }
+    } else {
+        for gy in 0..FRAME_THUMB_HEIGHT {
+            let py = (((gy as u64) * 2 + 1) * (h as u64) / (2 * FRAME_THUMB_HEIGHT as u64))
+                .min((h - 1) as u64) as u32;
+            let row_off = gy * FRAME_THUMB_WIDTH;
+            for gx in 0..FRAME_THUMB_WIDTH {
+                let px = (((gx as u64) * 2 + 1) * (w as u64) / (2 * FRAME_THUMB_WIDTH as u64))
+                    .min((w - 1) as u64) as u32;
+                let p = img.get_pixel(px, py);
+                // Fast integer Rec.601 luma approximation: (77*R + 150*G + 29*B) >> 8
+                let y =
+                    ((77u32 * p[0] as u32 + 150u32 * p[1] as u32 + 29u32 * p[2] as u32) >> 8) as u8;
+                luma[row_off + gx] = y;
+            }
+        }
+    }
+    FrameFingerprint {
+        width: w,
+        height: h,
+        luma,
+    }
+}
+
+/// Fraction of sampled luma cells that changed by at least `luma_threshold` (0.0..=1.0).
+/// Returns 1.0 if frame dimensions differ.
+pub fn fingerprint_diff_ratio(
+    a: &FrameFingerprint,
+    b: &FrameFingerprint,
+    luma_threshold: u8,
+) -> f32 {
+    if a.width != b.width || a.height != b.height {
+        return 1.0;
+    }
+    let mut changed = 0usize;
+    for (&la, &lb) in a.luma.iter().zip(b.luma.iter()) {
+        if la.abs_diff(lb) >= luma_threshold {
+            changed += 1;
+        }
+    }
+    changed as f32 / FRAME_THUMB_LEN as f32
 }
 
 fn choose_tick_step(phys_span: u32, px_span: u32) -> u32 {
@@ -848,5 +1094,28 @@ mod tests {
         assert!(!diff.is_zero_diff);
         assert!(diff.changed_ratio > 0.0);
         assert!(diff.mean_abs_diff > 0.0);
+    }
+
+    #[test]
+    fn frame_fingerprint_detects_unchanged_and_changed_frames() {
+        let a = DynamicImage::ImageRgba8(RgbaImage::from_pixel(640, 360, Rgba([40, 40, 40, 255])));
+        let fp_a = compute_frame_fingerprint(&a);
+        let fp_same = compute_frame_fingerprint(&a);
+        assert_eq!(fingerprint_diff_ratio(&fp_a, &fp_same, 6), 0.0);
+
+        let mut changed = a.to_rgba8();
+        for y in 0..90 {
+            for x in 0..160 {
+                changed.put_pixel(x, y, Rgba([220, 220, 220, 255]));
+            }
+        }
+        let fp_b = compute_frame_fingerprint(&DynamicImage::ImageRgba8(changed));
+        let ratio = fingerprint_diff_ratio(&fp_a, &fp_b, 6);
+        assert!(ratio > 0.04, "expected >4% changed cells, got {ratio}");
+
+        let resized =
+            DynamicImage::ImageRgba8(RgbaImage::from_pixel(800, 600, Rgba([40, 40, 40, 255])));
+        let fp_resized = compute_frame_fingerprint(&resized);
+        assert_eq!(fingerprint_diff_ratio(&fp_a, &fp_resized, 6), 1.0);
     }
 }

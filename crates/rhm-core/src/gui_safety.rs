@@ -653,6 +653,135 @@ pub fn desktop_lease_holder() -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// 3b. Per-Window Background Lease (WINDOW_BUSY)
+// ---------------------------------------------------------------------------
+
+struct WindowLeaseEntry {
+    next_ticket: u64,
+    queue: VecDeque<u64>,
+    holder: Option<(u64, String)>,
+}
+
+struct WindowLeaseRegistry {
+    windows: Mutex<HashMap<String, WindowLeaseEntry>>,
+    condvar: std::sync::Condvar,
+}
+
+fn window_lease_registry() -> &'static WindowLeaseRegistry {
+    static REGISTRY: OnceLock<WindowLeaseRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| WindowLeaseRegistry {
+        windows: Mutex::new(HashMap::new()),
+        condvar: std::sync::Condvar::new(),
+    })
+}
+
+#[derive(Debug)]
+pub struct WindowLeaseGuard {
+    window_key: String,
+    ticket: u64,
+    owner: String,
+}
+
+impl WindowLeaseGuard {
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn window_key(&self) -> &str {
+        &self.window_key
+    }
+}
+
+impl Drop for WindowLeaseGuard {
+    fn drop(&mut self) {
+        let reg = window_lease_registry();
+        let mut map = reg.windows.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.window_key) {
+            if entry.holder.as_ref().map(|(t, _)| *t) == Some(self.ticket) {
+                entry.holder = None;
+            }
+            entry.queue.retain(|&t| t != self.ticket);
+            if entry.holder.is_none() && entry.queue.is_empty() {
+                map.remove(&self.window_key);
+            }
+        }
+        reg.condvar.notify_all();
+    }
+}
+
+/// Acquire an independent FIFO lease for a specific background window so background
+/// automation on one window does not block the user's cursor or another window.
+pub fn acquire_window_lease(
+    window_key: &str,
+    owner: &str,
+    timeout: Duration,
+) -> Result<WindowLeaseGuard, String> {
+    let norm_key = window_key.trim().to_lowercase();
+    if norm_key.is_empty() {
+        return Err("WINDOW_LEASE_ERROR: window_key cannot be empty".to_string());
+    }
+    let reg = window_lease_registry();
+    let deadline = Instant::now() + timeout;
+
+    let mut map = reg.windows.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map
+        .entry(norm_key.clone())
+        .or_insert_with(|| WindowLeaseEntry {
+            next_ticket: 1,
+            queue: VecDeque::new(),
+            holder: None,
+        });
+    let ticket = entry.next_ticket;
+    entry.next_ticket += 1;
+    entry.queue.push_back(ticket);
+
+    loop {
+        if let Some(entry) = map.get_mut(&norm_key) {
+            let holder_is_none = entry.holder.is_none();
+            let is_head = entry.queue.front().copied() == Some(ticket);
+            if holder_is_none && is_head {
+                entry.queue.pop_front();
+                entry.holder = Some((ticket, owner.to_string()));
+                return Ok(WindowLeaseGuard {
+                    window_key: norm_key,
+                    ticket,
+                    owner: owner.to_string(),
+                });
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            if let Some(entry) = map.get_mut(&norm_key) {
+                entry.queue.retain(|&t| t != ticket);
+                if entry.holder.is_none() && entry.queue.is_empty() {
+                    map.remove(&norm_key);
+                }
+            }
+            reg.condvar.notify_all();
+            return Err(format!(
+                "WINDOW_BUSY: another background session currently holds the lease for '{window_key}'"
+            ));
+        }
+
+        let remaining = deadline - now;
+        let (next_map, _) = reg
+            .condvar
+            .wait_timeout(map, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        map = next_map;
+    }
+}
+
+pub fn window_lease_holder(window_key: &str) -> Option<String> {
+    let norm_key = window_key.trim().to_lowercase();
+    let reg = window_lease_registry();
+    let map = reg.windows.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&norm_key)
+        .and_then(|e| e.holder.as_ref().map(|(_, owner)| owner.clone()))
+}
+
+// ---------------------------------------------------------------------------
 // 4. Physical User Kill-Switch (aborted_by_user)
 // ---------------------------------------------------------------------------
 

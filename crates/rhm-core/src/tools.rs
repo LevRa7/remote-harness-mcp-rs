@@ -176,6 +176,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
     tools.extend(updater::updater_tool_definitions());
     if desktop_input::is_desktop_input_available() {
         tools.extend(desktop_input::desktop_input_tool_definitions());
+        tools.extend(crate::gui_hud_overlay::gui_annotate_tool_definitions());
         if gui_agent::is_live_api_active() {
             tools.extend(gui_agent::gui_live_navigate_tool_definitions());
         } else if gui_agent::is_enabled() {
@@ -263,6 +264,12 @@ pub fn tool_annotations(name: &str) -> ToolAnnotations {
         "write_file" => ToolAnnotations {
             read_only_hint: false,
             destructive_hint: true,
+            idempotent_hint: true,
+            open_world_hint: false,
+        },
+        "gui_annotate" => ToolAnnotations {
+            read_only_hint: false,
+            destructive_hint: false,
             idempotent_hint: true,
             open_world_hint: false,
         },
@@ -416,6 +423,7 @@ available (attempted '{name}'). Resume it at the machine (rhm) or in the cabinet
         "schedule" => tool_response(node_tools::schedule(&policy, args)),
         "win_places" => tool_response(win_places::win_places(args)),
         "desktop_input" => tool_response(desktop_input::desktop_input(&policy, args)),
+        "gui_annotate" => tool_response(crate::gui_hud_overlay::tool_gui_annotate(&policy, args)),
         "gui_agent" => tool_response(gui_agent::tool_gui_agent(&policy, args)),
         "gui_live_navigate" => tool_response(gui_agent::tool_gui_live_navigate(&policy, args)),
         "screen_capture" => tool_response(media::screen_capture(&policy, args)),

@@ -1106,6 +1106,7 @@ impl NodeController {
                     name,
                     transport: tr,
                     enabled,
+                    expose_mode: rhm_core::tools_hub::McpExposeMode::default(),
                     command,
                     args,
                     env,

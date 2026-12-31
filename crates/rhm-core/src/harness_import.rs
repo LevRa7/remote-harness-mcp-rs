@@ -530,6 +530,7 @@ fn make_imported_mcp(
         name: raw_name.trim().to_string(),
         transport,
         enabled: true,
+        expose_mode: crate::tools_hub::McpExposeMode::OnDemand,
         command,
         args,
         env,

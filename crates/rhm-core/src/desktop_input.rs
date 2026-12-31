@@ -110,7 +110,19 @@ pub fn desktop_input_tool_definitions() -> Vec<ToolDefinition> {
                 "window": { "type": "string" },
                 "query": { "type": "string" },
                 "max_items": { "type": "integer" },
-                "steps": { "type": "array", "items": { "type": "object" } }
+                "steps": { "type": "array", "items": { "type": "object" } },
+                "background": {
+                    "type": "boolean",
+                    "description": "Execute without moving the cursor or stealing focus (UIA pattern -> CDP -> PostMessageW -> guarded brief focus)."
+                },
+                "allow_brief_focus": {
+                    "type": "boolean",
+                    "description": "Allow guarded brief focus (<200ms) when user is idle >= 350ms if background=true."
+                },
+                "cdp_port": {
+                    "type": "integer",
+                    "description": "Optional Chrome DevTools Protocol port on 127.0.0.1 for Electron/Chromium background automation."
+                }
             },
             "required": ["action"],
             "additionalProperties": false
@@ -138,6 +150,71 @@ pub fn is_desktop_input_available() -> bool {
     false
 }
 
+/// Deterministic UI Automation control pattern operation (zero cursor movement).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiaPatternOp {
+    /// Automatically pick the best UIA pattern for the target control type
+    /// (`Toggle` for CheckBox, `Select` for TabItem/RadioButton/ListItem,
+    /// `ExpandCollapse` for ComboBox/TreeItem, `Invoke` for Button/MenuItem/Hyperlink).
+    AutoClick,
+    Invoke,
+    Toggle,
+    Select,
+    Expand,
+    Collapse,
+    SetValue(String),
+}
+
+/// Target descriptor for [`try_uia_pattern_action`].
+#[derive(Clone, Debug)]
+pub struct UiaPatternRequest<'a> {
+    pub window: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub control_type: Option<&'a str>,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub op: UiaPatternOp,
+}
+
+/// Successful UIA pattern execution metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiaPatternResult {
+    pub pattern: &'static str,
+    pub element_name: String,
+    pub control_type: String,
+    pub elapsed_ms: u64,
+}
+
+/// Returns the ordered UIA pattern preference list for [`UiaPatternOp::AutoClick`].
+pub fn auto_click_pattern_order(control_type: &str) -> &'static [&'static str] {
+    match control_type {
+        "CheckBox" => &["toggle", "invoke", "select"],
+        "RadioButton" | "TabItem" | "ListItem" => &["select", "invoke", "toggle"],
+        "ComboBox" | "TreeItem" => &["expand_collapse", "invoke", "select"],
+        _ => &["invoke", "select", "toggle", "expand_collapse"],
+    }
+}
+
+/// Attempt to execute an action directly via OS Accessibility / UIA Control Patterns
+/// without moving the cursor or sending synthetic mouse/keyboard events.
+///
+/// Returns `Ok(Some(result))` when a pattern executed cleanly, `Ok(None)` when no
+/// matching control or supported pattern was available (caller should fall back to
+/// physical input), or `Err(...)` on hard platform/COM failure.
+pub fn try_uia_pattern_action(
+    req: &UiaPatternRequest<'_>,
+) -> Result<Option<UiaPatternResult>, String> {
+    #[cfg(windows)]
+    {
+        windows_backend::try_uia_pattern_action(req)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = req;
+        Ok(None)
+    }
+}
+
 /// Execute one `desktop_input` action.
 ///
 /// Policy violations and malformed arguments are returned as `Err`; runtime
@@ -153,6 +230,101 @@ pub fn desktop_input(policy: &NodePolicy, args: &Value) -> Result<Value, String>
             "invalid action {action:?}; expected one of {}",
             DESKTOP_INPUT_ACTIONS.join(", ")
         ));
+    }
+
+    let background = args
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if background && matches!(action.as_str(), "click" | "type_text" | "key_press") {
+        let window = args
+            .get("window")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "background=true requires a non-empty 'window' title substring".to_string()
+            })?;
+        let _win_lease = crate::gui_safety::acquire_window_lease(
+            window,
+            "desktop_input_background",
+            Duration::from_secs(5),
+        )?;
+        let query_name = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let op = match action.as_str() {
+            "click" => {
+                if let Some(name) = query_name {
+                    crate::background_input::BackgroundOp::ActivateElement {
+                        name,
+                        control_type: None,
+                    }
+                } else {
+                    crate::background_input::BackgroundOp::Click {
+                        x: required_i32(args, "x")?,
+                        y: required_i32(args, "y")?,
+                        button: args
+                            .get("button")
+                            .and_then(Value::as_str)
+                            .unwrap_or("left")
+                            .to_string(),
+                        count: args.get("count").and_then(Value::as_u64).unwrap_or(1) as u32,
+                    }
+                }
+            }
+            "type_text" => {
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "type_text requires 'text'".to_string())?
+                    .to_string();
+                if let Some(name) = query_name {
+                    crate::background_input::BackgroundOp::SetElementValue {
+                        name,
+                        control_type: None,
+                        text,
+                    }
+                } else {
+                    crate::background_input::BackgroundOp::TypeText { text }
+                }
+            }
+            "key_press" => {
+                let mut keys: Vec<String> = Vec::new();
+                if let Some(arr) = args.get("keys").and_then(Value::as_array) {
+                    for k in arr {
+                        if let Some(s) = k.as_str() {
+                            keys.push(s.to_string());
+                        }
+                    }
+                } else if let Some(k) = args.get("key").and_then(Value::as_str) {
+                    keys.push(k.to_string());
+                }
+                if keys.is_empty() {
+                    return Err("key_press requires 'key' or 'keys'".to_string());
+                }
+                crate::background_input::BackgroundOp::KeyPress { keys }
+            }
+            _ => unreachable!(),
+        };
+        let req = crate::background_input::BackgroundActionRequest {
+            window: window.to_string(),
+            op,
+            allow_brief_focus: args
+                .get("allow_brief_focus")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            cdp_port: args
+                .get("cdp_port")
+                .and_then(Value::as_u64)
+                .map(|v| v as u16),
+        };
+        let res = crate::background_input::execute_background_action(req)?;
+        return serde_json::to_value(res)
+            .map_err(|e| format!("failed to serialize background action result: {e}"));
     }
 
     let _lease = if matches!(action.as_str(), "get_cursor" | "get_tree" | "wait") {
@@ -564,15 +736,18 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 mod windows_backend {
     use super::*;
 
-    use windows::core::IUnknown;
-    use windows::core::PCWSTR;
+    use windows::core::{IUnknown, BSTR, PCWSTR};
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RPC_E_CHANGED_MODE};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, CUIAutomation8, IUIAutomation, TreeScope_Descendants,
+        CUIAutomation, CUIAutomation8, ExpandCollapseState_Expanded, IUIAutomation,
+        IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+        TreeScope_Descendants, UIA_ExpandCollapsePatternId, UIA_InvokePatternId,
+        UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -1739,6 +1914,229 @@ mod windows_backend {
             50038 => "Separator",
             _ => "Unknown",
         }
+    }
+
+    fn uia_element_matches(
+        el: &IUIAutomationElement,
+        want_name: Option<&str>,
+        want_type: Option<&str>,
+    ) -> (bool, String, &'static str) {
+        let name = unsafe { el.CurrentName() }
+            .ok()
+            .map(|n| collapse_whitespace(&n.to_string()))
+            .unwrap_or_default();
+        let ctype = unsafe { el.CurrentControlType() }
+            .map(|v| control_type_name(v.0))
+            .unwrap_or("Unknown");
+        if let Some(wt) = want_type.map(str::trim).filter(|s| !s.is_empty()) {
+            if !ctype.eq_ignore_ascii_case(wt) {
+                return (false, name, ctype);
+            }
+        }
+        if let Some(wn) = want_name.map(str::trim).filter(|s| !s.is_empty()) {
+            let nl = name.to_lowercase();
+            let wl = wn.to_lowercase();
+            if nl.is_empty() || (!nl.contains(&wl) && !wl.contains(&nl)) {
+                return (false, name, ctype);
+            }
+        }
+        (true, name, ctype)
+    }
+
+    fn exec_single_pattern(
+        el: &IUIAutomationElement,
+        pattern_name: &'static str,
+    ) -> Option<&'static str> {
+        match pattern_name {
+            "invoke" => {
+                let pat: IUIAutomationInvokePattern =
+                    unsafe { el.GetCurrentPatternAs(UIA_InvokePatternId) }.ok()?;
+                unsafe { pat.Invoke() }.ok()?;
+                Some("InvokePattern")
+            }
+            "toggle" => {
+                let pat: IUIAutomationTogglePattern =
+                    unsafe { el.GetCurrentPatternAs(UIA_TogglePatternId) }.ok()?;
+                unsafe { pat.Toggle() }.ok()?;
+                Some("TogglePattern")
+            }
+            "select" => {
+                let pat: IUIAutomationSelectionItemPattern =
+                    unsafe { el.GetCurrentPatternAs(UIA_SelectionItemPatternId) }.ok()?;
+                unsafe { pat.Select() }.ok()?;
+                Some("SelectionItemPattern")
+            }
+            "expand_collapse" => {
+                let pat: IUIAutomationExpandCollapsePattern =
+                    unsafe { el.GetCurrentPatternAs(UIA_ExpandCollapsePatternId) }.ok()?;
+                let state = unsafe { pat.CurrentExpandCollapseState() }.ok()?;
+                if state == ExpandCollapseState_Expanded {
+                    unsafe { pat.Collapse() }.ok()?;
+                    Some("ExpandCollapsePattern.Collapse")
+                } else {
+                    unsafe { pat.Expand() }.ok()?;
+                    Some("ExpandCollapsePattern.Expand")
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn run_pattern_on_element(
+        el: &IUIAutomationElement,
+        ctype: &str,
+        op: &UiaPatternOp,
+    ) -> Option<&'static str> {
+        let enabled = unsafe { el.CurrentIsEnabled() }
+            .map(|v| v.as_bool())
+            .unwrap_or(false);
+        if !enabled {
+            return None;
+        }
+        match op {
+            UiaPatternOp::SetValue(text) => {
+                let pat: IUIAutomationValuePattern =
+                    unsafe { el.GetCurrentPatternAs(UIA_ValuePatternId) }.ok()?;
+                let read_only = unsafe { pat.CurrentIsReadOnly() }
+                    .map(|v| v.as_bool())
+                    .unwrap_or(false);
+                if read_only {
+                    return None;
+                }
+                let bstr = BSTR::from(text.as_str());
+                unsafe { pat.SetValue(&bstr) }.ok()?;
+                Some("ValuePattern.SetValue")
+            }
+            UiaPatternOp::Invoke => exec_single_pattern(el, "invoke"),
+            UiaPatternOp::Toggle => exec_single_pattern(el, "toggle"),
+            UiaPatternOp::Select => exec_single_pattern(el, "select"),
+            UiaPatternOp::Expand => {
+                let pat: IUIAutomationExpandCollapsePattern =
+                    unsafe { el.GetCurrentPatternAs(UIA_ExpandCollapsePatternId) }.ok()?;
+                unsafe { pat.Expand() }.ok()?;
+                Some("ExpandCollapsePattern.Expand")
+            }
+            UiaPatternOp::Collapse => {
+                let pat: IUIAutomationExpandCollapsePattern =
+                    unsafe { el.GetCurrentPatternAs(UIA_ExpandCollapsePatternId) }.ok()?;
+                unsafe { pat.Collapse() }.ok()?;
+                Some("ExpandCollapsePattern.Collapse")
+            }
+            UiaPatternOp::AutoClick => {
+                for &pat_name in auto_click_pattern_order(ctype) {
+                    if let Some(used) = exec_single_pattern(el, pat_name) {
+                        return Some(used);
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub(super) fn try_uia_pattern_action(
+        req: &UiaPatternRequest<'_>,
+    ) -> Result<Option<UiaPatternResult>, String> {
+        if !is_interactive_session() {
+            return Ok(None);
+        }
+        let started = Instant::now();
+        let _dpi_guard = crate::gui_safety::DpiAwarenessGuard::enter();
+        let _com = ComGuard::new()?;
+        let uia: IUIAutomation = unsafe {
+            CoCreateInstance(&CUIAutomation8, None::<&IUnknown>, CLSCTX_INPROC_SERVER).or_else(
+                |_| CoCreateInstance(&CUIAutomation, None::<&IUnknown>, CLSCTX_INPROC_SERVER),
+            )
+        }
+        .map_err(|error| {
+            format!("CoCreateInstance(CUIAutomation8/CUIAutomation) failed: {error}")
+        })?;
+
+        let walker = unsafe { uia.ControlViewWalker() }.ok();
+
+        // Fast O(1) hit-test path when coordinates are known (typically <2ms).
+        if let (Some(x), Some(y)) = (req.x, req.y) {
+            if let Ok(mut curr) = unsafe { uia.ElementFromPoint(POINT { x, y }) } {
+                for _depth in 0..=3 {
+                    let (matched, el_name, ctype) =
+                        uia_element_matches(&curr, req.name, req.control_type);
+                    if matched {
+                        if let Some(pattern) = run_pattern_on_element(&curr, ctype, &req.op) {
+                            return Ok(Some(UiaPatternResult {
+                                pattern,
+                                element_name: el_name,
+                                control_type: ctype.to_string(),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            }));
+                        }
+                    }
+                    let Some(ref w) = walker else {
+                        break;
+                    };
+                    match unsafe { w.GetParentElement(&curr) } {
+                        Ok(parent) => curr = parent,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        // Fallback: scoped window tree search when name is provided.
+        let Some(want_name) = req.name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let window_filter = req.window.unwrap_or("");
+        let mut candidate_hwnds = find_windows_by_title(window_filter);
+        if candidate_hwnds.is_empty() {
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.is_invalid() {
+                candidate_hwnds.push(fg);
+            }
+        }
+        let Some(ref w) = walker else {
+            return Ok(None);
+        };
+
+        for hwnd in candidate_hwnds.into_iter().take(2) {
+            if hwnd.is_invalid() {
+                continue;
+            }
+            let Ok(root) = (unsafe { uia.ElementFromHandle(hwnd) }) else {
+                continue;
+            };
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back(root);
+            let mut visited = 0usize;
+            while let Some(node) = queue.pop_front() {
+                let mut child = unsafe { w.GetFirstChildElement(&node) }.ok();
+                while let Some(c) = child {
+                    visited += 1;
+                    let offscreen = unsafe { c.CurrentIsOffscreen() }
+                        .map(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if !offscreen {
+                        let (matched, el_name, ctype) =
+                            uia_element_matches(&c, Some(want_name), req.control_type);
+                        if matched {
+                            if let Some(pattern) = run_pattern_on_element(&c, ctype, &req.op) {
+                                return Ok(Some(UiaPatternResult {
+                                    pattern,
+                                    element_name: el_name,
+                                    control_type: ctype.to_string(),
+                                    elapsed_ms: started.elapsed().as_millis() as u64,
+                                }));
+                            }
+                        }
+                    }
+                    if visited >= 350 {
+                        return Ok(None);
+                    }
+                    queue.push_back(c.clone());
+                    child = unsafe { w.GetNextSiblingElement(&c) }.ok();
+                }
+            }
+        }
+
+        Ok(None)
     }
 }
 
@@ -4387,6 +4785,18 @@ mod tests {
 
         let error = desktop_input(&policy, &json!({})).unwrap_err();
         assert!(error.contains("invalid action"));
+    }
+
+    #[test]
+    fn auto_click_pattern_order_matches_control_types() {
+        assert_eq!(auto_click_pattern_order("CheckBox")[0], "toggle");
+        assert_eq!(auto_click_pattern_order("RadioButton")[0], "select");
+        assert_eq!(auto_click_pattern_order("TabItem")[0], "select");
+        assert_eq!(auto_click_pattern_order("ListItem")[0], "select");
+        assert_eq!(auto_click_pattern_order("ComboBox")[0], "expand_collapse");
+        assert_eq!(auto_click_pattern_order("TreeItem")[0], "expand_collapse");
+        assert_eq!(auto_click_pattern_order("Button")[0], "invoke");
+        assert_eq!(auto_click_pattern_order("MenuItem")[0], "invoke");
     }
 
     #[test]

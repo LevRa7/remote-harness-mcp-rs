@@ -210,6 +210,8 @@ pub struct GuiAgentConfig {
     pub confirm_destructive: bool,
     #[serde(default = "default_true")]
     pub kill_switch_enabled: bool,
+    #[serde(default = "default_true")]
+    pub hud_annotations_enabled: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -233,6 +235,7 @@ impl Default for GuiAgentConfig {
             default_max_steps: DEFAULT_MAX_STEPS,
             confirm_destructive: true,
             kill_switch_enabled: true,
+            hud_annotations_enabled: true,
         }
     }
 }
@@ -859,6 +862,8 @@ fn sanitize_path_segment(input: &str) -> String {
         .collect()
 }
 
+static HUD_CONFIG_SYNCED: std::sync::Once = std::sync::Once::new();
+
 pub fn load_config() -> GuiAgentConfig {
     let path = config_path();
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -866,6 +871,10 @@ pub fn load_config() -> GuiAgentConfig {
     };
     let mut cfg: GuiAgentConfig = serde_json::from_str(&raw).unwrap_or_default();
     cfg.normalize();
+    let hud_enabled = cfg.hud_annotations_enabled;
+    HUD_CONFIG_SYNCED.call_once(|| {
+        crate::gui_hud_overlay::set_hud_annotations_enabled(hud_enabled);
+    });
     cfg
 }
 
@@ -2419,7 +2428,19 @@ pub fn gui_agent_tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "window": {
                     "type": "string",
-                    "description": "Optional window title hint to prioritize in UI Automation tree context."
+                    "description": "Optional window title hint to prioritize in UI Automation tree context or background targeting."
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Execute clicks/typing in the background without stealing foreground focus or moving the user's cursor (uses UIA patterns -> CDP -> Win32 PostMessage)."
+                },
+                "allow_brief_focus": {
+                    "type": "boolean",
+                    "description": "When background=true and the target window ignores background messages, allow a brief (<150ms) foreground focus+restore fallback."
+                },
+                "cdp_port": {
+                    "type": "integer",
+                    "description": "Optional Chrome DevTools Protocol port (e.g. 9222) for background browser automation."
                 },
                 "confirm_destructive": {
                     "type": "boolean",
@@ -2486,7 +2507,7 @@ fn resolve_vision_endpoint(cfg: &GuiAgentConfig) -> Result<VisionEndpoint, Strin
             if cfg.api.base_url.trim().is_empty() || cfg.api.model.trim().is_empty() {
                 return Err("GUI Agent API backend is missing base_url or model".to_string());
             }
-            if cfg.api.uses_live_stream() && !is_live_api_active_for(cfg, &live_health_snapshot()) {
+            if cfg.api.uses_live_stream() && live_health_snapshot().fallback_active {
                 return Err(
                     "FAST_NATIVE_NO_VLM: Live API model is unavailable; automatically using standard screenshot/plan mode.".to_string(),
                 );
@@ -2584,7 +2605,9 @@ fn capture_frame_jpeg(
     max_side: u32,
     quality: u32,
 ) -> Result<(String, i64, i64), String> {
-    let raw_img = media::capture_primary_screen_image()?;
+    let raw_img = crate::screen_stream::capture_fast_frame()
+        .map(|f| f.image)
+        .or_else(|_| media::capture_primary_screen_image())?;
     let bounds = crate::gui_safety::virtual_desktop_bounds();
     let desk_w = bounds.width.max(1) as i64;
     let desk_h = bounds.height.max(1) as i64;
@@ -2599,7 +2622,9 @@ fn capture_frame_jpeg(
 fn capture_ruled_frame_jpeg(
     quality: u8,
 ) -> Result<(image::DynamicImage, String, i64, i64), String> {
-    let raw_img = media::capture_primary_screen_image()?;
+    let raw_img = crate::screen_stream::capture_fast_frame()
+        .map(|f| f.image)
+        .or_else(|_| media::capture_primary_screen_image())?;
     let bounds = crate::gui_safety::virtual_desktop_bounds();
     let desk_w = bounds.width.max(1) as u32;
     let desk_h = bounds.height.max(1) as u32;
@@ -2716,10 +2741,11 @@ fn capture_live_grid_frame_jpeg(
     Ok((b64, desk_w, desk_h))
 }
 
-/// Same as `capture_live_grid_frame_jpeg`, optionally running a fast in-memory WinRT OCR pass
-/// on the clean downscaled image (BEFORE drawing the grid) to return compact `OCR(0..1000)`
-/// line anchors for Qt/Web UIs (Telegram, Chrome) without taking a second screenshot.
-fn capture_live_grid_frame_with_ocr(
+/// Encode an already-captured screen image into a gridded 0..1000 JPEG base64 frame,
+/// optionally running fast in-memory WinRT OCR before drawing the grid.
+#[allow(clippy::too_many_arguments)]
+fn encode_live_grid_frame_with_ocr(
+    raw_img: &image::DynamicImage,
     max_w: u32,
     max_h: u32,
     quality: u8,
@@ -2728,11 +2754,10 @@ fn capture_live_grid_frame_with_ocr(
     prefer_cyrillic: bool,
     goal: &str,
 ) -> Result<(String, i64, i64, Option<String>), String> {
-    let raw_img = media::capture_primary_screen_image()?;
     let bounds = crate::gui_safety::virtual_desktop_bounds();
     let desk_w = bounds.width.max(1) as i64;
     let desk_h = bounds.height.max(1) as i64;
-    let scaled = crate::gui_vision_overlay::cap_to_bounds(&raw_img, max_w, max_h);
+    let scaled = crate::gui_vision_overlay::cap_to_bounds(raw_img, max_w, max_h);
     let ocr_anchors = if with_ocr {
         let lines =
             crate::ocr_grounding::extract_ocr_lines_norm1000(&scaled, 45, prefer_cyrillic, goal);
@@ -2757,47 +2782,207 @@ fn capture_live_grid_frame_with_ocr(
     Ok((b64, desk_w, desk_h, ocr_anchors))
 }
 
+/// Same as `capture_live_grid_frame_jpeg`, optionally running a fast in-memory WinRT OCR pass
+/// on the clean downscaled image (BEFORE drawing the grid) to return compact `OCR(0..1000)`
+/// line anchors for Qt/Web UIs (Telegram, Chrome) without taking a second screenshot.
+fn capture_live_grid_frame_with_ocr(
+    max_w: u32,
+    max_h: u32,
+    quality: u8,
+    last_click_norm: Option<(i32, i32)>,
+    with_ocr: bool,
+    prefer_cyrillic: bool,
+    goal: &str,
+) -> Result<(String, i64, i64, Option<String>), String> {
+    let raw_img = crate::screen_stream::capture_fast_frame()
+        .map(|f| f.image)
+        .or_else(|_| media::capture_primary_screen_image())?;
+    encode_live_grid_frame_with_ocr(
+        &raw_img,
+        max_w,
+        max_h,
+        quality,
+        last_click_norm,
+        with_ocr,
+        prefer_cyrillic,
+        goal,
+    )
+}
+
+/// Event-driven UI settle after an action: polls DXGI Desktop Duplication (falling back
+/// to GDI) every 15ms up to `max_wait_ms`, returning early as soon as dirty rects or
+/// a 32x18 luma fingerprint delta indicates the UI repainted and stabilized.
+fn wait_for_screen_settle(
+    prev_fp: Option<&crate::gui_vision_overlay::FrameFingerprint>,
+    max_wait_ms: u64,
+) -> Option<(
+    image::DynamicImage,
+    crate::gui_vision_overlay::FrameFingerprint,
+    bool,
+    u64,
+)> {
+    const POLL_MS: u64 = 15;
+    const SETTLE_CONFIRM_MS: u64 = 20;
+    const CHANGE_RATIO_THRESHOLD: f32 = 0.004;
+    const LUMA_THRESHOLD: u8 = 8;
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(max_wait_ms);
+    let mut latest: Option<(
+        image::DynamicImage,
+        crate::gui_vision_overlay::FrameFingerprint,
+    )> = None;
+
+    loop {
+        thread::sleep(Duration::from_millis(POLL_MS));
+        let captured = crate::screen_stream::capture_fast_frame_meta()
+            .ok()
+            .or_else(|| {
+                media::capture_primary_screen_image().ok().map(|image| {
+                    crate::screen_stream::CapturedFrame {
+                        image,
+                        unchanged: false,
+                        dirty_rects_count: 0,
+                        elapsed_ms: 0,
+                        backend: "gdi_fallback",
+                    }
+                })
+            });
+        if let Some(frame) = captured {
+            let fp = crate::gui_vision_overlay::compute_frame_fingerprint(&frame.image);
+            let fp_changed = prev_fp.is_some_and(|prev| {
+                crate::gui_vision_overlay::fingerprint_diff_ratio(prev, &fp, LUMA_THRESHOLD)
+                    >= CHANGE_RATIO_THRESHOLD
+            });
+            let dxgi_changed =
+                frame.backend == "dxgi" && !frame.unchanged && frame.dirty_rects_count > 0;
+            let changed = fp_changed || dxgi_changed;
+            latest = Some((frame.image, fp));
+            if changed {
+                if Instant::now() + Duration::from_millis(SETTLE_CONFIRM_MS) < deadline {
+                    thread::sleep(Duration::from_millis(SETTLE_CONFIRM_MS));
+                    if let Ok(settled) = crate::screen_stream::capture_fast_frame_meta() {
+                        let settled_fp =
+                            crate::gui_vision_overlay::compute_frame_fingerprint(&settled.image);
+                        return Some((
+                            settled.image,
+                            settled_fp,
+                            true,
+                            started.elapsed().as_millis() as u64,
+                        ));
+                    }
+                }
+                let (img, fp) = latest.unwrap();
+                return Some((img, fp, true, started.elapsed().as_millis() as u64));
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+
+    latest.map(|(img, fp)| (img, fp, false, started.elapsed().as_millis() as u64))
+}
+
 /// Background screen video streamer for Live/Realtime models (Gemini Live / GPT Realtime).
-/// Continuously feeds crisp JPEG frames (1280x800 + coordinate grid & ruler + last-click
-/// crosshair, q72) into the WebSocket without blocking the reactive action loop.
+/// Uses adaptive FPS (~4 FPS burst after actions, ~1.1 FPS idle) and 32x18 luma fingerprint
+/// deduplication so static frames skip grid rendering, JPEG encoding, and WebSocket traffic.
 struct LiveScreenStreamer {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     nudge: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     last_click: std::sync::Arc<std::sync::Mutex<Option<(i32, i32)>>>,
+    last_action_at: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
     frames_sent: std::sync::Arc<AtomicU64>,
+    frames_skipped: std::sync::Arc<AtomicU64>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl LiveScreenStreamer {
-    fn start(sender: crate::gui_live_ws::LiveFrameSender, interval_ms: u64) -> Self {
+    fn start(sender: crate::gui_live_ws::LiveFrameSender, idle_interval_ms: u64) -> Self {
+        const BURST_INTERVAL_MS: u64 = 250;
+        const BURST_WINDOW_MS: u64 = 1_200;
+        const KEEPALIVE_MS: u64 = 4_000;
+        const DEDUP_RATIO_THRESHOLD: f32 = 0.002;
+        const DEDUP_LUMA_THRESHOLD: u8 = 8;
+
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let nudge = std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
         let last_click = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let last_action_at = std::sync::Arc::new(std::sync::Mutex::new(Some(Instant::now())));
         let frames_sent = std::sync::Arc::new(AtomicU64::new(0));
+        let frames_skipped = std::sync::Arc::new(AtomicU64::new(0));
 
         let stop_bg = std::sync::Arc::clone(&stop);
         let nudge_bg = std::sync::Arc::clone(&nudge);
         let click_bg = std::sync::Arc::clone(&last_click);
+        let action_bg = std::sync::Arc::clone(&last_action_at);
         let sent_bg = std::sync::Arc::clone(&frames_sent);
+        let skipped_bg = std::sync::Arc::clone(&frames_skipped);
 
         let handle = thread::spawn(move || {
             let mut last_seq = 0u64;
+            let mut last_sent_fp: Option<crate::gui_vision_overlay::FrameFingerprint> = None;
+            let mut last_sent_marker: Option<(i32, i32)> = None;
+            let mut last_sent_at = Instant::now();
+            let mut fast_capturer = crate::screen_stream::ScreenStreamCapturer::new();
+
             while !stop_bg.load(Ordering::Relaxed) {
                 let marker = click_bg.lock().ok().and_then(|g| *g);
-                if let Ok((b64, _, _)) = capture_live_grid_frame_jpeg(1024, 680, 72, marker) {
-                    if sender.send_video_frame(&b64, "image/jpeg").is_err() {
-                        break;
+                let marker_changed = marker != last_sent_marker;
+                let keepalive_due = last_sent_at.elapsed() >= Duration::from_millis(KEEPALIVE_MS);
+                if let Ok(captured) = fast_capturer.capture() {
+                    if captured.unchanged
+                        && last_sent_fp.is_some()
+                        && !marker_changed
+                        && !keepalive_due
+                    {
+                        skipped_bg.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let raw_img = captured.image;
+                        let fp = crate::gui_vision_overlay::compute_frame_fingerprint(&raw_img);
+                        let screen_changed = last_sent_fp.as_ref().is_none_or(|prev| {
+                            crate::gui_vision_overlay::fingerprint_diff_ratio(
+                                prev,
+                                &fp,
+                                DEDUP_LUMA_THRESHOLD,
+                            ) >= DEDUP_RATIO_THRESHOLD
+                        });
+
+                        if screen_changed || marker_changed || keepalive_due {
+                            if let Ok((b64, _, _, _)) = encode_live_grid_frame_with_ocr(
+                                &raw_img, 1024, 680, 72, marker, false, false, "",
+                            ) {
+                                if sender.send_video_frame(&b64, "image/jpeg").is_err() {
+                                    break;
+                                }
+                                sent_bg.fetch_add(1, Ordering::Relaxed);
+                                last_sent_fp = Some(fp);
+                                last_sent_marker = marker;
+                                last_sent_at = Instant::now();
+                            }
+                        } else {
+                            skipped_bg.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                    sent_bg.fetch_add(1, Ordering::Relaxed);
                 }
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
                 }
+                let in_burst = action_bg
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(BURST_WINDOW_MS));
+                let wait_ms = if in_burst {
+                    BURST_INTERVAL_MS.min(idle_interval_ms)
+                } else {
+                    idle_interval_ms
+                };
                 let (lock, cvar) = &*nudge_bg;
                 if let Ok(guard) = lock.lock() {
                     if *guard == last_seq {
                         let (g, _) = cvar
-                            .wait_timeout(guard, Duration::from_millis(interval_ms))
+                            .wait_timeout(guard, Duration::from_millis(wait_ms))
                             .unwrap_or_else(|p| p.into_inner());
                         last_seq = *g;
                     } else {
@@ -2811,7 +2996,9 @@ impl LiveScreenStreamer {
             stop,
             nudge,
             last_click,
+            last_action_at,
             frames_sent,
+            frames_skipped,
             handle: Some(handle),
         }
     }
@@ -2819,6 +3006,12 @@ impl LiveScreenStreamer {
     fn set_last_click(&self, pt: Option<(i32, i32)>) {
         if let Ok(mut g) = self.last_click.lock() {
             *g = pt;
+        }
+    }
+
+    fn mark_action_burst(&self) {
+        if let Ok(mut g) = self.last_action_at.lock() {
+            *g = Some(Instant::now());
         }
     }
 
@@ -2837,11 +3030,15 @@ impl LiveScreenStreamer {
     fn frames_sent(&self) -> u64 {
         self.frames_sent.load(Ordering::Relaxed)
     }
+
+    fn frames_skipped(&self) -> u64 {
+        self.frames_skipped.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for LiveScreenStreamer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         self.nudge_frame();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -2914,8 +3111,7 @@ fn run_live_stream_agent(
 ) -> Result<Value, String> {
     let t_total = Instant::now();
 
-    let system_prompt = format!(
-        "You are an ultra-fast Windows desktop GUI agent watching a continuous live video stream \
+    let system_prompt = "You are an ultra-fast Windows desktop GUI agent watching a continuous live video stream \
          of the user's screen. Do NOT wait for screenshots — the screen is streamed to you live. \
          Every video frame has a borderless 0..1000 cyan coordinate grid overlaid directly on the \
          screen with large bold yellow labels: X from 0 (left) to 1000 (right) along the top edge, \
@@ -2936,33 +3132,47 @@ fn run_live_stream_agent(
          Available actions: click(x,y), double_click(x,y), right_click(x,y), move(x,y), \
          drag(x,y,to_x,to_y), type_text(text), key_press(keys), scroll(x?,y?,delta_y), \
          wait(ms), sequence(steps), done(summary), needs_confirmation(reason,proposed_action). \
-         As soon as the goal is visibly achieved on the live screen, call gui_action(action='done', summary='...'). \
-         {}",
-        if confirm_destructive {
-            "Before financial transactions, deleting data, sending messages, or accepting legal terms, call gui_action(action='needs_confirmation', reason='...', proposed_action='...')."
-        } else {
-            ""
-        }
-    );
+         As soon as the goal is visibly achieved on the live screen, call gui_action(action='done', summary='...')."
+        .to_string();
 
-    let mut session = crate::gui_live_ws::GeminiLiveSession::connect(
+    let t_connect = Instant::now();
+    let (mut session, mut session_reused) = crate::gui_live_ws::take_or_connect_live_session(
         endpoint_url,
         api_key,
         model,
         &system_prompt,
         Duration::from_secs(30),
     )?;
+    let mut connect_ms = t_connect.elapsed().as_millis() as u64;
     let protocol_name = session.protocol().as_str().to_string();
-    let frame_sender = session.clone_frame_sender();
 
     // Fast single-frame path for observe / locate (with borderless 0..1000 coordinate grid)
     if mode == "observe" || mode == "locate" {
+        let t_enc = Instant::now();
         let (b64, fw, fh) = capture_live_grid_frame_jpeg(1024, 680, 72, None)?;
+        let encode_ms = t_enc.elapsed().as_millis() as u64;
         if mode == "observe" {
             let prompt = format!(
                 "Observe the screen and answer concisely via gui_action(action='done', summary='...'): {goal}"
             );
-            let reply = session.send_initial_frame(&b64, "image/jpeg", &prompt)?;
+            let reply = match session.send_initial_frame(&b64, "image/jpeg", &prompt) {
+                Ok(r) => r,
+                Err(_) if session_reused => {
+                    session.close();
+                    let t_re = Instant::now();
+                    session = crate::gui_live_ws::GeminiLiveSession::connect(
+                        endpoint_url,
+                        api_key,
+                        model,
+                        &system_prompt,
+                        Duration::from_secs(30),
+                    )?;
+                    connect_ms += t_re.elapsed().as_millis() as u64;
+                    session_reused = false;
+                    session.send_initial_frame(&b64, "image/jpeg", &prompt)?
+                }
+                Err(e) => return Err(e),
+            };
             let summary = reply
                 .args
                 .get("summary")
@@ -2971,15 +3181,38 @@ fn run_live_stream_agent(
                 .map(ToOwned::to_owned)
                 .or(reply.raw_transcript)
                 .unwrap_or_else(|| reply.args.to_string());
-            session.close();
+            let mut pool_ok = true;
+            if let Some(cid) = reply.call_id.as_deref().filter(|s| !s.is_empty()) {
+                pool_ok = session
+                    .send_tool_response_only(
+                        cid,
+                        "gui_action",
+                        json!({"ok": true, "status": "completed"}),
+                    )
+                    .is_ok();
+            }
+            if pool_ok {
+                crate::gui_live_ws::return_live_session(
+                    endpoint_url,
+                    model,
+                    &system_prompt,
+                    api_key,
+                    session,
+                );
+            } else {
+                session.close();
+            }
             return Ok(json!({
                 "ok": true,
                 "mode": "observe",
                 "execution_scheme": "live_stream",
                 "protocol": protocol_name,
+                "session_reused": session_reused,
                 "status": "completed",
                 "backend_used": "gemini_live",
                 "model": model,
+                "connect_ms": connect_ms,
+                "encode_ms": encode_ms,
                 "latency_ms": reply.latency_ms,
                 "total_ms": t_total.elapsed().as_millis() as u64,
                 "summary": summary,
@@ -2990,13 +3223,50 @@ fn run_live_stream_agent(
         let prompt = format!(
             "Locate the UI element for: {goal}. Read (x, y) in 0..1000 from the overlaid coordinate grid, then call gui_action(action='click', x=<0..1000>, y=<0..1000>, coord_space='normalized_1000', reason='...')."
         );
-        let reply = session.send_initial_frame(&b64, "image/jpeg", &prompt)?;
+        let reply = match session.send_initial_frame(&b64, "image/jpeg", &prompt) {
+            Ok(r) => r,
+            Err(_) if session_reused => {
+                session.close();
+                let t_re = Instant::now();
+                session = crate::gui_live_ws::GeminiLiveSession::connect(
+                    endpoint_url,
+                    api_key,
+                    model,
+                    &system_prompt,
+                    Duration::from_secs(30),
+                )?;
+                connect_ms += t_re.elapsed().as_millis() as u64;
+                session_reused = false;
+                session.send_initial_frame(&b64, "image/jpeg", &prompt)?
+            }
+            Err(e) => return Err(e),
+        };
         let mut args_for_locate = reply.args.clone();
         if let Some(obj) = args_for_locate.as_object_mut() {
             obj.insert("coord_space".to_string(), json!("normalized_1000"));
         }
         let parsed = parse_json_step(&args_for_locate, fw, fh)?;
-        session.close();
+        let mut pool_ok = true;
+        if let Some(cid) = reply.call_id.as_deref().filter(|s| !s.is_empty()) {
+            pool_ok = session
+                .send_tool_response_only(
+                    cid,
+                    "gui_action",
+                    json!({"ok": true, "status": "located"}),
+                )
+                .is_ok();
+        }
+        if pool_ok {
+            crate::gui_live_ws::return_live_session(
+                endpoint_url,
+                model,
+                &system_prompt,
+                api_key,
+                session,
+            );
+        } else {
+            session.close();
+        }
         let (x, y) = match parsed.action {
             ParsedGuiAction::Click { x, y, .. } | ParsedGuiAction::Move { x, y } => (x, y),
             other => {
@@ -3010,10 +3280,13 @@ fn run_live_stream_agent(
             "mode": "locate",
             "execution_scheme": "live_stream",
             "protocol": protocol_name,
+            "session_reused": session_reused,
             "status": "completed",
             "backend_used": "gemini_live",
             "grounding_source": "live_stream_ws",
             "model": model,
+            "connect_ms": connect_ms,
+            "encode_ms": encode_ms,
             "latency_ms": reply.latency_ms,
             "total_ms": t_total.elapsed().as_millis() as u64,
             "coordinates": {
@@ -3026,16 +3299,32 @@ fn run_live_stream_agent(
         }));
     }
 
-    // Start continuous background video streamer (~1.25 FPS) AND push an immediate fresh
-    // gridded frame (with red crosshair at the last click + WinRT OCR anchors) right after
-    // each action so the model always sees the post-action UI state and ±1px text coordinates.
+    // Push an immediate fresh gridded frame (with WinRT OCR + UIA anchors on step 1) and run
+    // the background video streamer (~4 FPS burst / ~1.1 FPS idle) without duplicating frames
+    // right before synchronous post-action pushes.
     let prefer_cyrillic = goal.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
-    let (init_b64, phys_w, phys_h, init_ocr) =
-        capture_live_grid_frame_with_ocr(1024, 680, 72, None, true, prefer_cyrillic, goal)?;
-    let _ = frame_sender.send_video_frame(&init_b64, "image/jpeg");
-    let frame_sender_sync = frame_sender.clone();
-    let streamer = LiveScreenStreamer::start(frame_sender, 800);
+    let t_init_enc = Instant::now();
+    let init_raw = crate::screen_stream::capture_fast_frame()
+        .map(|f| f.image)
+        .or_else(|_| media::capture_primary_screen_image())?;
+    let mut prev_fp = Some(crate::gui_vision_overlay::compute_frame_fingerprint(
+        &init_raw,
+    ));
+    let (init_b64, phys_w, phys_h, init_ocr) = encode_live_grid_frame_with_ocr(
+        &init_raw,
+        1024,
+        680,
+        72,
+        None,
+        true,
+        prefer_cyrillic,
+        goal,
+    )?;
+    let init_encode_ms = t_init_enc.elapsed().as_millis() as u64;
     let kill_switch = crate::gui_safety::KillSwitchMonitor::start(cfg.kill_switch_enabled);
+
+    let mut frame_sender_sync = session.clone_frame_sender();
+    let mut streamer: Option<LiveScreenStreamer> = None;
 
     let mut history: Vec<Value> = Vec::new();
     let mut last_expected_cursor: Option<(i32, i32)> = None;
@@ -3046,7 +3335,7 @@ fn run_live_stream_agent(
 
     for step_idx in 1..=max_steps {
         if let Some(reason) = kill_switch.check(last_expected_cursor, current_cursor(policy)) {
-            let frames = streamer.frames_sent() + 1;
+            let frames = streamer.as_ref().map_or(1, |s| s.frames_sent() + 1);
             drop(streamer);
             session.close();
             return Ok(json!({
@@ -3059,6 +3348,8 @@ fn run_live_stream_agent(
                 "model": model,
                 "steps_taken": step_idx - 1,
                 "frames_streamed": frames,
+                "connect_ms": connect_ms,
+                "init_encode_ms": init_encode_ms,
                 "total_ms": t_total.elapsed().as_millis() as u64,
                 "summary": reason.message(),
                 "history": history,
@@ -3069,6 +3360,11 @@ fn run_live_stream_agent(
             let mut goal_prompt = format!(
                 "Goal: {goal}\nThe live screen stream with 0..1000 coordinate grid is active now. Immediately emit gui_action calls with 0..1000 coordinates (coord_space='normalized_1000') until the goal is complete, then call gui_action(action='done', summary='...')."
             );
+            if confirm_destructive {
+                goal_prompt.push_str(
+                    "\nBefore financial transactions, deleting data, sending messages, or accepting legal terms, call gui_action(action='needs_confirmation', reason='...', proposed_action='...').",
+                );
+            }
             if let Some(anchors) =
                 compact_uia_anchors_norm1000(policy, _window_hint, phys_w, phys_h)
             {
@@ -3079,7 +3375,29 @@ fn run_live_stream_agent(
                 goal_prompt.push_str("\nOCR(0..1000): ");
                 goal_prompt.push_str(ocr);
             }
-            session.send_goal_text(&goal_prompt)?
+            let first_attempt =
+                session.send_initial_frame(&prev_frame_b64, "image/jpeg", &goal_prompt);
+            let r = match first_attempt {
+                Ok(r) => r,
+                Err(_) if session_reused => {
+                    session.close();
+                    let t_re = Instant::now();
+                    session = crate::gui_live_ws::GeminiLiveSession::connect(
+                        endpoint_url,
+                        api_key,
+                        model,
+                        &system_prompt,
+                        Duration::from_secs(30),
+                    )?;
+                    connect_ms += t_re.elapsed().as_millis() as u64;
+                    session_reused = false;
+                    frame_sender_sync = session.clone_frame_sender();
+                    session.send_initial_frame(&prev_frame_b64, "image/jpeg", &goal_prompt)?
+                }
+                Err(e) => return Err(e),
+            };
+            streamer = Some(LiveScreenStreamer::start(session.clone_frame_sender(), 900));
+            r
         } else {
             session.send_tool_result_only(last_call_id.as_deref(), &last_result_summary)?
         };
@@ -3094,19 +3412,44 @@ fn run_live_stream_agent(
         let parsed = parse_json_step(&args_for_parse, phys_w, phys_h)?;
         match &parsed.action {
             ParsedGuiAction::Done { summary } => {
-                let frames = streamer.frames_sent() + 1;
+                let frames = streamer.as_ref().map_or(1, |s| s.frames_sent() + 1);
+                let skipped = streamer.as_ref().map_or(0, |s| s.frames_skipped());
                 drop(streamer);
-                session.close();
+                let mut pool_ok = true;
+                if let Some(cid) = last_call_id.as_deref().filter(|s| !s.is_empty()) {
+                    pool_ok = session
+                        .send_tool_response_only(
+                            cid,
+                            "gui_action",
+                            json!({"ok": true, "status": "completed"}),
+                        )
+                        .is_ok();
+                }
+                if pool_ok {
+                    crate::gui_live_ws::return_live_session(
+                        endpoint_url,
+                        model,
+                        &system_prompt,
+                        api_key,
+                        session,
+                    );
+                } else {
+                    session.close();
+                }
                 return Ok(json!({
                     "ok": true,
                     "mode": "act",
                     "execution_scheme": "live_stream",
                     "protocol": protocol_name,
+                    "session_reused": session_reused,
                     "status": "completed",
                     "backend_used": "gemini_live",
                     "model": model,
                     "steps_taken": step_idx,
                     "frames_streamed": frames,
+                    "frames_skipped": skipped,
+                    "connect_ms": connect_ms,
+                    "init_encode_ms": init_encode_ms,
                     "total_ms": t_total.elapsed().as_millis() as u64,
                     "summary": summary,
                     "history": history,
@@ -3116,7 +3459,7 @@ fn run_live_stream_agent(
                 reason,
                 proposed_action,
             } => {
-                let frames = streamer.frames_sent() + 1;
+                let frames = streamer.as_ref().map_or(1, |s| s.frames_sent() + 1);
                 drop(streamer);
                 session.close();
                 return Ok(json!({
@@ -3129,6 +3472,8 @@ fn run_live_stream_agent(
                     "model": model,
                     "steps_taken": step_idx,
                     "frames_streamed": frames,
+                    "connect_ms": connect_ms,
+                    "init_encode_ms": init_encode_ms,
                     "total_ms": t_total.elapsed().as_millis() as u64,
                     "reason": reason,
                     "proposed_action": proposed_action,
@@ -3147,21 +3492,20 @@ fn run_live_stream_agent(
                     )),
                     _ => None,
                 };
+                let t_exec = Instant::now();
                 let exec_res = execute_parsed_action_with_kill_switch(
                     policy,
                     &parsed.action,
                     &kill_switch,
                     &mut last_expected_cursor,
                 )?;
-                streamer.set_last_click(click_norm);
+                let exec_ms = t_exec.elapsed().as_millis() as u64;
+                if let Some(ref s) = streamer {
+                    s.set_last_click(click_norm);
+                    s.mark_action_burst();
+                }
                 let ok_flag = exec_res.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 last_result_summary = format!("{:?} -> ok={ok_flag}", parsed.action);
-                history.push(json!({
-                    "step": step_idx,
-                    "action": format!("{:?}", parsed.action),
-                    "latency_ms": reply.latency_ms,
-                    "ok": ok_flag,
-                }));
                 let repeated_click = match (prev_click_pt, click_norm) {
                     (Some((px, py)), Some((cx, cy))) => {
                         (px - cx).abs() <= 10 && (py - cy).abs() <= 10
@@ -3170,51 +3514,73 @@ fn run_live_stream_agent(
                 };
                 prev_click_pt = click_norm;
 
-                // Wait briefly for UI repaint, then push a fresh gridded frame (with red
-                // crosshair at click_norm) + fresh OCR/UIA 0..1000 anchors BEFORE sending
-                // toolResponse so the model always sees the exact post-action state.
-                thread::sleep(Duration::from_millis(240));
+                // Event-driven UI settle via DXGI dirty rects / 32x18 luma delta (~35ms typical)
+                // and fast post-action encode without redundant sync OCR/UIA on the hot path.
                 let mut frame_unchanged = false;
                 let mut fresh_ocr: Option<String> = None;
-                if let Ok((fresh_b64, _, _, ocr_opt)) = capture_live_grid_frame_with_ocr(
-                    1024,
-                    680,
-                    72,
-                    click_norm,
-                    true,
-                    prefer_cyrillic,
-                    goal,
-                ) {
-                    fresh_ocr = ocr_opt;
-                    frame_unchanged = fresh_b64 == prev_frame_b64;
-                    prev_frame_b64 = fresh_b64.clone();
-                    if frame_sender_sync
-                        .send_video_frame(&fresh_b64, "image/jpeg")
-                        .is_ok()
-                    {
-                        streamer.record_sync_frame();
+                let mut settle_ms: u64 = 0;
+                let mut encode_ms: u64 = 0;
+                if let Some((settled_img, settled_fp, changed, elapsed)) =
+                    wait_for_screen_settle(prev_fp.as_ref(), 200)
+                {
+                    settle_ms = elapsed;
+                    prev_fp = Some(settled_fp);
+                    let t_enc = Instant::now();
+                    let need_recovery_ocr = repeated_click || !changed;
+                    if let Ok((fresh_b64, _, _, ocr_opt)) = encode_live_grid_frame_with_ocr(
+                        &settled_img,
+                        1024,
+                        680,
+                        72,
+                        click_norm,
+                        need_recovery_ocr,
+                        prefer_cyrillic,
+                        goal,
+                    ) {
+                        encode_ms = t_enc.elapsed().as_millis() as u64;
+                        fresh_ocr = ocr_opt;
+                        frame_unchanged = !changed && fresh_b64 == prev_frame_b64;
+                        prev_frame_b64 = fresh_b64.clone();
+                        if frame_sender_sync
+                            .send_video_frame(&fresh_b64, "image/jpeg")
+                            .is_ok()
+                        {
+                            if let Some(ref s) = streamer {
+                                s.record_sync_frame();
+                            }
+                        }
                     }
                 }
+                history.push(json!({
+                    "step": step_idx,
+                    "action": format!("{:?}", parsed.action),
+                    "latency_ms": reply.latency_ms,
+                    "exec_ms": exec_ms,
+                    "settle_ms": settle_ms,
+                    "encode_ms": encode_ms,
+                    "ok": ok_flag,
+                }));
                 if repeated_click || frame_unchanged {
                     last_result_summary.push_str(
                         " | WARNING: previous click repeated or screen did not change! Look at the red '+' crosshair on the latest frame and pick DIFFERENT coordinates or a keyboard shortcut (e.g. Ctrl+L for address bar, Alt+Left for Back).",
                     );
-                }
-                if let Some(anchors) =
-                    compact_uia_anchors_norm1000(policy, _window_hint, phys_w, phys_h)
-                {
-                    last_result_summary.push_str(" | UI(0..1000): ");
-                    last_result_summary.push_str(&anchors);
-                }
-                if let Some(ocr) = fresh_ocr {
-                    last_result_summary.push_str(" | OCR(0..1000): ");
-                    last_result_summary.push_str(&ocr);
+                    if let Some(anchors) =
+                        compact_uia_anchors_norm1000(policy, _window_hint, phys_w, phys_h)
+                    {
+                        last_result_summary.push_str(" | UI(0..1000): ");
+                        last_result_summary.push_str(&anchors);
+                    }
+                    if let Some(ocr) = fresh_ocr {
+                        last_result_summary.push_str(" | OCR(0..1000): ");
+                        last_result_summary.push_str(&ocr);
+                    }
                 }
             }
         }
     }
 
-    let frames = streamer.frames_sent() + 1;
+    let frames = streamer.as_ref().map_or(1, |s| s.frames_sent() + 1);
+    let skipped = streamer.as_ref().map_or(0, |s| s.frames_skipped());
     drop(streamer);
     session.close();
     Ok(json!({
@@ -3227,6 +3593,7 @@ fn run_live_stream_agent(
         "model": model,
         "steps_taken": max_steps,
         "frames_streamed": frames,
+        "frames_skipped": skipped,
         "total_ms": t_total.elapsed().as_millis() as u64,
         "summary": "Reached max_steps before Live model reported completion.",
         "history": history,
@@ -3331,9 +3698,11 @@ fn execute_parsed_action(policy: &NodePolicy, action: &ParsedGuiAction) -> Resul
 pub fn tool_gui_live_navigate(policy: &NodePolicy, args: &Value) -> Result<Value, String> {
     let cfg = load_config();
     let health = live_health_snapshot();
-    if !is_live_api_active_for(&cfg, &health) {
+    let live_configured =
+        cfg.is_active() && cfg.backend == GuiAgentBackend::Api && cfg.api.uses_live_stream();
+    if !live_configured || health.fallback_active {
         return Err(
-            "gui_live_navigate is unavailable (Live model is disabled, unverified, or switched to standard fallback after connection errors). Use `gui_agent` instead."
+            "gui_live_navigate is unavailable (Live model is disabled or switched to standard fallback after connection errors). Use `gui_agent` instead."
                 .to_string(),
         );
     }
@@ -3532,6 +3901,101 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                 }));
             }
         }
+        let window_hint_ref = args.get("window").and_then(Value::as_str);
+        if let Some(text_to_set) = args.get("text").and_then(Value::as_str) {
+            let pat_req = desktop_input::UiaPatternRequest {
+                window: window_hint_ref,
+                name: Some(resolved.name.as_str()),
+                control_type: Some(resolved.control_type.as_str()),
+                x: Some(resolved.x),
+                y: Some(resolved.y),
+                op: desktop_input::UiaPatternOp::SetValue(text_to_set.to_string()),
+            };
+            if let Ok(Some(pat)) = desktop_input::try_uia_pattern_action(&pat_req) {
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "act",
+                    "status": "completed",
+                    "backend_used": "fast_native",
+                    "grounding_source": "uia_snapshot_ref",
+                    "execution_layer": "uia_pattern",
+                    "pattern_used": pat.pattern,
+                    "elapsed_ms": pat.elapsed_ms,
+                    "steps_taken": 1,
+                    "coordinates": {
+                        "x": resolved.x,
+                        "y": resolved.y,
+                        "ref": resolved.ref_id,
+                        "monitor_id": crate::gui_safety::monitor_for_point(resolved.x, resolved.y),
+                    },
+                    "matched_text": resolved.name,
+                    "summary": format!(
+                        "Set value on snapshot ref {} ('{}') via {} ({}ms)",
+                        resolved.ref_id, resolved.name, pat.pattern, pat.elapsed_ms
+                    ),
+                }));
+            }
+            let _ = desktop_input::desktop_input(
+                policy,
+                &json!({ "action": "click", "x": resolved.x, "y": resolved.y, "button": "left", "count": 1 }),
+            )?;
+            let type_res = desktop_input::desktop_input(
+                policy,
+                &json!({ "action": "type_text", "text": text_to_set }),
+            )?;
+            return Ok(json!({
+                "ok": true,
+                "mode": "act",
+                "status": "completed",
+                "backend_used": "fast_native",
+                "grounding_source": "uia_snapshot_ref",
+                "execution_layer": "foreground",
+                "steps_taken": 1,
+                "coordinates": {
+                    "x": resolved.x,
+                    "y": resolved.y,
+                    "ref": resolved.ref_id,
+                    "monitor_id": crate::gui_safety::monitor_for_point(resolved.x, resolved.y),
+                },
+                "matched_text": resolved.name,
+                "type_result": type_res,
+                "summary": format!("Focused snapshot ref {} ('{}') and typed text", resolved.ref_id, resolved.name),
+            }));
+        }
+
+        let pat_req = desktop_input::UiaPatternRequest {
+            window: window_hint_ref,
+            name: Some(resolved.name.as_str()),
+            control_type: Some(resolved.control_type.as_str()),
+            x: Some(resolved.x),
+            y: Some(resolved.y),
+            op: desktop_input::UiaPatternOp::AutoClick,
+        };
+        if let Ok(Some(pat)) = desktop_input::try_uia_pattern_action(&pat_req) {
+            return Ok(json!({
+                "ok": true,
+                "mode": "act",
+                "status": "completed",
+                "backend_used": "fast_native",
+                "grounding_source": "uia_snapshot_ref",
+                "execution_layer": "uia_pattern",
+                "pattern_used": pat.pattern,
+                "elapsed_ms": pat.elapsed_ms,
+                "steps_taken": 1,
+                "coordinates": {
+                    "x": resolved.x,
+                    "y": resolved.y,
+                    "ref": resolved.ref_id,
+                    "monitor_id": crate::gui_safety::monitor_for_point(resolved.x, resolved.y),
+                },
+                "matched_text": resolved.name,
+                "summary": format!(
+                    "Activated snapshot ref {} ('{}') via {} ({}ms)",
+                    resolved.ref_id, resolved.name, pat.pattern, pat.elapsed_ms
+                ),
+            }));
+        }
+
         let click_res = desktop_input::desktop_input(
             policy,
             &json!({ "action": "click", "x": resolved.x, "y": resolved.y, "button": "left", "count": 1 }),
@@ -3542,6 +4006,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             "status": "completed",
             "backend_used": "fast_native",
             "grounding_source": "uia_snapshot_ref",
+            "execution_layer": "foreground",
             "steps_taken": 1,
             "coordinates": {
                 "x": resolved.x,
@@ -3651,6 +4116,34 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                     let y = el.get("y").and_then(Value::as_i64).unwrap_or(0);
                     let name = el.get("name").and_then(Value::as_str).unwrap_or(goal);
                     if allow_fast_act {
+                        let ctype_opt = el.get("control_type").and_then(Value::as_str);
+                        let pat_req = desktop_input::UiaPatternRequest {
+                            window: window_hint,
+                            name: Some(name),
+                            control_type: ctype_opt,
+                            x: Some(x as i32),
+                            y: Some(y as i32),
+                            op: desktop_input::UiaPatternOp::AutoClick,
+                        };
+                        if let Ok(Some(pat)) = desktop_input::try_uia_pattern_action(&pat_req) {
+                            return Ok(json!({
+                                "ok": true,
+                                "mode": "act",
+                                "status": "completed",
+                                "grounding_source": "uia_fast_path",
+                                "execution_layer": "uia_pattern",
+                                "pattern_used": pat.pattern,
+                                "elapsed_ms": pat.elapsed_ms,
+                                "steps_taken": 1,
+                                "coordinates": { "x": x, "y": y },
+                                "matched_text": name,
+                                "confidence": (score * 100.0).round() / 100.0,
+                                "summary": format!(
+                                    "Activated UI Automation element '{name}' via {} ({}ms)",
+                                    pat.pattern, pat.elapsed_ms
+                                ),
+                            }));
+                        }
                         let click_res = desktop_input::desktop_input(
                             policy,
                             &json!({ "action": "click", "x": x, "y": y, "button": "left", "count": 1 }),
@@ -3660,6 +4153,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
                             "mode": "act",
                             "status": "completed",
                             "grounding_source": "uia_fast_path",
+                            "execution_layer": "foreground",
                             "steps_taken": 1,
                             "coordinates": { "x": x, "y": y },
                             "matched_text": name,
@@ -3682,8 +4176,11 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             }
         }
 
-        // Capture ONE shared screenshot for Tier 1 (OCR) and Tier 1.5 (Neural YOLO+CLIP).
-        let shared_frame = crate::media::capture_primary_screen_image().ok();
+        // Capture ONE shared screenshot (DXGI fast path) for Tier 1 (OCR) and Tier 1.5 (Neural YOLO+CLIP).
+        let shared_frame = crate::screen_stream::capture_fast_frame()
+            .map(|f| f.image)
+            .or_else(|_| crate::media::capture_primary_screen_image())
+            .ok();
 
         // Tier 1: Native OS OCR + fuzzy/semantic/bilingual/spatial matcher (~150-350ms, 0 VLM RAM).
         if let Some(ref frame) = shared_frame {
@@ -4102,7 +4599,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
             }
 
             if step_idx < max_steps {
-                thread::sleep(Duration::from_millis(180));
+                let _ = wait_for_screen_settle(None, 180);
                 current_frame = capture_frame_jpeg(policy, 1024, 65)?;
             }
         }
@@ -4136,6 +4633,7 @@ pub fn tool_gui_agent(policy: &NodePolicy, args: &Value) -> Result<Value, String
 pub struct GuiAgentUiPayload {
     pub snapshot: GuiAgentSnapshot,
     pub catalog: Vec<GuiModelCatalogEntry>,
+    pub hud_annotations_enabled: bool,
 }
 
 pub fn ui_payload() -> GuiAgentUiPayload {
@@ -4144,6 +4642,7 @@ pub fn ui_payload() -> GuiAgentUiPayload {
     GuiAgentUiPayload {
         snapshot: snap,
         catalog,
+        hud_annotations_enabled: crate::gui_hud_overlay::is_hud_annotations_enabled(),
     }
 }
 
@@ -4807,6 +5306,23 @@ pub fn handle_control_action(args: &Value) -> Result<Value, String> {
                 let _ = stop_local_runtime();
             }
             save_config(&cfg)?;
+            serde_json::to_value(ui_payload())
+                .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
+        }
+        "set_hud_annotations" => {
+            let enabled = args
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or("missing boolean 'enabled'")?;
+            let mut cfg = load_config();
+            cfg.hud_annotations_enabled = enabled;
+            save_config(&cfg)?;
+            crate::gui_hud_overlay::set_hud_annotations_enabled(enabled);
+            serde_json::to_value(ui_payload())
+                .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
+        }
+        "clear_hud_annotations" => {
+            crate::gui_hud_overlay::clear_annotations()?;
             serde_json::to_value(ui_payload())
                 .map_err(|e| format!("failed to serialize gui_agent state: {e}"))
         }
