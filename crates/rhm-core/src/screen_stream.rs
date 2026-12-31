@@ -2,10 +2,13 @@
 //! dirty-rect awareness, and automatic transparent fallback to `crate::media::capture_primary_screen_image()`.
 
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+#[cfg(windows)]
+use std::time::Duration;
+use std::time::Instant;
 
 use image::{DynamicImage, GenericImageView};
 
+#[cfg(windows)]
 const DXGI_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Result of a fast screen capture pass.

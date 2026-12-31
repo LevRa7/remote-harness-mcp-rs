@@ -12,7 +12,9 @@ use image::{Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::gui_safety::{virtual_desktop_bounds, VirtualDesktopBounds};
+#[cfg(windows)]
+use crate::gui_safety::virtual_desktop_bounds;
+use crate::gui_safety::VirtualDesktopBounds;
 use crate::policy::NodePolicy;
 use crate::protocol::ToolDefinition;
 

@@ -1,6 +1,7 @@
 //! Background window capture (`PrintWindow`) and layered non-intrusive GUI execution
 //! (UIA Control Patterns -> Chrome DevTools Protocol -> Win32 `PostMessageW` -> guarded `brief_focus`).
 
+#[cfg(windows)]
 use std::time::Instant;
 
 /// Result of a per-window background capture.
@@ -1210,6 +1211,13 @@ mod imp {
     use super::*;
 
     pub fn capture_window_image(_query: &str) -> Result<WindowCaptureResult, String> {
+        Err("background window capture is currently supported on Windows".to_string())
+    }
+
+    pub fn capture_window_image_with_pid(
+        _query: &str,
+        _pid: Option<u32>,
+    ) -> Result<WindowCaptureResult, String> {
         Err("background window capture is currently supported on Windows".to_string())
     }
 

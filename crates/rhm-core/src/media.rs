@@ -335,9 +335,11 @@ pub fn screen_capture(policy: &NodePolicy, args: &Value) -> Result<Value, String
             capture_primary_screen().map(|img| (img, None))
         };
         #[cfg(target_os = "linux")]
-        let captured = capture_primary_screen().map(|img| (img, None));
+        let captured: Result<(DynamicImage, Option<Value>), String> =
+            capture_primary_screen().map(|img| (img, None));
         #[cfg(target_os = "macos")]
-        let captured = capture_primary_screen().map(|img| (img, None));
+        let captured: Result<(DynamicImage, Option<Value>), String> =
+            capture_primary_screen().map(|img| (img, None));
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let captured: Result<(DynamicImage, Option<Value>), String> =
             Err("screen capture is not implemented on this platform".to_string());
