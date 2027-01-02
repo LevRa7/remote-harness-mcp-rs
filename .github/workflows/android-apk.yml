@@ -89,7 +89,7 @@ jobs:
         run: |
           mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
           CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" \
-            go build -o ../android/app/src/main/jniLibs/arm64-v8a/libtsfunnel.so ./cmd/tsfunnel-android
+            go build -trimpath -ldflags="-s -w" -o ../android/app/src/main/jniLibs/arm64-v8a/libtsfunnel.so ./cmd/tsfunnel-android
 
       - name: Generate UniFFI Kotlin bindings
         run: |

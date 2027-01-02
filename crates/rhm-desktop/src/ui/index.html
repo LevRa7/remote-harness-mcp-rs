@@ -52,6 +52,289 @@ __SHARED_CSS__
   height: clamp(144px, 20vh, 184px);
   padding: 6px;
 }
+
+/* GUI Agent: friendly 3-card mode selector + collapsible server settings drawer */
+.gui-section-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.gui-section-head svg {
+  width: 16px;
+  height: 16px;
+  color: var(--primary);
+  flex-shrink: 0;
+}
+.gui-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.gui-mode-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-variant);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.16s var(--ease-out), background 0.16s var(--ease-out), box-shadow 0.16s var(--ease-out), transform 0.12s var(--ease-out);
+}
+.gui-mode-card:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-elevated);
+}
+.gui-mode-card.selected {
+  border-color: var(--primary-border);
+  background: color-mix(in srgb, var(--primary-soft) 75%, var(--surface-variant));
+  box-shadow: 0 0 0 1px var(--primary-border), var(--shadow-sm);
+}
+.gui-mode-card-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.gui-mode-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  transition: color 0.16s var(--ease-out), background 0.16s var(--ease-out), border-color 0.16s var(--ease-out);
+}
+.gui-mode-card.selected .gui-mode-icon {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+  color: var(--primary);
+}
+.gui-mode-icon svg {
+  width: 18px;
+  height: 18px;
+}
+.gui-mode-meta {
+  min-width: 0;
+  flex: 1;
+}
+.gui-mode-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.gui-mode-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.3;
+}
+.gui-mode-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+  margin-top: 2px;
+}
+.gui-mode-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--primary-soft);
+  color: var(--primary);
+  border: 1px solid var(--primary-border);
+}
+.gui-mode-pill.error {
+  background: var(--error-bg);
+  color: var(--error-text);
+  border-color: var(--error-border);
+}
+.gui-mode-settings-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s var(--ease-out), border-color 0.15s var(--ease-out), color 0.15s var(--ease-out);
+}
+.gui-mode-settings-btn:hover {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+  color: var(--text);
+}
+.gui-mode-card.selected .gui-mode-settings-btn,
+.gui-mode-settings-btn.open {
+  border-color: var(--primary-border);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.gui-mode-settings-btn svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+.gui-mode-settings-btn .gui-chevron {
+  transition: transform 0.18s var(--ease-out);
+}
+.gui-mode-settings-btn.open .gui-chevron {
+  transform: rotate(180deg);
+}
+.gui-mode-activate-btn {
+  width: 100%;
+  justify-content: center;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.gui-settings-drawer {
+  margin-top: 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--surface-variant) 82%, var(--surface));
+  box-shadow: var(--shadow-sm);
+}
+.gui-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.gui-drawer-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.gui-drawer-title-wrap svg {
+  width: 15px;
+  height: 15px;
+  color: var(--primary);
+}
+.gui-drawer-close-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s var(--ease-out), color 0.14s var(--ease-out), border-color 0.14s var(--ease-out);
+}
+.gui-drawer-close-btn:hover {
+  background: var(--surface-elevated);
+  border-color: var(--border);
+  color: var(--text);
+}
+.gui-drawer-close-btn svg {
+  width: 15px;
+  height: 15px;
+}
+.gui-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.gui-form-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 235px) minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+.gui-form-row .field-label {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.gui-form-control {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gui-form-control .segmented {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.gui-info-banner {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.gui-info-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.gui-info-banner-left svg {
+  width: 15px;
+  height: 15px;
+  color: var(--primary);
+  flex-shrink: 0;
+}
+.gui-drawer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.gui-drawer-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.gui-drawer-actions .btn svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+@media (max-width: 780px) {
+  .gui-mode-grid {
+    grid-template-columns: 1fr;
+  }
+}
+@media (max-width: 680px) {
+  .gui-form-row {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+}
 </style>
 </head>
 <body>
@@ -114,6 +397,7 @@ __SHARED_CSS__
           <button type="button" class="onboarding-option" onclick="selectTunnelAndStart('tailscale_funnel')">
             <div class="onboarding-opt-head">
               <span class="onboarding-opt-title" data-i18n="onboardTsTitle">Tailscale Funnel</span>
+              <span id="onboardTsDownloadBadge" class="brand-tag warn hidden" data-i18n="onboardTsRequiresDownload">Requires download</span>
             </div>
             <div class="onboarding-opt-desc" data-i18n="onboardTsDesc">Permanent HTTPS domain, zero-config auth &amp; automatic Funnel/HTTPS check. Browser opens automatically for sign-in.</div>
           </button>
@@ -291,13 +575,20 @@ __SHARED_CSS__
         </div>
       </div>
 
-      <!-- 4a. Tailscale Funnel 3-Step Setup Progress Panel (shown while !credentials_ready) -->
+      <!-- 4a. Tailscale Funnel 3-Step Setup Progress Panel (shown while !credentials_ready or plugin missing) -->
       <div id="tailscaleSetupCard" class="card mcp-card hidden">
         <div class="card-title-row">
           <span class="card-title" data-i18n="tsSetupTitle">Tailscale Funnel Setup</span>
           <span id="tsSetupBadge" class="brand-tag warn">Starting</span>
         </div>
-        <div class="ts-steps">
+        <div id="tailscalePluginPanel" class="hidden" style="display:flex;flex-direction:column;gap:10px;padding-top:4px;">
+          <div class="toggle-sub" data-i18n="tsPluginDesc">Tailscale Funnel module is optional to keep the app lightweight. Download it from GitHub Releases to enable Funnel.</div>
+          <div id="tsPluginError" class="toggle-sub hidden" style="color:var(--danger,#ef4444);"></div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button id="btnInstallTsPlugin" type="button" class="btn btn-primary btn-sm" data-i18n="tsPluginInstallBtn" onclick="installTailscalePlugin()">Install</button>
+          </div>
+        </div>
+        <div id="tsStepsContainer" class="ts-steps">
           <div id="tsStep1" class="ts-step">
             <span id="tsStep1Num" class="ts-step-num">1</span>
             <div class="ts-step-body">
@@ -388,96 +679,197 @@ __TOOLS_HTML__
 
       <div class="card" style="margin-top:12px;">
         <div class="card-title-row">
-          <span class="card-title" data-i18n="guiBackendTitle">Execution Mode</span>
-          <div class="segmented" role="group" aria-label="GUI Agent Mode">
-            <button id="guiModeDefault" type="button" class="seg-btn active" data-i18n="guiModeDefault" onclick="setGuiPanelMode('default_screenshots')">Default (Screenshots)</button>
-            <button id="guiModeLive" type="button" class="seg-btn" data-i18n="guiModeLive" onclick="setGuiPanelMode('live_stream')">Live (Gemini / GPT)</button>
-            <button id="guiModeHttp" type="button" class="seg-btn" data-i18n="guiModeHttp" onclick="setGuiPanelMode('vision_http')">Vision API (HTTP)</button>
+          <div class="gui-section-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span class="card-title" data-i18n="guiBackendTitle">Execution Mode</span>
           </div>
         </div>
 
-        <!-- Default Mode: Screenshots + Native UIA/OCR (0 API keys) -->
-        <div id="guiDefaultPanel" style="margin-top:12px;">
-          <div class="banner" style="display:flex;flex-direction:column;gap:6px;">
-            <div style="font-weight:600;" data-i18n="guiDefaultTitle">Default Screenshot &amp; Native UIA/OCR Mode</div>
-            <div class="toggle-sub" data-i18n="guiDefaultDesc">Works out of the box with no extra API keys and 0 MB model RAM. Uses native OS UI Automation + OCR (&lt;50 ms) and hands off ruled screenshots directly to your connected MCP client (Gemini, Claude, ChatGPT, Cursor).</div>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
-            <button id="btnGuiActivateDefault" type="button" class="btn btn-primary" data-i18n="guiActivateDefault" onclick="guiActivateDefault()">Activate Default Mode</button>
-          </div>
-        </div>
-
-        <!-- Live / Realtime Mode (Gemini Live Bidi / OpenAI GPT Realtime) -->
-        <div id="guiLivePanel" class="hidden" style="margin-top:12px;">
-          <div class="field-group">
-            <label class="field-label" data-i18n="guiLivePresetLabel">Live Provider Preset</label>
-            <div class="segmented" role="group" aria-label="Live Provider Preset">
-              <button id="guiLivePresetGemini" type="button" class="seg-btn active" onclick="applyGuiLivePreset('gemini')">Gemini Live</button>
-              <button id="guiLivePresetOpenAi" type="button" class="seg-btn" onclick="applyGuiLivePreset('openai')">GPT Realtime</button>
-              <button id="guiLivePresetCustom" type="button" class="seg-btn" data-i18n="guiLivePresetCustom" onclick="applyGuiLivePreset('custom')">Custom / Proxy</button>
-            </div>
-          </div>
-          <div class="field-group" style="margin-top:10px;">
-            <label class="field-label" for="guiLiveOrchImport" data-i18n="guiImportOrch">Import from Orchestrator API (optional)</label>
-            <select id="guiLiveOrchImport" class="input" onchange="importGuiEndpointFromOrch(this.value, 'live')">
-              <option value="">— Select existing endpoint —</option>
-            </select>
-          </div>
-          <div class="field-group" style="margin-top:8px;">
-            <label class="field-label" for="guiLiveBaseUrl" data-i18n="guiLiveBaseUrl">Endpoint URL</label>
-            <input id="guiLiveBaseUrl" class="input input-mono" type="text" placeholder="https://generativelanguage.googleapis.com" oninput="updateGuiLiveProtocolPreview()" />
-          </div>
-          <div class="field-group" style="margin-top:8px;">
-            <label class="field-label" for="guiLiveApiKey" data-i18n="guiApiKey">API Key</label>
-            <input id="guiLiveApiKey" class="input input-mono" type="password" placeholder="AIza... / sk-..." />
-          </div>
-          <div class="field-group" style="margin-top:8px;">
-            <label class="field-label" for="guiLiveModel" data-i18n="guiLiveModel">Live Model ID</label>
-            <input id="guiLiveModel" class="input input-mono" type="text" placeholder="gemini-3.1-flash-live-preview / gpt-realtime" oninput="updateGuiLiveProtocolPreview()" />
-            <div id="guiLiveErrorBox" class="banner banner-error hidden" style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span id="guiLiveErrorCode" class="brand-tag error">LIVE_CONNECT_ERROR</span>
-                <span id="guiLiveErrorTitle" style="font-weight:600;font-size:12px;">Live model unavailable — switched to standard gui_agent</span>
+        <div class="gui-mode-grid" role="radiogroup" aria-label="GUI Agent Mode">
+          <!-- Card 1: Default (Screenshots) -->
+          <div id="guiModeDefault" class="gui-mode-card selected" role="radio" aria-checked="true" tabindex="0" onclick="setGuiPanelMode('default_screenshots')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();setGuiPanelMode('default_screenshots');}">
+            <div class="gui-mode-card-top">
+              <div class="gui-mode-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
               </div>
-              <div id="guiLiveErrorDetail" class="input-mono" style="font-size:11.5px;opacity:0.95;word-break:break-word;"></div>
+              <div class="gui-mode-meta">
+                <div class="gui-mode-title-row">
+                  <span class="gui-mode-title" data-i18n="guiModeDefault">Default (Screenshots)</span>
+                  <span id="guiBadgeDefault" class="gui-mode-pill hidden" data-i18n="guiModeActiveBadge">Active</span>
+                </div>
+                <div class="gui-mode-sub" data-i18n="guiModeDefaultSub">Standard screenshot &amp; UIA/OCR mode</div>
+              </div>
             </div>
+            <button id="btnGuiActivateDefault" type="button" class="btn btn-primary gui-mode-activate-btn hidden" data-i18n="guiActivateDefault" onclick="event.stopPropagation(); guiActivateDefault()">Activate Default Mode</button>
           </div>
-          <div class="banner" style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-            <span class="toggle-sub" data-i18n="guiLiveHint">Continuous WebSocket screen stream with 0..1000 coordinate grid &amp; OCR grounding.</span>
-            <span id="guiLiveProtoPreview" class="brand-tag online">Gemini Live (Bidi WS)</span>
+
+          <!-- Card 2: Live (Gemini / GPT) -->
+          <div id="guiModeLive" class="gui-mode-card" role="radio" aria-checked="false" tabindex="0" onclick="setGuiPanelMode('live_stream')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();setGuiPanelMode('live_stream');}">
+            <div class="gui-mode-card-top">
+              <div class="gui-mode-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 20 9 4 6 12 2 12"/></svg>
+              </div>
+              <div class="gui-mode-meta">
+                <div class="gui-mode-title-row">
+                  <span class="gui-mode-title" data-i18n="guiModeLive">Live (Gemini / GPT)</span>
+                  <span id="guiBadgeLive" class="gui-mode-pill hidden" data-i18n="guiModeActiveBadge">Active</span>
+                </div>
+                <div class="gui-mode-sub" data-i18n="guiModeLiveSub">Real-time screen stream</div>
+              </div>
+            </div>
+            <button id="btnGuiToggleLiveSettings" type="button" class="gui-mode-settings-btn" onclick="event.stopPropagation(); toggleGuiServerSettings('live_stream')">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span data-i18n="guiServerSettings">Server Settings</span>
+              <svg class="gui-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
           </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
-            <button id="btnGuiTestLive" type="button" class="btn btn-outlined" data-i18n="guiTestApi" onclick="guiTestApi('live')">Test Connection</button>
-            <button id="btnGuiSaveLive" type="button" class="btn btn-primary" data-i18n="guiSaveApi" onclick="guiSaveApi('live')">Save &amp; Activate</button>
+
+          <!-- Card 3: Vision API (HTTP) -->
+          <div id="guiModeHttp" class="gui-mode-card" role="radio" aria-checked="false" tabindex="0" onclick="setGuiPanelMode('vision_http')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();setGuiPanelMode('vision_http');}">
+            <div class="gui-mode-card-top">
+              <div class="gui-mode-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+              </div>
+              <div class="gui-mode-meta">
+                <div class="gui-mode-title-row">
+                  <span class="gui-mode-title" data-i18n="guiModeHttp">Vision API (HTTP)</span>
+                  <span id="guiBadgeHttp" class="gui-mode-pill hidden" data-i18n="guiModeActiveBadge">Active</span>
+                </div>
+                <div class="gui-mode-sub" data-i18n="guiModeHttpSub">Requests via Vision API (HTTP)</div>
+              </div>
+            </div>
+            <button id="btnGuiToggleHttpSettings" type="button" class="gui-mode-settings-btn" onclick="event.stopPropagation(); toggleGuiServerSettings('vision_http')">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span data-i18n="guiServerSettings">Server Settings</span>
+              <svg class="gui-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
           </div>
         </div>
 
-        <!-- Classic HTTP Vision API (Batch Screenshots up to 16 steps) -->
-        <div id="guiHttpPanel" class="hidden" style="margin-top:12px;">
-          <div class="field-group">
-            <label class="field-label" for="guiHttpOrchImport" data-i18n="guiImportOrch">Import from Orchestrator API (optional)</label>
-            <select id="guiHttpOrchImport" class="input" onchange="importGuiEndpointFromOrch(this.value, 'http')">
-              <option value="">— Select existing endpoint —</option>
-            </select>
+        <!-- Collapsible Server Settings Drawer (hidden by default on entering the section) -->
+        <div id="guiSettingsDrawer" class="gui-settings-drawer hidden">
+          <div class="gui-drawer-header">
+            <div class="gui-drawer-title-wrap">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <span id="guiDrawerTitle" data-i18n="guiServerSettingsLive">Server Settings (Live)</span>
+            </div>
+            <button type="button" class="gui-drawer-close-btn" title="Collapse" aria-label="Collapse server settings" onclick="closeGuiServerSettings()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="18 15 12 9 6 15"/></svg>
+            </button>
           </div>
-          <div class="field-group" style="margin-top:8px;">
-            <label class="field-label" for="guiHttpBaseUrl" data-i18n="guiApiBaseUrl">Base URL</label>
-            <input id="guiHttpBaseUrl" class="input input-mono" type="text" placeholder="https://api.openai.com/v1" />
+
+          <!-- Live / Realtime Mode (Gemini Live Bidi / OpenAI GPT Realtime) -->
+          <div id="guiLivePanel" class="hidden">
+            <div class="gui-form-grid">
+              <div class="gui-form-row">
+                <label class="field-label" data-i18n="guiLivePresetLabel">Live Provider Preset</label>
+                <div class="gui-form-control">
+                  <div class="segmented" role="group" aria-label="Live Provider Preset">
+                    <button id="guiLivePresetGemini" type="button" class="seg-btn active" onclick="applyGuiLivePreset('gemini')">Gemini Live</button>
+                    <button id="guiLivePresetOpenAi" type="button" class="seg-btn" onclick="applyGuiLivePreset('openai')">GPT Realtime</button>
+                    <button id="guiLivePresetCustom" type="button" class="seg-btn" data-i18n="guiLivePresetCustom" onclick="applyGuiLivePreset('custom')">Custom / Proxy</button>
+                  </div>
+                </div>
+              </div>
+              <div class="gui-form-row">
+                <label class="field-label" for="guiLiveOrchImport" data-i18n="guiImportOrch">Import from Orchestrator API (optional)</label>
+                <div class="gui-form-control">
+                  <select id="guiLiveOrchImport" class="input" onchange="importGuiEndpointFromOrch(this.value, 'live')">
+                    <option value="">— Select existing endpoint —</option>
+                  </select>
+                </div>
+              </div>
+              <div class="gui-form-row">
+                <label class="field-label" for="guiLiveBaseUrl" data-i18n="guiLiveBaseUrl">Endpoint URL</label>
+                <div class="gui-form-control">
+                  <input id="guiLiveBaseUrl" class="input input-mono" type="text" placeholder="https://generativelanguage.googleapis.com" oninput="updateGuiLiveProtocolPreview()" />
+                </div>
+              </div>
+              <div class="gui-form-row">
+                <label class="field-label" for="guiLiveApiKey" data-i18n="guiApiKey">API Key</label>
+                <div class="gui-form-control">
+                  <input id="guiLiveApiKey" class="input input-mono" type="password" placeholder="AIza... / sk-..." />
+                </div>
+              </div>
+              <div class="gui-form-row">
+                <label class="field-label" for="guiLiveModel" data-i18n="guiLiveModel">Live Model ID</label>
+                <div class="gui-form-control">
+                  <input id="guiLiveModel" class="input input-mono" type="text" placeholder="gemini-3.1-flash-live-preview / gpt-realtime" oninput="updateGuiLiveProtocolPreview()" />
+                  <div id="guiLiveErrorBox" class="banner banner-error hidden" style="display:flex;flex-direction:column;gap:4px;">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <span id="guiLiveErrorCode" class="brand-tag error">LIVE_CONNECT_ERROR</span>
+                      <span id="guiLiveErrorTitle" style="font-weight:600;font-size:12px;">Live model unavailable — switched to standard gui_agent</span>
+                    </div>
+                    <div id="guiLiveErrorDetail" class="input-mono" style="font-size:11.5px;opacity:0.95;word-break:break-word;"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="banner gui-info-banner">
+              <div class="gui-info-banner-left">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                <span class="toggle-sub" data-i18n="guiLiveHint">Continuous WebSocket screen stream with 0..1000 coordinate grid &amp; OCR grounding.</span>
+              </div>
+              <span id="guiLiveProtoPreview" class="brand-tag online">Gemini Live (Bidi WS)</span>
+            </div>
+            <div class="gui-drawer-actions">
+              <button id="btnGuiTestLive" type="button" class="btn btn-outlined" onclick="guiTestApi('live')">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+                <span data-i18n="guiTestApi">Test Connection</span>
+              </button>
+              <button id="btnGuiSaveLive" type="button" class="btn btn-primary" onclick="guiSaveApi('live')">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                <span data-i18n="guiSaveApi">Save &amp; Activate</span>
+              </button>
+            </div>
           </div>
-          <div class="field-group" style="margin-top:8px;">
-            <label class="field-label" for="guiHttpApiKey" data-i18n="guiApiKey">API Key</label>
-            <input id="guiHttpApiKey" class="input input-mono" type="password" placeholder="sk-..." />
-          </div>
-          <div class="field-group" style="margin-top:8px;">
-            <label class="field-label" for="guiHttpModel" data-i18n="guiApiModel">Vision Model ID</label>
-            <input id="guiHttpModel" class="input input-mono" type="text" placeholder="gemini-2.5-flash / gpt-4o / claude-sonnet-4" />
-          </div>
-          <div class="banner" style="margin-top:10px;">
-            <div class="toggle-sub" data-i18n="guiHttpHint">Classic screenshot-based HTTP Vision API: plans up to 16 sequential UI actions per screenshot with kill-switch &amp; stop-on-error.</div>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
-            <button id="btnGuiTestHttp" type="button" class="btn btn-outlined" data-i18n="guiTestApi" onclick="guiTestApi('http')">Test Connection</button>
-            <button id="btnGuiSaveHttp" type="button" class="btn btn-primary" data-i18n="guiSaveApi" onclick="guiSaveApi('http')">Save &amp; Activate</button>
+
+          <!-- Classic HTTP Vision API (Batch Screenshots up to 16 steps) -->
+          <div id="guiHttpPanel" class="hidden">
+            <div class="gui-form-grid">
+              <div class="gui-form-row">
+                <label class="field-label" for="guiHttpOrchImport" data-i18n="guiImportOrch">Import from Orchestrator API (optional)</label>
+                <div class="gui-form-control">
+                  <select id="guiHttpOrchImport" class="input" onchange="importGuiEndpointFromOrch(this.value, 'http')">
+                    <option value="">— Select existing endpoint —</option>
+                  </select>
+                </div>
+              </div>
+              <div class="gui-form-row">
+                <label class="field-label" for="guiHttpBaseUrl" data-i18n="guiApiBaseUrl">Base URL</label>
+                <div class="gui-form-control">
+                  <input id="guiHttpBaseUrl" class="input input-mono" type="text" placeholder="https://api.openai.com/v1" />
+                </div>
+              </div>
+              <div class="gui-form-row">
+                <label class="field-label" for="guiHttpApiKey" data-i18n="guiApiKey">API Key</label>
+                <div class="gui-form-control">
+                  <input id="guiHttpApiKey" class="input input-mono" type="password" placeholder="sk-..." />
+                </div>
+              </div>
+              <div class="gui-form-row">
+                <label class="field-label" for="guiHttpModel" data-i18n="guiApiModel">Vision Model ID</label>
+                <div class="gui-form-control">
+                  <input id="guiHttpModel" class="input input-mono" type="text" placeholder="gemini-2.5-flash / gpt-4o / claude-sonnet-4" />
+                </div>
+              </div>
+            </div>
+            <div class="banner gui-info-banner">
+              <div class="gui-info-banner-left">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                <span class="toggle-sub" data-i18n="guiHttpHint">Classic screenshot-based HTTP Vision API: plans up to 16 sequential UI actions per screenshot with kill-switch &amp; stop-on-error.</span>
+              </div>
+            </div>
+            <div class="gui-drawer-actions">
+              <button id="btnGuiTestHttp" type="button" class="btn btn-outlined" onclick="guiTestApi('http')">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+                <span data-i18n="guiTestApi">Test Connection</span>
+              </button>
+              <button id="btnGuiSaveHttp" type="button" class="btn btn-primary" onclick="guiSaveApi('http')">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                <span data-i18n="guiSaveApi">Save &amp; Activate</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -544,8 +936,15 @@ __CUSTOM_CLI_MODAL_HTML__
       guiSubtitle: 'Let AI clients inspect and operate the desktop via Default screenshot mode (0 API keys), Gemini Live / GPT Realtime streaming, or an HTTP Vision API. The gui_agent MCP tool activates automatically once enabled.',
       guiBackendTitle: 'Execution Mode',
       guiModeDefault: 'Default (Screenshots)',
+      guiModeDefaultSub: 'Standard screenshot & UIA/OCR mode',
       guiModeLive: 'Live (Gemini / GPT)',
+      guiModeLiveSub: 'Real-time screen stream',
       guiModeHttp: 'Vision API (HTTP)',
+      guiModeHttpSub: 'Requests via Vision API (HTTP)',
+      guiModeActiveBadge: 'Active',
+      guiServerSettings: 'Server Settings',
+      guiServerSettingsLive: 'Server Settings (Live)',
+      guiServerSettingsHttp: 'Server Settings (Vision API)',
       guiDefaultTitle: 'Default Screenshot & Native UIA/OCR Mode',
       guiDefaultDesc: 'Works out of the box with no extra API keys and 0 MB model RAM. Uses native OS UI Automation + OCR (<50 ms) and hands off ruled screenshots directly to your connected MCP client (Gemini, Claude, ChatGPT, Cursor).',
       guiActivateDefault: 'Activate Default Mode',
@@ -847,10 +1246,16 @@ __CUSTOM_CLI_MODAL_HTML__
       onboardOtDesc: 'Permanent end-to-end encrypted HTTPS URL, no account required. Ready in ~15 seconds.',
       onboardTsTitle: 'Tailscale Funnel',
       onboardTsDesc: 'Permanent HTTPS domain, zero-config auth & automatic Funnel/HTTPS check. Browser opens automatically for sign-in.',
+      onboardTsRequiresDownload: 'Requires download',
       onboardCfTitle: 'Cloudflare Quick Tunnel',
       onboardCfDesc: 'Instant temporary HTTPS URL, no account required.',
       onboardLocalhost: 'Localhost only',
       tsSetupTitle: 'Tailscale Funnel Setup',
+      tsPluginNotInstalled: 'Not installed',
+      tsPluginInstalling: 'Installing',
+      tsPluginDesc: 'Tailscale Funnel module is optional to keep the app lightweight. Download it from GitHub Releases to enable Funnel.',
+      tsPluginInstallBtn: 'Install',
+      tsPluginRetryBtn: 'Retry Install',
       tsAccountTitle: 'Tailscale Account',
       tsAccountSub: 'Sign out to switch account or re-authorize Funnel',
       tsLogoutBtn: 'Sign out',
@@ -914,8 +1319,15 @@ __CUSTOM_CLI_MODAL_HTML__
       guiSubtitle: 'Позволяет AI-клиентам видеть экран и управлять ПК: по умолчанию через скриншоты + UIA/OCR (без ключей), через Live-стрим (Gemini Live / GPT Realtime) или через Vision API по скриншотам.',
       guiBackendTitle: 'Режим работы',
       guiModeDefault: 'По умолчанию (Скрины)',
+      guiModeDefaultSub: 'Стандартный режим по скриншотам экрана',
       guiModeLive: 'Live (Gemini / GPT)',
+      guiModeLiveSub: 'Стрим экрана в реальном времени',
       guiModeHttp: 'Vision API (HTTP)',
+      guiModeHttpSub: 'Запросы через API Vision (HTTP)',
+      guiModeActiveBadge: 'Активен',
+      guiServerSettings: 'Настройки сервера',
+      guiServerSettingsLive: 'Настройки сервера (Live)',
+      guiServerSettingsHttp: 'Настройки сервера (Vision API)',
       guiDefaultTitle: 'Режим по умолчанию (Скриншоты + UIA/OCR)',
       guiDefaultDesc: 'Работает сразу без дополнительных API-ключей и без расхода RAM. Использует нативный UI Automation + OCR (<50 мс) и передаёт скриншоты с сеткой вашему MCP-клиенту (Gemini, Claude, ChatGPT, Cursor).',
       guiActivateDefault: 'Включить режим по умолчанию',
@@ -1217,10 +1629,16 @@ __CUSTOM_CLI_MODAL_HTML__
       onboardOtDesc: 'Постоянный HTTPS-адрес со сквозным шифрованием, аккаунт не требуется. Готов примерно за 15 секунд.',
       onboardTsTitle: 'Tailscale Funnel',
       onboardTsDesc: 'Постоянный HTTPS-домен, автонастройка входа и проверка Funnel/HTTPS. Браузер откроется автоматически.',
+      onboardTsRequiresDownload: 'Требуется загрузка',
       onboardCfTitle: 'Cloudflare Quick Tunnel',
       onboardCfDesc: 'Мгновенный временный HTTPS-адрес, аккаунт не требуется.',
       onboardLocalhost: 'Только Localhost',
       tsSetupTitle: 'Настройка Tailscale Funnel',
+      tsPluginNotInstalled: 'Не установлено',
+      tsPluginInstalling: 'Установка',
+      tsPluginDesc: 'Модуль Tailscale Funnel вынесен отдельно для уменьшения размера приложения. Загрузите его с GitHub Releases, чтобы включить Funnel.',
+      tsPluginInstallBtn: 'Установить',
+      tsPluginRetryBtn: 'Повторить установку',
       tsAccountTitle: 'Аккаунт Tailscale',
       tsAccountSub: 'Выйдите, чтобы сменить аккаунт или заново авторизовать Funnel',
       tsLogoutBtn: 'Выйти',
@@ -1435,6 +1853,9 @@ __CUSTOM_CLI_MODAL_HTML__
       list.scrollTop = list.scrollHeight;
     } else if (tab === 'orchestrator') {
       requestAnimationFrame(() => syncRunOutputsToBottom());
+    } else if (tab === 'gui-agent') {
+      guiSettingsDrawerOpen = false;
+      applyGuiPanelMode(guiSelectedModeOverride || guiLastServerModeKey || 'default_screenshots');
     }
   }
 
@@ -1615,6 +2036,10 @@ __CUSTOM_CLI_MODAL_HTML__
   function logoutTailscale() {
     if (!confirm(t('tsLogoutConfirm'))) return;
     send({ cmd: 'tailscale_logout' });
+  }
+
+  function installTailscalePlugin() {
+    send({ cmd: 'install_tailscale_plugin' });
   }
 
 __SHARED_UI_JS__
@@ -3544,6 +3969,48 @@ __SHARED_UI_JS__
   }
 
   function renderTailscaleSetupCard(next) {
+    const plugin = next.tailscale_plugin || { installed: true };
+    const pluginPanel = document.getElementById('tailscalePluginPanel');
+    const stepsContainer = document.getElementById('tsStepsContainer');
+    const badge = document.getElementById('tsSetupBadge');
+
+    if (plugin.installed === false) {
+      if (pluginPanel) pluginPanel.classList.remove('hidden');
+      if (stepsContainer) stepsContainer.classList.add('hidden');
+
+      const btn = document.getElementById('btnInstallTsPlugin');
+      const errEl = document.getElementById('tsPluginError');
+      if (plugin.installing) {
+        const pct = plugin.progress_pct != null ? (' ' + plugin.progress_pct + '%') : '…';
+        badge.textContent = t('tsPluginInstalling') + pct;
+        badge.className = 'brand-tag warn';
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = t('tsPluginInstalling') + pct;
+        }
+      } else {
+        badge.textContent = t('tsPluginNotInstalled');
+        badge.className = 'brand-tag';
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = plugin.error ? t('tsPluginRetryBtn') : t('tsPluginInstallBtn');
+        }
+      }
+      if (errEl) {
+        if (plugin.error) {
+          errEl.textContent = plugin.error;
+          errEl.classList.remove('hidden');
+        } else {
+          errEl.textContent = '';
+          errEl.classList.add('hidden');
+        }
+      }
+      return;
+    }
+
+    if (pluginPanel) pluginPanel.classList.add('hidden');
+    if (stepsContainer) stepsContainer.classList.remove('hidden');
+
     const tsState = next.tailscale_state || 'Starting';
     const hasAuthUrl = !!next.tailscale_auth_url;
     const isError = next.status === 'error' || tsState === 'Error';
@@ -3553,7 +4020,6 @@ __SHARED_UI_JS__
     const isNeedsLogin = tsState === 'NeedsLogin' || (hasAuthUrl && !isNeedsHttps && !isNeedsFunnel);
     const step1Done = !isNeedsLogin && (isNeedsHttps || isNeedsFunnel || isVerifying || next.tunnel_verified);
 
-    const badge = document.getElementById('tsSetupBadge');
     badge.textContent = tsState;
     badge.className = isError ? 'brand-tag' : 'brand-tag warn';
 
@@ -3606,8 +4072,13 @@ __SHARED_UI_JS__
     const credsReady = !!next.credentials_ready;
 
     // First-launch onboarding chooser card
+    const tsPluginInstalled = !(next.tailscale_plugin && next.tailscale_plugin.installed === false);
     const showOnboarding = !next.onboarding_completed && status === 'stopped';
     document.getElementById('onboardingCard').classList.toggle('hidden', !showOnboarding);
+    const onboardTsBadge = document.getElementById('onboardTsDownloadBadge');
+    if (onboardTsBadge) {
+      onboardTsBadge.classList.toggle('hidden', tsPluginInstalled);
+    }
 
     // Top bar & Hero status
     const dot = document.getElementById('topDot');
@@ -3651,8 +4122,7 @@ __SHARED_UI_JS__
 
     const showTailscaleSetup =
       next.tunnel_mode === 'tailscale_funnel' &&
-      !credsReady &&
-      (next.status === 'starting' || next.status === 'error');
+      (!tsPluginInstalled || (!credsReady && (next.status === 'starting' || next.status === 'error')));
     const showCfPending =
       (next.tunnel_mode === 'cloudflare' || next.tunnel_mode === 'opentunnel') &&
       !credsReady &&
@@ -3726,7 +4196,17 @@ __SHARED_UI_JS__
         }
       }
     } else if (next.tunnel_mode === 'tailscale_funnel') {
-      if (next.tunnel_verified) {
+      if (!tsPluginInstalled) {
+        const plugin = next.tailscale_plugin || {};
+        if (plugin.installing) {
+          const pct = plugin.progress_pct != null ? (' ' + plugin.progress_pct + '%') : '…';
+          tunnelBadgeText = t('tsPluginInstalling') + pct;
+          tunnelBadgeClass = 'brand-tag warn';
+        } else {
+          tunnelBadgeText = t('tsPluginNotInstalled');
+          tunnelBadgeClass = 'brand-tag';
+        }
+      } else if (next.tunnel_verified) {
         tunnelBadgeText = t('tunnelBadgeFunnelOn');
         tunnelBadgeClass = 'brand-tag online';
       } else {
@@ -3767,7 +4247,7 @@ __SHARED_UI_JS__
     noAuthRow.classList.toggle('hidden', next.tunnel_mode !== 'cloudflare');
     const tsAccountRow = document.getElementById('tailscaleAccountRow');
     if (tsAccountRow) {
-      tsAccountRow.classList.toggle('hidden', next.tunnel_mode !== 'tailscale_funnel');
+      tsAccountRow.classList.toggle('hidden', next.tunnel_mode !== 'tailscale_funnel' || !tsPluginInstalled);
     }
     const chkNoAuth = document.getElementById('chkNoAuth');
     chkNoAuth.checked = !!next.no_auth;
@@ -3909,6 +4389,7 @@ __SHARED_UI_JS__
 
   let guiSelectedModeOverride = null;
   let guiLastServerModeKey = null;
+  let guiSettingsDrawerOpen = false;
   let guiSelectedOrchEpId = '';
   let guiLivePreset = 'gemini';
 
@@ -3927,28 +4408,78 @@ __SHARED_UI_JS__
     const isDef = mode === 'default_screenshots';
     const isLive = mode === 'live_stream';
     const isHttp = mode === 'vision_http';
-    const btnDef = document.getElementById('guiModeDefault');
-    const btnLive = document.getElementById('guiModeLive');
-    const btnHttp = document.getElementById('guiModeHttp');
-    if (btnDef) btnDef.classList.toggle('active', isDef);
-    if (btnLive) btnLive.classList.toggle('active', isLive);
-    if (btnHttp) btnHttp.classList.toggle('active', isHttp);
-    const pDef = document.getElementById('guiDefaultPanel');
+    const cardDef = document.getElementById('guiModeDefault');
+    const cardLive = document.getElementById('guiModeLive');
+    const cardHttp = document.getElementById('guiModeHttp');
+    if (cardDef) {
+      cardDef.classList.toggle('selected', isDef);
+      cardDef.setAttribute('aria-checked', isDef ? 'true' : 'false');
+    }
+    if (cardLive) {
+      cardLive.classList.toggle('selected', isLive);
+      cardLive.setAttribute('aria-checked', isLive ? 'true' : 'false');
+    }
+    if (cardHttp) {
+      cardHttp.classList.toggle('selected', isHttp);
+      cardHttp.setAttribute('aria-checked', isHttp ? 'true' : 'false');
+    }
+
+    const showDrawer = guiSettingsDrawerOpen && (isLive || isHttp);
+    const drawer = document.getElementById('guiSettingsDrawer');
+    if (drawer) drawer.classList.toggle('hidden', !showDrawer);
+
+    const drawerTitle = document.getElementById('guiDrawerTitle');
+    if (drawerTitle) {
+      drawerTitle.dataset.i18n = isHttp ? 'guiServerSettingsHttp' : 'guiServerSettingsLive';
+      drawerTitle.textContent = t(isHttp ? 'guiServerSettingsHttp' : 'guiServerSettingsLive');
+    }
+
+    const btnLiveToggle = document.getElementById('btnGuiToggleLiveSettings');
+    const btnHttpToggle = document.getElementById('btnGuiToggleHttpSettings');
+    if (btnLiveToggle) btnLiveToggle.classList.toggle('open', showDrawer && isLive);
+    if (btnHttpToggle) btnHttpToggle.classList.toggle('open', showDrawer && isHttp);
+
     const pLive = document.getElementById('guiLivePanel');
     const pHttp = document.getElementById('guiHttpPanel');
-    if (pDef) pDef.classList.toggle('hidden', !isDef);
-    if (pLive) pLive.classList.toggle('hidden', !isLive);
-    if (pHttp) pHttp.classList.toggle('hidden', !isHttp);
-    if (isLive) updateGuiLiveProtocolPreview();
+    if (pLive) pLive.classList.toggle('hidden', !(showDrawer && isLive));
+    if (pHttp) pHttp.classList.toggle('hidden', !(showDrawer && isHttp));
+    if (showDrawer && isLive) updateGuiLiveProtocolPreview();
+
+    const snap = state && state.gui_agent && state.gui_agent.snapshot;
+    const isDefActive = !!(snap && snap.active && snap.backend === 'fast_native');
+    const btnDefAct = document.getElementById('btnGuiActivateDefault');
+    if (btnDefAct) {
+      btnDefAct.classList.toggle('hidden', !isDef || isDefActive);
+    }
   }
 
   function setGuiPanelMode(mode) {
     guiSelectedModeOverride = mode;
+    if (mode === 'default_screenshots') {
+      guiSettingsDrawerOpen = false;
+    }
     applyGuiPanelMode(mode);
+  }
+
+  function toggleGuiServerSettings(mode) {
+    const currentMode = guiSelectedModeOverride || guiLastServerModeKey || 'default_screenshots';
+    if (guiSettingsDrawerOpen && currentMode === mode) {
+      guiSettingsDrawerOpen = false;
+    } else {
+      guiSelectedModeOverride = mode;
+      guiSettingsDrawerOpen = true;
+    }
+    applyGuiPanelMode(guiSelectedModeOverride || currentMode);
+  }
+
+  function closeGuiServerSettings() {
+    guiSettingsDrawerOpen = false;
+    applyGuiPanelMode(guiSelectedModeOverride || guiLastServerModeKey || 'default_screenshots');
   }
 
   function guiActivateDefault() {
     guiSelectedModeOverride = null;
+    guiSettingsDrawerOpen = false;
     send({ cmd: 'gui_agent_action', payload: { op: 'set_backend', backend: 'fast_native', activate: true } });
   }
 
@@ -4205,6 +4736,31 @@ __SHARED_UI_JS__
       protoBadge.className = 'brand-tag' + (snap.active ? ' online' : '');
     }
 
+    const badgeDef = document.getElementById('guiBadgeDefault');
+    const badgeLive = document.getElementById('guiBadgeLive');
+    const badgeHttp = document.getElementById('guiBadgeHttp');
+    const activeLabel = t('guiModeActiveBadge');
+    if (badgeDef) {
+      const show = !!snap.active && serverModeKey === 'default_screenshots';
+      badgeDef.classList.toggle('hidden', !show);
+      badgeDef.classList.remove('error');
+      badgeDef.textContent = activeLabel;
+    }
+    if (badgeLive) {
+      const show = (!!snap.active || isLiveError) && serverModeKey === 'live_stream';
+      badgeLive.classList.toggle('hidden', !show);
+      badgeLive.classList.toggle('error', isLiveError);
+      badgeLive.textContent = isLiveError
+        ? (currentLang === 'ru' ? 'Ошибка' : 'Error')
+        : activeLabel;
+    }
+    if (badgeHttp) {
+      const show = !!snap.active && serverModeKey === 'vision_http';
+      badgeHttp.classList.toggle('hidden', !show);
+      badgeHttp.classList.remove('error');
+      badgeHttp.textContent = activeLabel;
+    }
+
     if (guiLastServerModeKey !== null && serverModeKey !== guiLastServerModeKey) {
       guiSelectedModeOverride = null;
     }
@@ -4217,6 +4773,7 @@ __SHARED_UI_JS__
       const isDefActive = !!snap.active && snap.backend === 'fast_native';
       btnDefAct.textContent = isDefActive ? t('guiDefaultActive') : t('guiActivateDefault');
       btnDefAct.disabled = isDefActive;
+      btnDefAct.classList.toggle('hidden', activeMode !== 'default_screenshots' || isDefActive);
     }
 
     const eps = (next.orchestrator && next.orchestrator.api_endpoints) ? next.orchestrator.api_endpoints : [];

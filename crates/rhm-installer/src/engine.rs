@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::config::{
     build_install_plan, build_uninstall_plan, detect_existing_install, InstallManifest,
     InstallOptions, APP_NAME, APP_VERSION, CLI_SHIM_FILENAME, GITHUB_REPO, MANIFEST_FILENAME,
-    OPTIONAL_BINARIES, PRIMARY_BINARY, UNINSTALLER_FILENAME,
+    NODE_SHIM_FILENAME, OPTIONAL_BINARIES, PRIMARY_BINARY, UNINSTALLER_FILENAME,
 };
 
 /// Hard ceiling for a release asset download (150 MB).
@@ -198,11 +198,17 @@ where
     }
     let (mut installed_files, downloaded_from_release) = stage_binaries(options)?;
 
-    // Write Windows console shim (`rhm.cmd`) so `rhm <subcommand>` works in PATH
+    // Write Windows console shims (`rhm.cmd` and `rhm-node.cmd`) so CLI commands work in PATH
     #[cfg(windows)]
     {
+        let has_desktop = options.install_dir.join("rhm-desktop.exe").is_file();
+        let has_node = options.install_dir.join("rhm-node.exe").is_file();
+        let shim_content = if has_desktop {
+            "@echo off\r\n\"%~dp0rhm-desktop.exe\" --cli %*\r\n"
+        } else {
+            "@echo off\r\n\"%~dp0rhm-node.exe\" %*\r\n"
+        };
         let shim_dest = options.install_dir.join(CLI_SHIM_FILENAME);
-        let shim_content = "@echo off\r\n\"%~dp0rhm-node.exe\" %*\r\n";
         fs::write(&shim_dest, shim_content)
             .with_context(|| permission_hint(format!("Failed to write {}", shim_dest.display())))?;
         if !installed_files
@@ -210,6 +216,18 @@ where
             .any(|f| f.eq_ignore_ascii_case(CLI_SHIM_FILENAME))
         {
             installed_files.push(CLI_SHIM_FILENAME.to_string());
+        }
+        if has_desktop && !has_node {
+            let node_shim_dest = options.install_dir.join(NODE_SHIM_FILENAME);
+            fs::write(&node_shim_dest, shim_content).with_context(|| {
+                permission_hint(format!("Failed to write {}", node_shim_dest.display()))
+            })?;
+            if !installed_files
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(NODE_SHIM_FILENAME))
+            {
+                installed_files.push(NODE_SHIM_FILENAME.to_string());
+            }
         }
     }
 
@@ -535,6 +553,7 @@ where
     let mut candidates = vec![
         PRIMARY_BINARY.to_string(),
         CLI_SHIM_FILENAME.to_string(),
+        NODE_SHIM_FILENAME.to_string(),
         MANIFEST_FILENAME.to_string(),
         UNINSTALLER_FILENAME.to_string(),
     ];
@@ -1210,7 +1229,7 @@ mod tests {
             assert!(res.installed_files.iter().any(|f| f == CLI_SHIM_FILENAME));
             let shim_text = fs::read_to_string(&shim).unwrap();
             assert!(shim_text.contains("@echo off"));
-            assert!(shim_text.contains("\"%~dp0rhm-node.exe\" %*"));
+            assert!(shim_text.contains("\"%~dp0rhm-desktop.exe\" --cli %*"));
         }
         assert_eq!(events.last().unwrap().percent, 100);
         assert!(*hooks.shortcuts_created.lock().unwrap());
@@ -1255,7 +1274,7 @@ mod tests {
         let src_dir = tmp.path().join("src");
         let dst_dir = tmp.path().join("install");
         fs::create_dir_all(&src_dir).unwrap();
-        fs::write(src_dir.join("rhm-node.exe"), b"fake-node-binary").unwrap();
+        fs::write(src_dir.join("rhm-desktop.exe"), b"fake-desktop-binary").unwrap();
         fs::write(src_dir.join("rhm-input-broker.exe"), b"fake-broker-binary").unwrap();
 
         let opts = InstallOptions {
@@ -1304,7 +1323,7 @@ mod tests {
 
         let hooks = MockHooks::default();
         let err = run_install(&opts, &hooks, |_| {}).unwrap_err();
-        assert!(err.to_string().contains("rhm-node.exe"));
+        assert!(err.to_string().contains(PRIMARY_BINARY));
     }
 
     #[test]

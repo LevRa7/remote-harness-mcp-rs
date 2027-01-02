@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/rhm-core",
+    "crates/rhm-hid-proto",
     "crates/rhm-node",
     "crates/rhm-android",
     "crates/rhm-desktop",
@@ -47,9 +48,22 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"
 
-# Workspace binaries stay size-optimised, but dependencies (notably globset,
-# ignore, regex and SQLite) run hot in the filesystem tools.  Compile them at
-# full speed so the size profile does not turn every glob/grep into a slow path.
-[profile.release.package."*"]
+# Workspace binaries stay size-optimised, but hot-path crates (globset, ignore,
+# SQLite, image/deflate/sha2) compile at full speed so the size profile
+# does not turn filesystem/media/hashing operations into a slow path.
+[profile.release.package.globset]
+opt-level = 3
+[profile.release.package.ignore]
+opt-level = 3
+[profile.release.package.rusqlite]
+opt-level = 3
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.sha2]
 opt-level = 3

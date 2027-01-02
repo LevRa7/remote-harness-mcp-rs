@@ -17,7 +17,7 @@ required-features = ["bindgen-cli"]
 bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
-rhm-core = { path = "../rhm-core" }
+rhm-core = { path = "../rhm-core", default-features = false }
 rhm-node = { path = "../rhm-node", default-features = false }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

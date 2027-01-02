@@ -13,6 +13,7 @@ param(
     [string]$ArchLabel = "",
     [switch]$NoTsnet,
     [switch]$SkipNodeBuild,
+    [switch]$BuildStandaloneNode,
     [switch]$NoZip
 )
 
@@ -75,8 +76,8 @@ try {
         $featureArgs = @("--no-default-features")
     }
 
-    if (-not $SkipNodeBuild) {
-        Write-Host "[BUILD] Building rhm-node (release, arch=$ArchLabel, tsnet=$(-not $NoTsnet))..." -ForegroundColor Cyan
+    if ($BuildStandaloneNode -and -not $SkipNodeBuild) {
+        Write-Host "[BUILD] Building standalone rhm-node (release, arch=$ArchLabel, tsnet=$(-not $NoTsnet))..." -ForegroundColor Cyan
         & cargo build --release -p rhm-node @targetArgs @featureArgs
         if ($LASTEXITCODE -ne 0) { throw "rhm-node release build failed" }
     }
@@ -84,7 +85,7 @@ try {
     $desktopCrate = Join-Path $repoRoot "crates\rhm-desktop\Cargo.toml"
     $hasDesktop = Test-Path $desktopCrate
     if ($hasDesktop) {
-        Write-Host "[BUILD] Building rhm-desktop (release, arch=$ArchLabel, tsnet=$(-not $NoTsnet))..." -ForegroundColor Cyan
+        Write-Host "[BUILD] Building multi-call rhm-desktop (release, arch=$ArchLabel, tsnet=$(-not $NoTsnet))..." -ForegroundColor Cyan
         & cargo build --release -p rhm-desktop @targetArgs @featureArgs
         if ($LASTEXITCODE -ne 0) { throw "rhm-desktop release build failed" }
     } else {
@@ -104,35 +105,13 @@ try {
         Join-Path $repoRoot "target\release"
     }
 
-    # Pack rhm-node.exe, rhm-desktop.exe, rhm-input-broker.exe, and tsfunnel.dll into a compressed payload ZIP
-    # embedded directly inside rhm-installer.exe so the installer is a single self-contained .exe.
+    # Pack multi-call rhm-desktop.exe and rhm-input-broker.exe into a compressed payload ZIP
+    # embedded directly inside rhm-installer.exe. tsfunnel.dll is published separately for on-demand download.
     $payloadFiles = New-Object System.Collections.Generic.List[string]
-    foreach ($pbin in @("rhm-node.exe", "rhm-desktop.exe", "rhm-input-broker.exe")) {
+    foreach ($pbin in @("rhm-desktop.exe", "rhm-input-broker.exe")) {
         $psrc = Join-Path $releaseDir $pbin
         if (Test-Path $psrc) {
             $payloadFiles.Add($psrc)
-        }
-    }
-    $tsfunnelPath = $null
-    if (-not $NoTsnet) {
-        $directDll = Join-Path $releaseDir "tsfunnel.dll"
-        if (Test-Path $directDll) {
-            $tsfunnelPath = $directDll
-        } else {
-            $buildDll = Get-ChildItem -Path (Join-Path $releaseDir "build") -Filter "tsfunnel.dll" -Recurse -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending | Select-Object -First 1
-            if ($buildDll) {
-                $tsfunnelPath = $buildDll.FullName
-            } elseif (-not $isArchScoped) {
-                $goDllEarly = Get-ChildItem -Path (Join-Path $repoRoot "go") -Filter "tsfunnel.dll" -Recurse -ErrorAction SilentlyContinue |
-                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-                if ($goDllEarly) {
-                    $tsfunnelPath = $goDllEarly.FullName
-                }
-            }
-        }
-        if ($tsfunnelPath) {
-            $payloadFiles.Add($tsfunnelPath)
         }
     }
 
@@ -162,10 +141,8 @@ try {
     }
 
     $staged = New-Object System.Collections.Generic.List[string]
-    $bins = @("rhm-installer.exe", "rhm-node.exe", "rhm-desktop.exe", "rhm-input-broker.exe")
-    if (-not $NoTsnet) {
-        $bins += "tsfunnel.dll"
-    }
+    $portableFiles = New-Object System.Collections.Generic.List[string]
+    $bins = @("rhm-installer.exe", "rhm-desktop.exe", "rhm-input-broker.exe")
 
     foreach ($bin in $bins) {
         $src = Join-Path $releaseDir $bin
@@ -177,19 +154,71 @@ try {
             # cause Windows to launch rhm-installer.exe at Low Integrity (os error 5).
             try { & icacls $dst /setintegritylevel Medium 2>&1 | Out-Null } catch {}
             $staged.Add($dst)
+            if ($bin -ne "rhm-installer.exe") {
+                $portableFiles.Add($dst)
+            }
             Write-Host "[STAGE] Copied $bin -> $dst" -ForegroundColor Green
         }
     }
 
-    # Check go/ directory for prebuilt tsfunnel.dll only for default local x64 builds with tsnet enabled
-    if (-not $NoTsnet -and -not $isArchScoped -and -not (Test-Path (Join-Path $stageDir "tsfunnel.dll"))) {
-        $goDll = Get-ChildItem -Path (Join-Path $repoRoot "go") -Filter "tsfunnel.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($goDll) {
-            $dst = Join-Path $stageDir "tsfunnel.dll"
-            Copy-Item -Force $goDll.FullName $dst
-            try { & icacls $dst /setintegritylevel Medium 2>&1 | Out-Null } catch {}
-            $staged.Add($dst)
-            Write-Host "[STAGE] Copied tsfunnel.dll from $($goDll.FullName) -> $dst" -ForegroundColor Green
+    # Add CLI shims into the portable ZIP so `rhm` and `rhm-node` work out of the box
+    if (Test-Path (Join-Path $stageDir "rhm-desktop.exe")) {
+        $shimBody = "@echo off`r`n`"%~dp0rhm-desktop.exe`" --cli %*`r`n"
+        foreach ($shimName in @("rhm.cmd", "rhm-node.cmd")) {
+            $shimPath = Join-Path $stageDir $shimName
+            Set-Content -Path $shimPath -Value $shimBody -Encoding ASCII -NoNewline
+            $portableFiles.Add($shimPath)
+        }
+    }
+
+    # Build stripped standalone tsfunnel DLL for on-demand GitHub Releases download (not embedded in installer/ZIP)
+    $tsfunnelAssetName = "tsfunnel-windows-$UpdaterArch.dll"
+    $tsfunnelOutPath = Join-Path $distDir $tsfunnelAssetName
+    if (-not $NoTsnet) {
+        $goCmd = Get-Command go -ErrorAction SilentlyContinue
+        if ($goCmd) {
+            $goArch = switch ($ArchLabel) {
+                "x64"   { "amd64" }
+                "x86"   { "386" }
+                "arm64" { "arm64" }
+                default { "amd64" }
+            }
+            $prevGoos = $env:GOOS
+            $prevGoarch = $env:GOARCH
+            $prevCgo = $env:CGO_ENABLED
+            $prevCc = $env:CC
+            $prevPath = $env:PATH
+            try {
+                $env:GOOS = "windows"
+                $env:GOARCH = $goArch
+                $env:CGO_ENABLED = "1"
+                if (-not [string]::IsNullOrWhiteSpace($env:RHM_MSYS_BIN) -and (Test-Path $env:RHM_MSYS_BIN)) {
+                    $env:PATH = "$($env:RHM_MSYS_BIN);$prevPath"
+                }
+                if (-not [string]::IsNullOrWhiteSpace($env:RHM_GO_CC)) {
+                    $env:CC = $env:RHM_GO_CC
+                }
+                Write-Host "[BUILD] Building standalone stripped $tsfunnelAssetName (GOARCH=$goArch)..." -ForegroundColor Cyan
+                Push-Location (Join-Path $repoRoot "go")
+                try {
+                    & go build -buildmode=c-shared -trimpath -ldflags="-s -w" -o $tsfunnelOutPath ts_funnel.go
+                    if ($LASTEXITCODE -ne 0) { throw "Failed to build $tsfunnelAssetName" }
+                } finally {
+                    Pop-Location
+                }
+                $headerOut = [System.IO.Path]::ChangeExtension($tsfunnelOutPath, ".h")
+                if (Test-Path $headerOut) { Remove-Item -Force $headerOut }
+                try { & icacls $tsfunnelOutPath /setintegritylevel Medium 2>&1 | Out-Null } catch {}
+                Write-Host "[STAGE] Created $tsfunnelOutPath" -ForegroundColor Green
+            } finally {
+                $env:GOOS = $prevGoos
+                $env:GOARCH = $prevGoarch
+                $env:CGO_ENABLED = $prevCgo
+                $env:CC = $prevCc
+                $env:PATH = $prevPath
+            }
+        } else {
+            Write-Host "[WARN] Go compiler not found; skipping standalone $tsfunnelAssetName build." -ForegroundColor Yellow
         }
     }
 
@@ -211,14 +240,12 @@ try {
         try { & icacls $namedInstaller /setintegritylevel Medium 2>&1 | Out-Null } catch {}
         Write-Host "[STAGE] Created $namedInstaller" -ForegroundColor Green
 
-        foreach ($pair in @(
-            @{ Source = "rhm-node.exe";    Dest = "rhm-node-windows-$UpdaterArch.exe" },
-            @{ Source = "rhm-desktop.exe"; Dest = "rhm-desktop-windows-$UpdaterArch.exe" }
-        )) {
-            $binSrc = Join-Path $stageDir $pair.Source
-            if (Test-Path $binSrc) {
-                $namedBin = Join-Path $distDir $pair.Dest
-                Copy-Item -Force $binSrc $namedBin
+        # Publish multi-call rhm-desktop.exe under both desktop and legacy node asset names for self-updaters
+        $desktopSrc = Join-Path $stageDir "rhm-desktop.exe"
+        if (Test-Path $desktopSrc) {
+            foreach ($destName in @("rhm-desktop-windows-$UpdaterArch.exe", "rhm-node-windows-$UpdaterArch.exe")) {
+                $namedBin = Join-Path $distDir $destName
+                Copy-Item -Force $desktopSrc $namedBin
                 try { & icacls $namedBin /setintegritylevel Medium 2>&1 | Out-Null } catch {}
                 Write-Host "[STAGE] Created $namedBin" -ForegroundColor Green
             }
@@ -231,11 +258,11 @@ try {
         "RemoteHarnessMCP-Windows-Setup.zip"
     }
 
-    if (-not $NoZip -and $staged.Count -gt 0) {
+    if (-not $NoZip -and $portableFiles.Count -gt 0) {
         $zipPath = Join-Path $distDir $zipName
         if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
-        Compress-Archive -Path $staged.ToArray() -DestinationPath $zipPath -CompressionLevel Optimal
-        Write-Host "[PACK] Created $zipPath" -ForegroundColor Green
+        Compress-Archive -Path $portableFiles.ToArray() -DestinationPath $zipPath -CompressionLevel Optimal
+        Write-Host "[PACK] Created portable $zipPath ($($portableFiles.Count) files, no duplicate installer)" -ForegroundColor Green
     }
 
     if ($isArchScoped) {
@@ -245,6 +272,7 @@ try {
             "rhm-installer-windows-$ArchLabel.exe",
             "rhm-node-windows-$UpdaterArch.exe",
             "rhm-desktop-windows-$UpdaterArch.exe",
+            $tsfunnelAssetName,
             $zipName
         )
         $lines = New-Object System.Collections.Generic.List[string]

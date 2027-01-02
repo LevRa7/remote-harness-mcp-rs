@@ -4401,6 +4401,7 @@ dependencies = [
  "ort",
  "qrcode",
  "reqwest 0.12.28",
+ "rhm-hid-proto",
  "rusqlite",
  "rustls 0.23.46",
  "rustls-pki-types",
@@ -4440,12 +4441,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhm-hid-proto"
+version = "0.5.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "rhm-input-broker"
 version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
- "rhm-core",
+ "rhm-hid-proto",
  "serde",
  "serde_json",
  "tracing",

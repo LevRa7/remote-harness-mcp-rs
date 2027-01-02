@@ -1,8 +1,9 @@
 //! FFI bridge to the Go `tsnet` Funnel helper.
 //!
-//! Windows loads `tsfunnel.dll` at runtime, Unix targets link the static
-//! `libtsfunnel.a` archive, and Android `dlopen()`s `libtsfunnel.so` lazily so
-//! the APK can ship the library without linking it at build time.
+//! Desktop targets load the platform shared library dynamically at runtime
+//! (`tsfunnel.dll` on Windows, `libtsfunnel.so` on Linux, `libtsfunnel.dylib`
+//! on macOS) from the on-demand plugin directory (or alongside the executable),
+//! and Android spawns `libtsfunnel.so` as a helper subprocess.
 
 #[cfg(all(feature = "tsnet", not(target_os = "android")))]
 use std::ffi::{CStr, CString};
@@ -12,6 +13,124 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Platform-native filename of the dynamically loaded Tailscale Funnel plugin.
+pub fn plugin_filename() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "tsfunnel.dll"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "libtsfunnel.dylib"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "libtsfunnel.so"
+    }
+}
+
+/// Directory where the on-demand Tailscale Funnel plugin is installed.
+pub fn plugin_install_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return std::path::PathBuf::from(dir)
+                .join("remote-harness-mcp")
+                .join("plugins");
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return std::path::PathBuf::from(home)
+                .join(".remote-harness-mcp")
+                .join("plugins");
+        }
+        std::path::PathBuf::from(".rhm-plugins")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return std::path::PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("remote-harness-mcp")
+                .join("plugins");
+        }
+        std::path::PathBuf::from(".rhm-plugins")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return std::path::PathBuf::from(xdg)
+                .join("remote-harness-mcp")
+                .join("plugins");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return std::path::PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("remote-harness-mcp")
+                .join("plugins");
+        }
+        std::path::PathBuf::from(".rhm-plugins")
+    }
+}
+
+/// Resolve the installed Tailscale Funnel plugin path if present on disk.
+///
+/// Search order:
+/// 1. Explicit `RHM_TSFUNNEL_PATH` (or `RHM_TSFUNNEL_BIN` on Android) override
+/// 2. On-demand plugin directory (`plugin_install_dir() / plugin_filename()`)
+/// 3. Directory containing the current executable
+/// 4. Build-time `TSFUNNEL_DLL_PATH` (when built with `RHM_BUILD_TSFUNNEL=1`)
+pub fn resolve_installed_plugin_path() -> Option<std::path::PathBuf> {
+    if let Ok(override_path) = std::env::var("RHM_TSFUNNEL_PATH") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            let candidate = std::path::PathBuf::from(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    #[cfg(target_os = "android")]
+    if let Ok(bin_path) = std::env::var("RHM_TSFUNNEL_BIN") {
+        let trimmed = bin_path.trim();
+        if !trimmed.is_empty() {
+            let candidate = std::path::PathBuf::from(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    let installed = plugin_install_dir().join(plugin_filename());
+    if installed.is_file() {
+        return Some(installed);
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let next_to_exe = dir.join(plugin_filename());
+            if next_to_exe.is_file() {
+                return Some(next_to_exe);
+            }
+        }
+    }
+
+    if let Some(build_path) = option_env!("TSFUNNEL_DLL_PATH") {
+        let candidate = std::path::PathBuf::from(build_path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    None
+}
+
+/// Whether the Tailscale Funnel shared library is installed and available to load.
+pub fn is_plugin_installed() -> bool {
+    resolve_installed_plugin_path().is_some()
+}
 
 /// Default exponential backoff schedule for Funnel restarts: 2s -> 5s -> 15s -> 30s.
 pub const FUNNEL_BACKOFF_DELAYS: [Duration; 4] = [
@@ -687,22 +806,8 @@ mod imp {
             fn GetLastError() -> u32;
         }
 
-        fn resolve_dll_path() -> PathBuf {
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(dir) = exe.parent() {
-                    let candidate = dir.join("tsfunnel.dll");
-                    if candidate.is_file() {
-                        return candidate;
-                    }
-                }
-            }
-            if let Some(build_path) = option_env!("TSFUNNEL_DLL_PATH") {
-                let candidate = PathBuf::from(build_path);
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-            PathBuf::from("tsfunnel.dll")
+        fn resolve_dll_path() -> Option<PathBuf> {
+            super::super::resolve_installed_plugin_path()
         }
 
         /// SEC-13: choose loader flags that defeat DLL search-order hijacking.
@@ -754,7 +859,12 @@ mod imp {
         ) -> FunnelRunOutcome {
             let mut handle = DLL_HANDLE.load(Ordering::Acquire) as *mut c_void;
             if handle.is_null() {
-                let dll_path = resolve_dll_path();
+                let Some(dll_path) = resolve_dll_path() else {
+                    let message = "Tailscale Funnel plugin is not installed".to_string();
+                    eprintln!("[tsnet] {message}");
+                    emit_event(TailscaleEvent::Error(message.clone()));
+                    return FunnelRunOutcome::Fatal(message);
+                };
                 handle = load_tsfunnel_dll(&dll_path);
                 if handle.is_null() {
                     let err = GetLastError();
@@ -791,10 +901,12 @@ mod imp {
             }
 
             let err = GetLastError();
+            let dll_label = resolve_dll_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "tsfunnel.dll".to_string());
             let message = format!(
-                "StartTailscaleFunnelEx/StartTailscaleFunnel symbols not found in {} \
-                 (Win32 error {err})",
-                resolve_dll_path().display()
+                "StartTailscaleFunnelEx/StartTailscaleFunnel symbols not found in {dll_label} \
+                 (Win32 error {err})"
             );
             eprintln!("[tsnet] {message}");
             emit_event(TailscaleEvent::Error(message.clone()));
@@ -835,7 +947,9 @@ mod imp {
             type LogoutFunnelFn = unsafe extern "C" fn(*const c_char, EventCb) -> c_int;
             let mut handle = DLL_HANDLE.load(Ordering::Acquire) as *mut c_void;
             if handle.is_null() {
-                let dll_path = resolve_dll_path();
+                let Some(dll_path) = resolve_dll_path() else {
+                    return Err("Tailscale Funnel plugin is not installed".to_string());
+                };
                 handle = load_tsfunnel_dll(&dll_path);
                 if handle.is_null() {
                     return Err(format!("tsfunnel DLL not loaded ({})", dll_path.display()));
@@ -871,16 +985,17 @@ mod imp {
 
             #[test]
             fn absolute_dll_path_pins_dll_load_dir_and_system32() {
-                let exe_dir = resolve_dll_path();
-                // Whatever resolve_dll_path() returns, an absolute path must
+                // If an installed DLL path is present, an absolute path must
                 // load with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
                 // LOAD_LIBRARY_SEARCH_SYSTEM32 (dependencies resolve from the
                 // DLL's own directory and System32, never CWD/PATH).
-                if exe_dir.is_absolute() {
-                    assert_eq!(
-                        dll_load_flags(&exe_dir),
-                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
-                    );
+                if let Some(exe_dir) = resolve_dll_path() {
+                    if exe_dir.is_absolute() {
+                        assert_eq!(
+                            dll_load_flags(&exe_dir),
+                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+                        );
+                    }
                 }
                 assert_eq!(
                     dll_load_flags(Path::new(r"C:\apps\rhm\tsfunnel.dll")),
@@ -973,27 +1088,68 @@ mod imp {
     not(target_os = "android")
 ))]
 mod imp {
+    use std::ffi::{c_void, CStr, CString};
     use std::os::raw::{c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        report_funnel_error, ts_event_trampoline, FunnelCArgs, FunnelRunOutcome, FunnelStopSignal,
+        emit_event, report_funnel_error, resolve_installed_plugin_path, ts_event_trampoline,
+        FunnelCArgs, FunnelRunOutcome, FunnelStopSignal, TailscaleEvent,
     };
 
+    type EventCb = Option<extern "C" fn(*const c_char, *const c_char)>;
+    type StartFunnelExFn = unsafe extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        i32,
+        *const c_char,
+        EventCb,
+    );
+    type StopFunnelFn = unsafe extern "C" fn();
+    type IsFunnelHealthyFn = unsafe extern "C" fn() -> c_int;
+    type LogoutFunnelFn = unsafe extern "C" fn(*const c_char, EventCb) -> c_int;
+
+    #[cfg(target_os = "macos")]
+    const RTLD_FLAGS: c_int = 0x2 | 0x4; // RTLD_NOW | RTLD_LOCAL
+    #[cfg(not(target_os = "macos"))]
+    const RTLD_FLAGS: c_int = 0x2; // RTLD_NOW
+
     extern "C" {
-        fn StartTailscaleFunnelEx(
-            hostname: *const c_char,
-            auth_key: *const c_char,
-            state_dir: *const c_char,
-            target_port: i32,
-            auth_token: *const c_char,
-            event_cb: Option<extern "C" fn(*const c_char, *const c_char)>,
-        );
-        fn StopTailscaleFunnel();
-        fn IsTailscaleFunnelHealthy() -> c_int;
-        fn LogoutTailscaleFunnel(
-            state_dir: *const c_char,
-            event_cb: Option<extern "C" fn(*const c_char, *const c_char)>,
-        ) -> c_int;
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlerror() -> *const c_char;
+    }
+
+    static LIB_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe fn last_dlerror() -> String {
+        let ptr = dlerror();
+        if ptr.is_null() {
+            "unknown dlopen error".to_string()
+        } else {
+            CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        }
+    }
+
+    unsafe fn ensure_loaded() -> Result<*mut c_void, String> {
+        let existing = LIB_HANDLE.load(Ordering::Acquire) as *mut c_void;
+        if !existing.is_null() {
+            return Ok(existing);
+        }
+        let Some(lib_path) = resolve_installed_plugin_path() else {
+            return Err("Tailscale Funnel plugin is not installed".to_string());
+        };
+        let c_path = CString::new(lib_path.as_os_str().as_bytes())
+            .map_err(|_| format!("invalid plugin path: {}", lib_path.display()))?;
+        let handle = dlopen(c_path.as_ptr(), RTLD_FLAGS);
+        if handle.is_null() {
+            let err = last_dlerror();
+            return Err(format!("failed to load {}: {err}", lib_path.display()));
+        }
+        LIB_HANDLE.store(handle as usize, Ordering::Release);
+        Ok(handle)
     }
 
     pub fn run_funnel_blocking(
@@ -1016,13 +1172,31 @@ mod imp {
                 return FunnelRunOutcome::Fatal(message);
             }
         };
-        // Always register the Rust trampoline so Go events continue driving
-        // HEALTH_HOOK even when no user EVENT_CALLBACK is set.
-        let event_cb: Option<extern "C" fn(*const c_char, *const c_char)> =
-            Some(ts_event_trampoline as _);
+        let handle = match unsafe { ensure_loaded() } {
+            Ok(handle) => handle,
+            Err(message) => {
+                eprintln!("[tsnet] {message}");
+                emit_event(TailscaleEvent::Error(message.clone()));
+                return FunnelRunOutcome::Fatal(message);
+            }
+        };
+
+        let event_cb: EventCb = Some(ts_event_trampoline as _);
+        let sym = b"StartTailscaleFunnelEx\0";
+        let proc_ptr = unsafe { dlsym(handle, sym.as_ptr() as *const c_char) };
+        if proc_ptr.is_null() {
+            let message = format!(
+                "StartTailscaleFunnelEx symbol not found in tsfunnel plugin ({})",
+                unsafe { last_dlerror() }
+            );
+            eprintln!("[tsnet] {message}");
+            emit_event(TailscaleEvent::Error(message.clone()));
+            return FunnelRunOutcome::Fatal(message);
+        }
 
         unsafe {
-            StartTailscaleFunnelEx(
+            let func: StartFunnelExFn = std::mem::transmute(proc_ptr);
+            func(
                 args.hostname.as_ptr(),
                 args.auth_key.as_ptr(),
                 args.state_dir.as_ptr(),
@@ -1039,19 +1213,49 @@ mod imp {
     }
 
     pub fn stop_funnel() {
-        unsafe {
-            StopTailscaleFunnel();
+        let handle = LIB_HANDLE.load(Ordering::Acquire) as *mut c_void;
+        if handle.is_null() {
+            return;
+        }
+        let sym = b"StopTailscaleFunnel\0";
+        let proc_ptr = unsafe { dlsym(handle, sym.as_ptr() as *const c_char) };
+        if !proc_ptr.is_null() {
+            unsafe {
+                let func: StopFunnelFn = std::mem::transmute(proc_ptr);
+                func();
+            }
         }
     }
 
     pub fn is_funnel_healthy() -> bool {
-        unsafe { IsTailscaleFunnelHealthy() != 0 }
+        let handle = LIB_HANDLE.load(Ordering::Acquire) as *mut c_void;
+        if handle.is_null() {
+            return false;
+        }
+        let sym = b"IsTailscaleFunnelHealthy\0";
+        let proc_ptr = unsafe { dlsym(handle, sym.as_ptr() as *const c_char) };
+        if !proc_ptr.is_null() {
+            unsafe {
+                let func: IsFunnelHealthyFn = std::mem::transmute(proc_ptr);
+                return func() != 0;
+            }
+        }
+        false
     }
 
     pub fn logout_funnel(state_dir: Option<&str>) -> Result<(), String> {
-        let dir_c = std::ffi::CString::new(state_dir.unwrap_or(""))
-            .map_err(|e| format!("invalid state_dir: {e}"))?;
-        let ok = unsafe { LogoutTailscaleFunnel(dir_c.as_ptr(), None) };
+        let dir_c =
+            CString::new(state_dir.unwrap_or("")).map_err(|e| format!("invalid state_dir: {e}"))?;
+        let handle = unsafe { ensure_loaded() }?;
+        let sym = b"LogoutTailscaleFunnel\0";
+        let proc_ptr = unsafe { dlsym(handle, sym.as_ptr() as *const c_char) };
+        if proc_ptr.is_null() {
+            return Err("LogoutTailscaleFunnel symbol not found in tsfunnel plugin".to_string());
+        }
+        let ok = unsafe {
+            let func: LogoutFunnelFn = std::mem::transmute(proc_ptr);
+            func(dir_c.as_ptr(), None)
+        };
         if ok != 0 {
             Ok(())
         } else {

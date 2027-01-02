@@ -94,8 +94,8 @@ assemble_binary() {
 }
 
 assemble_binary "rhm-desktop"
-assemble_binary "rhm-node"
-ln -sfn "rhm-node" "$APP_DIR/Contents/MacOS/rhm"
+ln -sfn "rhm-desktop" "$APP_DIR/Contents/MacOS/rhm-node"
+ln -sfn "rhm-desktop" "$APP_DIR/Contents/MacOS/rhm"
 
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -146,19 +146,28 @@ sign_target() {
   fi
 }
 
-sign_target "$APP_DIR/Contents/MacOS/rhm-node"
 sign_target "$APP_DIR/Contents/MacOS/rhm-desktop"
 sign_target "$APP_DIR"
 
 # Copy standalone CLI binaries for direct release / self-updater consumption
-if [[ -n "$X64_DIR" && -f "$X64_DIR/rhm-node" ]]; then
-  install -m 0755 "$X64_DIR/rhm-node" "$OUT_DIR_ABS/rhm-node-macos-x86_64"
+copy_cli_asset() {
+  local src_dir="$1"
+  local arch_name="$2"
+  if [[ -f "$src_dir/rhm-node" ]]; then
+    install -m 0755 "$src_dir/rhm-node" "$OUT_DIR_ABS/rhm-node-macos-${arch_name}"
+  elif [[ -f "$src_dir/rhm-desktop" ]]; then
+    install -m 0755 "$src_dir/rhm-desktop" "$OUT_DIR_ABS/rhm-node-macos-${arch_name}"
+  fi
+}
+
+if [[ -n "$X64_DIR" ]]; then
+  copy_cli_asset "$X64_DIR" "x86_64"
 fi
-if [[ -n "$ARM64_DIR" && -f "$ARM64_DIR/rhm-node" ]]; then
-  install -m 0755 "$ARM64_DIR/rhm-node" "$OUT_DIR_ABS/rhm-node-macos-aarch64"
+if [[ -n "$ARM64_DIR" ]]; then
+  copy_cli_asset "$ARM64_DIR" "aarch64"
 fi
-if [[ -z "$X64_DIR" && -z "$ARM64_DIR" && -f "$BIN_DIR/rhm-node" ]]; then
-  install -m 0755 "$BIN_DIR/rhm-node" "$OUT_DIR_ABS/rhm-node-macos-${DMG_LABEL}"
+if [[ -z "$X64_DIR" && -z "$ARM64_DIR" ]]; then
+  copy_cli_asset "$BIN_DIR" "${DMG_LABEL}"
 fi
 
 # Standard drag-and-drop DMG layout + branded Installer app bundle

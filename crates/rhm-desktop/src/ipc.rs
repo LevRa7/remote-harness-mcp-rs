@@ -192,6 +192,7 @@ pub enum UiCommand {
         id: String,
     },
     TailscaleLogout,
+    InstallTailscalePlugin,
     ToolsPickMcpFolder,
     ToolsSetSkillsDir {
         #[serde(default)]

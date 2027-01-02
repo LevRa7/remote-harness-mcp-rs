@@ -128,6 +128,7 @@ pub struct DesktopStateSnapshot {
     pub hid_backend: rhm_core::hid_input::InputBackendPreference,
     pub allow_elevated_input: bool,
     pub hid_elevated_audit_count: usize,
+    pub tailscale_plugin: rhm_node::tailscale_plugin::TailscalePluginStatus,
 }
 
 #[cfg(test)]

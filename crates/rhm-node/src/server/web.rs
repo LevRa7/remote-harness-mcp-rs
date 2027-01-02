@@ -831,6 +831,7 @@ pub(super) async fn web_state(
                 &state.mcp_proxy.errors_snapshot(),
             ),
             update: rhm_core::updater::live_update_snapshot(),
+            tailscale_plugin: crate::tailscale_plugin::plugin_status_snapshot(),
         }),
     )
         .into_response()
@@ -875,6 +876,7 @@ struct WebStatePayload<'a, U: serde::Serialize> {
     recent_logs: Vec<Value>,
     tools_hub: rhm_core::tools_hub::ToolsHubSnapshot,
     update: U,
+    tailscale_plugin: crate::tailscale_plugin::TailscalePluginStatus,
 }
 
 pub(super) async fn web_control(

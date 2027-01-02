@@ -165,6 +165,13 @@ impl NodeController {
             }
         })));
 
+        let weak_ts = Arc::downgrade(&controller);
+        rhm_node::tailscale_plugin::register_plugin_listener(Arc::new(move || {
+            if let Some(ctrl) = weak_ts.upgrade() {
+                ctrl.notify_changed();
+            }
+        }));
+
         controller.push_log("INFO", "Remote Harness MCP desktop initialized");
 
         // Only auto-scan / refresh models in the background when Orchestrator Mode is enabled.
@@ -359,6 +366,20 @@ impl NodeController {
         let token_file = data_dir.join(".mcp_token");
         let state_dir = data_dir.join(".tsnet-state");
 
+        let ts_plugin_missing = cfg.tunnel_mode == TunnelMode::TailscaleFunnel
+            && !rhm_node::tailscale_ffi::is_plugin_installed();
+        if ts_plugin_missing {
+            let mut rt_view = lock(&self.runtime);
+            rt_view.tailscale_state = Some("NotInstalled".to_string());
+            rt_view.tunnel_verified = false;
+            rt_view.last_error = None;
+            drop(rt_view);
+            self.push_log(
+                "INFO",
+                "Tailscale Funnel plugin is not installed yet — click Install in the Tailscale Funnel tab to download it from GitHub Releases.",
+            );
+        }
+
         let effective_no_auth = cfg.no_auth && cfg.tunnel_mode == TunnelMode::Cloudflare;
         let node_cfg = NodeConfig {
             host: "127.0.0.1".to_string(),
@@ -374,7 +395,7 @@ impl NodeController {
             },
             no_auth: effective_no_auth,
             server_name: Some(cfg.server_name.clone()),
-            funnel: cfg.tunnel_mode == TunnelMode::TailscaleFunnel,
+            funnel: cfg.tunnel_mode == TunnelMode::TailscaleFunnel && !ts_plugin_missing,
             cloudflare: cfg.tunnel_mode == TunnelMode::Cloudflare,
             opentunnel: cfg.tunnel_mode == TunnelMode::OpenTunnel,
             token_file,
@@ -1034,6 +1055,62 @@ impl NodeController {
                 })
                 .to_string();
                 CommandOutcome::ShowMcpQr { payload_json }
+            }
+            UiCommand::InstallTailscalePlugin => {
+                let ctrl = Arc::clone(self);
+                let is_ru = self.is_ru();
+                self.push_log(
+                    "INFO",
+                    "Downloading Tailscale Funnel plugin from GitHub Releases...",
+                );
+                let res = rhm_node::tailscale_plugin::start_plugin_install(Some(Arc::new(
+                    move |outcome| {
+                        match outcome {
+                            Ok(path) => {
+                                ctrl.push_log(
+                                    "INFO",
+                                    format!(
+                                        "Tailscale Funnel plugin installed at {}",
+                                        path.display()
+                                    ),
+                                );
+                                ctrl.push_orchestrator_toast(if is_ru {
+                                    "Модуль Tailscale Funnel установлен"
+                                } else {
+                                    "Tailscale Funnel plugin installed"
+                                });
+                                let is_ts_mode =
+                                    lock(&ctrl.config).tunnel_mode == TunnelMode::TailscaleFunnel;
+                                if is_ts_mode {
+                                    let is_running = lock(&ctrl.handle).is_some();
+                                    if is_running {
+                                        ctrl.restart_node();
+                                    } else {
+                                        ctrl.start_node();
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                ctrl.push_log(
+                                    "ERROR",
+                                    format!("Tailscale Funnel plugin installation failed: {err}"),
+                                );
+                                ctrl.push_orchestrator_toast(if is_ru {
+                                    format!("Ошибка установки Tailscale Funnel: {err}")
+                                } else {
+                                    format!("Tailscale Funnel install failed: {err}")
+                                });
+                            }
+                        }
+                        ctrl.notify_changed();
+                    },
+                )));
+                if let Err(err) = res {
+                    self.push_log("WARN", format!("Tailscale Funnel install: {err}"));
+                    self.push_orchestrator_toast(err);
+                }
+                self.notify_changed();
+                CommandOutcome::Handled
             }
             UiCommand::TailscaleLogout => {
                 let lifecycle_lock = Arc::clone(&self.lifecycle_lock);
@@ -2440,6 +2517,7 @@ impl NodeController {
             hid_backend: cfg.hid_backend,
             allow_elevated_input: cfg.allow_elevated_input,
             hid_elevated_audit_count: rhm_core::hid_input::recent_elevated_audit_entries(200).len(),
+            tailscale_plugin: rhm_node::tailscale_plugin::plugin_status_snapshot(),
         }
     }
 }
@@ -3276,6 +3354,12 @@ mod tests {
             worktree_branch: Some("rhm/run-1".to_string()),
             diff_stat: Some("1 file changed".to_string()),
             changed_files: vec!["src/lib.rs".to_string()],
+            missing_expected_files: Vec::new(),
+            verdict: None,
+            failure_summary: None,
+            actions_stats: None,
+            stderr_tail: None,
+            safe_to_retry: false,
             started_at_unix_ms: 1_700_000_000_000,
             elapsed_ms: 42_000,
             exit_code: None,

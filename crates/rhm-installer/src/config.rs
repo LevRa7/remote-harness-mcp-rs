@@ -13,10 +13,17 @@ pub const GITHUB_REPO: &str = "LevRa7/remote-harness-mcp-rs";
 pub const MANIFEST_FILENAME: &str = ".rhm-install-manifest.json";
 pub const UNINSTALLER_FILENAME: &str = "rhm-uninstall.exe";
 pub const CLI_SHIM_FILENAME: &str = "rhm.cmd";
+pub const NODE_SHIM_FILENAME: &str = "rhm-node.cmd";
 
-/// Binaries managed by the installer. `rhm-node.exe` is required; the rest are optional companions.
-pub const PRIMARY_BINARY: &str = "rhm-node.exe";
-pub const OPTIONAL_BINARIES: &[&str] = &["tsfunnel.dll", "rhm-desktop.exe", "rhm-input-broker.exe"];
+/// Binaries managed by the installer. `rhm-desktop.exe` is required (multi-call GUI + CLI/node);
+/// the rest are optional companions or legacy artifacts cleaned up on uninstall.
+pub const PRIMARY_BINARY: &str = "rhm-desktop.exe";
+pub const OPTIONAL_BINARIES: &[&str] = &[
+    "rhm-input-broker.exe",
+    "rhm-node.exe",
+    "tsfunnel.dll",
+    "rhm-node.cmd",
+];
 
 /// High-level installer operation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,8 +228,12 @@ pub fn detect_existing_install(dir: &Path) -> Option<ExistingInstall> {
     }
 
     let primary = dir.join(PRIMARY_BINARY);
-    if primary.is_file() {
-        let mut files = vec![PRIMARY_BINARY.to_string()];
+    let legacy_node = dir.join("rhm-node.exe");
+    if primary.is_file() || legacy_node.is_file() {
+        let mut files = Vec::new();
+        if primary.is_file() {
+            files.push(PRIMARY_BINARY.to_string());
+        }
         for opt in OPTIONAL_BINARIES {
             if dir.join(opt).is_file() {
                 files.push((*opt).to_string());

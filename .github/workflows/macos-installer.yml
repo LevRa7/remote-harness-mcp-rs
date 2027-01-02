@@ -42,8 +42,8 @@ jobs:
 
       - name: Build binaries
         run: |
-          cargo build --release --package rhm-node --package rhm-desktop --target x86_64-apple-darwin
-          cargo build --release --package rhm-node --package rhm-desktop --target aarch64-apple-darwin
+          cargo build --release --package rhm-desktop --target x86_64-apple-darwin
+          cargo build --release --package rhm-desktop --target aarch64-apple-darwin
 
       - name: Create App Bundle & DMG
         run: |

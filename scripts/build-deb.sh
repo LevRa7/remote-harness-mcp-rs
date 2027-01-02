@@ -71,13 +71,13 @@ if [[ -f "$REPO_ROOT/scripts/install-linux-hid.sh" ]]; then
     "$PKG_ROOT/usr/share/remote-harness-mcp/hid/install-linux-hid.sh"
 fi
 
-install -m 0755 "$BINARY" "$PKG_ROOT/usr/bin/rhm-node"
-ln -s rhm-node "$PKG_ROOT/usr/bin/rhm"
-
 HAS_DESKTOP=0
 if [[ -n "$DESKTOP_BINARY" && -f "$DESKTOP_BINARY" ]]; then
   HAS_DESKTOP=1
+  # Multi-call binary: install rhm-desktop once and symlink rhm-node / rhm to it
   install -m 0755 "$DESKTOP_BINARY" "$PKG_ROOT/usr/bin/rhm-desktop"
+  ln -sfn rhm-desktop "$PKG_ROOT/usr/bin/rhm-node"
+  ln -sfn rhm-desktop "$PKG_ROOT/usr/bin/rhm"
 
   ICON_512="$REPO_ROOT/assets/icons/rhm-icon-512.png"
   ICON_256="$REPO_ROOT/assets/icons/rhm-icon-256.png"
@@ -107,7 +107,12 @@ StartupWMClass=rhm-desktop
 DESKTOP
   chmod 0644 "$PKG_ROOT/usr/share/applications/rhm-desktop.desktop"
 elif [[ -n "$DESKTOP_BINARY" ]]; then
-  echo "WARNING: --desktop-binary '$DESKTOP_BINARY' not found; skipping desktop bundle" >&2
+  echo "WARNING: --desktop-binary '$DESKTOP_BINARY' not found; falling back to headless rhm-node" >&2
+  install -m 0755 "$BINARY" "$PKG_ROOT/usr/bin/rhm-node"
+  ln -sfn rhm-node "$PKG_ROOT/usr/bin/rhm"
+else
+  install -m 0755 "$BINARY" "$PKG_ROOT/usr/bin/rhm-node"
+  ln -sfn rhm-node "$PKG_ROOT/usr/bin/rhm"
 fi
 
 cat > "$PKG_ROOT/usr/lib/systemd/user/rhm-node.service" <<'UNIT'

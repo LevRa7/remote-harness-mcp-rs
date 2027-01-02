@@ -109,6 +109,7 @@ jobs:
             "$dir/rhm-installer-windows-${{ matrix.arch }}.exe",
             "$dir/rhm-node-windows-${{ matrix.updater_arch }}.exe",
             "$dir/rhm-desktop-windows-${{ matrix.updater_arch }}.exe",
+            "$dir/tsfunnel-windows-${{ matrix.updater_arch }}.dll",
             "$dir/RemoteHarnessMCP-Windows-${{ matrix.arch }}.zip",
             "$dir/SHA256SUMS-windows-${{ matrix.arch }}.txt"
           )
@@ -181,19 +182,29 @@ jobs:
         with:
           key: linux-${{ matrix.arch_label }}
 
-      - name: Build rhm-node and rhm-desktop (release)
-        run: cargo build --release --package rhm-node --package rhm-desktop --target ${{ matrix.target }}
+      - name: Build multi-call rhm-desktop (release)
+        run: cargo build --release --package rhm-desktop --target ${{ matrix.target }}
+
+      - name: Build standalone stripped tsfunnel plugin (.so)
+        working-directory: go
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          mkdir -p ../dist
+          go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o "../dist/tsfunnel-linux-${{ matrix.arch_label }}.so" ts_funnel.go
+          rm -f "../dist/tsfunnel-linux-${{ matrix.arch_label }}.h"
 
       - name: Stage Linux binaries and .deb package
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/rhm-node" "dist/rhm-node-linux-${{ matrix.arch_label }}"
+          cp "target/${{ matrix.target }}/release/rhm-desktop" "dist/rhm-node-linux-${{ matrix.arch_label }}"
           cp "target/${{ matrix.target }}/release/rhm-desktop" "dist/rhm-desktop-linux-${{ matrix.arch_label }}"
           chmod +x "dist/rhm-node-linux-${{ matrix.arch_label }}" "dist/rhm-desktop-linux-${{ matrix.arch_label }}"
           ./scripts/build-deb.sh \
-            --binary "target/${{ matrix.target }}/release/rhm-node" \
+            --binary "target/${{ matrix.target }}/release/rhm-desktop" \
             --desktop-binary "target/${{ matrix.target }}/release/rhm-desktop" \
             --arch "${{ matrix.deb_arch }}" \
             --out-dir dist
@@ -276,7 +287,7 @@ jobs:
         run: |
           mkdir -p ../android/app/src/main/jniLibs/arm64-v8a
           CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" \
-            go build -o ../android/app/src/main/jniLibs/arm64-v8a/libtsfunnel.so ./cmd/tsfunnel-android
+            go build -trimpath -ldflags="-s -w" -o ../android/app/src/main/jniLibs/arm64-v8a/libtsfunnel.so ./cmd/tsfunnel-android
 
       - name: Generate UniFFI Kotlin bindings
         run: |
@@ -360,10 +371,24 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
-      - name: Build rhm-node and rhm-desktop (x86_64 + aarch64)
+      - name: Build multi-call rhm-desktop (x86_64 + aarch64)
         run: |
-          cargo build --release --package rhm-node --package rhm-desktop --target x86_64-apple-darwin
-          cargo build --release --package rhm-node --package rhm-desktop --target aarch64-apple-darwin
+          cargo build --release --package rhm-desktop --target x86_64-apple-darwin
+          cargo build --release --package rhm-desktop --target aarch64-apple-darwin
+
+      - name: Build standalone stripped tsfunnel plugins (.dylib)
+        working-directory: go
+        env:
+          GOOS: darwin
+          CGO_ENABLED: "1"
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          mkdir -p ../dist
+          GOARCH=amd64 go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o ../dist/tsfunnel-macos-x86_64.dylib ts_funnel.go
+          GOARCH=arm64 go build -buildmode=c-shared -trimpath -ldflags="-s -w" \
+            -o ../dist/tsfunnel-macos-aarch64.dylib ts_funnel.go
+          rm -f ../dist/tsfunnel-macos-*.h
 
       - name: Stage macOS DMG and CLI binaries
         shell: bash
@@ -400,7 +425,7 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
-          sha256sum *.exe *.zip *.apk *.deb *.dmg rhm-*-linux-* rhm-*-macos-* > SHA256SUMS
+          sha256sum *.exe *.zip *.apk *.deb *.dmg rhm-*-linux-* rhm-*-macos-* tsfunnel-* > SHA256SUMS
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

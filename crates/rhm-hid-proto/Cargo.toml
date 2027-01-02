@@ -1,0 +1,11 @@
+[package]
+name = "rhm-hid-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Shared JSON-lines HID broker protocol types for Remote Harness MCP"
+
+[dependencies]
+serde.workspace = true

@@ -1,4 +1,5 @@
 pub mod auth_2fa;
+pub mod cli;
 pub mod cli_control;
 pub mod landing;
 pub mod opentunnel_client;
@@ -6,5 +7,6 @@ pub mod server;
 pub mod setup;
 pub mod tailscale_api;
 pub mod tailscale_ffi;
+pub mod tailscale_plugin;
 pub mod tui;
 pub mod tunnel;

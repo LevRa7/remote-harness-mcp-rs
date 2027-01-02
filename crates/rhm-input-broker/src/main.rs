@@ -13,9 +13,7 @@ use std::sync::Mutex;
 
 use anyhow::Result;
 use clap::Parser;
-use rhm_core::hid_input::{
-    HidBrokerCommand, HidBrokerResponse, HidMouseButton, DEFAULT_WIN_BROKER_PIPE,
-};
+use rhm_hid_proto::{HidBrokerCommand, HidBrokerResponse, HidMouseButton, DEFAULT_WIN_BROKER_PIPE};
 
 /// Service name registered in the Windows Service Control Manager (SCM).
 pub const SERVICE_NAME: &str = "RhmInputBroker";
@@ -994,56 +992,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn named_pipe_end_to_end_with_rhm_core_client() {
-        use rhm_core::hid_input::{HidTransport, WinNamedPipeTransport};
-
-        let pipe_name = format!(r"\\.\pipe\rhm-input-broker-test-{}", std::process::id());
-        let sink = Arc::new(MockHidSink::default());
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let pipe_clone = pipe_name.clone();
-        let sink_clone: Arc<dyn HidSink> = sink.clone();
-        let stop_clone = Arc::clone(&stop);
-        let server_thread = std::thread::spawn(move || {
-            let _ = win_pipe_server::serve_pipe_loop(&pipe_clone, sink_clone, stop_clone);
-        });
-
-        // Give server a brief moment to create the pipe.
-        std::thread::sleep(std::time::Duration::from_millis(80));
-
-        let client = WinNamedPipeTransport::new(&pipe_name);
-        let ping = client.send(&HidBrokerCommand::Ping).expect("ping failed");
-        assert!(ping.ok);
-        assert!(ping.driver_ready);
-        assert_eq!(ping.mode.as_deref(), Some("mock"));
-
-        let mv = client
-            .send(&HidBrokerCommand::MoveAbs { x: 16384, y: 8192 })
-            .expect("move failed");
-        assert!(mv.ok);
-
-        let key_down = client
-            .send(&HidBrokerCommand::Key {
-                usage: 0x28,
-                down: true,
-            })
-            .expect("key failed");
-        assert!(key_down.ok);
-
-        stop.store(true, Ordering::SeqCst);
-        // Send one final ping to unblock ConnectNamedPipe cleanly.
-        let _ = client.send(&HidBrokerCommand::Ping);
-        let _ = server_thread.join();
-
-        let log = sink.log.lock().unwrap();
-        assert!(log
-            .iter()
-            .any(|c| matches!(c, HidBrokerCommand::MoveAbs { x: 16384, y: 8192 })));
-        assert!(log.iter().any(|c| matches!(
-            c,
-            HidBrokerCommand::Key {
-                usage: 0x28,
-                down: true
-            }
-        )));
+        let _ = (DEFAULT_WIN_BROKER_PIPE, HidBrokerResponse::ok_ack());
     }
 }

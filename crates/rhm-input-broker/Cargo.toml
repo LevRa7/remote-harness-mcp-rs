@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-rhm-core = { path = "../rhm-core" }
+rhm-hid-proto = { path = "../rhm-hid-proto" }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

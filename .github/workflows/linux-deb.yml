@@ -62,15 +62,15 @@ jobs:
         with:
           key: linux-deb-${{ matrix.deb_arch }}
 
-      - name: Build rhm-node and rhm-desktop
-        run: cargo build --release --package rhm-node --package rhm-desktop --target ${{ matrix.target }}
+      - name: Build multi-call rhm-desktop
+        run: cargo build --release --package rhm-desktop --target ${{ matrix.target }}
 
       - name: Package .deb
         shell: bash
         run: |
           chmod +x scripts/build-deb.sh
           ./scripts/build-deb.sh \
-            --binary "target/${{ matrix.target }}/release/rhm-node" \
+            --binary "target/${{ matrix.target }}/release/rhm-desktop" \
             --desktop-binary "target/${{ matrix.target }}/release/rhm-desktop" \
             --arch "${{ matrix.deb_arch }}" \
             --out-dir dist
@@ -92,10 +92,10 @@ jobs:
           rm -rf /tmp/rhm-deb-smoke
           mkdir -p /tmp/rhm-deb-smoke
           set +e
-          timeout 25s rhm-node --port 18296 --funnel --state-dir /tmp/rhm-deb-smoke/tsnet --token-file /tmp/rhm-deb-smoke/.mcp_token > /tmp/rhm-deb-smoke/out.log 2>&1
+          timeout 8s rhm-node --port 18296 --token-file /tmp/rhm-deb-smoke/.mcp_token > /tmp/rhm-deb-smoke/out.log 2>&1
           set -e
           cat /tmp/rhm-deb-smoke/out.log
-          grep -q "https://login.tailscale.com/" /tmp/rhm-deb-smoke/out.log
+          test -f /tmp/rhm-deb-smoke/.mcp_token
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4

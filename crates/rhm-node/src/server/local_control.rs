@@ -1225,6 +1225,28 @@ pub(super) async fn dispatch_control_action(
             )
                 .into_response()
         }
+        Some("install_tailscale_plugin") => {
+            if origin == ControlOrigin::Web {
+                return web_forbidden_response(
+                    "Tailscale Funnel plugin installation requires local loopback control",
+                );
+            }
+            match crate::tailscale_plugin::start_plugin_install(None) {
+                Ok(()) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "tailscale_plugin": crate::tailscale_plugin::plugin_status_snapshot()
+                    })),
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err })),
+                )
+                    .into_response(),
+            }
+        }
         Some("start_update") => {
             if origin == ControlOrigin::Web {
                 return web_forbidden_response(
